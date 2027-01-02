@@ -1,0 +1,1354 @@
+namespace layout
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool { (if a >= b { a - b } else { b - a }) <= eps }
+
+priv fn layout_html(markup: str, raw_url: str, viewport_width: f32) -> DisplayDoc fails { std.Malformed } {
+    let url = std.url.parse(raw_url)?
+    let dom = web_html.parse_html(markup)
+    build_display_doc(dom, css.resolve_styles(dom, css.Palette.dark()), url, viewport_width)
+}
+
+priv fn eval_boxes(markup: str, vw: f32, vh: f32) -> (web_html.Arena, Vec<Option<ElementBoxMetrics>>) {
+    let dom = web_html.parse_html(markup)
+    let boxes = compute_element_boxes(dom, css.resolve_styles(dom, css.Palette.light()), vw, vh)
+    (move dom, move boxes)
+}
+
+priv fn must_dom_id(dom: web_html.Arena, id: str) -> web_html.NodeId {
+    let .Some(nid) = dom.get_element_by_id(id) else { assert false; return web_html.ROOT_NODE }
+    nid
+}
+
+priv fn must_box(dom: web_html.Arena, boxes: Vec<Option<ElementBoxMetrics>>, id: str) -> ElementBoxMetrics {
+    let .Some(m) = boxes[must_dom_id(dom, id).index()] else { assert false; return ElementBoxMetrics {} }
+    m
+}
+
+priv fn must_tree_box(dom: web_html.Arena, tree: FragmentTree, id: str) -> Rect {
+    let .Some(r) = tree.bounding_box(must_dom_id(dom, id)) else { assert false; return Rect {} }
+    r
+}
+
+priv fn must_rect(doc: DisplayDoc, id: str) -> Rect {
+    let .Some(r) = doc.anchor_rect(id) else { assert false; return Rect {} }
+    r
+}
+
+priv fn must_block_idx(doc: DisplayDoc, id: str) -> u64 {
+    let .Some(i) = find_block_idx_by_element_id(doc, id) else { assert false; return 0 }
+    i
+}
+
+priv fn must_flex_kids(doc: DisplayDoc, bi: u64) -> Vec<BlockId> {
+    let .FlexRow { children } = doc.blocks[bi].kind else { assert false; return [] }
+    children.clone()
+}
+
+priv fn assert_rect_wh(r: Rect, w: f32, h: f32, eps: f32) { assert approx_eq(r.width, w, eps) && approx_eq(r.height, h, eps) }
+priv fn assert_rect_xywh(r: Rect, x: f32, y: f32, w: f32, h: f32, eps: f32) {
+    assert approx_eq(r.x, x, eps) && approx_eq(r.y, y, eps) && approx_eq(r.width, w, eps) && approx_eq(r.height, h, eps)
+}
+
+test "builds display doc with links anchors and json dump" {
+    let html = "<html><head><title>Layout Test</title></head><body><h1 id=\"intro\">Introduction</h1><p>Read <a href=\"/docs/blood.html\">Blood Port</a> now.</p><div style=\"display: flex; flex-direction: row; gap: 12px;\"><p>Col A</p><p>Col B</p></div></body></html>"
+    let doc = layout_html(html, "https://example.org/index.html", 800.0)?
+    assert doc.title == "Layout Test" && doc.links.len() == 1 && doc.links[0].href == "https://example.org/docs/blood.html"
+    assert doc.anchor_y("intro").is_some() && doc.content_height > 40.0
+    let json = doc.dump_json()
+    assert json.contains("\"title\": \"Layout Test\"") && json.contains("https://example.org/docs/blood.html")
+}
+
+test "BFC vertical margin collapsing computes exact y coordinates at root and inside container" {
+    let html = "<html><body><p id=\"p1\" style=\"margin-top: 10px; margin-bottom: 20px;\">Alpha</p><p id=\"p2\" style=\"margin-top: 30px; margin-bottom: 12px;\">Beta</p><div style=\"margin-top: 24px; margin-bottom: 18px; padding: 8px;\"><p id=\"c1\" style=\"margin-top: 6px; margin-bottom: 25px;\">Child One</p><p id=\"c2\" style=\"margin-top: 15px; margin-bottom: 10px;\">Child Two</p></div><p id=\"after\" style=\"margin-top: 40px; margin-bottom: 5px;\">After</p></body></html>"
+    let doc = layout_html(html, "https://example.org/bfc.html", 800.0)?
+    assert doc.root_blocks.len() == 4
+    let b1 = doc.blocks[doc.root_blocks[0].index()]
+    let b2 = doc.blocks[doc.root_blocks[1].index()]
+    let box_node = doc.blocks[doc.root_blocks[2].index()]
+    let after = doc.blocks[doc.root_blocks[3].index()]
+    assert approx_eq(b1.rect.y, 10.0, 0.01) && approx_eq(b1.rect.height, 24.8, 0.01)
+    assert approx_eq(b2.rect.y, b1.rect.y + b1.rect.height + 30.0, 0.01) && doc.anchor_y("p2") == .Some(b2.rect.y)
+    assert approx_eq(box_node.rect.y, b2.rect.y + b2.rect.height + 24.0, 0.01)
+    let .Container { children: box_kids } = box_node.kind else { assert false; return }
+    assert box_kids.len() == 2
+    let c1 = doc.blocks[box_kids[0].index()]
+    let c2 = doc.blocks[box_kids[1].index()]
+    assert approx_eq(c1.rect.y, box_node.rect.y + 14.0, 0.01) && approx_eq(c2.rect.y, c1.rect.y + c1.rect.height + 25.0, 0.01)
+    assert doc.anchor_y("c2") == .Some(c2.rect.y)
+    assert approx_eq(after.rect.y, box_node.rect.y + box_node.rect.height + 40.0, 0.01) && doc.anchor_y("after") == .Some(after.rect.y)
+    assert approx_eq(doc.content_height, after.rect.y + after.rect.height + 5.0, 0.01)
+}
+
+test "flexbox row wraps on narrow viewport and respects explicit widths on wide viewport" {
+    let html = "<html><body><div style=\"display: flex; flex-direction: row; flex-wrap: wrap; gap: 10px;\"><p style=\"margin: 0; flex: 1 0 80px;\">One</p><p style=\"margin: 0; flex: 1 0 80px;\">Two</p><p style=\"margin: 0; flex: 1 0 80px;\">Three</p><p style=\"margin: 0; flex: 1 0 80px;\">Four</p></div></body></html>"
+    let wide = layout_html(html, "https://example.org/flex.html", 800.0)?
+    let wk = must_flex_kids(wide, wide.root_blocks[0].index())
+    assert wk.len() == 4
+    let (w0, w1, w2, w3) = (wide.blocks[wk[0].index()].rect, wide.blocks[wk[1].index()].rect, wide.blocks[wk[2].index()].rect, wide.blocks[wk[3].index()].rect)
+    assert approx_eq(w0.y, w1.y, 0.01) && approx_eq(w1.y, w2.y, 0.01) && approx_eq(w2.y, w3.y, 0.01)
+    assert w0.x < w1.x && w1.x < w2.x && w2.x < w3.x && approx_eq(w0.width, 192.5, 0.1)
+
+    let narrow = layout_html(html, "https://example.org/flex.html", 200.0)?
+    let nk = must_flex_kids(narrow, narrow.root_blocks[0].index())
+    assert nk.len() == 4
+    let (n0, n1, n2, n3) = (narrow.blocks[nk[0].index()].rect, narrow.blocks[nk[1].index()].rect, narrow.blocks[nk[2].index()].rect, narrow.blocks[nk[3].index()].rect)
+    assert approx_eq(n0.y, n1.y, 0.01) && n0.width >= 80.0 && n1.width >= 80.0 && approx_eq(n0.width, 95.0, 0.1) && n1.x > n0.x
+    assert approx_eq(n2.x, n0.x, 0.01) && approx_eq(n2.y, n0.y + n0.height + 10.0, 0.1) && approx_eq(n3.y, n2.y, 0.01) && n3.x > n2.x
+    assert narrow.content_height > wide.content_height
+
+    let mixed_html = "<html><body><div style=\"display: flex; flex-direction: row; gap: 20px;\"><div style=\"width: 160px; margin: 0;\"><p style=\"margin: 0;\">Sidebar</p></div><p style=\"margin: 0; flex: 1;\">Main</p><p style=\"margin: 0; flex: 1;\">Aside</p></div></body></html>"
+    let mixed = layout_html(mixed_html, "https://example.org/mixed.html", 600.0)?
+    let mk = must_flex_kids(mixed, mixed.root_blocks[0].index())
+    assert mk.len() == 3
+    let (m0, m1, m2) = (mixed.blocks[mk[0].index()].rect, mixed.blocks[mk[1].index()].rect, mixed.blocks[mk[2].index()].rect)
+    assert approx_eq(m0.width, 160.0, 0.1) && approx_eq(m1.width, 200.0, 0.1) && approx_eq(m2.width, 200.0, 0.1)
+    assert approx_eq(m1.x, 180.0, 0.1) && approx_eq(m2.x, 400.0, 0.1)
+}
+
+test "image metadata resolves urls parses dimensions clamps to viewport and preserves dump_text" {
+    let html = "<html><head><title>Media Page</title><base href=\"https://cdn.example.org/blog/post.html\"></head><body><img src=\"img/banner.png\" alt=\"Wide Banner\" width=\"1200\" height=\"600\"><figure id=\"fig1\"><img src=\"/assets/diagram.svg\" alt=\"Pipeline Diagram\" width=\"320\" height=\"180\"><figcaption>Figure 1: Pipeline</figcaption></figure><img src=\"fallback.jpg\" alt=\"Default Sized\"><p>Inline icon <img src=\"icons/check.png\" alt=\"OK\" width=\"16\" height=\"16\"> works too.</p></body></html>"
+    let doc = layout_html(html, "https://example.org/index.html", 600.0)?
+    let urls = doc.image_urls()
+    assert doc.images.len() == 4 && urls.len() == 4
+    let want_urls: Vec<str> = ["https://cdn.example.org/blog/img/banner.png", "https://cdn.example.org/assets/diagram.svg", "https://cdn.example.org/blog/fallback.jpg", "https://cdn.example.org/blog/icons/check.png"]
+    for i in 0..4 { assert urls[i] == want_urls[i] }
+    assert doc.images[0].alt == "Wide Banner" && approx_eq(doc.images[0].width, 600.0, 0.01) && approx_eq(doc.images[0].height, 300.0, 0.01)
+    assert doc.images[1].alt == "Pipeline Diagram" && approx_eq(doc.images[1].width, 320.0, 0.01) && approx_eq(doc.images[1].height, 180.0, 0.01)
+    assert approx_eq(doc.images[2].width, 320.0, 0.01) && approx_eq(doc.images[2].height, 180.0, 0.01)
+    let banner = doc.blocks[doc.root_blocks[0].index()]
+    assert banner.image == .Some(doc.images[0].clone()) && doc.anchor_y("fig1").is_some()
+    assert_rect_wh(banner.rect, 600.0, 300.0, 0.01)
+    let text = doc.dump_text()
+    for s in ["[image: Wide Banner]", "[image: Pipeline Diagram]", "Figure 1: Pipeline", "[image: Default Sized]", "Inline icon [image: OK] works too."] { assert text.contains(s) }
+}
+
+test "html table emits aligned multi-column flex rows across thead tbody tfoot" {
+    let html = "<html><body><table><thead><tr><th style=\"width: 120px;\">Layer</th><th>Module</th><th>Status</th></tr></thead><tbody id=\"body-rows\"><tr><td>DOM</td><td>html</td><td>Ready</td></tr><tr><td>Layout</td><td></td><td>Upgraded</td></tr></tbody><tfoot><tr><td>Total</td><td>2</td><td>Active</td></tr></tfoot></table></body></html>"
+    let doc = layout_html(html, "https://example.org/table.html", 720.0)?
+    assert doc.root_blocks.len() == 1
+    let tbl = doc.blocks[doc.root_blocks[0].index()]
+    assert tbl.tag == "table" && doc.anchor_y("body-rows").is_some()
+    let .Container { children: rows } = tbl.kind else { assert false; return }
+    assert rows.len() == 4
+    let r0c = must_flex_kids(doc, rows[0].index())
+    let r2c = must_flex_kids(doc, rows[2].index())
+    assert r0c.len() == 3 && must_flex_kids(doc, rows[1].index()).len() == 3 && r2c.len() == 3 && must_flex_kids(doc, rows[3].index()).len() == 3
+    let (r0c0, r0c1, r0c2) = (doc.blocks[r0c[0].index()].rect, doc.blocks[r0c[1].index()].rect, doc.blocks[r0c[2].index()].rect)
+    let (r2c0, r2c1, r2c2) = (doc.blocks[r2c[0].index()].rect, doc.blocks[r2c[1].index()].rect, doc.blocks[r2c[2].index()].rect)
+    assert r0c1.x > r0c0.x && r0c2.x > r0c1.x && approx_eq(r0c0.width, 120.0, 0.1)
+    assert approx_eq(r2c0.x, r0c0.x, 0.01) && approx_eq(r2c1.x, r0c1.x, 0.01) && approx_eq(r2c2.x, r0c2.x, 0.01)
+    for ri in 1..4 {
+        let prev = doc.blocks[rows[ri - 1].index()].rect
+        assert doc.blocks[rows[ri].index()].rect.y >= prev.y + prev.height - 0.01
+    }
+    let dumped = doc.dump_text()
+    for row_s in ["| Layer | Module | Status |", "| DOM | html | Ready |", "| Layout |  | Upgraded |", "| Total | 2 | Active |"] { assert dumped.contains(row_s) }
+}
+
+test "anchor_y find_matches and dump_json produce valid json on article corpus structure" {
+    let html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Content-Addressed Browsers — Layout Corpus</title><style>.summary{color:#9db4d8;font-size:17px}.callout{padding:12px;border:1px solid #3c475d;border-radius:8px}</style></head><body><h1 id=\"top\">Content-Addressed Browser Architecture</h1><p class=\"summary\">A deterministic reading-web fixture exercising headings, links, lists, tables, blockquotes, and code blocks.</p><h2 id=\"mapping\">Subsystem Mapping</h2><table><tr><th>Layer</th><th>Rust Prototype</th><th>Blood Target</th></tr><tr><td>DOM</td><td><code>DomArena</code></td><td><code>needs Arena</code></td></tr><tr><td>JS Heap</td><td><code>JsHeap</code></td><td>Value-typed handle tables</td></tr></table><pre>fn render(html: Bytes) -&gt; DisplayDoc needs Arena fails ParseError</pre><p>Jump to <a href=\"#top\">top</a> or read <a href=\"/docs/blood.html\">the Blood porting guide</a>.</p></body></html>"
+    let doc = layout_html(html, "file:///corpus/article.html", 900.0)?
+    assert doc.anchor_y("top") is .Some(ty) && doc.anchor_y("mapping") is .Some(my) && my > ty
+    assert doc.anchor_y("nonexistent").is_none() && doc.find_matches("arena").len() >= 3 && doc.find_matches("   ").is_empty()
+    let json = doc.dump_json()
+    assert !std.json.format_pretty(json)?.is_empty()
+    let raw_bytes = std.bytes.of_str(json)
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+    assert cur.field("title")?.as_str()? == "Content-Addressed Browsers — Layout Corpus"
+    assert cur.field("dom_nodes")?.as_u64()? == doc.dom_nodes && cur.field("blocks")?.as_u64()? == doc.blocks.len()
+    assert cur.field("links")?.index(1)?.field("href")?.as_str()? == "file:///docs/blood.html"
+    let text = doc.dump_text()
+    assert text.contains("| Layer | Rust Prototype | Blood Target |") && text.contains("| DOM | DomArena | needs Arena |")
+}
+
+test "flexbox wraps on explicit child width overflow and keeps multi-block flex items grouped" {
+    let html = "<html><body><div style=\"display: flex; flex-direction: row; gap: 10px;\"><div style=\"width: 180px; margin: 0;\"><p style=\"margin: 0;\">Card 1</p></div><div style=\"width: 180px; margin: 0;\"><p style=\"margin: 0;\">Card 2</p></div><div style=\"width: 180px; margin: 0;\"><p style=\"margin: 0;\">Card 3</p></div></div><div style=\"display: flex; flex-direction: row; gap: 12px;\"><div><h3>Left Title</h3><p>Left Body</p></div><div><h3>Right Title</h3><p>Right Body</p></div></div></body></html>"
+    let narrow = layout_html(html, "https://example.org/wrap.html", 350.0)?
+    let cards = must_flex_kids(narrow, narrow.root_blocks[0].index())
+    assert cards.len() == 3
+    let (c0, c1, c2) = (narrow.blocks[cards[0].index()].rect, narrow.blocks[cards[1].index()].rect, narrow.blocks[cards[2].index()].rect)
+    assert approx_eq(c0.width, 180.0, 0.1) && approx_eq(c1.width, 180.0, 0.1) && approx_eq(c1.x, c0.x, 0.01)
+    assert c1.y >= c0.y + c0.height + 9.9 && c2.y >= c1.y + c1.height + 9.9
+    let cols = must_flex_kids(narrow, narrow.root_blocks[1].index())
+    assert cols.len() == 2
+    let (col0, col1) = (narrow.blocks[cols[0].index()].rect, narrow.blocks[cols[1].index()].rect)
+    assert approx_eq(col0.y, col1.y, 0.01) && col1.x > col0.x
+}
+
+test "image single dimension inference data uri no-alt fallback and json images array" {
+    let html = "<html><body><img src=\"photo.png\" alt=\"Width Only\" width=\"320\"><img src=\"tall.png\" alt=\"Height Only\" height=\"180\"><img src=\"data:image/png;base64,AAAA\" width=\"64\" height=\"64\"></body></html>"
+    let doc = layout_html(html, "https://example.org/gallery/index.html", 800.0)?
+    assert doc.images.len() == 3 && doc.images[2].alt == ""
+    let exp: Vec<(str, f32, f32)> = [("https://example.org/gallery/photo.png", 320.0, 180.0), ("https://example.org/gallery/tall.png", 320.0, 180.0), ("data:image/png;base64,AAAA", 64.0, 64.0)]
+    for i in 0..3 { assert doc.images[i].src == exp[i].0 && approx_eq(doc.images[i].width, exp[i].1, 0.01) && approx_eq(doc.images[i].height, exp[i].2, 0.01) }
+    let text = doc.dump_text()
+    assert text.contains("[image: Width Only]") && text.contains("[image: Height Only]") && text.contains("[image]")
+    let raw_bytes = std.bytes.of_str(doc.dump_json())
+    let imgs = std.json.Cursor.new(raw_bytes.view_of()).field("images")?
+    assert imgs.index(0)?.field("src")?.as_str()? == "https://example.org/gallery/photo.png" && imgs.index(2)?.field("src")?.as_str()? == "data:image/png;base64,AAAA"
+}
+
+test "css grid 2d layout computes uniform column tracks and aligned rows" {
+    let html = "<html><body><div id=\"grid\" style=\"display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px;\"><div id=\"g1\">Item 1</div><div id=\"g2\" style=\"height: 80px;\">Item 2 tall cell</div><div id=\"g3\">Item 3</div><div id=\"g4\">Item 4</div><div id=\"g5\">Item 5</div></div><div id=\"block-grid\" style=\"display: block; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 20px;\"><span id=\"s1\">Span A</span><span id=\"s2\">Span B</span><span id=\"s3\">Span C</span></div></body></html>"
+    let doc = layout_html(html, "https://example.org/grid.html", 624.0)?
+    let (r1, r2, r3, r4, r5) = (must_rect(doc, "g1"), must_rect(doc, "g2"), must_rect(doc, "g3"), must_rect(doc, "g4"), must_rect(doc, "g5"))
+    for r in [r1, r2, r3, r4, r5] { assert approx_eq(r.width, 200.0, 0.01) }
+    assert approx_eq(r1.x, 0.0, 0.01) && approx_eq(r2.x, 212.0, 0.01) && approx_eq(r3.x, 424.0, 0.01) && r2.x > r1.x && r3.x > r2.x
+    assert approx_eq(r1.y, 0.0, 0.01) && approx_eq(r2.y, r1.y, 0.01) && approx_eq(r3.y, r1.y, 0.01) && approx_eq(r2.height, 80.0, 0.01)
+    assert approx_eq(r4.y, 92.0, 0.01) && approx_eq(r5.y, r4.y, 0.01) && approx_eq(r4.x, r1.x, 0.01) && approx_eq(r5.x, r2.x, 0.01)
+    let (rs1, rs2, rs3) = (must_rect(doc, "s1"), must_rect(doc, "s2"), must_rect(doc, "s3"))
+    assert approx_eq(rs1.width, 307.0, 0.01) && approx_eq(rs2.x, 317.0, 0.01) && approx_eq(rs1.y, rs2.y, 0.01) && rs3.y > rs1.y + rs1.height && approx_eq(rs3.x, rs1.x, 0.01)
+    let dumped = doc.dump_text()
+    assert dumped.contains("| Item 1 | Item 2 tall cell | Item 3 |") && dumped.contains("| Item 4 | Item 5 |")
+}
+
+test "paragraph word-wrapping produces UTF-8 safe LineBox spans and LinkHitBox hit testing" {
+    let html = "<html><body><p id=\"para\" style=\"margin: 0; padding: 10px;\">Café résumé — read <a href=\"/docs/blood-guide.html\">the Blood architecture guide</a> and visit <a href=\"https://blood-lang.org/\">Blood Lang</a> today.</p><p id=\"brp\" style=\"margin-top: 8px; text-align: right;\">First line<br>Go to <a href=\"/next\">Next</a></p></body></html>"
+    let doc = layout_html(html, "https://example.org/blog/post.html", 220.0)?
+    let para_rect = must_rect(doc, "para")
+    let para = doc.blocks[must_block_idx(doc, "para")]
+    let .Paragraph { text: p_text, .. } = para.kind else { assert false; return }
+    assert para.lines.len() >= 3
+    let line_h = para.style.font_size * para.style.line_height
+    assert approx_eq(para.lines[0].y, para_rect.y + 10.0, 0.01)
+    for i in 0..para.lines.len() {
+        let lb = para.lines[i]
+        assert lb.start <= lb.end && p_text.is_char_boundary(lb.start) && p_text.is_char_boundary(lb.end) && lb.width > 0.0 && approx_eq(lb.height, line_h, 0.01)
+        let sv: view str = p_text[lb.start..lb.end]
+        assert !sv.to_owned().is_empty()
+        if i + 1 < para.lines.len() { assert approx_eq(para.lines[i + 1].y, lb.y + lb.height, 0.01) }
+    }
+    assert para.link_boxes.len() >= 2
+    let (saw_guide, saw_blood) = (false, false)
+    for lhb in para.link_boxes {
+        assert doc.hit_test_link(lhb.rect.x + lhb.rect.width * 0.5, lhb.rect.y + lhb.rect.height * 0.5) == .Some(lhb.href.clone())
+        if lhb.href == "https://example.org/docs/blood-guide.html" { saw_guide = true }
+        if lhb.href == "https://blood-lang.org/" { saw_blood = true }
+    }
+    assert saw_guide && saw_blood
+    assert doc.hit_test_link(para_rect.x + 12.0, para_rect.y + 12.0).is_none()
+    assert doc.hit_test_link(para_rect.x + 5.0, para_rect.y + 2.0).is_none() && doc.hit_test_link(999.0, 999.0).is_none()
+    let br_block = doc.blocks[must_block_idx(doc, "brp")]
+    assert br_block.lines.len() == 2 && br_block.link_boxes.len() == 1
+    let nb = br_block.link_boxes[0]
+    assert nb.href == "https://example.org/next" && nb.rect.x > 100.0
+    assert doc.hit_test_link(nb.rect.x + nb.rect.width * 0.5, nb.rect.y + 5.0) == .Some("https://example.org/next")
+}
+
+test "inline svg extraction serializes markup computes dimensions from width height and viewBox" {
+    let html = "<html><body><svg id=\"s-explicit\" width=\"200\" height=\"100\" viewBox=\"0 0 200 100\"><title>Status Chart</title><circle cx=\"50\" cy=\"50\" r=\"40\" /></svg><svg id=\"s-viewbox\" viewBox=\"0 0 120 60\"><rect x=\"0\" y=\"0\" width=\"120\" height=\"60\" /></svg><svg id=\"s-wide\" width=\"1200\" height=\"600\" viewBox=\"0 0 1200 600\"><rect width=\"1200\" height=\"600\" /></svg><p><svg id=\"s-ratio\" width=\"40\" viewBox=\"0 0 20 10\"><rect width=\"20\" height=\"10\" /></svg></p></body></html>"
+    let doc = layout_html(html, "https://example.org/svg.html", 600.0)?
+    assert doc.svg_count == 4
+    for (id, w, h) in [("s-explicit", 200.0f32, 100.0f32), ("s-viewbox", 120.0, 60.0), ("s-wide", 600.0, 300.0), ("s-ratio", 40.0, 20.0)] {
+        assert_rect_wh(must_rect(doc, id), w, h, 0.01)
+    }
+    let svg_nodes: u64 = 0
+    for b in doc.blocks {
+        if b.svg_markup is .Some(markup) {
+            svg_nodes += 1
+            assert markup.starts_with("<svg") && markup.ends_with("</svg>")
+            if b.element_id == .Some("s-explicit") { assert markup.contains("<circle") }
+        }
+    }
+    assert svg_nodes == 4
+    let text = doc.dump_text()
+    assert text.contains("[svg: Status Chart]") && text.contains("[svg]")
+    let raw_bytes = std.bytes.of_str(doc.dump_json())
+    assert std.json.Cursor.new(raw_bytes.view_of()).field("svg_count")?.as_u64()? == 4
+}
+
+test "html form controls extract FormControlMeta skip hidden inputs visually and populate DisplayDoc" {
+    let html = "<html><body><form id=\"signup\"><input type=\"hidden\" name=\"csrf\" value=\"tok_secret\"><label>Username: <input id=\"u\" type=\"text\" name=\"user\" placeholder=\"ada\"></label><input type=\"email\" name=\"email\" value=\"ada@example.org\"><input type=\"checkbox\" name=\"agree\" value=\"yes\" checked><textarea name=\"bio\" placeholder=\"About you\">Hello world</textarea><select name=\"lang\"><option value=\"rs\">Rust</option><option value=\"bl\" selected>Blood</option></select><button id=\"go\" type=\"submit\" name=\"action\">Create Account</button></form></body></html>"
+    let doc = layout_html(html, "https://example.org/form.html", 600.0)?
+    assert doc.form_controls.len() == 7
+    assert doc.form_controls[0] == FormControlMeta { tag: "input", input_type: "hidden", name: "csrf", value: "tok_secret", placeholder: "" }
+    assert doc.form_controls[1] == FormControlMeta { tag: "input", input_type: "text", name: "user", value: "", placeholder: "ada" }
+    assert doc.form_controls[2].input_type == "email" && doc.form_controls[2].value == "ada@example.org" && doc.form_controls[3].input_type == "checkbox"
+    assert doc.form_controls[4].tag == "textarea" && doc.form_controls[4].value == "Hello world" && doc.form_controls[4].placeholder == "About you"
+    assert doc.form_controls[5].tag == "select" && doc.form_controls[5].value == "bl"
+    assert doc.form_controls[6] == FormControlMeta { tag: "button", input_type: "submit", name: "action", value: "Create Account", placeholder: "" }
+    let vis: u64 = 0
+    for b in doc.blocks {
+        if b.form_control is .Some(fc) { assert fc.input_type != "hidden" && b.rect.width > 0.0 && b.rect.height > 0.0; vis += 1 }
+    }
+    assert vis == 6
+    let dumped = doc.dump_text()
+    assert !dumped.contains("tok_secret") && dumped.contains("[ Create Account ]")
+    let u_r = must_rect(doc, "u")
+    assert u_r.width > 0.0 && u_r.height > 0.0 && must_rect(doc, "go").y > u_r.y + u_r.height
+    let raw_bytes = std.bytes.of_str(doc.dump_json())
+    let fcs = std.json.Cursor.new(raw_bytes.view_of()).field("form_controls")?
+    assert fcs.index(1)?.field("placeholder")?.as_str()? == "ada" && fcs.index(6)?.field("value")?.as_str()? == "Create Account"
+}
+
+test "anchor_rect matches anchor_y and corpus article and script fixtures stay green" {
+    let article_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Content-Addressed Browsers — Layout Corpus</title><style>.summary{color:#9db4d8;font-size:17px}.callout{padding:12px;border:1px solid #3c475d;border-radius:8px}</style></head><body><h1 id=\"top\">Content-Addressed Browser Architecture</h1><p class=\"summary\">A deterministic reading-web fixture exercising headings, links, lists, tables, blockquotes, and code blocks.</p><h2 id=\"invariants\">Core Invariants</h2><ul><li><strong>Typed capabilities:</strong> Network, disk, storage, and clock flow through explicit traits (<a href=\"#mapping\">see mapping</a>).</li></ul><blockquote class=\"callout\">When every transformation is pure value-in / value-out, content-addressed compilers like Blood only re-check and re-test definitions whose hashes actually changed.</blockquote><h2 id=\"mapping\">Subsystem Mapping</h2><table><tr><th>Layer</th><th>Rust Prototype</th><th>Blood Target</th></tr><tr><td>DOM</td><td><code>DomArena</code></td><td><code>needs Arena</code></td></tr></table><pre>fn render(html: Bytes) -&gt; DisplayDoc needs Arena fails ParseError</pre><p>Jump to <a href=\"#top\">top</a> or read <a href=\"/docs/blood.html\">the Blood porting guide</a>.</p></body></html>"
+    let article = layout_html(article_html, "file:///corpus/article.html", 900.0)?
+    let (top_r, inv_r, map_r) = (must_rect(article, "top"), must_rect(article, "invariants"), must_rect(article, "mapping"))
+    assert article.anchor_y("top") == .Some(top_r.y) && article.anchor_y("invariants") == .Some(inv_r.y) && article.anchor_y("mapping") == .Some(map_r.y)
+    assert top_r.width > 0.0 && top_r.height > 0.0 && inv_r.y > top_r.y && map_r.y > inv_r.y && article.anchor_rect("missing").is_none()
+    let hit_docs = false
+    for b in article.blocks {
+        for lb in b.link_boxes {
+            assert article.hit_test_link(lb.rect.x + lb.rect.width * 0.5, lb.rect.y + lb.rect.height * 0.5) == .Some(lb.href.clone())
+            if lb.href == "file:///docs/blood.html" { hit_docs = true }
+        }
+    }
+    assert hit_docs
+    let script_doc = layout_html("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Handle JS Fixture — Layout Corpus</title></head><body><h1>Nova-Style Handle Heap Verification</h1><p id=\"result\">Computed sum(1..10) = 55</p></body></html>", "file:///corpus/script.html", 800.0)?
+    let res_r = must_rect(script_doc, "result")
+    assert res_r.width > 0.0 && res_r.height > 0.0 && script_doc.dump_text().contains("Computed sum(1..10) = 55")
+}
+
+test "flexbox justify-content distributes space across all modes and natural widths" {
+    let html = "<html><body><div style=\"display: flex; flex-direction: row; justify-content: space-between;\"><p id=\"sb1\" style=\"width: 100px; margin: 0;\">L</p><p id=\"sb2\" style=\"width: 100px; margin: 0;\">M</p><p id=\"sb3\" style=\"width: 100px; margin: 0;\">R</p></div><div style=\"display: flex; flex-direction: row; justify-content: center; gap: 20px;\"><p id=\"c1\" style=\"width: 100px; margin: 0;\">C1</p><p id=\"c2\" style=\"width: 100px; margin: 0;\">C2</p></div><div style=\"display: flex; flex-direction: row; justify-content: flex-end; gap: 10px;\"><p id=\"e1\" style=\"width: 100px; margin: 0;\">E1</p><p id=\"e2\" style=\"width: 100px; margin: 0;\">E2</p></div><div style=\"display: flex; flex-direction: row; justify-content: space-around;\"><p id=\"sa1\" style=\"width: 100px; margin: 0;\">A1</p><p id=\"sa2\" style=\"width: 100px; margin: 0;\">A2</p></div><div style=\"display: flex; flex-direction: row; justify-content: space-evenly;\"><p id=\"se1\" style=\"width: 100px; margin: 0;\">V1</p><p id=\"se2\" style=\"width: 100px; margin: 0;\">V2</p></div><div style=\"display: flex; flex-direction: row; justify-content: space-between;\"><p id=\"nl\" style=\"margin: 0;\">Left</p><p id=\"nr\" style=\"margin: 0;\">Right</p></div></body></html>"
+    let doc = layout_html(html, "https://example.org/justify.html", 600.0)?
+    for (id, x, eps) in [("sb1", 0.0f32, 0.01f32), ("sb2", 250.0, 0.01), ("sb3", 500.0, 0.01), ("c1", 190.0, 0.01), ("c2", 310.0, 0.01), ("e1", 390.0, 0.01), ("e2", 500.0, 0.01), ("sa1", 100.0, 0.01), ("sa2", 400.0, 0.01), ("se1", 400.0 / 3.0, 0.1), ("se2", 100.0 + 800.0 / 3.0, 0.1)] {
+        assert approx_eq(must_rect(doc, id).x, x, eps)
+    }
+    let (nl, nr) = (must_rect(doc, "nl"), must_rect(doc, "nr"))
+    assert approx_eq(nl.x, 0.0, 0.01) && nl.width < 100.0 && nr.width < 100.0 && approx_eq(nr.x + nr.width, 600.0, 0.25)
+}
+
+test "flexbox align-items centers and bottom-aligns shorter items and shifts subtrees" {
+    let html = "<html><body><div id=\"row-center\" style=\"display: flex; flex-direction: row; align-items: center;\"><div id=\"tall1\" style=\"width: 100px; height: 100px; margin: 0;\"><p style=\"margin: 0;\">Tall</p></div><div id=\"short1\" style=\"width: 150px; margin: 0;\"><p id=\"inner1\" style=\"margin: 0;\"><a href=\"/mid\">Mid</a></p></div></div><div id=\"row-end\" style=\"display: flex; flex-direction: row; align-items: flex-end;\"><div id=\"tall2\" style=\"width: 100px; height: 100px; margin: 0;\"><p style=\"margin: 0;\">Tall</p></div><p id=\"short2\" style=\"width: 150px; margin: 0;\">Bottom</p></div><div id=\"box-center\" style=\"display: flex; flex-direction: row; height: 120px; padding: 10px; align-items: center;\"><p id=\"solo\" style=\"width: 100px; margin: 0;\">Solo</p></div></body></html>"
+    let doc = layout_html(html, "https://example.org/align.html", 600.0)?
+    let (tall1, short1, inner1) = (must_rect(doc, "tall1"), must_rect(doc, "short1"), must_rect(doc, "inner1"))
+    let exp_cy = tall1.y + (tall1.height - short1.height) * 0.5
+    assert approx_eq(tall1.height, 100.0, 0.01) && approx_eq(short1.y, exp_cy, 0.1) && approx_eq(inner1.y, exp_cy, 0.1)
+    assert doc.hit_test_link(inner1.x + 10.0, inner1.y + 10.0) == .Some("https://example.org/mid")
+    let (tall2, short2, box_c, solo) = (must_rect(doc, "tall2"), must_rect(doc, "short2"), must_rect(doc, "box-center"), must_rect(doc, "solo"))
+    assert approx_eq(short2.y + short2.height, tall2.y + tall2.height, 0.1)
+    assert approx_eq(box_c.height, 140.0, 0.1) && approx_eq(solo.y, box_c.y + 10.0 + (120.0 - solo.height) * 0.5, 0.1)
+}
+
+test "before and after pseudo-elements prepend and append generated content" {
+    let html = "<html><head><style>.badge::before{content:\"[NEW] \"}.badge::after{content:\"!\"}q::before{content:\"<< \"}q::after{content:\" >>\"}.empty-icon::before{content:\"*\"}.noop::before{content:\"\"}.callout::before{content:\"NOTE:\"}.callout::after{content:\"END\"}</style></head><body><p id=\"p1\" class=\"badge\">Release</p><p id=\"p2\">She said <q>hello</q> today.</p><p id=\"p3\" class=\"empty-icon\"></p><p id=\"p4\" class=\"noop\">Plain</p><div class=\"callout\"><p>Inner body</p></div><div style=\"display: flex; flex-direction: row;\"><span id=\"flex-badge\" class=\"badge\">Item</span></div></body></html>"
+    let doc = layout_html(html, "https://example.org/pseudo.html", 800.0)?
+    let dumped = doc.dump_text()
+    for s in ["[NEW] Release!", "She said << hello >> today.", "*\n", "Plain", "NOTE:", "Inner body", "END"] { assert dumped.contains(s) }
+    let .Paragraph { text: ftxt, .. } = doc.blocks[must_block_idx(doc, "flex-badge")].kind else { assert false; return }
+    assert ftxt == "[NEW] Item!"
+}
+
+test "text-transform applies uppercase lowercase capitalize and inline overrides" {
+    let html = "<html><head><style>.up{text-transform:uppercase}.lo{text-transform:lowercase}.cap{text-transform:capitalize}.pref::before{content:\"tag: \"}</style></head><body><p id=\"t1\" class=\"up pref\">hello world</p><p id=\"t2\" class=\"lo\">HELLO World 123</p><p id=\"t3\" class=\"cap\">hello <b>world</b> and he<b>llo</b></p><p id=\"t4\" class=\"up\">loud <span class=\"lo\">QUIET</span> again</p></body></html>"
+    let dumped = layout_html(html, "https://example.org/transform.html", 800.0)?.dump_text()
+    for s in ["TAG: HELLO WORLD", "hello world 123", "Hello World And Hello", "LOUD quiet AGAIN"] { assert dumped.contains(s) }
+}
+
+test "position relative offsets block and descendants without disturbing normal flow" {
+    let html = "<html><body><p id=\"before\" style=\"margin: 0;\">Before</p><p id=\"rel1\" style=\"margin: 0; position: relative; left: 25px; top: 15px;\"><a href=\"/shifted\">Shifted</a></p><p id=\"after\" style=\"margin: 0;\">After</p><p id=\"rel-rb\" style=\"margin: 0; position: relative; right: 12px; bottom: 8px;\">RightBottom</p><p id=\"stat\" style=\"margin: 0; position: static; left: 50px; top: 50px;\">Static</p><div style=\"position: relative; left: 30px; top: 20px;\"><p id=\"nested\" style=\"margin: 0;\">Nested</p></div></body></html>"
+    let doc = layout_html(html, "https://example.org/relative.html", 800.0)?
+    let (before, rel1, after, rel_rb, stat, nested) = (must_rect(doc, "before"), must_rect(doc, "rel1"), must_rect(doc, "after"), must_rect(doc, "rel-rb"), must_rect(doc, "stat"), must_rect(doc, "nested"))
+    let normal_rel1_y = before.y + before.height
+    assert approx_eq(rel1.x, 25.0, 0.01) && approx_eq(rel1.y, normal_rel1_y + 15.0, 0.01)
+    assert approx_eq(after.x, 0.0, 0.01) && approx_eq(after.y, normal_rel1_y + rel1.height, 0.01)
+    assert doc.hit_test_link(rel1.x + 10.0, rel1.y + 10.0) == .Some("https://example.org/shifted")
+    let normal_rb_y = after.y + after.height
+    assert approx_eq(rel_rb.x, -12.0, 0.01) && approx_eq(rel_rb.y, normal_rb_y - 8.0, 0.01)
+    assert approx_eq(stat.x, 0.0, 0.01) && approx_eq(stat.y, normal_rb_y + rel_rb.height, 0.01)
+    assert approx_eq(nested.x, 30.0, 0.01) && approx_eq(nested.y, stat.y + stat.height + 20.0, 0.01)
+}
+
+test "visibility hidden preserves box geometry while omitting text from dump_text" {
+    let html = "<html><body><p id=\"top\" style=\"margin: 0;\">Top</p><p id=\"hid\" style=\"margin: 0; visibility: hidden;\">Secret <a href=\"/secret\">HiddenLink</a></p><p id=\"below\" style=\"margin: 0;\">Below</p><div style=\"visibility: hidden;\"><p id=\"inh\" style=\"margin: 0;\">Inherited Hidden</p><p id=\"ovr\" style=\"margin: 0; visibility: visible;\">Override Visible</p></div></body></html>"
+    let doc = layout_html(html, "https://example.org/visibility.html", 800.0)?
+    let (top, hid, inh) = (must_rect(doc, "top"), must_rect(doc, "hid"), must_rect(doc, "inh"))
+    assert approx_eq(hid.height, top.height, 0.01) && approx_eq(must_rect(doc, "below").y, hid.y + hid.height, 0.01)
+    assert approx_eq(inh.height, top.height, 0.01) && approx_eq(must_rect(doc, "ovr").y, inh.y + inh.height, 0.01)
+    let dumped = doc.dump_text()
+    for s in ["Top", "Below", "Override Visible"] { assert dumped.contains(s) }
+    for s in ["Secret", "HiddenLink", "Inherited Hidden"] { assert !dumped.contains(s) }
+    assert doc.find_matches("Secret").is_empty() && doc.links.is_empty()
+}
+
+test "nested layout table emits separate story lines and gives inner table full width while simple data table stays pipe-formatted" {
+    let html = "<html><head><title>Hacker News Layout Fixture</title></head><body><table id=\"hnmain\"><tr><td></td><td><table id=\"stories\"><tr id=\"s1\"><td style=\"width: 30px;\">1.</td><td><div class=\"votearrow\"></div></td><td id=\"t1\"><a href=\"https://example.org/one\">Starship Cross-Shell Prompt</a> (example.org)</td></tr><tr><td colspan=\"2\"></td><td id=\"sub1\"><span id=\"score_1\">256 points</span> by <a href=\"/user?id=u1\">u1</a> | 84 comments</td></tr><tr id=\"s2\"><td style=\"width: 30px;\">2.</td><td><div class=\"votearrow\"></div></td><td id=\"t2\"><a href=\"https://example.org/two\">OpenRouter Unified API</a> (example.org)</td></tr><tr><td colspan=\"2\"></td><td id=\"sub2\"><span id=\"score_2\">192 points</span> by <a href=\"/user?id=u2\">u2</a> | 51 comments</td></tr><tr id=\"s3\"><td style=\"width: 30px;\">3.</td><td><div class=\"votearrow\"></div></td><td id=\"t3\"><a href=\"https://example.org/three\">Show HN: Layout Engine in Blood</a> (example.org)</td></tr><tr><td colspan=\"2\"></td><td id=\"sub3\"><span id=\"score_3\">410 points</span> by <a href=\"/user?id=u3\">u3</a> | 120 comments</td></tr></table></td></tr></table><table id=\"simple-data\"><tr><th>A</th><th>B</th></tr><tr><td>C</td><td>D</td></tr></table></body></html>"
+    let doc = layout_html(html, "https://news.ycombinator.com/", 800.0)?
+    let dumped = doc.dump_text()
+    let lines = dumped.lines()
+    let needles: Vec<str> = ["Starship Cross-Shell Prompt", "256 points", "OpenRouter Unified API", "192 points", "Show HN: Layout Engine in Blood", "410 points"]
+    let found: Vec<i64> = [-1, -1, -1, -1, -1, -1]
+    for i in 0..lines.len() {
+        let ln = lines[i]
+        if ln == "Links:" { break }
+        for k in 0..6 {
+            if ln.contains(needles[k]) {
+                if k % 2 == 0 {
+                    for o in [0u64, 2, 4] { if o != k { assert !ln.contains(needles[o]) } }
+                }
+                found[k] = i.to_i64()
+            }
+        }
+    }
+    assert found[0] >= 0
+    for k in 1..6 { assert found[k] > found[k - 1] }
+    assert dumped.contains("| A | B |") && dumped.contains("| C | D |") && must_rect(doc, "stories").width > 740.0
+    let (t1_r, sub1_r, s2_r) = (must_rect(doc, "t1"), must_rect(doc, "sub1"), must_rect(doc, "s2"))
+    assert approx_eq(t1_r.x, sub1_r.x, 0.1) && t1_r.width > 680.0
+    assert s2_r.y > must_rect(doc, "s1").y && must_rect(doc, "s3").y > s2_r.y && approx_eq(must_rect(doc, "score_1").y, sub1_r.y, 0.1)
+}
+
+test "box-sizing border-box and content-box compute exact Rect width and height" {
+    let html = "<html><body><div id=\"cb\" style=\"box-sizing: content-box; width: 200px; height: 100px; padding: 15px; border: 5px solid #ffffff; margin: 0;\">Content Box</div><div id=\"bb\" style=\"box-sizing: border-box; width: 200px; height: 100px; padding: 15px; border: 5px solid #ffffff; margin: 0;\">Border Box</div><div style=\"display: flex; flex-direction: row; gap: 10px;\"><div id=\"flex-cb\" style=\"box-sizing: content-box; width: 100px; padding: 10px; border: 2px solid #ffffff; margin: 0;\">FC</div><div id=\"flex-bb\" style=\"box-sizing: border-box; width: 100px; padding: 10px; border: 2px solid #ffffff; margin: 0;\">FB</div></div><div id=\"bb-center\" style=\"display: flex; flex-direction: row; box-sizing: border-box; height: 120px; padding: 10px; align-items: center;\"><p id=\"bb-solo\" style=\"width: 100px; margin: 0;\">Centered</p></div></body></html>"
+    let doc = layout_html(html, "https://example.org/box-sizing.html", 800.0)?
+    assert_rect_wh(must_rect(doc, "cb"), 240.0, 140.0, 0.01)
+    assert_rect_wh(must_rect(doc, "bb"), 200.0, 100.0, 0.01)
+    let (fcb, fbb, bbc, bbs) = (must_rect(doc, "flex-cb"), must_rect(doc, "flex-bb"), must_rect(doc, "bb-center"), must_rect(doc, "bb-solo"))
+    assert approx_eq(fcb.width, 124.0, 0.01) && approx_eq(fbb.width, 100.0, 0.01) && approx_eq(fbb.x, fcb.x + 134.0, 0.01)
+    assert approx_eq(bbc.height, 120.0, 0.01) && approx_eq(bbs.y, bbc.y + 10.0 + (100.0 - bbs.height) * 0.5, 0.1)
+}
+
+test "display none hidden attribute and template subtrees omit text links images svgs and form controls" {
+    let html = "<html><body><p id=\"vis-p\">Visible <a href=\"/ok\">KeepLink</a></p><img src=\"/keep.png\" alt=\"KeepImg\" width=\"40\" height=\"40\"><svg width=\"20\" height=\"20\"><rect width=\"20\" height=\"20\"/></svg><input type=\"text\" name=\"keep_field\" value=\"ok\"><div id=\"disp-none\" style=\"display: none;\"><p>HiddenByCss <a href=\"/secret-css\">CssLink</a></p><img src=\"/secret-css.png\" alt=\"CssImg\" width=\"40\" height=\"40\"><svg width=\"20\" height=\"20\"><circle cx=\"10\" cy=\"10\" r=\"8\"/></svg><input type=\"text\" name=\"css_input\" value=\"nope\"><input type=\"hidden\" name=\"css_csrf\" value=\"tok\"></div><div id=\"attr-hidden\" hidden><p>HiddenByAttr <a href=\"/secret-attr\">AttrLink</a></p><img src=\"/secret-attr.png\" alt=\"AttrImg\" width=\"40\" height=\"40\"><svg width=\"20\" height=\"20\"><rect width=\"10\" height=\"10\"/></svg><button name=\"attr_btn\">SecretBtn</button></div><template id=\"tpl-box\"><p>InsideTemplate <a href=\"/secret-tpl\">TplLink</a></p><img src=\"/secret-tpl.png\" alt=\"TplImg\" width=\"40\" height=\"40\"><svg width=\"20\" height=\"20\"><rect width=\"10\" height=\"10\"/></svg><textarea name=\"tpl_ta\">SecretArea</textarea></template><p>Inline <span style=\"display: none;\"><a href=\"/inline-secret\">InlineSecret</a><img src=\"/inline-secret.png\" alt=\"InlineImg\"></span> end</p><pre>code <span style=\"display: none;\">HIDDEN_PRE</span> ok</pre></body></html>"
+    let doc = layout_html(html, "https://example.org/hidden.html", 800.0)?
+    assert doc.links.len() == 1 && doc.links[0].href == "https://example.org/ok"
+    assert doc.images.len() == 1 && doc.images[0].src == "https://example.org/keep.png" && doc.svg_count == 1
+    assert doc.form_controls.len() == 1 && doc.form_controls[0].name == "keep_field"
+    assert doc.anchor_rect("vis-p").is_some() && doc.anchor_rect("disp-none").is_none() && doc.anchor_rect("attr-hidden").is_none() && doc.anchor_rect("tpl-box").is_none()
+    let dumped = doc.dump_text()
+    for s in ["Visible KeepLink", "Inline end", "code  ok"] { assert dumped.contains(s) }
+    for s in ["HiddenByCss", "CssLink", "HiddenByAttr", "SecretBtn", "InsideTemplate", "SecretArea", "InlineSecret", "InlineImg", "HIDDEN_PRE"] { assert !dumped.contains(s) }
+}
+
+test "nested flex column alignment anchor_rect after offset and overflow hidden metadata" {
+    let html = "<html><body><div style=\"display: flex; flex-direction: row; gap: 20px; align-items: center;\"><div id=\"tall-side\" style=\"width: 100px; height: 140px; margin: 0;\">Tall</div><div id=\"nested-col\" style=\"display: flex; flex-direction: column; gap: 10px; align-items: center; width: 300px; margin: 0;\"><p id=\"fc-a\" style=\"width: 100px; margin: 0;\"><a href=\"/col-a\">Col A</a></p><p id=\"fc-b\" style=\"width: 100px; margin: 0;\"><span id=\"fc-span\">Col B</span></p></div></div><div id=\"col-sb\" style=\"display: flex; flex-direction: column; justify-content: space-between; height: 160px; margin: 0;\"><p id=\"sb-top\" style=\"margin: 0;\">Top</p><p id=\"sb-bot\" style=\"margin: 0;\">Bot</p></div><div id=\"clip-box\" style=\"overflow: hidden; height: 40px; margin: 0;\"><p style=\"margin: 0;\">Line 1</p><p style=\"margin: 0;\">Line 2</p><p style=\"margin: 0;\">Line 3</p></div><div style=\"overflow: hidden;\"><p style=\"margin: 0;\">Wrapped overflow metadata</p></div></body></html>"
+    let doc = layout_html(html, "https://example.org/flex-col.html", 600.0)?
+    let (tall, col, fa, fb, fspan) = (must_rect(doc, "tall-side"), must_rect(doc, "nested-col"), must_rect(doc, "fc-a"), must_rect(doc, "fc-b"), must_rect(doc, "fc-span"))
+    assert approx_eq(col.x, 120.0, 0.1) && approx_eq(col.y, tall.y + (tall.height - col.height) * 0.5, 0.1)
+    assert approx_eq(fa.x, col.x + 100.0, 0.1) && approx_eq(fb.x, col.x + 100.0, 0.1) && approx_eq(fa.y, col.y, 0.1) && approx_eq(fb.y, fa.y + fa.height + 10.0, 0.1)
+    assert approx_eq(fspan.x, fb.x, 0.01) && approx_eq(fspan.y, fb.y, 0.01)
+    assert doc.hit_test_link(fa.x + 10.0, fa.y + 10.0) == .Some("https://example.org/col-a")
+    let (csb, sbb) = (must_rect(doc, "col-sb"), must_rect(doc, "sb-bot"))
+    assert approx_eq(must_rect(doc, "sb-top").y, csb.y, 0.1) && approx_eq(sbb.y + sbb.height, csb.y + 160.0, 0.1)
+    assert approx_eq(must_rect(doc, "clip-box").height, 40.0, 0.01)
+    let hidden_ov: u64 = 0
+    for b in doc.blocks { if b.style.overflow == .Hidden { hidden_ov += 1 } }
+    assert hidden_ov == 2
+}
+
+test "position absolute removes from flow aligns against nearest positioned ancestor and shifts links" {
+    let html = "<html><body><div id=\"cb\" style=\"position: relative; width: 400px; height: 200px; margin: 20px;\"><p id=\"first\" style=\"margin: 0;\">First in-flow</p><div id=\"abs-tl\" style=\"position: absolute; top: 15px; left: 25px; width: 120px; height: 40px; margin: 0;\"><p id=\"abs-child\" style=\"margin: 0;\"><a href=\"/badge\">Badge</a></p></div><div style=\"margin: 0;\"><div id=\"abs-rb\" style=\"position: absolute; right: 10px; bottom: 12px; width: 80px; height: 30px; margin: 0;\">Corner</div></div><div id=\"abs-stretch\" style=\"position: absolute; top: 70px; left: 20px; right: 30px; height: 24px; margin: 0;\">Stretch</div><p id=\"second\" style=\"margin: 0;\">Second in-flow</p></div><div id=\"sticky-hdr\" style=\"position: sticky; top: 12px; left: 4px; margin: 0;\">Sticky Header</div><p id=\"after-sticky\" style=\"margin: 0;\">After Sticky</p></body></html>"
+    let doc = layout_html(html, "https://example.org/abs.html", 800.0)?
+    let (cb, first, second, abs_tl, abs_child, abs_rb, abs_st) = (must_rect(doc, "cb"), must_rect(doc, "first"), must_rect(doc, "second"), must_rect(doc, "abs-tl"), must_rect(doc, "abs-child"), must_rect(doc, "abs-rb"), must_rect(doc, "abs-stretch"))
+    assert approx_eq(cb.x, 20.0, 0.01) && approx_eq(cb.y, 20.0, 0.01) && approx_eq(second.y, first.y + first.height, 0.01)
+    assert_rect_xywh(abs_tl, cb.x + 25.0, cb.y + 15.0, 120.0, 40.0, 0.01)
+    assert approx_eq(abs_child.x, abs_tl.x, 0.01) && approx_eq(abs_child.y, abs_tl.y, 0.01)
+    assert doc.hit_test_link(abs_tl.x + 10.0, abs_tl.y + 10.0) == .Some("https://example.org/badge")
+    assert_rect_xywh(abs_rb, cb.x + cb.width - 90.0, cb.y + cb.height - 42.0, 80.0, 30.0, 0.01)
+    assert approx_eq(abs_st.x, cb.x + 20.0, 0.01) && approx_eq(abs_st.y, cb.y + 70.0, 0.01) && approx_eq(abs_st.width, 350.0, 0.01)
+    let sticky_r = must_rect(doc, "sticky-hdr")
+    assert approx_eq(sticky_r.y, cb.y + cb.height + 20.0, 0.01) && approx_eq(must_rect(doc, "after-sticky").y, sticky_r.y + sticky_r.height, 0.01)
+    let sb = doc.blocks[must_block_idx(doc, "sticky-hdr")]
+    assert sb.style.position == .Sticky && sb.style.top == .Some(12.0) && sb.style.left == .Some(4.0)
+}
+
+test "position fixed aligns relative to viewport ignoring positioned ancestors" {
+    let html = "<html><body><div id=\"rel\" style=\"position: relative; left: 30px; top: 20px; width: 300px; height: 220px; margin: 40px;\"><p id=\"flow-a\" style=\"margin: 0;\">Flow A</p><div id=\"fix-tl\" style=\"position: fixed; top: 8px; left: 12px; width: 140px; height: 32px; margin: 0;\"><p style=\"margin: 0;\"><a href=\"/nav\">Nav</a></p></div><div id=\"fix-rb\" style=\"position: fixed; right: 16px; bottom: 10px; width: 100px; height: 28px; margin: 0;\">Docked</div><p id=\"flow-b\" style=\"margin: 0;\">Flow B</p></div></body></html>"
+    let doc = layout_html(html, "https://example.org/fixed.html", 800.0)?
+    let (fa, fix_tl, fix_rb) = (must_rect(doc, "flow-a"), must_rect(doc, "fix-tl"), must_rect(doc, "fix-rb"))
+    assert approx_eq(must_rect(doc, "flow-b").y, fa.y + fa.height, 0.01)
+    assert_rect_xywh(fix_tl, 12.0, 8.0, 140.0, 32.0, 0.01)
+    assert doc.hit_test_link(fix_tl.x + 8.0, fix_tl.y + 8.0) == .Some("https://example.org/nav")
+    assert_rect_xywh(fix_rb, 684.0, doc.content_height - 38.0, 100.0, 28.0, 0.01)
+}
+
+test "floats place left and right side by side shift adjacent text step below when exhausted and enclose in BFC" {
+    let html = "<html><body><div id=\"stage\" style=\"width: 600px; overflow: hidden; margin: 0;\"><div id=\"fl\" style=\"float: left; width: 150px; height: 100px; margin: 0;\">Left Float</div><div id=\"fr\" style=\"float: right; width: 140px; height: 80px; margin: 0;\">Right Float</div><p id=\"adj\" style=\"margin: 0;\">Adjacent paragraph placed beside floats.</p><p id=\"clr\" style=\"clear: both; margin: 0;\">Cleared below both floats.</p></div><div id=\"tight\" style=\"width: 400px; overflow: hidden; margin-top: 10px;\"><div id=\"wide-fl\" style=\"float: left; width: 340px; height: 70px; margin: 0;\">Wide Float</div><p id=\"dropped\" style=\"margin: 0;\">Too narrow beside float so drops below.</p></div><div id=\"bfc-only\" style=\"overflow: hidden; margin-top: 10px;\"><div id=\"solo-fl\" style=\"float: left; width: 120px; height: 95px; margin: 0;\">Solo Float</div></div></body></html>"
+    let doc = layout_html(html, "https://example.org/floats.html", 800.0)?
+    let (fl, fr, adj, clr) = (must_rect(doc, "fl"), must_rect(doc, "fr"), must_rect(doc, "adj"), must_rect(doc, "clr"))
+    assert approx_eq(fl.x, 0.0, 0.01) && approx_eq(fl.y, 0.0, 0.01) && approx_eq(fl.width, 150.0, 0.01)
+    assert approx_eq(fr.x, 460.0, 0.01) && approx_eq(fr.y, 0.0, 0.01) && approx_eq(fr.width, 140.0, 0.01)
+    assert adj.x >= fl.x + fl.width - 0.01 && approx_eq(adj.x, 150.0, 0.01) && approx_eq(adj.y, 0.0, 0.01) && adj.x + adj.width <= fr.x + 0.01
+    assert approx_eq(clr.x, 0.0, 0.01) && clr.y >= fl.y + fl.height - 0.01 && approx_eq(clr.y, 100.0, 0.01) && approx_eq(clr.width, 600.0, 0.01)
+    let (wide_fl, dropped) = (must_rect(doc, "wide-fl"), must_rect(doc, "dropped"))
+    assert approx_eq(dropped.x, wide_fl.x, 0.01) && dropped.y >= wide_fl.y + wide_fl.height - 0.01 && approx_eq(must_rect(doc, "bfc-only").height, 95.0, 0.01)
+    let root_float_doc = layout_html("<html><body><div style=\"float: left; width: 120px; height: 110px; margin: 0;\">Root Float</div></body></html>", "https://example.org/root-float.html", 600.0)?
+    assert root_float_doc.content_height >= 109.99
+}
+
+test "build_display_doc_with_metrics calibrates line wrapping widths heights and link hit boxes" {
+    let url = std.url.parse("https://example.org/metrics.html")?
+    let dom = web_html.parse_html("<html><body><p id=\"p\" style=\"margin: 0;\">Layout engine calibrates real font metrics with <a href=\"/metrics\">host glyph ratios</a> across wrapped lines.</p></body></html>")
+    let styles = css.resolve_styles(dom, css.Palette.dark())
+    let narrow_doc = build_display_doc_with_metrics(dom, styles, url, 240.0, FontMetricsSpec { char_width_ratio: 0.34 })
+    let default_doc = build_display_doc_with_metrics(dom, styles, url, 240.0, FontMetricsSpec {})
+    let plain_doc = build_display_doc(dom, styles, url, 240.0)
+    let wide_doc = build_display_doc_with_metrics(dom, styles, url, 240.0, FontMetricsSpec { char_width_ratio: 0.85 })
+    let tall_doc = build_display_doc_with_metrics(dom, styles, url, 240.0, FontMetricsSpec { ascent_ratio: 1.10, descent_ratio: 0.40, leading_ratio: 0.30 })
+    let narrow_p = narrow_doc.blocks[narrow_doc.root_blocks[0].index()]
+    let default_p = default_doc.blocks[default_doc.root_blocks[0].index()]
+    let plain_p = plain_doc.blocks[plain_doc.root_blocks[0].index()]
+    let wide_p = wide_doc.blocks[wide_doc.root_blocks[0].index()]
+    let tall_p = tall_doc.blocks[tall_doc.root_blocks[0].index()]
+    assert default_p.lines.len() == plain_p.lines.len() && approx_eq(default_p.rect.height, plain_p.rect.height, 0.01)
+    assert wide_p.lines.len() > default_p.lines.len() && default_p.lines.len() > narrow_p.lines.len()
+    assert wide_p.rect.height > default_p.rect.height && default_p.rect.height > narrow_p.rect.height
+    assert approx_eq(tall_p.lines[0].height, 16.0 * 1.80, 0.01) && tall_p.rect.height > default_p.rect.height
+    assert !tall_p.link_boxes.is_empty() && approx_eq(tall_p.link_boxes[0].rect.height, 16.0 * 1.80, 0.01)
+    for lb in wide_p.link_boxes {
+        assert wide_doc.hit_test_link(lb.rect.x + lb.rect.width * 0.5, lb.rect.y + lb.rect.height * 0.5) == .Some("https://example.org/metrics")
+    }
+}
+
+test "canvas element extracts sized BlockNode with is_canvas dom_id canvas_count and dump_text" {
+    let url = std.url.parse("https://example.org/canvas.html")?
+    let dom = web_html.parse_html("<html><body><canvas id=\"main-cv\" width=\"400\" height=\"200\">No canvas</canvas></body></html>")
+    let doc = build_display_doc(dom, css.resolve_styles(dom, css.Palette.dark()), url, 800.0)
+    assert doc.canvas_count == 1 && doc.root_blocks.len() == 1
+    let cv = doc.blocks[doc.root_blocks[0].index()]
+    assert cv.is_canvas && cv.tag == "canvas" && dom.tag_of(cv.dom_id) == .Some("canvas")
+    assert_rect_wh(cv.rect, 400.0, 200.0, 0.01)
+    let dumped = doc.dump_text()
+    assert dumped.contains("[canvas]") && !dumped.contains("No canvas")
+    let multi = layout_html("<html><body><canvas id=\"c-def\"></canvas><canvas id=\"c-wide\" width=\"1200\" height=\"600\"></canvas><div style=\"display: none;\"><canvas width=\"100\" height=\"100\"></canvas></div></body></html>", "https://example.org/multi-canvas.html", 600.0)?
+    assert multi.canvas_count == 2
+    assert_rect_wh(must_rect(multi, "c-def"), 300.0, 150.0, 0.01)
+    assert_rect_wh(must_rect(multi, "c-wide"), 600.0, 300.0, 0.01)
+    let raw_bytes = std.bytes.of_str(multi.dump_json())
+    assert std.json.Cursor.new(raw_bytes.view_of()).field("canvas_count")?.as_u64()? == 2
+}
+test "flexbox supports grow over explicit width, proportional shrink, stretch, column wrap, align-content, and margin auto" {
+    let html = "<html><body><div style=\"display: flex; width: 100px; height: 100px;\"><div id=\"g1\" style=\"width: 20px; height: 100px; flex-grow: 1;\"></div><div id=\"g2\" style=\"width: 20px; height: 100px; flex-grow: 0;\"></div><div id=\"g3\" style=\"width: 20px; height: 100px; flex-grow: 0;\"></div></div><div style=\"display: flex; width: 100px; height: 100px;\"><div id=\"s1\" style=\"width: 100px; height: 100px; flex-shrink: 2;\"></div><div id=\"s2\" style=\"width: 100px; height: 100px; flex-shrink: 3;\"></div></div><div style=\"display: flex; width: 200px; height: 100px; gap: 20px;\"><div id=\"st1\" style=\"flex: 1 1 auto; background: green;\"></div><div id=\"st2\" style=\"flex: 1 1 auto; background: green;\"></div></div><div style=\"display: flex; flex-direction: column; flex-wrap: wrap; width: 50px; height: 100px;\"><div id=\"cw1\" style=\"height: 100px; width: 50px;\"></div><div id=\"cw2\" style=\"height: 100px; width: 50px;\"></div></div><div style=\"display: flex; width: 200px; height: 100px;\"><div id=\"ma\" style=\"width: 60px; height: 40px; margin: auto;\"></div></div><div style=\"display: flex; flex-wrap: wrap; width: 80px; height: 200px; align-content: center;\"><div id=\"ac1\" style=\"width: 50px; height: 50px;\"></div><div id=\"ac2\" style=\"width: 50px; height: 50px;\"></div><div id=\"ac3\" style=\"width: 50px; height: 50px;\"></div></div></body></html>"
+    let doc = layout_html(html, "https://example.org/flex-spec.html", 800.0)?
+    let (g2, s2, st1, st2, cw1, cw2, ac2) = (must_rect(doc, "g2"), must_rect(doc, "s2"), must_rect(doc, "st1"), must_rect(doc, "st2"), must_rect(doc, "cw1"), must_rect(doc, "cw2"), must_rect(doc, "ac2"))
+    assert approx_eq(must_rect(doc, "g1").width, 60.0, 0.1) && approx_eq(g2.width, 20.0, 0.1) && approx_eq(g2.x, 60.0, 0.1) && approx_eq(must_rect(doc, "g3").x, 80.0, 0.1)
+    assert approx_eq(must_rect(doc, "s1").width, 60.0, 0.1) && approx_eq(s2.width, 40.0, 0.1) && approx_eq(s2.x, 60.0, 0.1)
+    assert approx_eq(st1.width, 90.0, 0.1) && approx_eq(st1.height, 100.0, 0.1) && approx_eq(st2.x, 110.0, 0.1) && approx_eq(st2.height, 100.0, 0.1)
+    assert approx_eq(cw1.x, 0.0, 0.1) && approx_eq(cw2.x, 50.0, 0.1) && approx_eq(cw1.y, cw2.y, 0.1) && approx_eq(must_rect(doc, "ma").x, 70.0, 0.1)
+    assert approx_eq(ac2.y - must_rect(doc, "ac1").y, 50.0, 0.1) && approx_eq(must_rect(doc, "ac3").y - ac2.y, 50.0, 0.1)
+}
+
+test "positioning resolves relative percentages, flex abspos centering, abspos margin auto, and intrinsic sizing" {
+    let html = "<html><body><div style=\"width: 100px; height: 100px;\"><span style=\"position: relative; top: 100%; left: 100%;\"><div id=\"rel-pct\" style=\"width: 100px; height: 100px; position: relative; top: -100px; left: -100px;\"></div></span></div><div style=\"width: 100px; min-height: 100px;\"><div id=\"rel-indef\" style=\"width: 100px; height: 100px; position: relative; top: -500%;\"></div></div><div id=\"cb\" style=\"position: relative; width: 100px; height: 100px;\"><div style=\"width: 100px; height: 100px; display: flex; align-items: center; justify-content: center;\"><div id=\"flex-abs\" style=\"position: absolute; width: 50px; height: 50px; margin-left: 10px; margin-top: 10px;\"></div></div><div id=\"auto-abs\" style=\"position: absolute; left: 0; right: 0; top: 0; bottom: 0; width: 40px; height: 20px; margin: auto;\"></div></div><div id=\"fc-box\" style=\"width: fit-content(100px); padding-right: 20px; height: 50px;\"><div style=\"display: inline-block; width: 60px;\"></div><div style=\"display: inline-block; width: 60px;\"></div></div><div id=\"mc-parent\" style=\"width: 100px;\"><div style=\"height: 100px; margin-bottom: 100px;\"></div></div></body></html>"
+    let doc = layout_html(html, "https://example.org/pos-sizing.html", 800.0)?
+    let (rp, cb, fa, aa) = (must_rect(doc, "rel-pct"), must_rect(doc, "cb"), must_rect(doc, "flex-abs"), must_rect(doc, "auto-abs"))
+    assert approx_eq(rp.x, 0.0, 0.1) && approx_eq(rp.y, 0.0, 0.1) && approx_eq(must_rect(doc, "rel-indef").y, 100.0, 0.1)
+    assert approx_eq(fa.x, cb.x + 30.0, 0.1) && approx_eq(fa.y, cb.y + 30.0, 0.1)
+    assert approx_eq(aa.x, cb.x + 30.0, 0.1) && approx_eq(aa.y, cb.y + 40.0, 0.1)
+    assert approx_eq(must_rect(doc, "fc-box").width, 100.0, 0.1) && approx_eq(must_rect(doc, "mc-parent").height, 100.0, 0.1)
+}
+
+test "css grid 2d engine solves tracks, spans, named lines, areas, auto-fit collapse, align-content, and intrinsic sizing" {
+    let html = "<html><head><style>body{margin:0}#g-fr{display:grid;width:400px;height:100px;grid-template-columns:1fr 75%;grid-template-rows:1fr 70%}#c1{grid-column:1;grid-row:1}#c4{grid-column:2;grid-row:2;height:100%}#g-named{display:inline-grid;grid-template-columns:[C] 25px [C] 25px [C] 25px [C] 25px;grid-auto-rows:50px;grid-template-areas:\"A1 A2 A3 A4\" \". A2 A3 A4\"}#na1{grid-area:A1}#na2{grid-area:A2}#nc2{grid-column:C;grid-row:2}#g-span{display:grid;width:100px;grid-template-columns:50px 50px;grid-auto-rows:25px}#s0{grid-row:span 4}#g-afit{display:grid;width:380px;column-gap:10px;grid-template-columns:repeat(auto-fit,minmax(50px,1fr))}#af1,#af2{height:50px}#g-align{display:grid;width:50px;height:100px;grid-template-columns:50px;grid-template-rows:25px 25px;align-content:space-between}#ga1{grid-row:1/2;grid-column:1/2;height:25px}#ga2{grid-row:2/3;grid-column:1/2;height:25px}#g-minc{display:grid;grid-template-columns:1fr 30px;border:10px solid black;width:min-content}#g-minc-item{grid-column:1/span 2}#g-minc-fill{width:300px;height:50px}</style></head><body><div id=\"g-fr\"><div id=\"c1\"></div><div id=\"c4\"></div></div><div id=\"g-named\"><div id=\"na1\"></div><div id=\"na2\"></div><div id=\"nc2\"></div></div><div id=\"g-span\"><div id=\"s0\"></div><div id=\"s1\"></div><div id=\"s2\"></div><div id=\"s3\"></div><div id=\"s4\"></div></div><div id=\"g-afit\"><div id=\"af1\"></div><div id=\"af2\"></div></div><div id=\"g-align\"><div id=\"ga1\"></div><div id=\"ga2\"></div></div><div id=\"g-minc\"><div id=\"g-minc-item\"><div id=\"g-minc-fill\"></div></div></div></body></html>"
+    let doc = layout_html(html, "https://example.org/grid-2d.html", 800.0)?
+    let (c1, c4, gn, na2, nc2, s0, s4, af2) = (must_rect(doc, "c1"), must_rect(doc, "c4"), must_rect(doc, "g-named"), must_rect(doc, "na2"), must_rect(doc, "nc2"), must_rect(doc, "s0"), must_rect(doc, "s4"), must_rect(doc, "af2"))
+    assert_rect_wh(c1, 100.0, 30.0, 0.1)
+    assert approx_eq(c4.x, 100.0, 0.1) && approx_eq(c4.width, 300.0, 0.1) && approx_eq(c4.height, 70.0, 0.1)
+    assert approx_eq(gn.width, 100.0, 0.1) && approx_eq(na2.x, 25.0, 0.1) && approx_eq(na2.height, 100.0, 0.1)
+    assert approx_eq(nc2.x, 0.0, 0.1) && approx_eq(nc2.y - gn.y, 50.0, 0.1) && approx_eq(nc2.height, 50.0, 0.1)
+    assert_rect_wh(s0, 50.0, 100.0, 0.1)
+    assert approx_eq(must_rect(doc, "s1").x, 50.0, 0.1) && approx_eq(s4.x, 50.0, 0.1) && approx_eq(s4.y - s0.y, 75.0, 0.1)
+    assert approx_eq(must_rect(doc, "af1").width, 185.0, 0.1) && approx_eq(af2.x, 195.0, 0.1) && approx_eq(af2.width, 185.0, 0.1)
+    assert approx_eq(must_rect(doc, "ga2").y - must_rect(doc, "ga1").y, 75.0, 0.1)
+    assert approx_eq(must_rect(doc, "g-minc").width, 320.0, 0.1) && approx_eq(must_rect(doc, "g-minc-item").width, 300.0, 0.1)
+}
+
+test "stylesheet flexbox align-self, align-content, flex-basis, reverse direction, and border-box intrinsic sizing" {
+    let html = "<html><head><style>body{margin:0}#f-self{display:flex;width:100px;height:100px}#fs-end{align-self:flex-end;width:25px;height:50px}#fs-ctr{align-self:center;width:25px;height:50px}#f-basis{display:flex;width:100px;height:40px}#fb-1{flex-basis:60px;width:80px;height:40px}#fb-2{width:40px;height:40px}#f-rev{display:flex;flex-direction:row-reverse;width:200px}#fr-1,#fr-2{width:50px;height:20px}#sz-wrap{border:1px solid red;width:max-content}#sz-item{max-width:max-content;height:100px;aspect-ratio:1;padding:10px 20px;box-sizing:border-box}</style></head><body><div id=\"f-self\"><div id=\"fs-end\"></div><div id=\"fs-ctr\"></div></div><div id=\"f-basis\"><div id=\"fb-1\"></div><div id=\"fb-2\"></div></div><div id=\"f-rev\"><div id=\"fr-1\">1</div><div id=\"fr-2\">2</div></div><div id=\"sz-wrap\"><div id=\"sz-item\"></div></div></body></html>"
+    let doc = layout_html(html, "https://example.org/flex-sizing-css.html", 800.0)?
+    let fself = must_rect(doc, "f-self")
+    assert approx_eq(must_rect(doc, "fs-end").y - fself.y, 50.0, 0.1) && approx_eq(must_rect(doc, "fs-ctr").y - fself.y, 25.0, 0.1)
+    assert approx_eq(must_rect(doc, "fb-1").width, 60.0, 0.1) && approx_eq(must_rect(doc, "fb-2").x, 60.0, 0.1)
+    assert approx_eq(must_rect(doc, "fr-2").x, 100.0, 0.1) && approx_eq(must_rect(doc, "fr-1").x, 150.0, 0.1)
+    assert approx_eq(must_rect(doc, "sz-wrap").width, 102.0, 0.1) && approx_eq(must_rect(doc, "sz-item").width, 100.0, 0.1)
+}
+
+test "visually hidden sr-only boxes stay clamped without 1-char line wrap explosion" {
+    let html = "<html><head><style>body{margin:0}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0)}.clip-modern{position:absolute;clip-path:inset(50%)}</style></head><body><a id=\"skip\" class=\"sr-only\" href=\"#main\">Skip to main content</a><div id=\"sr-wrap\" class=\"sr-only\"><h2 id=\"sr-heading\">Navigation Menu</h2></div><div id=\"sr-modern\" class=\"clip-modern\">Screen reader label</div><main id=\"main\"><h1 id=\"hero\">Visible Heading</h1></main></body></html>"
+    let doc = layout_html(html, "https://example.org/sr-only.html", 900.0)?
+    for id in ["skip", "sr-wrap", "sr-modern"] { let r = must_rect(doc, id); assert r.width <= 2.0 && r.height <= 2.0 }
+    for b in doc.blocks {
+        if b.element_id == .Some("skip") || b.element_id == .Some("sr-heading") || b.element_id == .Some("sr-modern") {
+            assert b.lines.is_empty() && b.rect.height >= 1.0 && b.rect.height <= 2.0
+        }
+    }
+    let hero = must_rect(doc, "hero")
+    assert hero.y >= 0.0 && hero.width > 100.0
+}
+
+test "wide html tables and percent-width navbox cells stay inside viewport without 1-char collapse" {
+    let html = "<html><head><style>body{margin:0}.wide-table{width:max-content;max-width:100%;display:block;overflow:auto}.wide-table th,.wide-table td{border:1px solid #444;padding:6px 13px}</style></head><body><table id=\"wide\" class=\"wide-table\"><thead><tr><th>Path</th><th>Namespace</th><th>Role</th><th>External deps</th></tr></thead><tbody><tr><td id=\"c-path\">pkg/layout</td><td id=\"c-ns\">layout</td><td id=\"c-role\">Flat arena layout engine covering block, inline, flex, table, and CSS Grid 2D with intrinsic sizing and zero unsafe blocks</td><td id=\"c-deps\">None (std only)</td></tr></tbody></table><table id=\"navbox\" style=\"width: 100%;\"><tr><th id=\"nav-th\" style=\"width: 1%;\">Features</th><td id=\"nav-td\" style=\"width: 100%;\">Bookmarks Extensions Privacy mode Developer tools</td></tr></table></body></html>"
+    let vp_w: f32 = 600.0
+    let doc = layout_html(html, "https://example.org/wide-table.html", vp_w)?
+    let (wide_r, c_deps, nav_th, nav_td) = (must_rect(doc, "wide"), must_rect(doc, "c-deps"), must_rect(doc, "nav-th"), must_rect(doc, "nav-td"))
+    assert wide_r.x + wide_r.width <= vp_w + 0.5 && c_deps.x + c_deps.width <= vp_w + 0.5
+    assert must_rect(doc, "c-path").width >= 60.0 && must_rect(doc, "c-ns").width >= 60.0 && must_rect(doc, "c-role").width >= 100.0 && c_deps.width >= 60.0
+    assert nav_th.width >= 45.0 && nav_td.x >= nav_th.x + nav_th.width - 0.5 && nav_td.x + nav_td.width <= vp_w + 0.5
+}
+
+test "flex navbar with flex-grow sibling and min-content grid footer stay within viewport without 1-char wrap" {
+    let html = "<html><head><style>body{margin:0}.bar{display:flex;flex-wrap:wrap;gap:12px}.title{flex-grow:1}.actions{display:flex;gap:8px}.footer-grid{display:grid;grid-template-columns:min-content 1fr;column-gap:16px}.footer-links{display:flex;flex-wrap:wrap;gap:12px}</style></head><body><div class=\"bar\"><div id=\"bar-title\" class=\"title\">Repository Title</div><div id=\"bar-actions\" class=\"actions\"><span id=\"act-notif\">Notifications</span><span id=\"act-fork\">Fork 0</span><span id=\"act-star\">Star 0</span></div></div><div class=\"footer-grid\"><div id=\"fg-logo\" style=\"width: 120px; height: 30px;\">Logo</div><div id=\"fg-links\" class=\"footer-links\"><a id=\"fg-priv\" href=\"/privacy\">Website Privacy Notice</a><a id=\"fg-legal\" href=\"/legal\">Legal</a></div><p id=\"fg-copy\">Portions of this content are copyright by many contributors across the web documentation community worldwide under an open creative commons license.</p></div></body></html>"
+    let vp_w: f32 = 800.0
+    let doc = layout_html(html, "https://example.org/flex-grid-footer.html", vp_w)?
+    let (act_r, fg_links) = (must_rect(doc, "bar-actions"), must_rect(doc, "fg-links"))
+    assert act_r.width >= 100.0 && act_r.x + act_r.width <= vp_w + 0.5
+    assert fg_links.x < 300.0 && fg_links.width >= 300.0 && fg_links.x + fg_links.width <= vp_w + 0.5
+    for b in doc.blocks { if b.element_id == .Some("fg-priv") { assert b.lines.len() <= 2 } }
+}
+
+priv fn find_block_idx_by_element_id(doc: DisplayDoc, target: str) -> Option<u64> {
+    for i in 0..doc.blocks.len() { if doc.blocks[i].element_id == .Some(target.clone()) { return .Some(i) } }
+    .None
+}
+
+test "BlockNode.interactive detects controls, event attrs, role=button, tabindex, and interactive anchors while plain blocks stay false" {
+    let markup = "<html><body><button id=\"btn\">Submit</button><summary id=\"sum\">Toggle Details</summary><label id=\"lbl-blk\" style=\"display: block;\">Email Address</label><label id=\"lbl-inline\">Inline Solo Label</label><input id=\"inp\" type=\"text\" value=\"hello\"><textarea id=\"ta\">Body text</textarea><select id=\"sel\"><option value=\"a\">Alpha</option></select><div id=\"on-click\" onclick=\"handleClick()\">Click Div</div><div id=\"on-input\" oninput=\"handleInput()\">Input Div</div><div id=\"on-change\" onchange=\"handleChange()\">Change Div</div><form id=\"on-submit\" onsubmit=\"return false\"><p>Form body</p></form><div id=\"on-keydown\" onkeydown=\"handleKey()\">Key Div</div><div id=\"role-btn\" role=\"button\">Role Button</div><div id=\"role-upper\" role=\" BUTTON \">Upper Role</div><div id=\"role-region\" role=\"region\">Region Only</div><div id=\"tab-zero\" tabindex=\"0\">Focusable</div><div id=\"tab-neg\" tabindex=\"-1\">Programmatic</div><div id=\"tab-empty\" tabindex=\"   \">Blank Tabindex</div><a id=\"a-onclick\" href=\"/go\" onclick=\"intercept()\" style=\"display: block;\">JS Link</a><a id=\"a-nohref\" style=\"display: block;\">Action Anchor</a><a id=\"a-plain\" href=\"/docs\" style=\"display: block;\">Plain Link</a><canvas id=\"cvs-click\" width=\"80\" height=\"40\" onclick=\"paint()\"></canvas><canvas id=\"cvs-plain\" width=\"80\" height=\"40\"></canvas><div id=\"plain-div\">Plain Div</div><p id=\"plain-p\">Plain Paragraph</p><div onclick=\"wrapClick()\"><p>Unstyled Interactive Wrapper</p></div></body></html>"
+    let url = std.url.parse("https://example.org/interactive.html")?
+    let dom = web_html.parse_html(markup)
+    let doc = build_display_doc(dom, css.resolve_styles(dom, css.Palette.dark()), url, 800.0)
+    for id in ["btn", "sum", "lbl-blk", "lbl-inline", "inp", "ta", "sel", "on-click", "on-input", "on-change", "on-submit", "on-keydown", "role-btn", "role-upper", "tab-zero", "tab-neg", "a-onclick", "a-nohref", "cvs-click"] {
+        let bn = doc.blocks[must_block_idx(doc, id)]
+        assert bn.interactive && bn.dom_id.raw > 0 && dom.get_element_by_id(id) == .Some(bn.dom_id)
+    }
+    for id in ["role-region", "tab-empty", "a-plain", "cvs-plain", "plain-div", "plain-p"] {
+        assert !doc.blocks[must_block_idx(doc, id)].interactive
+    }
+    let cc = doc.blocks[must_block_idx(doc, "cvs-click")]
+    let cp = doc.blocks[must_block_idx(doc, "cvs-plain")]
+    assert cc.is_canvas && cc.interactive && cp.is_canvas && !cp.interactive
+    let saw_wrap = false
+    for b in doc.blocks { if b.tag == "div" && b.element_id.is_none() && b.interactive && b.kind is .Container { .. } { saw_wrap = true } }
+    assert saw_wrap
+}
+
+test "measure_text_width distinguishes proportional glyphs, bold, uniform monospace, and unicode punctuation" {
+    let (def, live) = (FontMetricsSpec {}, FontMetricsSpec { char_width_ratio: 0.576 })
+    let reg = TextMeasureStyle { font_size: 16.0 }
+    let bld = TextMeasureStyle { font_size: 16.0, bold: true }
+    let mono = TextMeasureStyle { font_size: 16.0, monospace: true }
+    let (w_i, w_n, w_m) = (measure_text_width("iiii", reg, def), measure_text_width("nnnn", reg, def), measure_text_width("mmmm", reg, def))
+    assert w_i > 0.0 && w_i < w_n && w_n < w_m && w_m > w_i * 2.5
+    let (wb_i, wb_n, wb_m) = (measure_text_width("iiii", bld, def), measure_text_width("nnnn", bld, def), measure_text_width("mmmm", bld, def))
+    assert wb_i < wb_n && wb_n < wb_m && wb_i > w_i && wb_n > w_n
+    let (wm_i, wm_n, wm_m, wm_w) = (measure_text_width("iiii", mono, def), measure_text_width("nnnn", mono, def), measure_text_width("mmmm", mono, def), measure_text_width("MW@!", mono, def))
+    assert approx_eq(wm_i, 4.0 * 16.0 * 0.60, 0.01) && approx_eq(wm_i, wm_n, 0.01) && approx_eq(wm_n, wm_m, 0.01) && approx_eq(wm_m, wm_w, 0.01)
+    let live_w = measure_text_width("Live browser preferences serialized through Blood's ", reg, live)
+    assert live_w > 395.0 && live_w < 408.0
+    let (w_apos, w_bullet, w_mdash) = (measure_text_width("’", reg, live), measure_text_width("•", reg, live), measure_text_width("—", reg, live))
+    assert w_apos < w_bullet && w_bullet < w_mdash && approx_eq(w_mdash, 16.0, 0.2)
+}
+
+test "inline code pills, sized badges, and list marker links align exactly with measure_text_width" {
+    let url = std.url.parse("https://example.org/index.html")?
+    let dom = web_html.parse_html("<html><head><style>body{margin:0}p,ul,li{margin:0;padding:0}code{background:#27272a}.badge{background:#303036;font-size:12px}</style></head><body><p id=\"p-code\"><strong>URL:</strong> <code>https://example.org</code> and <span class=\"badge\">Badge</span></p><ul><li id=\"li-item\"><a href=\"/docs\">Docs</a> — inline <code>layout.toml</code></li></ul></body></html>")
+    let metrics = FontMetricsSpec { char_width_ratio: 0.576 }
+    let doc = build_display_doc_with_metrics(dom, css.resolve_styles(dom, css.Palette.dark()), url, 800.0, metrics)
+    assert doc.font_metrics == metrics
+    let p_block = doc.blocks[must_block_idx(doc, "p-code")]
+    assert p_block.inline_bg_boxes.len() == 2
+    let (reg16, bold16, code_mono, reg12) = (TextMeasureStyle { font_size: 16.0 }, TextMeasureStyle { font_size: 16.0, bold: true }, TextMeasureStyle { font_size: 14.4, monospace: true }, TextMeasureStyle { font_size: 12.0 })
+    let url_w = measure_text_width("URL:", bold16, metrics) + measure_text_width(" ", reg16, metrics)
+    let code_w = measure_text_width("https://example.org", code_mono, metrics)
+    let (code_pill, badge_pill) = (p_block.inline_bg_boxes[0], p_block.inline_bg_boxes[1])
+    assert approx_eq(code_pill.rect.x, p_block.rect.x + url_w, 0.05) && approx_eq(code_pill.rect.width, code_w, 0.05)
+    assert approx_eq(badge_pill.rect.x, p_block.rect.x + url_w + code_w + measure_text_width(" and ", reg16, metrics), 0.05)
+    assert approx_eq(badge_pill.rect.width, measure_text_width("Badge", reg12, metrics), 0.05) && badge_pill.rect.width < measure_text_width("Badge", reg16, metrics)
+    let li_block = doc.blocks[must_block_idx(doc, "li-item")]
+    assert li_block.link_boxes.len() == 1 && li_block.inline_bg_boxes.len() == 1
+    let (marker_w, docs_w) = (measure_text_width("• ", reg16, metrics), measure_text_width("Docs", reg16, metrics))
+    assert approx_eq(li_block.link_boxes[0].rect.x, li_block.rect.x + marker_w, 0.05) && approx_eq(li_block.link_boxes[0].rect.width, docs_w, 0.05)
+    assert approx_eq(li_block.inline_bg_boxes[0].rect.x, li_block.rect.x + marker_w + docs_w + measure_text_width(" — inline ", reg16, metrics), 0.05)
+    assert approx_eq(li_block.inline_bg_boxes[0].rect.width, measure_text_width("layout.toml", code_mono, metrics), 0.05)
+}
+
+test "direction rtl with unicode-bidi bidi-override reverses visual text and matches WPT all-prop-001" {
+    let doc = layout_html("<html><head><style>.override{direction:rtl;unicode-bidi:bidi-override}.rtl-only{direction:rtl}</style></head><body><p id=\"bdo-simple\"><bdo dir=\"rtl\">123 456 789</bdo></p><div id=\"css-override\" class=\"override\">123 456 789</div><div id=\"nested-ltr\" class=\"override\">987 <bdo dir=\"ltr\">ABC</bdo> 321</div><p id=\"utf8-bdo\"><bdo dir=\"rtl\">Aé日😀</bdo></p><div id=\"multiline\" class=\"override\">123<br>456</div><p id=\"with-link\"><bdo dir=\"rtl\">12 <a href=\"/go\">34</a> 56</bdo></p><div id=\"rtl-normal\" class=\"rtl-only\">123 456</div></body></html>", "https://example.org/bidi.html", 800.0)?
+    for (id, want) in [("bdo-simple", "987 654 321"), ("css-override", "987 654 321"), ("nested-ltr", "123 ABC 789"), ("utf8-bdo", "😀日éA"), ("multiline", "321\n654"), ("rtl-normal", "123 456")] {
+        let .Paragraph { text, .. } = doc.blocks[must_block_idx(doc, id)].kind else { assert false; return }
+        assert text == want
+    }
+    let .Paragraph { text: t_lnk, links: lnks, .. } = doc.blocks[must_block_idx(doc, "with-link")].kind else { assert false; return }
+    assert t_lnk == "65 43 21" && lnks.len() == 1 && lnks[0].href == "https://example.org/go"
+    let lnk_v: view str = t_lnk[lnks[0].start..lnks[0].end]
+    assert lnk_v.to_owned() == "43"
+    let doc_test = layout_html("<html><head><style>.test{direction:rtl;unicode-bidi:bidi-override}.test,bdo{border:solid red;background:red;color:red;text-decoration:line-through;float:left}.test,bdo{all:initial}</style></head><body><p>Test passes if the digits are <strong>in order</strong> and there is <strong>no red</strong>.</p><div class=\"test\"><bdo dir=rtl>987 <span>654</span></bdo> 321</div></body></html>", "https://example.org/all-prop-001.html", 800.0)?
+    let doc_ref = layout_html("<html><body><p>Test passes if the digits are <strong>in order</strong> and there is <strong>no red</strong>.</p><div class=\"test\">123 456 789</div></body></html>", "https://example.org/all-prop-001.html", 800.0)?
+    assert doc_test.dump_text() == doc_ref.dump_text() && doc_test.dump_text().contains("123 456 789")
+}
+
+priv fn append_p_text(mut dom: web_html.Arena, parent: web_html.NodeId, txt: str) {
+    let p = dom.create_element("p")
+    dom.append_child(p, dom.create_text(txt))
+    dom.append_child(parent, p)
+}
+
+test "shadow DOM host traverses shadow root children with default and named slot projection and fallback" {
+    let url = std.url.parse("https://example.org/shadow.html")?
+    let dom = web_html.parse_html("<html><body><div id=\"replace-host\"><p>Hidden light child</p></div><div id=\"empty-host\"><p>Should disappear</p></div><div id=\"slot-host\"><span slot=\"title\">Custom Title</span><span slot=\"unused\">Never shown</span><p>Slotted body</p></div><div id=\"fallback-host\"></div><div id=\"inline-host\">SlottedWord</div><my-card id=\"custom-host\"><p>Ignored custom light</p></my-card><div id=\"closed-host\"><p>Closed light</p></div></body></html>")
+    let .Some(sr_rep) = dom.attach_shadow(must_dom_id(dom, "replace-host"), true) else { assert false; return }
+    append_p_text(mut dom, sr_rep, "Shadow replacement")
+    let .Some(_) = dom.attach_shadow(must_dom_id(dom, "empty-host"), true) else { assert false; return }
+    let .Some(sr_slot) = dom.attach_shadow(must_dom_id(dom, "slot-host"), true) else { assert false; return }
+    let s_title = dom.create_element("slot"); dom.set_element_attr(s_title, "name", "title"); dom.append_child(s_title, dom.create_text("Unused Title Fallback"))
+    let s_dup = dom.create_element("slot"); dom.set_element_attr(s_dup, "name", "title"); append_p_text(mut dom, s_dup, "Duplicate Slot Fallback")
+    let s_def = dom.create_element("slot")
+    let s_miss = dom.create_element("slot"); dom.set_element_attr(s_miss, "name", "missing"); append_p_text(mut dom, s_miss, "Missing Slot Fallback")
+    for ch in [s_title, s_dup, s_def, s_miss] { dom.append_child(sr_slot, ch) }
+    let .Some(sr_fb) = dom.attach_shadow(must_dom_id(dom, "fallback-host"), true) else { assert false; return }
+    let fb_slot = dom.create_element("slot"); append_p_text(mut dom, fb_slot, "Default Fallback Text"); dom.append_child(sr_fb, fb_slot)
+    let .Some(sr_inl) = dom.attach_shadow(must_dom_id(dom, "inline-host"), true) else { assert false; return }
+    let inl_p = dom.create_element("p")
+    dom.append_child(inl_p, dom.create_text("Before ")); dom.append_child(inl_p, dom.create_element("slot")); dom.append_child(inl_p, dom.create_text(" after"))
+    dom.append_child(sr_inl, inl_p)
+    let .Some(sr_cust) = dom.attach_shadow(must_dom_id(dom, "custom-host"), true) else { assert false; return }
+    append_p_text(mut dom, sr_cust, "Custom Shadow Card")
+    let .Some(sr_closed) = dom.attach_shadow(must_dom_id(dom, "closed-host"), false) else { assert false; return }
+    append_p_text(mut dom, sr_closed, "Closed Shadow Content")
+    let dumped = build_display_doc(dom, css.resolve_styles(dom, css.Palette.dark()), url, 800.0).dump_text()
+    for s in ["Shadow replacement", "Custom Title", "Duplicate Slot Fallback", "Slotted body", "Missing Slot Fallback", "Default Fallback Text", "Before SlottedWord after", "Custom Shadow Card", "Closed Shadow Content"] { assert dumped.contains(s) }
+    for s in ["Hidden light child", "Should disappear", "Unused Title Fallback", "Never shown", "Ignored custom light", "Closed light"] { assert !dumped.contains(s) }
+}
+
+test "round_display_doc eliminates subpixel seams across flex, grid, block stacks, lines, and HiDPI scales" {
+    let markup = "<html><body style=\"margin: 0; padding: 0;\"><div id=\"grid\" style=\"display: grid; grid-template-columns: 1fr 1fr 1fr; width: 100px;\"><div id=\"g0\" style=\"height: 20px;\"></div><div id=\"g1\" style=\"height: 20px;\"></div><div id=\"g2\" style=\"height: 20px;\"></div></div><div id=\"flex\" style=\"display: flex; width: 100px;\"><div id=\"f0\" style=\"flex-grow: 1; height: 20px;\"></div><div id=\"f1\" style=\"flex-grow: 1; height: 20px;\"></div><div id=\"f2\" style=\"flex-grow: 1; height: 20px;\"></div></div><p id=\"p0\" style=\"margin: 0;\">Line 0 <a href=\"/a\">A</a></p><p id=\"p1\" style=\"margin: 0;\">Line 1</p><p id=\"p2\" style=\"margin: 0;\">Line 2</p><p id=\"p3\" style=\"margin: 0;\">Line 3</p><p id=\"p4\" style=\"margin: 0;\">Line 4</p></body></html>"
+    let raw = layout_html(markup, "https://example.org/round.html", 100.0)?
+    assert approx_eq(raw.blocks[must_block_idx(raw, "g0")].rect.width, 33.3333, 0.02) && approx_eq(raw.blocks[must_block_idx(raw, "p0")].rect.height, 24.8, 0.01)
+    let doc = layout_html(markup, "https://example.org/round.html", 100.0)?
+    round_display_doc(mut doc)
+    let (gr0, gr1, gr2) = (doc.blocks[must_block_idx(doc, "g0")].rect, doc.blocks[must_block_idx(doc, "g1")].rect, doc.blocks[must_block_idx(doc, "g2")].rect)
+    assert gr0.x == 0.0 && gr0.width == 33.0 && gr1.x == 33.0 && gr1.width == 34.0 && gr2.x == 67.0 && gr2.width == 33.0 && gr2.x + gr2.width == 100.0
+    let (fr0, fr1, fr2) = (doc.blocks[must_block_idx(doc, "f0")].rect, doc.blocks[must_block_idx(doc, "f1")].rect, doc.blocks[must_block_idx(doc, "f2")].rect)
+    assert fr0.x == 0.0 && fr0.width == 33.0 && fr1.x == 33.0 && fr1.width == 34.0 && fr2.x == 67.0 && fr2.width == 33.0 && fr2.x + fr2.width == 100.0
+    let pi0 = must_block_idx(doc, "p0")
+    let (pr0, pr1, pr2, pr3, pr4) = (doc.blocks[pi0].rect, doc.blocks[must_block_idx(doc, "p1")].rect, doc.blocks[must_block_idx(doc, "p2")].rect, doc.blocks[must_block_idx(doc, "p3")].rect, doc.blocks[must_block_idx(doc, "p4")].rect)
+    assert pr0.y + pr0.height == pr1.y && pr1.y + pr1.height == pr2.y && pr2.y + pr2.height == pr3.y && pr3.y + pr3.height == pr4.y && pr4.y + pr4.height == doc.content_height && doc.content_height == 164.0
+    assert !doc.blocks[pi0].lines.is_empty() && doc.blocks[pi0].lines[0].y == std.f32.round(doc.blocks[pi0].lines[0].y)
+    assert !doc.blocks[pi0].link_boxes.is_empty() && doc.blocks[pi0].link_boxes[0].rect.x == std.f32.round(doc.blocks[pi0].link_boxes[0].rect.x)
+    let before_h = doc.content_height
+    doc.round_layout()
+    assert doc.blocks[must_block_idx(doc, "g1")].rect == gr1 && doc.content_height == before_h
+    let hidpi = layout_html(markup, "https://example.org/round.html", 100.0)?
+    round_display_doc_scaled(mut hidpi, 2.0)
+    let (h0, h1, h2) = (hidpi.blocks[must_block_idx(hidpi, "g0")].rect, hidpi.blocks[must_block_idx(hidpi, "g1")].rect, hidpi.blocks[must_block_idx(hidpi, "g2")].rect)
+    assert h0.width == 33.5 && h1.x == 33.5 && h1.width == 33.0 && h2.x == 66.5 && h2.width == 33.5 && h2.x + h2.width == 100.0
+}
+
+test "per-node LayoutCache matches uncached layout bit-for-bit and prevents exponential re-measurement" {
+    let avails: [CacheAvail; 3] = [.Definite(100.0), .MinContent, .MaxContent]
+    for wi in 0..3u64 { for hi in 0..3u64 { assert compute_cache_slot(.None, .None, avails[wi], avails[hi]) == wi * 3 + hi } }
+    assert compute_cache_slot(.Some(80.0), .None, .MaxContent, .MinContent) == 1
+    let url = std.url.parse("https://example.org/cache-parity.html")?
+    let dom = web_html.parse_html("<html><body><div style=\"display: grid; grid-template-columns: auto fit-content(220px) 1fr; gap: 10px; justify-items: start;\"><div style=\"display: flex; gap: 8px; justify-content: center;\"><p style=\"margin: 0; flex-grow: 1;\">Alpha beta gamma</p><div style=\"width: fit-content; padding: 4px;\"><p style=\"margin: 0;\">Badge</p></div></div><div style=\"display: grid; grid-template-columns: min-content max-content; gap: 6px;\"><p style=\"margin: 0;\">Short</p><p style=\"margin: 0;\">Longer grid cell content</p></div><table><tr><td>Cell A</td><td>Cell B with text</td></tr><tr><td>Row 2 A</td><td>Row 2 B</td></tr></table></div><div style=\"float: left; padding: 6px;\"><p style=\"margin: 0;\">Floated box</p></div><p>Adjacent paragraph next to float.</p></body></html>")
+    let styles = css.resolve_styles(dom, css.Palette.dark())
+    let (cdoc, cstats) = build_display_doc_internal(dom, styles, url, 800.0, FontMetricsSpec {}, true)
+    let (udoc, _) = build_display_doc_internal(dom, styles, url, 800.0, FontMetricsSpec {}, false)
+    assert cstats.hits > 0 && cdoc.content_height == udoc.content_height && cdoc.blocks.len() == udoc.blocks.len()
+    for i in 0..cdoc.blocks.len() {
+        assert cdoc.blocks[i].rect == udoc.blocks[i].rect && cdoc.blocks[i].lines.len() == udoc.blocks[i].lines.len() && cdoc.blocks[i].link_boxes.len() == udoc.blocks[i].link_boxes.len()
+        for li in 0..cdoc.blocks[i].lines.len() { assert cdoc.blocks[i].lines[li] == udoc.blocks[i].lines[li] }
+    }
+    let deep = std.bytes.Bytes.new()
+    deep.push_str("<html><body>")
+    for lvl in 0..14 {
+        deep.push_str(if lvl % 2 == 0 { "<div style=\"display: grid; grid-template-columns: auto auto; justify-items: start;\"><p style=\"margin:0;\">L</p>" } else { "<div style=\"display: flex;\"><p style=\"margin:0; flex-grow: 1;\">F</p>" })
+    }
+    deep.push_str("<p id=\"leaf\" style=\"margin:0;\">LeafText</p>")
+    for _ in 0..14 { deep.push_str("</div>") }
+    deep.push_str("</body></html>")
+    let d_dom = web_html.parse_html(deep.to_str() ?? "")
+    let (d_doc, d_stats) = build_display_doc_internal(d_dom, css.resolve_styles(d_dom, css.Palette.dark()), url, 800.0, FontMetricsSpec {}, true)
+    assert d_stats.hits >= 20 && d_stats.misses <= d_doc.blocks.len() * 5 && d_doc.blocks[must_block_idx(d_doc, "leaf")].rect.width > 0.0
+}
+
+test "CSS math sizing evaluates percentage-mixed calc, min, max, clamp, and fit-content across block, flex, and grid" {
+    let markup = "<html><head><style>.calc-w{width:calc(50% - 20px);height:20px}.min-w{width:min(100% - 32px,600px);height:20px}.max-w{width:max(200px,25%);height:20px}.clamp-w{width:clamp(160px,50% - 16px,320px);height:20px}.override-base{width:calc(50% - 20px);height:20px}#override-win{width:220px}.calc-box{margin-left:calc(25% - 10px);padding:calc(5% + 4px) 10px;width:100px;height:20px}.fit-math{width:fit-content(calc(50% - 40px))}.parent-h{width:400px;height:200px}.child-h{width:100px;height:calc(100% - 40px)}.flex-math{display:flex;width:400px;gap:calc(5% + 0px)}.flex-math>div{flex-basis:calc(50% - 10px);height:30px}.grid-math{display:grid;width:600px;grid-template-columns:calc(25% - 10px) fit-content(180px) 1fr;gap:10px}</style></head><body style=\"margin: 0;\"><div id=\"cw\" class=\"calc-w\"></div><div id=\"mnw\" class=\"min-w\"></div><div id=\"mxw\" class=\"max-w\"></div><div id=\"clw\" class=\"clamp-w\"></div><div id=\"override-win\" class=\"override-base\"></div><div id=\"cbox\" class=\"calc-box\"></div><div id=\"fmath\" class=\"fit-math\"><p style=\"margin: 0;\">A very long sentence that exceeds three hundred sixty pixels easily when laid out on one single line of text</p></div><div class=\"parent-h\"><div id=\"ch\" class=\"child-h\"></div></div><div class=\"flex-math\"><div id=\"fm0\"></div><div id=\"fm1\"></div></div><div class=\"grid-math\"><div id=\"gm0\" style=\"height: 20px;\"></div><p id=\"gm1\" style=\"margin: 0;\">Hi</p><div id=\"gm2\" style=\"height: 20px;\"></div></div><div class=\"grid-math\"><div id=\"gl0\" style=\"height: 20px;\"></div><p id=\"gl1\" style=\"margin: 0;\">A much longer text inside fit-content grid track that should clamp at 180px</p><div id=\"gl2\" style=\"height: 20px;\"></div></div></body></html>"
+    let doc = layout_html(markup, "https://example.org/math.html", 800.0)?
+    for (id, w, eps) in [("cw", 380.0f32, 0.1f32), ("mnw", 600.0, 0.1), ("mxw", 200.0, 0.1), ("clw", 320.0, 0.1), ("override-win", 220.0, 0.1), ("fmath", 360.0, 0.5), ("fm0", 190.0, 0.1), ("fm1", 190.0, 0.1), ("gm0", 140.0, 0.1), ("gl1", 180.0, 0.5)] {
+        assert approx_eq(doc.blocks[must_block_idx(doc, id)].rect.width, w, eps)
+    }
+    let cb = doc.blocks[must_block_idx(doc, "cbox")].rect
+    assert approx_eq(cb.x, 190.0, 0.1) && approx_eq(cb.height, 108.0, 0.1) && approx_eq(doc.blocks[must_block_idx(doc, "ch")].rect.height, 160.0, 0.1)
+    assert approx_eq(doc.blocks[must_block_idx(doc, "fm1")].rect.x, 210.0, 0.1)
+    assert doc.blocks[must_block_idx(doc, "gm1")].rect.width < 40.0 && doc.blocks[must_block_idx(doc, "gm2")].rect.width > 400.0
+    let narrow = layout_html(markup, "https://example.org/math.html", 400.0)?
+    assert approx_eq(narrow.blocks[must_block_idx(narrow, "mnw")].rect.width, 368.0, 0.1) && approx_eq(narrow.blocks[must_block_idx(narrow, "clw")].rect.width, 184.0, 0.1)
+}
+
+test "flexbox supports flex-wrap balance, balance-reverse, wrap-reverse, and flex-flow" {
+    let doc = layout_html("<html><head><style>.row{display:flex;width:350px;gap:10px}.row>div{width:100px;height:40px}.wrap{flex-wrap:wrap}.bal{flex-wrap:balance}.bal-rev{flex-wrap:balance-reverse}.wrap-rev{flex-wrap:wrap-reverse}.flow-bal{flex-flow:row balance}.seven{display:flex;width:350px;gap:0px;flex-wrap:balance}.seven>div{width:100px;height:30px}.col-bal{display:flex;flex-direction:column;flex-wrap:balance;height:170px;width:300px;gap:10px}.col-bal>div{width:50px;height:50px}</style></head><body style=\"margin: 0;\"><div class=\"row wrap\"><div id=\"w0\"></div><div id=\"w1\"></div><div id=\"w2\"></div><div id=\"w3\"></div></div><div class=\"row bal\"><div id=\"b0\"></div><div id=\"b1\"></div><div id=\"b2\"></div><div id=\"b3\"></div></div><div class=\"row bal-rev\"><div id=\"br0\"></div><div id=\"br1\"></div><div id=\"br2\"></div><div id=\"br3\"></div></div><div class=\"row wrap-rev\"><div id=\"wr0\"></div><div id=\"wr1\"></div><div id=\"wr2\"></div><div id=\"wr3\"></div></div><div class=\"row flow-bal\"><div id=\"fb0\"></div><div id=\"fb1\"></div><div id=\"fb2\"></div><div id=\"fb3\"></div></div><div class=\"seven\"><div id=\"s0\"></div><div id=\"s1\"></div><div id=\"s2\"></div><div id=\"s3\"></div><div id=\"s4\"></div><div id=\"s5\"></div><div id=\"s6\"></div></div><div class=\"col-bal\"><div id=\"cb0\"></div><div id=\"cb1\"></div><div id=\"cb2\"></div><div id=\"cb3\"></div></div></body></html>", "https://example.org/flex-balance.html", 800.0)?
+    let (w0, w2, w3) = (doc.blocks[must_block_idx(doc, "w0")].rect, doc.blocks[must_block_idx(doc, "w2")].rect, doc.blocks[must_block_idx(doc, "w3")].rect)
+    assert approx_eq(w0.y, w2.y, 0.1) && w3.y > w2.y + 30.0
+    let (b0, b1, b2, b3) = (doc.blocks[must_block_idx(doc, "b0")].rect, doc.blocks[must_block_idx(doc, "b1")].rect, doc.blocks[must_block_idx(doc, "b2")].rect, doc.blocks[must_block_idx(doc, "b3")].rect)
+    assert approx_eq(b0.y, b1.y, 0.1) && approx_eq(b2.y, b3.y, 0.1) && b2.y > b0.y + 30.0 && approx_eq(b2.x, 0.0, 0.1)
+    let (br0, br1, br2, br3) = (doc.blocks[must_block_idx(doc, "br0")].rect, doc.blocks[must_block_idx(doc, "br1")].rect, doc.blocks[must_block_idx(doc, "br2")].rect, doc.blocks[must_block_idx(doc, "br3")].rect)
+    assert approx_eq(br2.y, br3.y, 0.1) && approx_eq(br0.y, br1.y, 0.1) && br2.y + 30.0 < br0.y
+    let (wr0, wr2, wr3) = (doc.blocks[must_block_idx(doc, "wr0")].rect, doc.blocks[must_block_idx(doc, "wr2")].rect, doc.blocks[must_block_idx(doc, "wr3")].rect)
+    assert approx_eq(wr0.y, wr2.y, 0.1) && wr3.y + 30.0 < wr0.y
+    assert doc.blocks[must_block_idx(doc, "fb2")].rect.y > doc.blocks[must_block_idx(doc, "fb1")].rect.y + 30.0
+    let (s0, s2, s3, s4, s5, s6) = (doc.blocks[must_block_idx(doc, "s0")].rect, doc.blocks[must_block_idx(doc, "s2")].rect, doc.blocks[must_block_idx(doc, "s3")].rect, doc.blocks[must_block_idx(doc, "s4")].rect, doc.blocks[must_block_idx(doc, "s5")].rect, doc.blocks[must_block_idx(doc, "s6")].rect)
+    assert approx_eq(s0.y, s2.y, 0.1) && s3.y > s2.y + 20.0 && approx_eq(s3.y, s4.y, 0.1) && s5.y > s4.y + 20.0 && approx_eq(s5.y, s6.y, 0.1)
+    let (cb0, cb1, cb2, cb3) = (doc.blocks[must_block_idx(doc, "cb0")].rect, doc.blocks[must_block_idx(doc, "cb1")].rect, doc.blocks[must_block_idx(doc, "cb2")].rect, doc.blocks[must_block_idx(doc, "cb3")].rect)
+    assert approx_eq(cb0.x, cb1.x, 0.1) && approx_eq(cb2.x, cb3.x, 0.1) && cb2.x > cb0.x + 40.0
+}
+
+test "CSS contain supports size, inline-size, layout, paint, content, and strict" {
+    let doc = layout_html("<html><head><style>#c-size{contain:size;width:max-content;padding:10px}#c-inline{contain:inline-size;width:max-content;padding:10px}#c-layout{contain:layout;margin-left:50px;margin-top:20px;width:300px}#c-paint{contain:paint;width:200px;height:80px}#c-strict{contain:strict;padding:8px;width:max-content}#c-content{contain:content;width:200px}</style></head><body style=\"margin: 0;\"><div id=\"c-size\"><p style=\"margin: 0;\">Content ignored for size containment</p></div><div id=\"c-inline\"><p style=\"margin: 0;\">Inline width ignored, height preserved</p></div><div id=\"c-layout\"><div style=\"float: left; width: 60px; height: 90px;\"></div><div id=\"fixed-in-layout\" style=\"position: fixed; top: 12px; left: 15px; width: 40px; height: 20px;\"></div></div><div id=\"c-paint\"><div id=\"fixed-in-paint\" style=\"position: fixed; top: 5px; left: 10px; width: 30px; height: 15px;\"></div></div><div id=\"c-strict\"><p style=\"margin: 0;\">Strict containment collapses auto size</p></div><div id=\"c-content\"><p style=\"margin: 0;\">Content containment preserves height</p></div></body></html>", "https://example.org/contain.html", 800.0)?
+    assert_rect_wh(doc.blocks[must_block_idx(doc, "c-size")].rect, 20.0, 20.0, 0.1)
+    let r_in = doc.blocks[must_block_idx(doc, "c-inline")].rect
+    assert approx_eq(r_in.width, 20.0, 0.1) && r_in.height > 30.0
+    let (r_ly, r_fl) = (doc.blocks[must_block_idx(doc, "c-layout")].rect, doc.blocks[must_block_idx(doc, "fixed-in-layout")].rect)
+    assert r_ly.height >= 90.0 && approx_eq(r_fl.x, r_ly.x + 15.0, 0.1) && approx_eq(r_fl.y, r_ly.y + 12.0, 0.1)
+    let i_pt = must_block_idx(doc, "c-paint")
+    let r_fp = doc.blocks[must_block_idx(doc, "fixed-in-paint")].rect
+    assert doc.blocks[i_pt].style.overflow != .Visible && approx_eq(r_fp.x, doc.blocks[i_pt].rect.x + 10.0, 0.1) && approx_eq(r_fp.y, doc.blocks[i_pt].rect.y + 5.0, 0.1)
+    let i_st = must_block_idx(doc, "c-strict")
+    assert_rect_wh(doc.blocks[i_st].rect, 16.0, 16.0, 0.1)
+    assert doc.blocks[i_st].style.overflow != .Visible
+    let i_ct = must_block_idx(doc, "c-content")
+    assert doc.blocks[i_ct].rect.height > 20.0 && doc.blocks[i_ct].style.overflow != .Visible
+}
+
+test "compute_element_boxes flex abspos staticpos align-self row-reverse wrap-reverse" {
+    let (dom, boxes) = eval_boxes("<style>.container{display:flex;position:relative;flex-flow:row-reverse wrap-reverse;padding:1px 2px;border:1px solid black;width:16px;height:10px;align-items:center}.container>div{position:absolute;width:8px;height:6px}</style><div class=\"container\"><div id=\"a\" style=\"align-self:auto\"></div></div><div class=\"container\"><div id=\"n\" style=\"align-self:normal\"></div></div><div class=\"container\"><div id=\"fe\" style=\"align-self:flex-end\"></div></div><div class=\"container\"><div id=\"lb\" style=\"align-self:last baseline\"></div></div>", 800.0, 600.0)
+    for (id, ol, ot) in [("a", 10.0f32, 3.0f32), ("n", 10.0, 5.0), ("fe", 10.0, 1.0), ("lb", 10.0, 5.0)] {
+        let m = must_box(dom, boxes, id); assert m.offset_left == ol && m.offset_top == ot
+    }
+}
+
+test "flexbox sub-unit flex-grow shrink min-size-auto order and align-content stretch" {
+    let (dom, boxes) = eval_boxes("<style>#grow{display:flex;width:100px}#g1{flex-grow:0.5;height:10px}#shrink{display:flex;width:300px}#s1{max-width:100px}#s1>div,#s2>div{width:300px;height:10px}#ord{display:flex;width:200px}#o1{order:2;width:40px;height:10px}#o2{order:1;width:40px;height:10px}#wrap{display:flex;flex-wrap:wrap;width:100px;height:100px}#w1{width:100%;border:1px solid red}#w2{width:100%}</style><div id=\"grow\"><div id=\"g1\"></div></div><div id=\"shrink\"><div id=\"s1\"><div></div></div><div id=\"s2\" style=\"min-width:0\"><div></div></div></div><div id=\"ord\"><div id=\"o1\"></div><div id=\"o2\"></div></div><div id=\"wrap\"><div id=\"w1\"></div><div id=\"w2\"></div></div>", 800.0, 600.0)
+    assert must_box(dom, boxes, "g1").offset_width == 50.0 && must_box(dom, boxes, "s1").offset_width == 100.0 && must_box(dom, boxes, "s2").offset_width == 200.0
+    assert must_box(dom, boxes, "o2").offset_left < must_box(dom, boxes, "o1").offset_left && must_box(dom, boxes, "w1").offset_height == 51.0 && must_box(dom, boxes, "w2").offset_height == 49.0
+}
+
+test "grid shorthand max-height flex rows and automatic minimum size clamping" {
+    let (dom, boxes) = eval_boxes("<style>#g1{display:grid;grid-template-columns:50px;grid-auto-rows:minmax(auto,40px)}#tall{height:100px}#g2{display:grid;grid:minmax(10px,1fr) minmax(10px,4fr)/50px;grid-row-gap:33px;max-height:70px}#g3{display:grid;grid-template-rows:auto 100px;height:150px;align-content:start}#shrink_item{min-height:0}</style><div id=\"g1\"><div id=\"cell1\"><div id=\"tall\"></div></div></div><div id=\"g2\"><div id=\"r1\"></div><div id=\"r2\"></div></div><div id=\"g3\"><div id=\"shrink_item\"><div style=\"height:150px\"></div></div><div></div></div>", 800.0, 600.0)
+    for (id, h) in [("cell1", 40.0f32), ("r1", 10.0), ("r2", 27.0), ("shrink_item", 50.0)] { assert must_box(dom, boxes, id).offset_height == h }
+}
+
+test "flexbox abspos position-absolute-002 top margin collapse and wrap-reverse non-stretched alignment" {
+    let (dom, boxes) = eval_boxes("<style>body{margin:0}.relative{position:relative}.flexbox{display:flex;width:100px;height:100px;margin:10px}.flexbox>*{flex:none}.flexbox>div{width:20px;height:20px}.align-items-center{align-items:center}.wrap-reverse{flex-wrap:wrap-reverse}.absolute{position:absolute}</style><div class=\"relative\"><div class=\"flexbox align-items-center\"><div id=\"c1\"></div><div id=\"c2\" class=\"absolute\"></div><div id=\"c3\"></div></div></div><div class=\"relative\"><div class=\"flexbox wrap-reverse\"><div id=\"w1\" style=\"width:90px\"></div><div id=\"w2\" class=\"absolute\"></div><div id=\"w3\"></div><div id=\"w4\"></div><div id=\"w5\" class=\"absolute\" style=\"top:5px;left:5px\"></div></div></div>", 800.0, 600.0)
+    for (id, ol, ot) in [("c1", 10.0f32, 40.0f32), ("c2", 10.0, 40.0), ("c3", 30.0, 40.0), ("w1", 10.0, 80.0), ("w2", 10.0, 80.0), ("w3", 10.0, 30.0), ("w4", 30.0, 30.0), ("w5", 5.0, 5.0)] {
+        let m = must_box(dom, boxes, id); assert approx_eq(m.offset_left, ol, 0.5) && approx_eq(m.offset_top, ot, 0.5)
+    }
+}
+
+test "flexbox column wrap align-content stretch, vertical writing-mode, and rtl multiline align-self" {
+    let (dom, boxes) = eval_boxes("<style>body{margin:0}.col2{width:200px;height:10px;display:flex;flex-direction:column;flex-wrap:wrap;position:relative}.a{width:10px;height:10px;flex:none}.b{width:auto;height:10px;flex:none}.c{width:40px;height:10px;flex:none}.fixed{width:30px;height:5px}.vwr{display:flex;flex-wrap:wrap;position:relative;width:70px;writing-mode:vertical-lr}.vwr>div{width:20px;height:10px}.vrl{display:flex;flex-wrap:wrap;position:relative;writing-mode:vertical-rl;width:120px;height:20px}.vrl>div{min-width:20px;height:10px}.rtlcol{position:relative;display:flex;direction:rtl;flex-flow:column wrap;width:600px;height:30px;align-content:flex-start}</style><div class=\"col2\"><div class=\"a\"></div><div id=\"b2\" class=\"b\"><div class=\"fixed\"></div></div></div><div class=\"col2\"><div class=\"a\"></div><div id=\"b3\" class=\"b\"><div class=\"fixed\"></div></div><div id=\"c3\" class=\"c\"></div></div><div class=\"vwr\" style=\"align-content:flex-end\"><div id=\"ve\"></div></div><div class=\"vwr\" style=\"align-content:center\"><div id=\"vc\"></div></div><div class=\"vrl\"><div id=\"vr1\"></div><div id=\"vr2\"></div><div id=\"vr3\" style=\"height:20px\"></div><div id=\"vr4\" style=\"height:5px\"></div></div><div class=\"rtlcol\"><div id=\"rs1\" style=\"flex:0 0 10px;width:10px;align-self:flex-start\"></div><div id=\"rs2\" style=\"flex:0 0 10px;width:10px;align-self:center\"></div><div id=\"rs3\" style=\"flex:0 0 10px;width:30px;align-self:flex-end\"></div><div id=\"rs4\" style=\"flex:0 0 10px;width:10px;align-self:flex-start\"></div></div>", 800.0, 600.0)
+    for (id, ol, ow) in [("b2", 90.0f32, 110.0f32), ("b3", 50.0, 70.0), ("vr1", 80.0, 40.0), ("vr3", 40.0, 40.0), ("vr4", 0.0, 40.0)] {
+        let m = must_box(dom, boxes, id); assert approx_eq(m.offset_left, ol, 0.5) && approx_eq(m.offset_width, ow, 0.5)
+    }
+    for (id, ol) in [("c3", 120.0f32), ("ve", 50.0), ("vc", 25.0), ("rs1", 590.0), ("rs2", 580.0), ("rs3", 570.0), ("rs4", 560.0)] {
+        assert approx_eq(must_box(dom, boxes, id).offset_left, ol, 0.5)
+    }
+}
+
+test "flexbox align-content-wrap single-line vs multi-line stretch and logical start-end wrap-reverse" {
+    let (dom, boxes) = eval_boxes("<style>body{margin:0}.fh{width:600px;height:100px;display:flex}.fv{width:100px;height:600px;display:flex;flex-direction:column}.ih{width:150px;margin:10px;flex:none}.iv{height:150px;margin:10px;flex:none}.wr{display:flex;width:75px;height:150px;flex-wrap:wrap-reverse;position:relative}.wr>div{width:50px;height:50px}</style><div class=\"fh\"><div id=\"sh\" class=\"ih\"><div style=\"width:100px;height:150px\"></div></div></div><div class=\"fh\" style=\"flex-wrap:wrap\"><div id=\"mh\" class=\"ih\"><div style=\"width:100px;height:150px\"></div></div></div><div class=\"fv\"><div id=\"sv\" class=\"iv\"><div style=\"width:150px;height:100px\"></div></div></div><div class=\"fv\" style=\"flex-wrap:wrap\"><div id=\"mv\" class=\"iv\"><div style=\"width:150px;height:100px\"></div></div></div><div class=\"wr\" style=\"align-content:start\"><div id=\"ws1\"></div><div id=\"ws2\"></div></div><div class=\"wr\" style=\"align-content:end\"><div id=\"we1\"></div><div id=\"we2\"></div></div>", 800.0, 600.0)
+    assert approx_eq(must_box(dom, boxes, "sh").offset_height, 80.0, 0.5) && approx_eq(must_box(dom, boxes, "mh").offset_height, 150.0, 0.5)
+    assert approx_eq(must_box(dom, boxes, "sv").offset_width, 80.0, 0.5) && approx_eq(must_box(dom, boxes, "mv").offset_width, 150.0, 0.5)
+    for (id, ot) in [("ws1", 50.0f32), ("ws2", 0.0), ("we1", 100.0), ("we2", 50.0)] { assert approx_eq(must_box(dom, boxes, id).offset_top, ot, 0.5) }
+}
+
+test "flexbox flex-basis content makes specified height indefinite for percentage children" {
+    let (dom, boxes) = eval_boxes("<style>.col{display:flex;flex-direction:column}</style><div class=\"col\"><div style=\"flex:1 1 content;height:100px;min-height:0\"><div id=\"t1\" style=\"height:100%;width:50px\"></div></div></div><div class=\"col\"><div style=\"flex:1 1 auto;height:100px;min-height:0\"><div id=\"t2\" style=\"height:100%;width:50px\"></div></div></div><div style=\"display:flex\"><div style=\"flex:1 1 content;height:100px;min-height:0\"><div id=\"t3\" style=\"height:100%;width:50px\"></div></div></div><div class=\"col\"><div style=\"flex:1 1 content;height:200px;min-height:0\"><div style=\"height:50px;width:50px\"></div><div id=\"t4\" style=\"height:50%;width:50px\"></div></div></div>", 800.0, 600.0)
+    for (id, h) in [("t1", 0.0f32), ("t2", 100.0), ("t3", 100.0), ("t4", 0.0)] { assert approx_eq(must_box(dom, boxes, id).offset_height, h, 0.5) }
+}
+
+test "flexbox column max-height wrap justify-content, auto margins, overflow-y min-height-auto, and inline-flex wrap width" {
+    let (dom, boxes) = eval_boxes("<style>body{margin:0}.jc7{display:flex;flex-flow:column wrap;max-height:200px;justify-content:center;align-content:start;position:relative}.am{display:flex;flex-flow:column-reverse wrap;height:200px;width:100px;position:relative}.mh{display:flex;flex-direction:column;height:30px}.mh>div{border:2px solid black}.mh>div>div{width:40px;height:80px}.yvis{overflow-y:visible}.yhid{overflow-y:hidden}.ifw{display:inline-flex;flex-direction:column;flex-wrap:wrap;align-content:flex-start;height:35px}.ifw>div{flex:none}</style><div class=\"jc7\"><div style=\"width:100px;height:200px\"></div><div id=\"jc7_b\" style=\"width:100px;height:100px\"></div></div><div class=\"am\"><div id=\"am_item\" style=\"margin-bottom:auto\"><div style=\"width:50px;height:50px\"></div></div></div><div class=\"mh\"><div id=\"mh_vis\" class=\"yvis\"><div></div></div></div><div class=\"mh\"><div id=\"mh_hid\" class=\"yhid\"><div></div></div></div><div id=\"ifw\" class=\"ifw\"><div style=\"width:100px;height:20px\"></div><div style=\"width:50px;height:10px\"></div><div style=\"width:30px;height:20px\"></div></div>", 800.0, 600.0)
+    assert approx_eq(must_box(dom, boxes, "jc7_b").offset_top, 50.0, 0.5) && approx_eq(must_box(dom, boxes, "am_item").offset_top, 0.0, 0.5)
+    assert approx_eq(must_box(dom, boxes, "mh_vis").offset_height, 84.0, 0.5) && approx_eq(must_box(dom, boxes, "mh_hid").offset_height, 30.0, 0.5)
+    assert approx_eq(must_box(dom, boxes, "ifw").offset_width, 130.0, 0.5)
+}
+
+test "flexbox percentages min-max-margins-top, contain strict, shrink min-width-0, and svg viewBox aspect ratio" {
+    let (dom, boxes) = eval_boxes("<style>body{margin:0}.pct-flex{display:flex;width:50px;height:50px}.rel-flex{display:flex;height:200px;width:100px}.rel-child{position:relative;top:50%;height:20px}.float-wrap{float:left;max-width:300px}.shrink-row{display:flex}.shrink-row>div{min-width:0}.big{width:300px;height:10px}.svg-box{display:flex;width:600px}.svg-box>svg{flex:1}</style><div class=\"pct-flex\"><div id=\"pmin\" style=\"width:10px;min-width:50%\"></div></div><div class=\"rel-flex\"><div style=\"position:relative\"><div id=\"rtop\" class=\"rel-child\"></div></div></div><div style=\"display:inline-flex\" id=\"cs_box\"><div id=\"cs_item\" style=\"contain:strict\">Row</div></div><div class=\"float-wrap\"><div class=\"shrink-row\"><div id=\"sb1\" style=\"max-width:100px\"><div class=\"big\"></div></div><div id=\"sb2\"><div class=\"big\"></div></div></div></div><div class=\"svg-box\"><svg id=\"svg_ar\" viewBox=\"0 0 200 100\"><rect x=\"0\" y=\"0\" width=\"200\" height=\"100\"></rect></svg></div><div style=\"display:flex;width:300px\"><svg id=\"svg_mh\" style=\"max-height:45px\"></svg></div>", 800.0, 600.0)
+    let msvg = must_box(dom, boxes, "svg_ar")
+    assert approx_eq(must_box(dom, boxes, "pmin").offset_width, 25.0, 0.5) && approx_eq(must_box(dom, boxes, "rtop").offset_top, 100.0, 0.5)
+    assert approx_eq(must_box(dom, boxes, "cs_item").offset_width, 0.0, 0.5) && approx_eq(must_box(dom, boxes, "sb1").offset_width, 100.0, 0.5) && approx_eq(must_box(dom, boxes, "sb2").offset_width, 200.0, 0.5)
+    assert approx_eq(msvg.offset_width, 600.0, 0.5) && approx_eq(msvg.offset_height, 300.0, 0.5) && approx_eq(must_box(dom, boxes, "svg_mh").offset_height, 45.0, 0.5)
+}
+
+test "flexbox compute_element_boxes scrollWidth and scrollHeight with padding and reversed overflow" {
+    let (dom, boxes) = eval_boxes("<style>body{margin:0}.fb{display:flex;overflow:auto;width:50px;height:50px;position:relative}.fb>div{width:100%;height:100px;flex:none}.vp{padding-top:5px;padding-bottom:10px}.sc{width:100px;height:100px;overflow:scroll;border:3px solid black;display:inline-flex;padding:10px;gap:10px;align-items:start}.sc>div{min-width:110px;min-height:110px}</style><div id=\"ov_end\" class=\"fb\" style=\"align-items:flex-end\"><div></div></div><div id=\"ov_ctr_pad\" class=\"fb vp\" style=\"align-items:center\"><div></div></div><div id=\"ov_pad\" class=\"fb vp\"><div></div></div><div id=\"ov_wr\" class=\"fb\" style=\"flex-wrap:wrap-reverse\"><div></div><div></div></div><div id=\"ov_wr_pad\" class=\"fb vp\" style=\"flex-wrap:wrap-reverse\"><div></div><div></div></div><div id=\"sc_row\" class=\"sc\" style=\"flex-direction:row\"><div>1</div><div>2</div><div>3</div></div><div id=\"sc_rev\" class=\"sc\" style=\"flex-direction:row-reverse\"><div>1</div><div>2</div><div>3</div></div>", 800.0, 600.0)
+    for (id, sh) in [("ov_end", 50.0f32), ("ov_ctr_pad", 90.0), ("ov_pad", 115.0), ("ov_wr", 200.0), ("ov_wr_pad", 215.0)] {
+        assert approx_eq(must_box(dom, boxes, id).scroll_height, sh, 0.5)
+    }
+    for id in ["sc_row", "sc_rev"] { let m = must_box(dom, boxes, id); assert approx_eq(m.scroll_width, 370.0, 0.5) && approx_eq(m.scroll_height, 130.0, 0.5) }
+}
+
+test "grid stretched item definite pct-height relayout, vertical writing-mode lr-rl, and indefinite fr intrinsic sizing" {
+    let (dom, boxes) = eval_boxes("<style>body{margin:0}.g-dyn{display:grid}.rf{position:relative;display:flex}.abs{position:absolute;border:1px solid black}.g-vlr{display:inline-grid;grid-template-rows:auto auto;grid-template-columns:auto auto;writing-mode:vertical-lr}.g-vrl{display:grid;grid-template-rows:auto auto;grid-template-columns:auto auto;width:200px;position:relative;writing-mode:vertical-rl;align-content:start}.gi{width:20px;height:40px}.r1c1{grid-row:1;grid-column:1}.r1c2{grid-row:1;grid-column:2}.r2c1{grid-row:2;grid-column:1}.r2c2{grid-row:2;grid-column:2}.g-fr0{display:inline-grid;grid-template-columns:minmax(0,0fr)}.g-frhalf{display:inline-grid;grid-template-columns:minmax(0,0.5fr)}</style><div class=\"g-dyn\"><div id=\"rf_box\" class=\"rf\"><div class=\"abs\">Test</div><div style=\"height:20px\"></div><div id=\"rf_pct\" style=\"height:50%\"></div></div></div><div id=\"vlr\" class=\"g-vlr\"><div class=\"gi r1c1\" style=\"margin-top:20px\"></div><div class=\"gi r1c2\" style=\"margin-bottom:20px\"></div><div class=\"gi r2c1\"></div><div class=\"gi r2c2\"></div></div><div id=\"vrl\" class=\"g-vrl\"><div id=\"vrl1\" class=\"gi r1c1\" style=\"margin-top:20px\"></div><div id=\"vrl2\" class=\"gi r1c2\"></div><div id=\"vrl3\" class=\"gi r2c1\"></div><div id=\"vrl4\" class=\"gi r2c2\" style=\"margin-bottom:20px\"></div></div><div id=\"gfr0\" class=\"g-fr0\"><div style=\"width:50px;height:10px\"></div></div><div id=\"gfrh\" class=\"g-frhalf\"><div style=\"width:50px;height:10px\"></div></div>", 800.0, 600.0)
+    assert approx_eq(must_box(dom, boxes, "rf_box").offset_height, 20.0, 0.5) && approx_eq(must_box(dom, boxes, "rf_pct").offset_height, 10.0, 0.5)
+    let (mvlr, mvrl) = (must_box(dom, boxes, "vlr"), must_box(dom, boxes, "vrl"))
+    assert approx_eq(mvlr.offset_width, 40.0, 0.5) && approx_eq(mvlr.offset_height, 120.0, 0.5) && approx_eq(mvrl.offset_width, 200.0, 0.5) && approx_eq(mvrl.offset_height, 120.0, 0.5)
+    for (id, ol, ot) in [("vrl1", 180.0f32, 20.0f32), ("vrl2", 180.0, 60.0), ("vrl3", 160.0, 0.0), ("vrl4", 160.0, 60.0)] {
+        let m = must_box(dom, boxes, id); assert approx_eq(m.offset_left, ol, 0.5) && approx_eq(m.offset_top, ot, 0.5)
+    }
+    assert approx_eq(must_box(dom, boxes, "gfr0").offset_width, 0.0, 0.5) && approx_eq(must_box(dom, boxes, "gfrh").offset_width, 25.0, 0.5)
+}
+
+test "wrapping column flex items clamp auto cross width to fit-content(available)" {
+    let (dom, boxes) = eval_boxes("<html><head><style>body{margin:0}</style></head><body><div style=\"display:flex;flex-direction:column;flex-wrap:wrap;width:50px;height:100px\"><div id=\"a\" style=\"height:100px\"><div style=\"width:25px;display:inline-block\"></div><div style=\"width:25px;display:inline-block\"></div><div style=\"width:25px;display:inline-block\"></div><div style=\"width:25px;display:inline-block\"></div><div style=\"width:25px;display:inline-block\"></div></div><div id=\"b\" style=\"height:100px\"><div style=\"width:25px;display:inline-block\"></div><div style=\"width:25px;display:inline-block\"></div><div style=\"width:25px;display:inline-block\"></div><div style=\"width:25px;display:inline-block\"></div><div style=\"width:25px;display:inline-block\"></div></div></div><div style=\"display:flex;flex-direction:column;flex-wrap:wrap;width:125px;height:100px\"><div id=\"c\" style=\"height:100px;margin-right:25px\"><div style=\"width:50px;display:inline-block\"></div><div style=\"width:50px;display:inline-block\"></div><div style=\"width:50px;display:inline-block\"></div></div></div></body></html>", 800.0, 600.0)
+    let mb = must_box(dom, boxes, "b")
+    assert approx_eq(must_box(dom, boxes, "a").offset_width, 50.0, 0.5) && approx_eq(mb.offset_left, 50.0, 0.5) && approx_eq(mb.offset_width, 50.0, 0.5) && approx_eq(must_box(dom, boxes, "c").offset_width, 100.0, 0.5)
+}
+
+test "v0.5 flexbox vertical writing-mode logical box properties and align-content overflow" {
+    let (dom, boxes) = eval_boxes("<html><head><style>body{margin:0}#vwrap{display:flex;writing-mode:vertical-rl;flex-wrap:wrap;block-size:100px;inline-size:80px;align-content:center}#v1,#v2{inline-size:60px;block-size:40px;padding-inline-start:10px;box-sizing:border-box}#fwrap{display:flex;flex-wrap:wrap;width:60px;height:40px;align-content:center}#f1,#f2{width:50px;height:30px}</style></head><body><div id=\"vwrap\"><div id=\"v1\"></div><div id=\"v2\"></div></div><div id=\"fwrap\"><div id=\"f1\"></div><div id=\"f2\"></div></div></body></html>", 800.0, 600.0)
+    let (mvw, mv1) = (must_box(dom, boxes, "vwrap"), must_box(dom, boxes, "v1"))
+    assert approx_eq(mvw.offset_width, 100.0, 0.5) && approx_eq(mvw.offset_height, 80.0, 0.5) && approx_eq(mv1.offset_width, 40.0, 0.5) && approx_eq(mv1.offset_height, 60.0, 0.5)
+    assert mv1.offset_left > must_box(dom, boxes, "v2").offset_left && approx_eq(must_box(dom, boxes, "f2").offset_top - must_box(dom, boxes, "f1").offset_top, 30.0, 0.5)
+}
+
+test "v0.5 flexbox baseline alignment scroll-container clamp and fieldset legend" {
+    let (dom, boxes) = eval_boxes("<html><head><style>body{margin:0}#bflex{display:flex;align-items:baseline}#sc{overflow:hidden;height:20px;width:40px;padding-top:5px;box-sizing:border-box}#sc-inner{height:60px}#tall{padding-top:30px;width:40px;height:20px}#fs{margin:0;padding:0;border:10px solid black}#leg{height:20px;width:30px}#fsc{height:40px;width:50px}</style></head><body><div id=\"bflex\"><div id=\"sc\"><div id=\"sc-inner\"></div></div><div id=\"tall\"><div style=\"height:10px\"></div></div></div><fieldset id=\"fs\"><div id=\"fsc\"></div><legend id=\"leg\"></legend></fieldset></body></html>", 800.0, 600.0)
+    assert approx_eq(must_box(dom, boxes, "sc").offset_top - must_box(dom, boxes, "tall").offset_top, 20.0, 0.5) && must_box(dom, boxes, "leg").offset_top < must_box(dom, boxes, "fsc").offset_top
+}
+
+test "v0.5 flexbox percentage gap padding height stretch overflow clip and zero flex-basis" {
+    let (dom, boxes) = eval_boxes("<html><head><style>body{margin:0}#pgap{display:flex;width:200px;column-gap:10%}#pg1,#pg2{width:50px;height:20px}#ppad{width:100px;padding-top:25%;height:10px}#pstr{height:80px;width:100px}#strc{height:stretch;width:50px}#zcol{display:flex;flex-direction:column;width:100px}#zb{flex:1 0 0px}#zinner{height:35px}#clipflex{display:flex;width:30px}#clipitem{overflow-x:clip;overflow-y:visible}#clipinner{width:60px;height:10px}</style></head><body><div id=\"pgap\"><div id=\"pg1\"></div><div id=\"pg2\"></div></div><div style=\"width:100px\"><div id=\"ppad\"></div></div><div id=\"pstr\"><div id=\"strc\"></div></div><div id=\"zcol\"><div id=\"zb\"><div id=\"zinner\"></div></div></div><div id=\"clipflex\"><div id=\"clipitem\"><div id=\"clipinner\"></div></div></div></body></html>", 800.0, 600.0)
+    let mpg1 = must_box(dom, boxes, "pg1")
+    assert approx_eq(must_box(dom, boxes, "pg2").offset_left - (mpg1.offset_left + mpg1.offset_width), 20.0, 0.5)
+    assert approx_eq(must_box(dom, boxes, "ppad").offset_height, 35.0, 0.5) && approx_eq(must_box(dom, boxes, "strc").offset_height, 80.0, 0.5)
+    assert approx_eq(must_box(dom, boxes, "zb").offset_height, 35.0, 0.5) && approx_eq(must_box(dom, boxes, "clipitem").offset_width, 60.0, 0.5)
+}
+
+test "v0.5 grid baseline shim styled pseudo-boxes abspos grid-area and compute_grid_tracks" {
+    let dom = web_html.parse_html("<html><head><style>body{margin:0}#g{display:grid;position:relative;font-size:0;width:0;height:0;grid-template-columns:50px 50px;grid-template-rows:minmax(auto,0px);align-items:baseline}#i1{padding-top:25px}#i2{padding-bottom:25px}#i1::before,#i2::before{content:'';display:inline-block;width:25px;height:25px;vertical-align:bottom}#i2::before{vertical-align:top}#area{position:absolute;left:0;right:0;top:0;bottom:0;grid-column:1/3;grid-row:1/2}</style></head><body><div id=\"g\"><div id=\"i1\"></div><div id=\"i2\"></div><div id=\"area\"></div></div></body></html>")
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let boxes = compute_element_boxes(dom, styles, 800.0, 600.0)
+    let tracks = compute_grid_tracks(dom, styles, 800.0, 600.0)
+    let (mi1, mi2, mar) = (must_box(dom, boxes, "i1"), must_box(dom, boxes, "i2"), must_box(dom, boxes, "area"))
+    assert approx_eq(mi1.offset_left, 0.0, 0.5) && approx_eq(mi1.offset_top, 0.0, 0.5) && approx_eq(mi2.offset_left, 50.0, 0.5) && approx_eq(mi2.offset_top, 50.0, 0.5)
+    assert approx_eq(mar.offset_width, 100.0, 0.5) && approx_eq(mar.offset_height, 75.0, 0.5)
+    assert tracks.len() == 1 && tracks[0].dom_id == must_dom_id(dom, "g")
+    assert tracks[0].columns.len() == 2 && approx_eq(tracks[0].columns[0], 50.0, 0.5) && approx_eq(tracks[0].columns[1], 50.0, 0.5)
+    assert tracks[0].rows.len() == 1 && approx_eq(tracks[0].rows[0], 75.0, 0.5)
+}
+
+test "v0.6 flexbox column min-height intrinsic, stretched column relayout, percentage max-size, and invalid shorthand" {
+    let (dom, boxes) = eval_boxes("<!DOCTYPE html><style>body{margin:0}.outer{display:inline-flex;flex-direction:column;border:1px solid #000}.mid{flex-basis:0px;display:flex;flex-direction:column;min-height:auto;border:2px solid #0ff}.kid{flex:1 1 44px;border:3px solid #f0f}.chain{display:flex;flex-direction:column;height:80px}.row-grow{display:flex;flex:1}.col-stretch{display:flex;flex-direction:column}.col-leaf{flex:1;width:20px}.pct-row{display:flex;height:50px}.pct-item{flex:1;max-height:50%}.pct-child{height:50%}.indef-col{display:flex;flex-direction:column;font-size:18px;line-height:1}.indef-item{flex:1;min-height:0}.shorthand-row{display:flex;width:300px}.bad-flex{width:50px;flex:1 0% 1}.lh-col{display:flex;flex-direction:column;max-height:0;overflow:hidden;line-height:13px}</style><div id=\"o\" class=\"outer\"><div id=\"m\" class=\"mid\"><div class=\"kid\">1</div><div class=\"kid\">2</div></div></div><div class=\"chain\"><div class=\"row-grow\"><div class=\"col-stretch\"><div id=\"leaf\" class=\"col-leaf\"></div></div></div></div><div class=\"pct-row\"><div id=\"pi\" class=\"pct-item\"><div id=\"pc\" class=\"pct-child\"></div></div></div><div class=\"indef-col\"><div id=\"ii\" class=\"indef-item\">XXX</div></div><div class=\"shorthand-row\"><div id=\"bf\" class=\"bad-flex\"></div></div><div class=\"lh-col\"><div id=\"lh\" style=\"flex:none\">A</div></div>", 800.0, 600.0)
+    assert approx_eq(must_box(dom, boxes, "o").client_height, 104.0, 0.5) && approx_eq(must_box(dom, boxes, "m").client_height, 100.0, 0.5) && approx_eq(must_box(dom, boxes, "bf").offset_width, 50.0, 0.5)
+    for (id, h, eps) in [("leaf", 80.0f32, 0.5f32), ("pi", 25.0, 0.5), ("pc", 12.5, 0.6), ("ii", 18.0, 0.5), ("lh", 13.0, 0.5)] {
+        assert approx_eq(must_box(dom, boxes, id).offset_height, h, eps)
+    }
+}
+
+test "v0.6 flexbox baseline alignment for tables, multicol, line-clamp, and vertical-rl nested flex" {
+    let (dom, boxes) = eval_boxes("<!DOCTYPE html><style>body{margin:0}.t{display:flex;position:relative;line-height:0;font-size:20px}span{display:inline-block;width:1em;height:1em}table{border-spacing:0}td{padding:5px;font-size:20px;line-height:0}caption{margin:10px;height:20px}.mc{columns:3;padding:10px;border:solid 10px}.lc{line-clamp:3;-webkit-line-clamp:3;border:solid 10px;font-size:40px;overflow:hidden}.vrl{display:flex;position:relative;writing-mode:vertical-rl;line-height:0;font-size:20px;padding:10px;border:solid 3px}.vinner{display:flex;border:solid 5px;padding:10px;flex-wrap:wrap;inline-size:50px}</style><div class=\"t\" style=\"align-items:first baseline\"><div id=\"tb1\"><span></span></div><table><caption>top</caption><tr><td style=\"font-size:10px\"><span></span><br><span></span></td><td><span></span><br><span></span></td></tr><tr><td><span></span><br><span></span></td><td style=\"font-size:10px\"><span></span><br><span></span></td></tr><caption style=\"caption-side:bottom\">bot</caption></table></div><div class=\"t\" style=\"align-items:last baseline\"><div id=\"tb2\"><span></span></div><table><caption>top</caption><tr><td style=\"font-size:10px\"><span></span><br><span></span></td><td><span></span><br><span></span></td></tr><tr><td><span></span><br><span></span></td><td style=\"font-size:10px\"><span></span><br><span></span></td></tr><caption style=\"caption-side:bottom\">bot</caption></table></div><div class=\"t\" style=\"padding:10px;align-items:last baseline\"><div id=\"mcb\"><span></span></div><div class=\"mc\"><div style=\"font-size:10px\"><span></span><br><span></span><br><span></span></div><div style=\"font-size:30px\"><span></span><br><span></span><br><span></span></div><div style=\"font-size:20px\"><span></span><br><span></span><br><span></span></div></div></div><div class=\"t\" style=\"padding:10px;align-items:last baseline\"><div id=\"lcb\" style=\"font-size:30px\"><span></span></div><div class=\"lc\"><span></span><br><span></span><br><span></span><br><span></span><br><span></span></div></div><div class=\"vrl\" style=\"align-items:first baseline\"><div id=\"vfb\"><span></span></div><div class=\"vinner\"><div style=\"font-size:20px\"><span></span></div><div style=\"font-size:30px\"><span></span></div><div style=\"font-size:10px\"><span></span></div><div style=\"font-size:35px\"><span></span></div></div></div>", 800.0, 600.0)
+    for (id, ot) in [("tb1", 45.0f32), ("tb2", 95.0), ("mcb", 100.0), ("lcb", 110.0)] { assert approx_eq(must_box(dom, boxes, id).offset_top, ot, 0.5) }
+    assert approx_eq(must_box(dom, boxes, "vfb").offset_left, 70.0, 0.5)
+}
+
+test "v0.6 flexbox replaced aspect-ratio, form controls, fieldset anonymous box, and quirks percentage height" {
+    let (dom, boxes) = eval_boxes("<style>body{margin:0}.row{display:flex;width:300px;align-items:flex-start}.row>*{min-width:0;box-sizing:border-box;margin:0}input,textarea{max-width:100px}.wide{width:300px;height:10px}fieldset{display:flex;flex-flow:column;justify-content:center;width:200px;min-height:200px;padding:0;border:1px solid black;position:relative}.fs-item{width:100px;height:100px}.q-col{display:flex;flex-direction:column;height:100px}.ar-row{display:flex;width:0;height:120px}</style><div class=\"row\"><input id=\"inp\" size=\"60\"><div id=\"sib\"><div class=\"wide\"></div></div></div><div class=\"row\"><input id=\"rad1\" type=\"radio\"></div><div><input id=\"rad2\" type=\"radio\"><span>Text</span></div><fieldset><div id=\"fsi\" class=\"fs-item\"></div></fieldset><div class=\"q-col\"><div style=\"height:50px\"></div><div style=\"flex:1\"><div><div id=\"qp\" style=\"height:100%\"></div></div></div></div><div><div style=\"height:stretch\"><div id=\"qs\" style=\"width:20px;height:20px;position:relative;top:50%\"></div></div></div><div class=\"ar-row\"><img id=\"im\" src=\"support/200x200-green.png\" style=\"margin-bottom:20px\"></div>", 800.0, 600.0)
+    let (mqs, mim) = (must_box(dom, boxes, "qs"), must_box(dom, boxes, "im"))
+    assert approx_eq(must_box(dom, boxes, "inp").offset_width, 100.0, 0.5) && approx_eq(must_box(dom, boxes, "sib").offset_width, 200.0, 0.5)
+    assert approx_eq(must_box(dom, boxes, "rad1").offset_width, must_box(dom, boxes, "rad2").offset_width, 0.5) && approx_eq(must_box(dom, boxes, "fsi").offset_top, 0.0, 0.5)
+    assert approx_eq(must_box(dom, boxes, "qp").offset_height, 50.0, 0.5) && approx_eq(mqs.offset_top, mqs.y, 0.5)
+    assert approx_eq(mim.offset_width, 100.0, 0.5) && approx_eq(mim.offset_height, 100.0, 0.5)
+}
+
+test "s10a calc-size sizing, inline-block BFC shrink-to-fit, and table rowspan=0" {
+    let (dom, boxes) = eval_boxes("<style>body{margin:0}#cs-box{box-sizing:border-box;padding:10px;border:5px solid black;width:calc-size(fit-content,size + 20px);height:calc-size(auto,size + 10px)}#cs-inner{width:80px;height:30px}#ib-host{display:inline-block}#ib-child{width:90px;height:25px;margin-top:15px;margin-bottom:10px}#tbl{border-collapse:collapse}#tbl td{padding:0;height:20px;width:40px}</style><div id=\"cs-box\"><div id=\"cs-inner\"></div></div><div id=\"ib-host\"><div id=\"ib-child\"></div></div><table id=\"tbl\"><tbody><tr><td id=\"r0\" rowspan=\"0\">A</td><td>B</td></tr><tr><td>C</td></tr><tr><td>D</td></tr></tbody></table>", 800.0, 600.0)
+    let (mcs, mib) = (must_box(dom, boxes, "cs-box"), must_box(dom, boxes, "ib-host"))
+    assert approx_eq(mcs.offset_width, 130.0, 0.5) && approx_eq(mcs.offset_height, 70.0, 0.5)
+    assert approx_eq(mib.offset_width, 90.0, 0.5) && approx_eq(mib.offset_height, 50.0, 0.5) && approx_eq(must_box(dom, boxes, "r0").offset_height, 60.0, 0.5)
+}
+
+test "sparse table spans and border-collapse col span limits" {
+    let (dom, boxes) = eval_boxes("<style>div.square{height:20px;width:20px;border:1px solid lime}main table{border-collapse:collapse;border:1px solid blue}main table col{border-left:2px solid black}</style><main><table id=\"t1\"><col span=\"1000\"><tr><td colspan=\"999\"><div class=\"square\"></div></td><td><div class=\"square\"></div></td></tr><tr><td colspan=\"1000\"><div class=\"square\"></div></td></tr></table><table id=\"t2\"><col span=\"1000\"><tr><td colspan=\"1000\"><div class=\"square\"></div></td><td><div class=\"square\"></div></td></tr></table><table id=\"t3\"><col span=\"1001\"><tr><td colspan=\"1000\"><div class=\"square\"></div></td><td><div class=\"square\"></div></td></tr></table><table id=\"t4\" style=\"border-collapse:separate;border-spacing:0\"><tr><td id=\"rbig\" rowspan=\"65535\" colspan=\"1000\" style=\"padding:0;height:10px\">a</td><td style=\"padding:0;height:10px\">b</td></tr><tr><td style=\"padding:0;height:10px\">c</td></tr><tr><td id=\"rbot\" style=\"padding:0;height:10px\">d</td></tr></table></main>", 800.0, 600.0)
+    let (mrbig, mrbot) = (must_box(dom, boxes, "rbig"), must_box(dom, boxes, "rbot"))
+    assert approx_eq(must_box(dom, boxes, "t1").offset_width, 53.0, 0.5) && approx_eq(must_box(dom, boxes, "t2").offset_width, 51.0, 0.5) && approx_eq(must_box(dom, boxes, "t3").offset_width, 51.0, 0.5)
+    assert approx_eq(mrbig.y + mrbig.height, mrbot.y + mrbot.height, 0.5) && mrbot.x >= mrbig.x + mrbig.width - 0.5
+}
+priv fn bench_parse_url(s: str) -> std.url.Url {
+    try { std.url.parse(s)? } catch { std.Malformed { .. } => default_blank_url() }
+}
+
+priv fn bench_make_cards_page(card_count: u64, with_lh: bool) -> (web_html.Arena, css.Tree, std.url.Url, web_html.NodeId, web_html.NodeId) {
+    let sb = std.bytes.Bytes.with_capacity(card_count * 260 + 1024)
+    let hdr_css = if with_lh { "body{margin:0;padding:12px;font-size:16px;line-height:1.5}h1,h3{margin:0;font-size:18px;line-height:1.5}.meta{color:#8b949e;font-size:14px;line-height:1.5;margin:4px 0}" }
+        else { "body{margin:0;padding:12px;font-size:16px}.meta{color:#8b949e;font-size:13px;margin:4px 0}" }
+    sb.push_str("<!doctype html><html><head><style>${hdr_css}.hdr{background:#161b22;padding:12px;margin-bottom:12px}.card{background:#1e2430;border:1px solid #30363d;padding:10px;margin-bottom:8px}.row{display:flex;gap:8px}.badge{padding:2px 6px;border:1px solid #444}</style></head><body><div class=\"hdr\"><h1>Dashboard Feed</h1></div>")
+    for i in 0..card_count {
+        sb.push_str("<div class=\"card\" id=\"card-$i\"><div class=\"row\"><h3>Card $i</h3><div class=\"badge\">OK</div></div><p class=\"meta\" id=\"card-$i-body\">Summary line for item $i with <a href=\"/item/$i\">link</a> and metrics.</p></div>")
+    }
+    sb.push_str("</body></html>")
+    let dom = web_html.parse_html(sb.to_str() ?? "<html><body></body></html>")
+    let styles = css.resolve_styles(dom, css.Palette.dark())
+    let target = dom.get_element_by_id("card-50-body") ?? web_html.ROOT_NODE
+    let tail = dom.get_element_by_id("card-125-body") ?? web_html.ROOT_NODE
+    (move dom, move styles, bench_parse_url("https://example.org/bench500.html"), target, tail)
+}
+
+priv fn bench_make_flex_grid_table_page(section_count: u64) -> (web_html.Arena, css.Tree, std.url.Url, web_html.NodeId) {
+    let sb = std.bytes.Bytes.with_capacity(section_count * 420 + 1024)
+    sb.push_str("<!doctype html><html><head><style>body{margin:0;padding:8px}.sec{margin-bottom:12px;padding:8px;border:1px solid #333}.fx{display:flex;gap:8px;justify-content:space-between;margin-bottom:6px}.fx>div{flex:1;padding:4px}.gr{display:grid;grid-template-columns:120px 1fr 120px;gap:6px;margin-bottom:6px}.gr>div{padding:4px}table{width:100%;border-collapse:collapse}td{padding:4px;border:1px solid #444}</style></head><body>")
+    for i in 0..section_count {
+        sb.push_str("<div class=\"sec\" id=\"sec-$i\"><div class=\"fx\"><div id=\"fx-$i\">Flex A</div><div>Flex B</div><div>Flex C</div></div><div class=\"gr\"><div>G1</div><div>Grid Center $i</div><div>G3</div></div><table><tr><td>R1C1</td><td>R1C2</td><td>R1C3</td></tr><tr><td>R2C1</td><td>R2C2</td><td>R2C3</td></tr></table></div>")
+    }
+    sb.push_str("</body></html>")
+    let dom = web_html.parse_html(sb.to_str() ?? "<html><body></body></html>")
+    let styles = css.resolve_styles(dom, css.Palette.dark())
+    let target = dom.get_element_by_id("fx-10") ?? web_html.ROOT_NODE
+    (move dom, move styles, bench_parse_url("https://example.org/bench-fgt.html"), target)
+}
+
+pub fn bench_layout_full_500(mut b: std.perf.Bencher) -> u64 {
+    let (dom, styles, url, _, _) = bench_make_cards_page(100, false)
+    let acc: u64 = 0
+    while b.step() {
+        let doc = build_display_doc(dom, styles, url, 1024.0)
+        acc = acc.wrapping_add(doc.blocks.len().wrapping_add(doc.content_height.to_u64()))
+    }
+    acc
+}
+
+pub fn bench_layout_incremental_single_subtree(mut b: std.perf.Bencher) -> u64 {
+    let (dom, styles, url, target, _) = bench_make_cards_page(100, false)
+    let cache = Cache.new()
+    let _ = layout_document_with_cache(mut cache, dom, styles, url, 1024.0, 768.0)
+    let (ti, dirty, toggle, acc): (u64, Vec<web_html.NodeId>, bool, u64) = (target.index(), [target], false, 0)
+    while b.step() {
+        toggle = !toggle
+        styles.styles[ti].padding.top = if toggle { 14.0 } else { 4.0 }
+        let stats = relayout_incremental(mut cache, dom, styles, dirty, 1024.0, 768.0)
+        acc = acc.wrapping_add(cache.tree.content_height.to_u64().wrapping_add(stats.reused_subtrees))
+    }
+    acc
+}
+
+pub fn bench_layout_flex_grid_table_relayout(mut b: std.perf.Bencher) -> u64 {
+    let (dom, styles, url, target) = bench_make_flex_grid_table_page(20)
+    let cache = Cache.new()
+    let _ = layout_document_with_cache(mut cache, dom, styles, url, 1024.0, 768.0)
+    let (ti, dirty, toggle, acc): (u64, Vec<web_html.NodeId>, bool, u64) = (target.index(), [target], false, 0)
+    while b.step() {
+        toggle = !toggle
+        styles.styles[ti].height = .Some(if toggle { 48.0 } else { 24.0 })
+        let stats = relayout_incremental(mut cache, dom, styles, dirty, 1024.0, 768.0)
+        acc = acc.wrapping_add(cache.tree.content_height.to_u64().wrapping_add(stats.reused_subtrees))
+    }
+    acc
+}
+
+pub fn bench_layout_headless_geometry_query(mut b: std.perf.Bencher) -> u64 {
+    let (dom, styles, url, _, _) = bench_make_cards_page(100, false)
+    let tree = layout_document(dom, styles, url, 1024.0, 768.0)
+    let targets: Vec<web_html.NodeId> = []
+    for i in 0..32 { if dom.get_element_by_id("card-${i * 3}-body") is .Some(nid) { targets.push(nid) } }
+    let acc: u64 = 0
+    while b.step() {
+        for nid in targets { if tree.element_box_metrics(nid) is .Some(m) { acc = acc.wrapping_add(m.y.to_u64().wrapping_add(m.width.to_u64())) } }
+        if tree.hit_test(60.0, 120.0) is .Some(hid) { acc = acc.wrapping_add(hid.raw.to_u64()) }
+    }
+    acc
+}
+
+pub fn bench_layout_compute_element_boxes_500(mut b: std.perf.Bencher) -> u64 {
+    let (dom, styles, _, _, _) = bench_make_cards_page(100, false)
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(compute_element_boxes(dom, styles, 1024.0, 768.0).len()) }
+    acc
+}
+
+priv fn assert_docs_geometry_equal(a: DisplayDoc, b: DisplayDoc) {
+    assert a.content_height == b.content_height && a.blocks.len() == b.blocks.len()
+    for i in 0..a.blocks.len() {
+        assert a.blocks[i].rect == b.blocks[i].rect && a.blocks[i].lines.len() == b.blocks[i].lines.len() && a.blocks[i].link_boxes.len() == b.blocks[i].link_boxes.len()
+        for li in 0..a.blocks[i].lines.len() { assert a.blocks[i].lines[li] == b.blocks[i].lines[li] }
+        for lj in 0..a.blocks[i].link_boxes.len() { assert a.blocks[i].link_boxes[lj] == b.blocks[i].link_boxes[lj] }
+    }
+}
+
+test "FragmentTree bit-for-bit full vs incremental relayout parity across block, inline, flex, grid, table, and positioned" {
+    let url = bench_parse_url("https://example.org/frag-parity.html")
+    let dom = web_html.parse_html("<!doctype html><html><head><style>body{margin:0;padding:10px;font-size:16px;line-height:1.5}.card{border:1px solid #333;padding:8px;margin-bottom:10px}.fx{display:flex;gap:10px;justify-content:space-between;margin-bottom:10px}.fx>div{flex:1;padding:6px}.gr{display:grid;grid-template-columns:120px 1fr 140px;gap:8px;margin-bottom:10px}.gr>div{padding:6px}table{width:100%;border-collapse:collapse;margin-bottom:10px}td{border:1px solid #444;padding:6px}.rel{position:relative;top:4px;left:6px;padding:8px;margin-bottom:10px}.abs{position:absolute;top:5px;right:8px;width:60px;height:24px}.fix{position:fixed;top:12px;left:16px;width:50px;height:20px}.fixed-w{width:220px;padding:6px;margin-bottom:10px}</style></head><body><div class=\"card\" id=\"c0\"><p id=\"p0\">Clean top card with <a href=\"/a\">alpha</a> link.</p></div><div class=\"card\" id=\"c1\"><p id=\"p1\">Mutable middle paragraph text.</p></div><div class=\"fx\" id=\"fxbox\"><div id=\"fx0\"><p style=\"margin:0\">Flex zero</p></div><div id=\"fx1\"><p style=\"margin:0\">Flex one</p></div><div id=\"fx2\"><p style=\"margin:0\">Flex two</p></div></div><div class=\"gr\" id=\"grbox\"><div id=\"g0\"><p style=\"margin:0\">Grid left</p></div><div id=\"g1\"><p style=\"margin:0\">Grid center cell</p></div><div id=\"g2\"><p style=\"margin:0\">Grid right</p></div></div><table id=\"tbl\"><tr><td id=\"td0\">Row1 Col1</td><td id=\"td1\">Row1 Col2</td></tr><tr><td id=\"td2\">Row2 Col1</td><td id=\"td3\">Row2 Col2</td></tr></table><div class=\"rel\" id=\"relbox\"><p style=\"margin:0\">Relative container</p><div class=\"abs\" id=\"absbox\"></div></div><div class=\"fixed-w\" id=\"fwbox\"><p style=\"margin:0\">Fixed width card</p></div><div class=\"card\" id=\"c_bot\"><p id=\"p_bot\">Bottom card that shifts vertically on earlier growth.</p></div><div class=\"fix\" id=\"fixbox\"></div></body></html>")
+    let styles = css.resolve_styles(dom, css.Palette.dark())
+    let cache = Cache.new()
+    assert layout_document_with_cache(mut cache, dom, styles, url, 800.0, 600.0).full_rebuilds == 1
+    assert_docs_geometry_equal(cache.to_display_doc(), build_display_doc(dom, styles, url, 800.0))
+    let (p0, p1, fx0, g1, td1, c_bot, p_bot, absbox) = (must_dom_id(dom, "p0"), must_dom_id(dom, "p1"), must_dom_id(dom, "fx0"), must_dom_id(dom, "g1"), must_dom_id(dom, "td1"), must_dom_id(dom, "c_bot"), must_dom_id(dom, "p_bot"), must_dom_id(dom, "absbox"))
+    styles.styles[p1.index()].padding.top = 30.0
+    let s1 = relayout_incremental(mut cache, dom, styles, [p1], 800.0, 600.0)
+    assert s1.full_rebuilds == 0 && s1.reused_subtrees >= 6
+    let full1 = build_display_doc(dom, styles, url, 800.0)
+    let .Some(p_bot_bb) = cache.bounding_box(p_bot) else { assert false; return }
+    assert p_bot_bb == full1.blocks[must_block_idx(full1, "p_bot")].rect && cache.hit_test(p_bot_bb.x + 10.0, p_bot_bb.y + 5.0) == .Some(p_bot)
+    assert_docs_geometry_equal(cache.to_display_doc(), full1)
+    styles.styles[fx0.index()].height = .Some(72.0)
+    let s2 = relayout_incremental(mut cache, dom, styles, [fx0], 800.0, 600.0)
+    assert s2.full_rebuilds == 0 && s2.reused_subtrees >= 5
+    assert_docs_geometry_equal(cache.to_display_doc(), build_display_doc(dom, styles, url, 800.0))
+    styles.styles[g1.index()].padding.bottom = 28.0
+    let s3 = relayout_incremental(mut cache, dom, styles, [g1], 800.0, 600.0)
+    assert s3.full_rebuilds == 0 && s3.reused_subtrees >= 5
+    assert_docs_geometry_equal(cache.to_display_doc(), build_display_doc(dom, styles, url, 800.0))
+    styles.styles[td1.index()].padding.top = 24.0
+    let s4 = relayout_incremental(mut cache, dom, styles, [td1], 800.0, 600.0)
+    assert s4.full_rebuilds == 0 && s4.reused_subtrees >= 5
+    assert_docs_geometry_equal(cache.to_display_doc(), build_display_doc(dom, styles, url, 800.0))
+    styles.styles[p0.index()].color = css.Rgba.rgb(255, 80, 80); styles.styles[p0.index()].opacity = 0.75
+    let s5 = relayout_incremental(mut cache, dom, styles, [p0], 800.0, 600.0)
+    assert s5.full_rebuilds == 0 && s5.relaid_out_blocks == 0 && s5.paint_only_skips == 1
+    let .Some(abs_m) = cache.element_box_metrics(absbox) else { assert false; return }
+    assert approx_eq(abs_m.width, 60.0, 0.1) && approx_eq(abs_m.height, 24.0, 0.1) && cache.bounding_box(c_bot).is_some()
+    let s6 = relayout_incremental(mut cache, dom, styles, [], 640.0, 600.0)
+    assert s6.full_rebuilds == 0
+    assert_docs_geometry_equal(cache.to_display_doc(), build_display_doc(dom, styles, url, 640.0))
+}
+
+test "compute_element_boxes emits <br> and collapsed inline boxes cleanly for rowspan collapse and flex line-height" {
+    let (dom, boxes) = eval_boxes("<!doctype html><html><head><style>html{line-height:1;font-size:18px}.flex{flex:1;min-height:0}.layout-column,.layout-row{display:flex}.layout-column{flex-direction:column}#relpos{position:relative;top:1px}table{border-spacing:0;border-collapse:collapse;font-size:16px;line-height:1.55}table td{border:1px solid blue;padding:5px}</style></head><body><div class=\"layout-column\" id=\"container\"><div class=\"layout-row\"><div class=\"layout-column\"><div class=\"flex\" id=\"fx_item\">XXX<span id=\"relpos\"> </span></div><div>YYY</div></div></div></div><table><tr><td rowspan=\"5\" id=\"sc\">B<br id=\"br1\">B<br>B<br>B<br>B</td></tr><tr id=\"r1\"><td>aaaa</td></tr><tr id=\"r2\" style=\"visibility:collapse\"><td>bbbb</td></tr><tr id=\"r3\"><td>cccc</td></tr><tr id=\"r4\"><td>dddd</td></tr></table></body></html>", 800.0, 600.0)
+    assert approx_eq(must_box(dom, boxes, "fx_item").offset_height, 18.0, 0.5)
+    assert boxes[must_dom_id(dom, "relpos").index()].is_some() && boxes[must_dom_id(dom, "br1").index()].is_some()
+    assert approx_eq(must_box(dom, boxes, "sc").offset_height, must_box(dom, boxes, "r1").offset_height + must_box(dom, boxes, "r3").offset_height + must_box(dom, boxes, "r4").offset_height, 0.5)
+}
+
+test "s20 incremental relayout_dirty_subtrees 1000-node single-node text mutation and height shift bit-exact parity" {
+    let (dom, styles, _, target, tail) = bench_make_cards_page(130, true)
+    assert dom.nodes.len() >= 1000
+    let vp = Viewport { width: 1024.0, height: 768.0 }
+    let prev = layout_to_fragments(dom, styles, vp)
+    let .Some(tail_before) = prev.bounding_box(tail) else { assert false; return }
+    let .Some(txt_nid) = dom.nodes[target.index()].first_child else { assert false; return }
+    dom.nodes[txt_nid.index()].kind = .Text("Expanded multi-line text content for incremental subtree relayout parity verification that wraps cleanly across several lines to push all following sibling cards downward by an exact height delta!")
+    let inc1 = relayout_dirty_subtrees(prev, dom, styles, vp, [txt_nid])
+    let full1 = layout_to_fragments(dom, styles, vp)
+    pbt_assert_fragments_0ulp(inc1, full1)
+    assert inc1.reused_subtrees >= 100 && inc1.relaid_out_blocks <= 12
+    let .Some(tail_after) = inc1.bounding_box(tail) else { assert false; return }
+    assert tail_after.y > tail_before.y + 10.0 && inc1.hit_test(tail_after.x + 8.0, tail_after.y + 4.0) == full1.hit_test(tail_after.x + 8.0, tail_after.y + 4.0) && inc1.hit_test(tail_after.x + 8.0, tail_after.y + 4.0) == .Some(tail)
+    let st = IncrementalLayoutState.new()
+    assert st.layout(dom, styles, vp).full_rebuilds == 1
+    styles.styles[target.index()].padding.top = 26.0; styles.styles[target.index()].padding.bottom = 18.0
+    let p2 = st.relayout_dirty_subtrees(dom, styles, vp, [target])
+    assert p2.full_rebuilds == 0 && p2.reused_subtrees >= 100 && p2.relaid_out_blocks <= 12
+    let full2 = layout_to_fragments(dom, styles, vp)
+    pbt_assert_fragments_0ulp(st.fragment_tree(), full2)
+    let .Some(t2) = st.bounding_box(tail) else { assert false; return }
+    assert st.hit_test(t2.x + 8.0, t2.y + 4.0) == full2.hit_test(t2.x + 8.0, t2.y + 4.0)
+}
+
+test "s20 incremental relayout_dirty_subtrees nested flex grid and percentage-height invalidation parity" {
+    let dom = web_html.parse_html("<!doctype html><html><head><style>body{margin:0;padding:10px;font-size:16px;line-height:1.5}.outer{margin-bottom:12px;padding:6px;border:1px solid #333}.fx{display:flex;gap:10px;align-items:stretch}.fx-item{flex:1;padding:4px}.gr{display:grid;grid-template-columns:auto 1fr 120px;gap:8px}.gr-item{padding:4px}.pct-wrap{height:100px}.pct-child{height:50%}</style></head><body><div class=\"outer\" id=\"o1\"><p>Clean sibling one</p></div><div class=\"outer\" id=\"o2\"><div class=\"fx\"><div class=\"fx-item\" id=\"fx-a\"><p id=\"fx-ap\">Alpha</p></div><div class=\"fx-item\" id=\"fx-b\"><p>Beta</p></div></div></div><div class=\"outer\" id=\"o3\"><div class=\"gr\"><div class=\"gr-item\" id=\"gr-a\"><p id=\"gr-ap\">Col1</p></div><div class=\"gr-item\" id=\"gr-b\"><p>Col2</p></div><div class=\"gr-item\" id=\"gr-c\"><p>Col3</p></div></div></div><div class=\"outer pct-wrap\" id=\"pw\"><div class=\"pct-child\" id=\"pc\">Half</div></div><div class=\"outer\" id=\"o4\"><p id=\"tail-p\">Clean trailing sibling</p></div></body></html>")
+    let styles = css.resolve_styles(dom, css.Palette.dark())
+    let vp = Viewport { width: 800.0, height: 600.0 }
+    let (fx_a, gr_a, pw, pc) = (must_dom_id(dom, "fx-a"), must_dom_id(dom, "gr-a"), must_dom_id(dom, "pw"), must_dom_id(dom, "pc"))
+    let st = IncrementalLayoutState.new()
+    let _ = st.layout(dom, styles, vp)
+    styles.styles[fx_a.index()].height = .Some(72.0)
+    let p1 = st.relayout_dirty_subtrees(dom, styles, vp, [fx_a])
+    assert p1.full_rebuilds == 0 && p1.reused_subtrees >= 3
+    pbt_assert_fragments_0ulp(st.fragment_tree(), layout_to_fragments(dom, styles, vp))
+    styles.styles[gr_a.index()].min_width = .Some(180.0)
+    let p2 = st.relayout_dirty_subtrees(dom, styles, vp, [gr_a])
+    assert p2.full_rebuilds == 0 && p2.reused_subtrees >= 3
+    pbt_assert_fragments_0ulp(st.fragment_tree(), layout_to_fragments(dom, styles, vp))
+    styles.styles[pw.index()].height = .Some(200.0)
+    assert st.relayout_dirty_subtrees(dom, styles, vp, [pw]).full_rebuilds == 0
+    pbt_assert_fragments_0ulp(st.fragment_tree(), layout_to_fragments(dom, styles, vp))
+    let .Some(pc_box) = st.bounding_box(pc) else { assert false; return }
+    assert approx_eq(pc_box.height, 100.0, 0.5)
+}
+
+test "s20 CSS Grid subgrid column, row, and 2D track alignment with gaps in DisplayDoc and FragmentTree" {
+    let dom = web_html.parse_html("<!doctype html><html><head><style>body{margin:0;padding:0}.parent-col{display:grid;grid-template-columns:100px 200px 150px;column-gap:10px;row-gap:12px;width:470px}.sub-col{display:grid;grid-column:1/4;grid-template-columns:subgrid}.sub-col-pad{display:grid;grid-column:1/4;grid-template-columns:subgrid;padding-left:12px;padding-right:8px}.parent-2d{display:grid;grid-template-columns:120px 180px;grid-template-rows:50px 80px;column-gap:16px;row-gap:14px;width:316px}.sub-2d{display:grid;grid-column:1/3;grid-row:1/3;grid-template-columns:subgrid;grid-template-rows:subgrid}.parent-auto-row{display:grid;grid-template-columns:100px 100px;grid-template-rows:auto auto;row-gap:10px;width:200px}.sub-row{display:grid;grid-column:1/2;grid-row:1/3;grid-template-rows:subgrid}</style></head><body><div class=\"parent-col\"><div id=\"p1\" style=\"height:20px\">P1</div><div id=\"p2\" style=\"height:20px\">P2</div><div id=\"p3\" style=\"height:20px\">P3</div><div class=\"sub-col\" id=\"sc\"><div id=\"sc1\" style=\"height:24px\">C1</div><div id=\"sc2\" style=\"height:24px\">C2</div><div id=\"sc3\" style=\"height:24px\">C3</div></div><div class=\"sub-col-pad\" id=\"scp\"><div id=\"scp1\" style=\"height:24px\">CP1</div><div id=\"scp2\" style=\"height:24px\">CP2</div><div id=\"scp3\" style=\"height:24px\">CP3</div></div></div><div class=\"parent-2d\"><div class=\"sub-2d\" id=\"s2d\"><div id=\"g00\">00</div><div id=\"g01\">01</div><div id=\"g10\">10</div><div id=\"g11\">11</div></div></div><div class=\"parent-auto-row\"><div class=\"sub-row\" id=\"sr\"><div id=\"sr0\" style=\"height:30px\">SR0</div><div id=\"sr1\" style=\"height:70px\">SR1</div></div><div id=\"sib0\" style=\"grid-column:2;grid-row:1;height:20px\">S0</div><div id=\"sib1\" style=\"grid-column:2;grid-row:2;height:20px\">S1</div></div></body></html>")
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let doc = build_display_doc(dom, styles, bench_parse_url("https://example.org/subgrid.html"), 800.0)
+    let tree = layout_to_fragments(dom, styles, Viewport { width: 800.0, height: 600.0 })
+    for (sc_id, p_id, w) in [("sc1", "p1", 100.0f32), ("sc2", "p2", 200.0), ("sc3", "p3", 150.0)] {
+        let rsc = must_tree_box(dom, tree, sc_id)
+        assert approx_eq(rsc.x, must_tree_box(dom, tree, p_id).x, 0.1) && approx_eq(rsc.width, w, 0.1)
+    }
+    for (id, x, w) in [("scp1", 12.0f32, 88.0f32), ("scp2", 110.0, 200.0), ("scp3", 320.0, 142.0)] {
+        let r = must_tree_box(dom, tree, id); assert approx_eq(r.x, x, 0.1) && approx_eq(r.width, w, 0.1)
+    }
+    let (rg00, rg01, rg10, rg11) = (must_tree_box(dom, tree, "g00"), must_tree_box(dom, tree, "g01"), must_tree_box(dom, tree, "g10"), must_tree_box(dom, tree, "g11"))
+    assert_rect_wh(rg00, 120.0, 50.0, 0.1)
+    assert approx_eq(rg01.x - rg00.x, 136.0, 0.1) && approx_eq(rg01.width, 180.0, 0.1) && approx_eq(rg10.y - rg00.y, 64.0, 0.1) && approx_eq(rg10.height, 80.0, 0.1)
+    assert approx_eq(rg11.x - rg00.x, 136.0, 0.1) && approx_eq(rg11.y - rg00.y, 64.0, 0.1)
+    let g11_nid = must_dom_id(dom, "g11")
+    let found_g11 = false
+    for blk in doc.blocks { if blk.dom_id == g11_nid { assert_rect_xywh(blk.rect, rg11.x, rg11.y, 180.0, 80.0, 0.1); found_g11 = true } }
+    assert found_g11
+    let (rsr0, rsr1) = (must_tree_box(dom, tree, "sr0"), must_tree_box(dom, tree, "sr1"))
+    assert approx_eq(rsr0.y, must_tree_box(dom, tree, "sib0").y, 0.1) && approx_eq(rsr1.y, must_tree_box(dom, tree, "sib1").y, 0.1) && approx_eq(rsr1.y - rsr0.y, 40.0, 0.1)
+}
+
+test "s20 CSS Grid intrinsic repeat(auto-fill) deducts sibling fixed tracks" {
+    let dom = web_html.parse_html("<!doctype html><html><head><style>body{margin:0;padding:0}.grid{display:grid;width:470px;column-gap:10px;grid-template-columns:80px repeat(auto-fill,100px) 60px}.grid>div{height:20px}</style></head><body><div class=\"grid\"><div id=\"a\">A</div><div id=\"b\">B</div><div id=\"c\">C</div><div id=\"d\">D</div><div id=\"e\">E</div></div></body></html>")
+    let tree = layout_to_fragments(dom, css.resolve_styles(dom, css.Palette.light()), Viewport { width: 800.0, height: 600.0 })
+    let ra = must_tree_box(dom, tree, "a")
+    assert approx_eq(ra.width, 80.0, 0.1)
+    for (id, x, w) in [("b", 90.0f32, 100.0f32), ("c", 200.0, 100.0), ("d", 310.0, 60.0)] {
+        let r = must_tree_box(dom, tree, id); assert approx_eq(r.x, x, 0.1) && approx_eq(r.width, w, 0.1)
+    }
+    let re = must_tree_box(dom, tree, "e")
+    assert approx_eq(re.x, 0.0, 0.1) && re.y > ra.y + 19.0
+}
+
+test "s20 CSS Anchor Positioning anchor(), anchor-size(), calc(), and position-try-fallbacks flip-block/flip-inline/flip-start" {
+    let dom = web_html.parse_html("<!doctype html><html><head><style>body{margin:0;padding:0}#btn-top{position:absolute;left:100px;top:80px;width:140px;height:36px;anchor-name:--btn-top}#tip-below{position:absolute;position-anchor:--btn-top;top:calc(anchor(bottom) + 8px);left:anchor(left);width:anchor-size(width);height:44px}#btn-bottom{position:absolute;left:100px;top:540px;width:120px;height:30px;anchor-name:--btn-bottom}#tip-flip-block{position:absolute;position-anchor:--btn-bottom;top:calc(anchor(bottom) + 6px);left:anchor(left);width:anchor-size(width);height:80px;position-try-fallbacks:flip-block}#btn-right{position:absolute;left:710px;top:200px;width:60px;height:30px;anchor-name:--btn-right}#tip-flip-inline{position:absolute;position-anchor:--btn-right;top:anchor(top);left:anchor(right);width:120px;height:30px;position-try-fallbacks:flip-inline}#btn-start{position:absolute;left:120px;top:500px;width:80px;height:30px;anchor-name:--btn-start}#tip-flip-start{position:absolute;position-anchor:--btn-start;top:anchor(bottom);left:anchor(left);width:90px;height:110px;position-try-fallbacks:flip-start}</style></head><body><div id=\"btn-top\">Top Button</div><div id=\"tip-below\">Below Tip</div><div id=\"btn-bottom\">Bottom Button</div><div id=\"tip-flip-block\">Flipped Up</div><div id=\"btn-right\">Right</div><div id=\"tip-flip-inline\">Flipped Left</div><div id=\"btn-start\">Start</div><div id=\"tip-flip-start\">Flipped Start</div></body></html>")
+    let tree = layout_to_fragments(dom, css.resolve_styles(dom, css.Palette.light()), Viewport { width: 800.0, height: 600.0 })
+    assert_rect_xywh(must_tree_box(dom, tree, "tip-below"), 100.0, 124.0, 140.0, 44.0, 0.2)
+    assert_rect_xywh(must_tree_box(dom, tree, "tip-flip-block"), 100.0, 454.0, 120.0, 80.0, 0.2)
+    let rfi = must_tree_box(dom, tree, "tip-flip-inline")
+    assert approx_eq(rfi.x, 590.0, 0.2) && approx_eq(rfi.y, 200.0, 0.2) && approx_eq(rfi.width, 120.0, 0.2)
+    assert_rect_xywh(must_tree_box(dom, tree, "tip-flip-start"), 200.0, 500.0, 110.0, 90.0, 0.2)
+}
+
+test "s20 CSS Anchor Positioning AnchorIndex tree-order precedence and percentage sides" {
+    let idx = AnchorIndex.new()
+    idx.insert(move AnchorRecord { name: "--a", dom_id: web_html.NodeId { raw: 10 }, frag_id: FragId { raw: 1 }, rect: Rect { x: 20.0, y: 30.0, width: 100.0, height: 40.0 }, tree_order: 1 })
+    idx.insert(move AnchorRecord { name: "--a", dom_id: web_html.NodeId { raw: 20 }, frag_id: FragId { raw: 2 }, rect: Rect { x: 200.0, y: 100.0, width: 160.0, height: 50.0 }, tree_order: 5 })
+    let vp = Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 }
+    let res = idx.resolve_box(AnchorSpec {
+        dom_id: web_html.NodeId { raw: 30 }, query_order: 6, default_anchor: .Some("--a"),
+        raw_left: .Some("anchor(25%)"), raw_top: .Some("anchor(center)"), raw_width: .Some("anchor-size(inline)"), raw_height: .Some("anchor-size(block)"),
+    }, vp, vp, 16.0, 16.0)
+    assert res.anchored && !res.overflowed
+    assert_rect_xywh(res.rect, 240.0, 125.0, 160.0, 50.0, 0.1)
+}
+
+pub fn bench_layout_full_1000(mut b: std.perf.Bencher) -> u64 {
+    let (dom, styles, _, _, _) = bench_make_cards_page(130, true)
+    let vp = Viewport { width: 1024.0, height: 768.0 }
+    let acc: u64 = 0
+    while b.step() {
+        let tree = layout_to_fragments(dom, styles, vp)
+        acc = acc.wrapping_add(tree.fragments.len().wrapping_add(tree.content_height.to_u64()))
+    }
+    acc
+}
+
+pub fn bench_layout_incremental_1node_1000(mut b: std.perf.Bencher) -> u64 {
+    let (dom, styles, _, target, _) = bench_make_cards_page(130, true)
+    let vp = Viewport { width: 1024.0, height: 768.0 }
+    let st = IncrementalLayoutState.new()
+    let _ = st.layout(dom, styles, vp)
+    let (ti, dirty, toggle, acc): (u64, Vec<web_html.NodeId>, bool, u64) = (target.index(), [target], false, 0)
+    while b.step() {
+        toggle = !toggle
+        styles.styles[ti].padding.top = if toggle { 18.0 } else { 4.0 }
+        let pass = st.relayout_dirty_subtrees(dom, styles, vp, dirty)
+        acc = acc.wrapping_add(st.cache.tree.content_height.to_u64().wrapping_add(pass.reused_subtrees))
+    }
+    acc
+}
+
+pub fn bench_layout_anchor_resolve_200(mut b: std.perf.Bencher) -> u64 {
+    let idx = AnchorIndex.new()
+    let specs: Vec<AnchorSpec> = Vec.with_capacity(200)
+    for i in 0..200u64 {
+        let name = "--anc-$i"
+        idx.insert(move AnchorRecord {
+            name: name.clone(), dom_id: web_html.NodeId { raw: (i + 1).to_u32() }, frag_id: FragId { raw: i.to_u32() },
+            rect: Rect { x: ((i % 10) * 75 + 20).to_f32(), y: ((i / 10) * 32 + 10).to_f32(), width: 64.0, height: 24.0 }, tree_order: i.to_u32(),
+        })
+        specs.push(AnchorSpec {
+            dom_id: web_html.NodeId { raw: (i + 1001).to_u32() }, query_order: (i + 300).to_u32(), default_anchor: .Some(move name),
+            raw_top: .Some("anchor(bottom)"), raw_left: .Some("anchor(left)"), raw_width: .Some("anchor-size(width)"),
+            fallback_height: 48.0, has_explicit_height: true, try_fallbacks: .Some("flip-block, flip-inline"),
+        })
+    }
+    let vp = Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 }
+    let acc: u64 = 0
+    while b.step() {
+        for s in specs {
+            let res = idx.resolve_box(s, vp, vp, 16.0, 16.0)
+            acc = acc.wrapping_add(res.rect.x.to_u64().wrapping_add(res.rect.y.to_u64()))
+        }
+    }
+    acc
+}
+
+test "C05 tables: percentage-sizing-of-table-cell-children (all 10 WPT subtests)" {
+    let (dom, boxes) = eval_boxes("<!doctype html><html><head><style>x-table{display:table}x-tr{display:table-row}x-td{display:table-cell}html,body{padding:0;margin:0}</style></head><body><x-table style=\"width:100px;height:100px\"><x-tr><x-td><div id=\"t1\" style=\"width:100%;height:100px\"></div></x-td></x-tr></x-table><x-table style=\"width:100px;height:100px\"><x-tr><x-td><div id=\"t2\" style=\"width:100px;height:100%\"></div></x-td></x-tr></x-table><x-table style=\"width:0px;height:100px\"><x-tr><x-td style=\"width:0px;height:0px\"><div id=\"t3\" style=\"width:100%;height:100px\"></div></x-td></x-tr><x-tr><x-td style=\"width:0px;height:0px\"><div style=\"width:100px;height:0px\"></div></x-td></x-tr></x-table><x-table style=\"width:100px;height:0px\"><x-tr><x-td style=\"width:0px;height:0px\"><div id=\"t4\" style=\"width:100px;height:100%\"></div></x-td><x-td style=\"width:0px;height:0px\"><div style=\"width:0px;height:100px\"></div></x-td></x-tr></x-table><x-table style=\"width:0px;height:18px\"><x-tr><x-td><input id=\"t5\" style=\"width:100%;height:100%;border:0;margin:0;padding:0\"/></x-td></x-tr></x-table><x-table style=\"width:auto;height:0px\"><x-tr><x-td><input id=\"t6\" style=\"width:100%;height:100%;border:0;margin:0;padding:0\"/></x-td></x-tr></x-table><input id=\"t6ref\" style=\"border:0;margin:0;padding:0\"/><x-table style=\"width:0px;height:100px\"><x-tr><x-td><div id=\"t7\" style=\"width:100%;height:100px;overflow:hidden\"><div style=\"width:100px;height:0px\"></div></div></x-td></x-tr></x-table><x-table style=\"width:100px;height:0px\"><x-tr><x-td><div id=\"t8\" style=\"width:100px;height:100%;overflow:hidden\"><div style=\"width:0px;height:100px\"></div></div></x-td></x-tr></x-table><x-table style=\"width:0px;height:100px\"><x-tr><x-td><div id=\"t9\" style=\"width:100%;height:100px;overflow:auto\"><div style=\"width:100px;height:0px\"></div></div></x-td></x-tr></x-table><x-table style=\"width:100px;height:100px\"><x-tr><x-td><div id=\"t10\" style=\"width:100px;height:100%;overflow:auto\"><div style=\"width:0px;height:100px\"></div></div></x-td></x-tr><x-tr><x-td><div style=\"width:100px;height:100%;overflow:hidden\"><div style=\"width:0px;height:100px\"></div></div></x-td></x-tr></x-table></body></html>", 800.0, 600.0)
+    for (id, w) in [("t1", 100.0f32), ("t3", 100.0), ("t5", 0.0), ("t7", 100.0), ("t9", 100.0)] { assert approx_eq(must_box(dom, boxes, id).offset_width, w, 0.5) }
+    for (id, h) in [("t2", 100.0f32), ("t4", 100.0), ("t8", 100.0), ("t10", 0.0)] { assert approx_eq(must_box(dom, boxes, id).offset_height, h, 0.5) }
+    assert approx_eq(must_box(dom, boxes, "t6").offset_height, must_box(dom, boxes, "t6ref").offset_height, 0.5)
+}
+
+test "C05 tables: rowspan-height-redistribution (TablesNG buckets, comparator, percent & table height)" {
+    let (dom, boxes) = eval_boxes("<!doctype html><html><head><style>body{margin:0}table{border-collapse:collapse}td{padding:0}.sizer{width:30px;height:100px}.padxl td{padding:10px}</style></head><body><table><tbody><tr id=\"a0\"><td>0,0</td><td rowspan=\"3\"><div class=\"sizer\"></div></td></tr><tr id=\"a1\"></tr><tr id=\"a2\"><td>0,2</td></tr></tbody></table><table><tbody><tr id=\"b0\" style=\"height:30px\"><td>0,0</td><td rowspan=\"2\"><div class=\"sizer\"></div></td></tr><tr id=\"b1\"><td>0,1</td></tr></tbody></table><table><tbody><tr id=\"c0\" style=\"height:20px\"><td>20</td><td rowspan=\"3\"><div class=\"sizer\"></div></td></tr><tr id=\"c1\" style=\"height:20px\"><td>20</td></tr><tr id=\"c2\" style=\"height:40px\"><td>40</td></tr></tbody></table><table><tr id=\"d0\"><td rowspan=\"3\"><div style=\"height:50px\"></div></td><td rowspan=\"3\"><div style=\"height:99px\"></div></td></tr><tr id=\"d1\"></tr><tr id=\"d2\"></tr><tr><td>bottom</td><td>bottom</td></tr></table><table><tr id=\"e0\"><td rowspan=\"4\"><div style=\"height:50px;width:20px\"></div></td><td></td></tr><tr id=\"e1\"><td></td><td rowspan=\"2\"><div style=\"height:100px;width:20px\"></div></td></tr><tr id=\"e2\"></tr><tr id=\"e3\"></tr></table><table><tr id=\"f0\"><td rowspan=\"4\"><div style=\"height:50px;width:20px\"></div></td><td></td></tr><tr id=\"f1\"></tr><tr id=\"f2\"></tr><tr id=\"f3\"><td></td><td rowspan=\"3\"><div style=\"height:100px;width:20px\"></div></td></tr><tr id=\"f4\"></tr><tr id=\"f5\"></tr></table><table><tr><td>first</td></tr><tr id=\"g0\"><td></td><td style=\"height:100px\" rowspan=\"3\"></td></tr><tr id=\"g1\"><td style=\"padding:2px\"></td></tr><tr id=\"g2\"></tr><tr><td>last</td></tr></table><table id=\"h_auto\" class=\"padxl\"><tr><td rowspan=\"6\"><div style=\"width:50px;height:280px\"></div></td><td></td><td></td></tr><tr><td></td></tr><tr style=\"height:30%\"><td id=\"ha2\"></td></tr><tr id=\"ha3\"><td rowspan=\"7\"></td></tr><tr id=\"ha4\"><td rowspan=\"17\"><div style=\"width:50px;height:40px\"></div></td></tr><tr><td></td></tr><tr><td></td></tr><tr><td></td></tr><tr><td></td></tr></table><table class=\"padxl\" style=\"height:460px\"><tr><td rowspan=\"6\"><div style=\"width:50px;height:280px\"></div></td><td></td><td></td></tr><tr><td></td></tr><tr id=\"hf2\" style=\"height:30%\"><td></td></tr><tr id=\"hf3\"><td rowspan=\"7\"></td></tr><tr id=\"hf4\"><td rowspan=\"17\"><div style=\"width:50px;height:40px\"></div></td></tr><tr><td></td></tr><tr><td></td></tr><tr><td></td></tr><tr><td></td></tr></table><table><tbody><tr id=\"i0\" style=\"height:20%\"><td rowspan=\"3\"><div style=\"height:100px;width:100px\"></div></td><td></td></tr><tr id=\"i1\" style=\"height:30%\"><td></td></tr><tr id=\"i2\" style=\"height:50%\"><td></td></tr></tbody></table></body></html>", 800.0, 2000.0)
+    for (id, want) in [("a0", 50.0f32), ("a1", 0.0), ("a2", 50.0), ("b0", 30.0), ("b1", 70.0), ("c0", 25.0), ("c1", 25.0), ("c2", 50.0), ("d0", 0.0), ("d1", 0.0), ("d2", 99.0), ("e0", 0.0), ("e1", 0.0), ("e2", 100.0), ("e3", 0.0), ("f0", 0.0), ("f3", 100.0), ("f5", 0.0), ("g0", 0.0), ("g1", 100.0), ("g2", 0.0), ("h_auto", 360.0), ("ha2", 20.0), ("ha3", 110.0), ("ha4", 110.0), ("hf2", 120.0), ("hf3", 110.0), ("hf4", 110.0), ("i0", 0.0), ("i1", 0.0), ("i2", 100.0)] {
+        assert approx_eq(must_box(dom, boxes, id).offset_height, want, 0.5)
+    }
+}
+
+test "C05 tables: baseline-table (inline-table, empty table/tbody/tr, vertical-align, rowspan, inline-block & anonymous table)" {
+    let (dom, boxes) = eval_boxes("<!doctype html><html><head><style>body{margin:0}main table{display:inline-table;border:15px solid green;width:0px;height:0px;vertical-align:baseline;border-spacing:0}main td{padding:4px}.container{position:relative;height:100px;width:400px;font-family:Ahem;font-size:50px;line-height:1}</style></head><body><main><div class=\"container\">Xp<table id=\"bt_empty\"></table></div><div class=\"container\">Xp<table id=\"bt_tbody\"><tbody></tbody></table></div><div class=\"container\">Xp<table id=\"bt_tr\"><tbody><tr></tr></tbody></table></div><div class=\"container\">Xp<table id=\"bt_first_empty\" style=\"font-size:12px\"><tbody><tr></tr><tr><td>1,0</td></tr></tbody></table></div><div class=\"container\">Xp<table id=\"bt_cell_bl\" style=\"font-size:24px\"><tbody><tr><td style=\"vertical-align:baseline\">Xp</td></tr></tbody></table></div><div class=\"container\">Xp<table id=\"bt_cell_mid\" style=\"font-size:24px\"><tbody><tr><td style=\"vertical-align:middle\">Xp</td></tr></tbody></table></div><div class=\"container\">Xp<table id=\"bt_va_top\" style=\"vertical-align:top\"></table><table id=\"bt_va_mid\" style=\"vertical-align:middle\"></table><table id=\"bt_va_bot\" style=\"vertical-align:bottom\"></table></div><div class=\"container\">Xp<table id=\"bt_two_empty\"><tr style=\"height:20px\"></tr><tr></tr></table></div><div class=\"container\">Xp<table><tr><td rowspan=\"2\" style=\"height:80px\"></td><td></td></tr><tr><td></td></tr></table><div id=\"bt_rspan_sib\" style=\"display:inline-block\">pX</div></div><div class=\"container\" style=\"font-size:10px;line-height:1;width:500px\">Xp<br>Xp<table id=\"bt_ib_it\"><td style=\"vertical-align:baseline\">Xp</td></table><div id=\"bt_ib_empty\" style=\"display:inline-block;height:50px;width:50px\"></div><div id=\"bt_ib_txt\" style=\"display:inline-block;height:50px;width:50px\">X</div><div id=\"bt_ib_btbl\" style=\"display:inline-block;height:50px\"><table style=\"display:table\"><td style=\"vertical-align:baseline\">X</td></table></div><div id=\"bt_ib_itbl\" style=\"display:inline-block;height:50px\"><table style=\"display:inline-table\"><td style=\"vertical-align:baseline\">X</td></table></div></div><div class=\"container\">Xp<div id=\"bt_anon\" style=\"height:60px;width:100px;display:inline-block\"><div style=\"display:table-cell;vertical-align:middle\">X</div></div></div></main></body></html>", 800.0, 2000.0)
+    for (id, top) in [("bt_empty", 10.0f32), ("bt_tbody", 10.0), ("bt_tr", 25.0), ("bt_first_empty", 25.0), ("bt_cell_bl", 1.8), ("bt_cell_mid", 0.0), ("bt_va_top", 0.0), ("bt_va_mid", 5.0), ("bt_va_bot", 20.0), ("bt_two_empty", 25.0), ("bt_rspan_sib", 15.0), ("bt_ib_it", 33.0), ("bt_ib_empty", 10.0), ("bt_ib_txt", 52.0), ("bt_ib_btbl", 10.0), ("bt_ib_itbl", 33.0), ("bt_anon", 0.0)] {
+        assert approx_eq(must_box(dom, boxes, id).offset_top, top, 0.5)
+    }
+    assert approx_eq(must_box(dom, boxes, "bt_two_empty").offset_height, 50.0, 0.5)
+}
+
+test "C05 flexbox: flexitem-stretch-image (replaced img base size and cross-stretch relayout)" {
+    let (dom, boxes) = eval_boxes("<!doctype html><html><head><style>body{margin:0}.flexbox{width:600px;display:flex;position:relative;min-height:10px}.flexbox>*{margin:0;border:0;padding:0;min-width:0}</style></head><body><div class=\"flexbox\"><img id=\"img1\" style=\"flex:1 0 auto\" src=\"support/100x100-blue.png\"><img id=\"img2\" style=\"flex:1 0 auto\" src=\"support/10x10-green.png\"></div></body></html>", 800.0, 600.0)
+    let (m1, m2) = (must_box(dom, boxes, "img1"), must_box(dom, boxes, "img2"))
+    assert approx_eq(m1.offset_width, 345.0, 0.5) && approx_eq(m1.offset_height, 345.0, 0.5)
+    assert approx_eq(m2.offset_width, 255.0, 0.5) && approx_eq(m2.offset_height, 345.0, 0.5)
+}
+
+test "C05 CQ primitives: display:contents flattening, contain:size/inline-size, and collapsed-text-minmax-abspos-relayout" {
+    let (dom_dc, bx_dc) = eval_boxes("<!doctype html><html><head><style>body{margin:0}.fx{display:flex;width:200px}.wrap{display:contents;border:20px solid red;padding:30px}.item{flex:1;height:40px}#cs{contain:size;display:inline-block;border:2px solid black}#cis{contain:inline-size;display:inline-block;border:2px solid black}.big{width:120px;height:50px}</style></head><body><div class=\"fx\"><div id=\"cw\" class=\"wrap\"><div id=\"ci1\" class=\"item\"></div><div id=\"ci2\" class=\"item\"></div></div></div><div id=\"cs\"><div class=\"big\"></div></div><div id=\"cis\"><div class=\"big\"></div></div></body></html>", 800.0, 600.0)
+    assert bx_dc[must_dom_id(dom_dc, "cw").index()].is_none()
+    let (mci2, mcs, mcis) = (must_box(dom_dc, bx_dc, "ci2"), must_box(dom_dc, bx_dc, "cs"), must_box(dom_dc, bx_dc, "cis"))
+    assert approx_eq(must_box(dom_dc, bx_dc, "ci1").offset_width, 100.0, 0.5) && approx_eq(mci2.offset_width, 100.0, 0.5) && approx_eq(mci2.offset_left, 100.0, 0.5)
+    assert approx_eq(mcs.offset_width, 4.0, 0.5) && approx_eq(mcs.offset_height, 4.0, 0.5) && approx_eq(mcis.offset_width, 4.0, 0.5) && approx_eq(mcis.offset_height, 54.0, 0.5)
+
+    let (dom_b, bx_b) = eval_boxes("<!doctype html><html><head><style>body{margin:0;line-height:20px;font-size:16px}.fit{width:fit-content}.monolithic{contain:size;width:100px;height:80px}.block{position:relative;overflow:hidden;white-space:pre-line}.reveal{display:none}.abspos{position:absolute;width:60px;white-space:normal}</style></head><body><div class=\"fit\"><div class=\"monolithic\"></div><div id=\"d1\" class=\"block\">x\nx\nx<div class=\"abspos\"><div id=\"v1\"></div></div><span class=\"reveal\">yyy</span></div></div><div class=\"fit\"><div class=\"monolithic\"></div><div id=\"d2\" class=\"block\"><div class=\"abspos\"></div>x\nx\nx<div class=\"abspos\"><div id=\"v2\"></div></div><span class=\"reveal\">yyy</span></div></div></body></html>", 800.0, 600.0)
+    assert approx_eq(must_box(dom_b, bx_b, "d1").offset_height, 60.0, 0.5) && approx_eq(must_box(dom_b, bx_b, "v1").offset_width, 60.0, 0.5)
+    assert approx_eq(must_box(dom_b, bx_b, "d2").offset_height, 60.0, 0.5) && approx_eq(must_box(dom_b, bx_b, "v2").offset_width, 60.0, 0.5)
+
+    let (dom_a, bx_a) = eval_boxes("<!doctype html><html><head><style>body{margin:0;line-height:20px;font-size:16px}.fit{width:fit-content}.monolithic{contain:size;width:100px;height:80px}.block{position:relative;overflow:hidden;white-space:pre-line}.reveal{display:contents}.abspos{position:absolute;width:60px;white-space:normal}</style></head><body><div class=\"fit\"><div class=\"monolithic\"></div><div id=\"d1\" class=\"block\"> <div class=\"abspos\"><div id=\"v1\" style=\"width:5px\"></div></div><span class=\"reveal\">yyy</span></div></div><div class=\"fit\"><div class=\"monolithic\"></div><div id=\"d2\" class=\"block\"><div class=\"abspos\"></div> <div class=\"abspos\"><div id=\"v2\" style=\"width:5px\"></div></div><span class=\"reveal\">yyy</span></div></div></body></html>", 800.0, 600.0)
+    assert approx_eq(must_box(dom_a, bx_a, "v1").offset_width, 5.0, 0.5) && approx_eq(must_box(dom_a, bx_a, "d1").offset_height, 20.0, 0.5)
+    assert approx_eq(must_box(dom_a, bx_a, "v2").offset_width, 5.0, 0.5) && approx_eq(must_box(dom_a, bx_a, "d2").offset_height, 20.0, 0.5)
+}
+
+priv fn eval_boxes_ctx(html: str, vw: f32, vh: f32) -> (web_html.Arena, css.Tree, Vec<Option<ElementBoxMetrics>>) {
+    let dom = web_html.parse_html(html)
+    let st = css.resolve_styles_with_context(dom, [], css.Palette.light(), css.MediaContext { viewport_width: vw, viewport_height: vh, dark_mode: false })
+    let bx = compute_element_boxes(dom, st, vw, vh)
+    (move dom, move st, move bx)
+}
+
+test "w3-e1 CSS Anchor position-area and @position-try fallback resolution, flip tactics, and !important protection" {
+    let tactics = parse_position_try_fallbacks("--below, flip-block, --alt flip-inline")
+    assert tactics.len() == 2 && tactics[0].flip_block && !tactics[0].flip_inline && tactics[1].flip_inline && !tactics[1].flip_block
+    let .Some(pa_top) = parse_position_area("top") else { assert false; return }
+    assert pa_top.v_span == .Start && pa_top.h_span == .SpanAll
+    let pa_fl = flip_position_area(pa_top, AnchorTryTactic { flip_block: true })
+    assert pa_fl.v_span == .End && pa_fl.h_span == .SpanAll
+    let .Some(pa_tl) = parse_position_area("top left") else { assert false; return }
+    assert pa_tl.v_span == .Start && pa_tl.h_span == .Start
+    let pa_sw = flip_position_area(pa_tl, AnchorTryTactic { flip_inline: true })
+    assert pa_sw.v_span == .Start && pa_sw.h_span == .End
+    let (dom, st, bx) = eval_boxes_ctx("<!doctype html><html><head><style>body{margin:0}@position-try --below{position-area:bottom;width:160px;height:50px}@position-try --left-overflow{position-area:left}#anc{anchor-name:--a;width:100px;height:40px}#t1{position:absolute;position-anchor:--a;position-area:top;position-try-fallbacks:--below;width:80px;height:60px}#t2{position:absolute;position-anchor:--a;position-area:top;position-try-fallbacks:--below;width:110px !important;height:60px}#t3{position:absolute;position-anchor:--a;position-area:left;position-try-fallbacks:--left-overflow flip-inline;width:70px;height:30px}</style></head><body><div id=\"anc\"></div><div id=\"t1\"></div><div id=\"t2\"></div><div id=\"t3\"></div></body></html>", 400.0, 300.0)
+    assert st.position_try_rules.len() == 2
+    let (m1, m2, m3) = (must_box(dom, bx, "t1"), must_box(dom, bx, "t2"), must_box(dom, bx, "t3"))
+    assert approx_eq(m1.y, 40.0, 0.5) && approx_eq(m1.width, 160.0, 0.5) && approx_eq(m1.height, 50.0, 0.5)
+    assert approx_eq(m2.y, 40.0, 0.5) && approx_eq(m2.width, 110.0, 0.5) && approx_eq(m2.height, 50.0, 0.5)
+    assert approx_eq(m3.x, 100.0, 0.5) && approx_eq(m3.width, 70.0, 0.5)
+}
+
+test "r3 anchor chain, writing-mode anchor-size, and anchor-center" {
+    let (dom, _, bx) = eval_boxes_ctx("<!doctype html><html><head><style>body{margin:0}#cb{position:relative;width:300px;height:200px}#flex{display:flex}#a1{anchor-name:--a1;width:60px;height:30px}#a2{position:absolute;anchor-name:--a2;left:anchor(--a1 right);top:0;width:40px;height:20px}#a3{position:absolute;left:anchor(--a2 right);top:anchor(--a2 bottom);width:25px;height:15px}#vert{position:absolute;writing-mode:vertical-lr;width:anchor-size(--a1 block);height:anchor-size(--a1 inline)}#ctr{position:absolute;position-anchor:--a1;align-self:anchor-center;justify-self:anchor-center;width:20px;height:10px}</style></head><body><div id=\"cb\"><div id=\"flex\"><div id=\"a1\">text</div></div><div id=\"a2\"></div><div id=\"a3\"></div><div id=\"vert\"></div><div id=\"ctr\"></div></div></body></html>", 400.0, 300.0)
+    let (m3, mv, mc) = (must_box(dom, bx, "a3"), must_box(dom, bx, "vert"), must_box(dom, bx, "ctr"))
+    assert approx_eq(must_box(dom, bx, "a2").x, 60.0, 0.5) && approx_eq(m3.x, 100.0, 0.5) && approx_eq(m3.y, 20.0, 0.5)
+    assert approx_eq(mv.width, 30.0, 0.5) && approx_eq(mv.height, 60.0, 0.5) && approx_eq(mc.x, 20.0, 0.5) && approx_eq(mc.y, 10.0, 0.5)
+}
+
+test "r3 overflow scroll bounds: padding, relpos alignment, clip-margin, and 2d transform" {
+    let (dom, _, bx) = eval_boxes_ctx("<!doctype html><html><head><style>body{margin:0}#sc_pad{overflow:scroll;width:100px;height:100px;padding:20px}#sc_pad_in{width:180px;height:150px}#sc_rel{overflow:scroll;width:100px;height:100px}#rel_zero{position:relative;top:40px;height:0}#rel_child{width:50px;height:130px}#sc_clip{overflow:scroll;width:100px;height:100px}#clipper{overflow:clip;overflow-clip-margin:15px;width:80px;height:80px}#clip_in{width:200px;height:200px}#sc_rot{overflow:scroll;width:100px;height:100px}#rot_box{width:240px;height:20px;transform:rotate(90deg)}</style></head><body><div id=\"sc_pad\"><div id=\"sc_pad_in\"></div></div><div id=\"sc_rel\"><div id=\"rel_zero\"><div id=\"rel_child\"></div></div></div><div id=\"sc_clip\"><div id=\"clipper\"><div id=\"clip_in\"></div></div></div><div id=\"sc_rot\"><div id=\"rot_box\"></div></div></body></html>", 400.0, 400.0)
+    let (mp, mc) = (must_box(dom, bx, "sc_pad"), must_box(dom, bx, "sc_clip"))
+    assert approx_eq(mp.scroll_width, 220.0, 1.0) && approx_eq(mp.scroll_height, 190.0, 1.0)
+    assert approx_eq(must_box(dom, bx, "sc_rel").scroll_height, 130.0, 1.0)
+    assert approx_eq(mc.scroll_width, 100.0, 1.0) && approx_eq(mc.scroll_height, 100.0, 1.0)
+    assert approx_eq(must_box(dom, bx, "sc_rot").scroll_height, 130.0, 1.0)
+}
+
+test "r3 grid auto-flow column, abspos padding-edge lines, and subgrid tracks" {
+    let (dom, _, bx) = eval_boxes_ctx("<!doctype html><html><head><style>body{margin:0}#gcol{display:grid;grid-template-rows:20px 30px;grid-auto-columns:40px;grid-auto-flow:column;width:200px}#gabs{display:grid;position:relative;padding:10px;grid-template-columns:50px 50px;grid-template-rows:40px 40px;width:100px;height:80px}#abs_item{position:absolute;grid-column:auto/2;grid-row:1/auto;align-self:end;width:20px;height:15px}#gpar{display:grid;width:200px;grid-template-columns:40px 40px 40px;justify-content:space-between}#sub{display:grid;grid-column:1/4;grid-template-columns:subgrid;justify-self:start}#s1{grid-column:1;height:20px}#s2{grid-column:3;height:20px}</style></head><body><div id=\"gcol\"><div id=\"c1\"></div><div id=\"c2\"></div><div id=\"c3\"></div></div><div id=\"gabs\"><div id=\"abs_item\"></div></div><div id=\"gpar\"><div id=\"sub\"><div id=\"s1\"></div><div id=\"s2\"></div></div></div></body></html>", 400.0, 400.0)
+    let (mc2, mc3, mabs, mgabs, ms2) = (must_box(dom, bx, "c2"), must_box(dom, bx, "c3"), must_box(dom, bx, "abs_item"), must_box(dom, bx, "gabs"), must_box(dom, bx, "s2"))
+    assert approx_eq(mc2.x, 0.0, 0.5) && approx_eq(mc2.y, 20.0, 0.5) && approx_eq(mc3.x, 40.0, 0.5) && approx_eq(mc3.y, 0.0, 0.5)
+    assert approx_eq(mabs.x - mgabs.x, 0.0, 0.5) && approx_eq(mabs.y - mgabs.y, 85.0, 0.5)
+    assert approx_eq(must_box(dom, bx, "sub").width, 200.0, 0.5) && approx_eq(ms2.x, 160.0, 0.5) && approx_eq(ms2.width, 40.0, 0.5)
+}

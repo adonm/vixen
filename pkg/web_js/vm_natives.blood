@@ -1,0 +1,1157 @@
+namespace web_js
+
+priv fn js_math_round(x: f64) -> f64 {
+    if std.f64.is_nan(x) || std.f64.is_infinite(x) || x == 0.0 || std.f64.abs(x) >= 4503599627370496.0 { return x }
+    if x < 0.0 && x >= -0.5 { return -0.0 }
+    if x > 0.0 && x < 0.5 { return 0.0 }
+    let fl = std.f64.floor(x)
+    if x - fl >= 0.5 { fl + 1.0 } else { fl }
+}
+
+priv fn radix_digit(b: u8, radix: u32) -> Option<u32> {
+    let v: u32 = if b >= '0' && b <= '9' { (b - '0').to_u32() }
+        else if b >= 'a' && b <= 'z' { (b - 'a' + 10).to_u32() }
+        else if b >= 'A' && b <= 'Z' { (b - 'A' + 10).to_u32() }
+        else { return .None }
+    if v < radix { .Some(v) } else { .None }
+}
+
+priv fn js_parse_int(raw: str, radix_arg: Value, heap: Heap) -> f64 {
+    let s = trim_js_ws(raw)
+    if s.is_empty() { return std.f64.NAN }
+    let i: u64 = 0; let neg = false
+    if s.byte(i) == '-' { neg = true; i += 1 } else if s.byte(i) == '+' { i += 1 }
+    let radix: u32 = 0
+    if !(radix_arg is .Undefined) && !(radix_arg is .Null) {
+        let r = std.u32.cast_signed(js_to_uint32(radix_arg.to_number(heap))).to_i64()
+        if r != 0 { if r < 2 || r > 36 { return std.f64.NAN }; radix = r.to_u32() }
+    }
+    let n = s.len()
+    let has_hex_pfx = i + 1 < n && s.byte(i) == '0' && (s.byte(i + 1) == 'x' || s.byte(i + 1) == 'X')
+    if radix == 0 { if has_hex_pfx { radix = 16; i += 2 } else { radix = 10 } }
+    else if radix == 16 && has_hex_pfx { i += 2 }
+    let acc = 0.0; let digits: u64 = 0; let rf = radix.to_f64()
+    while i < n {
+        let .Some(d) = radix_digit(s.byte(i), radix) else { break }
+        acc = acc * rf + d.to_f64(); digits += 1; i += 1
+    }
+    if digits == 0 { std.f64.NAN } else if neg { 0.0 - acc } else { acc }
+}
+
+priv fn js_parse_float(raw: str) -> f64 {
+    let s = trim_js_ws(raw)
+    if s.is_empty() { return std.f64.NAN }
+    let n = s.len(); let i: u64 = 0; let neg = false
+    if s.byte(i) == '-' { neg = true; i += 1 } else if s.byte(i) == '+' { i += 1 }
+    let rem_v: view str = s[i..]
+    if rem_v.to_owned().starts_with("Infinity") { return if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY } }
+    let sig_digits: u64 = 0
+    while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { sig_digits += 1; i += 1 }
+    if i < n && s.byte(i) == '.' { i += 1; while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { sig_digits += 1; i += 1 } }
+    if sig_digits == 0 { return std.f64.NAN }
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        let exp_pos = i; i += 1
+        if i < n && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+        let exp_digits: u64 = 0
+        while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { exp_digits += 1; i += 1 }
+        if exp_digits == 0 { i = exp_pos }
+    }
+    let slice_v: view str = s[0..i]
+    (try std.num.parse_f64(slice_v.to_owned())).ok() ?? std.f64.NAN
+}
+
+@inline(always)
+priv fn leaf_cb_bin_op(op: Op, mut st: Vec<Value>) -> bool {
+    let n = st.len()
+    if n < 2 { return false }
+    let .Number(a) = st[n - 2] else { return false }
+    let .Number(b) = st[n - 1] else { return false }
+    st[n - 2] = match op {
+        .Add => .Number(a + b), .Sub => .Number(a - b), .Mul => .Number(a * b), .Div => .Number(a / b), .Rem => .Number(a % b)
+        .BitAnd => .Number(std.u32.cast_signed(fast_to_u32(a) & fast_to_u32(b)).to_f64())
+        .BitOr => .Number(std.u32.cast_signed(fast_to_u32(a) | fast_to_u32(b)).to_f64())
+        .BitXor => .Number(std.u32.cast_signed(fast_to_u32(a) ^ fast_to_u32(b)).to_f64())
+        .Lt => .Bool(a < b), .Le => .Bool(a <= b), .Gt => .Bool(a > b), .Ge => .Bool(a >= b)
+        .StrictEq => .Bool(a == b), .StrictNe => .Bool(a != b), _ => return false
+    }
+    st.truncate(n - 1)
+    true
+}
+
+priv fn try_exec_leaf_reg_fast(vm: Vm, cb_cid: u64, st: Vec<Value>, mut ins: u64, max_ins: u64) -> Option<Value> {
+    if cb_cid >= vm.reg_chunks.len() || !vm.reg_chunks[cb_cid].is_numeric_leaf { return .None }
+    let rc_ops = vm.reg_chunks[cb_cid].ops.len()
+    if ins + rc_ops > max_ins { return .None }
+    let argc_u = st.len()
+    let a0 = if argc_u > 0u64 { st[0].to_nan().raw } else { NAN_UNDEF.raw }
+    let a1 = if argc_u > 1u64 { st[1].to_nan().raw } else { NAN_UNDEF.raw }
+    let a2 = if argc_u > 2u64 { st[2].to_nan().raw } else { NAN_UNDEF.raw }
+    let a3 = if argc_u > 3u64 { st[3].to_nan().raw } else { NAN_UNDEF.raw }
+    let .Some(rv_raw) = try_exec_numeric_leaf(vm.reg_chunks[cb_cid], a0, a1, a2, a3, argc_u.to_u8()) else { return .None }
+    ins += rc_ops
+    .Some(NanVal.from_raw(rv_raw).to_value())
+}
+
+priv fn exec_fast_leaf_cb_hot(vm: Vm, cb_cid: u64, ops_len: u64, mut st: Vec<Value>, mut ins: u64, max_ins: u64) -> Option<Value> fails { ExecError } {
+    if try_exec_leaf_reg_fast(vm, cb_cid, st, mut ins, max_ins) is .Some(v) { return .Some(v) }
+    let pc: u64 = 0
+    while pc < ops_len {
+        ins += 1
+        if ins > max_ins { fail ExecError.VmError(.FuelExhausted) }
+        let op = vm.chunks[cb_cid].ops[pc]
+        pc += 1
+        match op {
+            .Const(ci) => st.push(vm.chunks[cb_cid].consts[ci.to_u64()])
+            .Null => st.push(.Null), .Undefined => st.push(.Undefined), .True => st.push(.Bool(true)), .False => st.push(.Bool(false))
+            .LoadLocalFast(slot) => st.push(st[slot.to_u64()])
+            .Add | .Sub | .Mul | .Div | .Rem | .BitAnd | .BitOr | .BitXor | .Lt | .Le | .Gt | .Ge | .StrictEq | .StrictNe => {
+                if !leaf_cb_bin_op(op, mut st) { return .None }
+            }
+            .Neg => { let n = st.len(); if n >= 1 && st[n - 1] is .Number(a) { st[n - 1] = .Number(-a) } else { return .None } }
+            .Not => { let n = st.len(); if n >= 1 { st[n - 1] = .Bool(!fast_is_truthy(st[n - 1], vm.heap)) } else { return .None } }
+            .Return => return .Some(if st.is_empty() { Value.Undefined } else { st[st.len() - 1] })
+            _ => return .None
+        }
+    }
+    .Some(.Undefined)
+}
+
+priv fn exec_fast_leaf_cb(mut vm: Vm, cb_cid: u64, mut st: Vec<Value>) -> Option<Value> fails { ExecError } {
+    let ops_len = vm.chunks[cb_cid].ops.len(); let ins = vm.instructions; let max_ins = vm.max_instructions
+    let res = try exec_fast_leaf_cb_hot(vm, cb_cid, ops_len, mut st, mut ins, max_ins)
+    vm.instructions = ins
+    match move res { .Ok(v) => v, .Err(e) => fail e }
+}
+
+@inline(always)
+priv fn array_hof_dense_item_nan(vm: Vm, aidx: u64, i: u64) -> Option<NanVal> {
+    if i >= vm.heap.arrays[aidx].items.len() || vm.heap.arrays[aidx].extra_props.is_some() { return .None }
+    let item_n = vm.heap.arrays[aidx].items[i]
+    if item_n.is_uninit() { .None } else { .Some(item_n) }
+}
+
+priv fn array_hof_present_item(mut vm: Vm, receiver: Value, aidx: u64, i: u64) -> Option<Value> needs { HostBridge } fails { ExecError } {
+    tick(mut vm)?
+    if i < vm.heap.arrays[aidx].items.len() && vm.heap.arrays[aidx].extra_props.is_none() {
+        let it = vm.heap.arrays[aidx].items[i]
+        if !it.is_uninit() { return .Some(it.to_value()) }
+    }
+    if eval_in_op(mut vm, .Number(i.to_f64()), receiver)? { return .Some(get_index(mut vm, receiver, .Number(i.to_f64()))?) }
+    .None
+}
+
+priv fn array_hof_invoke_cb_chunk(mut vm: Vm, cb_chunk_id: u32, cb_env: EnvId, cb_params: u64, cb_locals: u64, item: Value, i: u64, receiver: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let st = vm.stack_pool.try_pop() ?? Vec.with_capacity(cb_locals + 8)
+    if cb_params >= 1 { st.push(item) }; if cb_params >= 2 { st.push(.Number(i.to_f64())) }; if cb_params >= 3 { st.push(receiver) }
+    pad_stack_undef(mut st, cb_locals)
+    match run_chunk_from(mut vm, cb_chunk_id, 0, move st, [], cb_env, cb_env, false, false)? {
+        .Returned(v) => v, .Suspended { awaited, .. } => awaited, .Yielded { value, .. } => value
+    }
+}
+
+priv fn array_hof_eval_cb_item(mut vm: Vm, cb_chunk_id: u32, cb_cid: u64, cb_env: EnvId, cb_params: u64, cb_locals: u64, item: Value, i: u64, receiver: Value, mut try_leaf: bool, mut leaf_st: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if try_leaf {
+        leaf_st.clear()
+        if cb_params >= 1 { leaf_st.push(item) }; if cb_params >= 2 { leaf_st.push(.Number(i.to_f64())) }; if cb_params >= 3 { leaf_st.push(receiver) }
+        pad_stack_undef(mut leaf_st, cb_locals)
+        if exec_fast_leaf_cb(mut vm, cb_cid, mut leaf_st)? is .Some(v) { return v }
+        try_leaf = false
+    }
+    array_hof_invoke_cb_chunk(mut vm, cb_chunk_id, cb_env, cb_params, cb_locals, item, i, receiver)?
+}
+
+priv fn ensure_leaf_stack_for_fallback(mut leaf_st: Vec<Value>, idx: u64, len: u64, cb_locals: u64) {
+    if idx < len && leaf_st.is_empty() { leaf_st.reserve(cb_locals + 8); pad_stack_undef(mut leaf_st, cb_locals) }
+}
+
+priv fn call_native(mut vm: Vm, fid: FnId, native: NativeFn, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if vm.sandbox is .Some(_) {
+        sandbox_check_hook(mut vm, false)?
+        if native is .Legacy(NAT_MATH_RANDOM) { return .Number(sandbox_next_random(mut vm)) }
+    }
+    let push_trace = match native {
+        .Legacy(native_id) => match native_id {
+            NAT_BOUND_FN | NAT_ERROR_CTOR | NAT_TYPE_ERROR_CTOR | NAT_SYNTAX_ERROR_CTOR | NAT_RANGE_ERROR_CTOR
+            | NAT_REF_ERROR_CTOR | NAT_URI_ERROR_CTOR | NAT_EVAL_ERROR_CTOR | NAT_AGG_ERROR_CTOR
+            | NAT_SUPPRESSED_ERROR_CTOR | NAT_REALM_ERROR_CTOR | NAT_ERROR_CAPTURE_STACK_TRACE
+            | NAT_ERROR_STACK_GET | NAT_ERROR_STACK_SET | NAT_CAPTURED_STACK_GET | NAT_CAPTURED_STACK_SET
+            | NAT_CALLSITE_METHOD | NAT_EVAL | NAT_EVAL_SCRIPT => false
+            _ => true
+        }
+        .ShadowRealm(_) | .Module(_) | .Atomics(_) | .Host(_) => true
+    }
+    let res = {
+        let tf_guard = trace_frames_enter(vm)
+        defer { trace_frames_leave(move tf_guard, mut vm) }
+        if push_trace {
+            vm.trace_frames.push(ActiveTraceFrame {
+                cid: 0xFFFF_FFFFu32, pc: 0u32, is_reg: false, is_native: true,
+                is_constructor: false, is_toplevel: false, func: .Some(fid), receiver,
+            })
+        }
+        let r = try {
+            match native {
+                .Host(host_id) => HostBridge.call_host_native(mut vm, fid, host_id, receiver, args, false, .Undefined)?
+                .Module(mod_fn) => call_module_internal_native(mut vm, fid, mod_fn, receiver, args)?
+                .ShadowRealm(sr_fn) => call_shadow_realm_native(mut vm, fid, sr_fn, receiver, args)?
+                .Atomics(af) => call_atomics_native(mut vm, fid, af, receiver, args)?
+                .Legacy(native_id) => call_native_inner(mut vm, fid, native_id, receiver, args)?
+            }
+        }
+        if r is .Err(.JsThrow(thrown)) { ensure_error_stack_captured(mut vm, thrown) }
+        r
+    }
+    match move res {
+        .Ok(v) => {
+            if native is .Legacy(native_id) && native_id >= NAT_WASM_BASE && native_id <= NAT_WASM_END {
+                ensure_error_stack_captured(mut vm, v)
+            }
+            v
+        }
+        .Err(e) => fail e
+    }
+}
+
+@inline(always)
+priv fn array_map_write_elem(mut vm: Vm, out_aid: ArrId, oidx: u64, idx: u64, mapped: Value) {
+    if idx < vm.heap.arrays[oidx].items.len() {
+        let mn = mapped.to_nan(); vm.heap.write_barrier_arr_nan(oidx, mn); vm.heap.arrays[oidx].items[idx] = mn
+    } else { vm.heap.array_set(out_aid, idx, mapped) }
+}
+
+priv fn try_array_map_affine_fast(mut vm: Vm, aidx: u64, oidx: u64, cb_cid: u64, ops_len: u64, len: u64, max_ins: u64) -> bool {
+    let ins = vm.instructions
+    if ops_len < 6 || len > vm.heap.arrays[aidx].items.len() || len > vm.heap.arrays[oidx].items.len() || ins + len * 3 > max_ins { return false }
+    if !(vm.chunks[cb_cid].ops[0] is .LoadLocalFast(0)) { return false }
+    let .Const(cm) = vm.chunks[cb_cid].ops[1] else { return false }
+    if !(vm.chunks[cb_cid].ops[2] is .Mul) { return false }
+    let .Const(ca) = vm.chunks[cb_cid].ops[3] else { return false }
+    if !(vm.chunks[cb_cid].ops[4] is .Add) || !(vm.chunks[cb_cid].ops[5] is .Return) { return false }
+    let .Number(mul_k) = vm.chunks[cb_cid].consts[cm.to_u64()] else { return false }
+    let .Number(add_k) = vm.chunks[cb_cid].consts[ca.to_u64()] else { return false }
+    let all_num = for ii in 0..len {
+        let iv = vm.heap.arrays[aidx].items[ii]
+        if iv.is_number() { vm.heap.arrays[oidx].items[ii] = NanVal.from_f64(iv.as_num_f64() * mul_k + add_k) } else { break false }
+    } else { true }
+    if all_num { vm.instructions = ins + len * 3 }
+    all_num
+}
+
+priv fn array_map_cb_fast_loop(mut vm: Vm, aidx: u64, out_aid: ArrId, oidx: u64, cb_cid: u64, cb_env: EnvId, receiver: Value, len: u64, mut i: u64) -> bool fails { ExecError } {
+    let recv_raw = receiver.to_nan().raw
+    while i < len {
+        let .Some(item_n) = array_hof_dense_item_nan(vm, aidx, i) else { return false }
+        let .Some(mn) = cb_fast_call(mut vm, cb_cid, cb_env, item_n.raw, arr_idx_nan_raw(i), recv_raw, NAN_UNDEF.raw, 3u8)? else { return false }
+        if i < vm.heap.arrays[oidx].items.len() { vm.heap.write_barrier_arr_nan(oidx, mn); vm.heap.arrays[oidx].items[i] = mn }
+        else { vm.heap.array_set(out_aid, i, mn.to_value()) }
+        i += 1
+    }
+    true
+}
+
+priv fn array_map_leaf_hot_loop(mut vm: Vm, aidx: u64, out_aid: ArrId, oidx: u64, cb_cid: u64, cb_params: u64, cb_locals: u64, ops_len: u64, receiver: Value, len: u64, max_ins: u64, mut i: u64, mut leaf_st: Vec<Value>) -> bool fails { ExecError } {
+    let ins = vm.instructions
+    ensure_leaf_stack_for_fallback(mut leaf_st, i, len, cb_locals)
+    while i < len {
+        let .Some(item_n) = array_hof_dense_item_nan(vm, aidx, i) else { vm.instructions = ins; return false }
+        leaf_st.truncate(cb_locals)
+        if cb_params >= 1 { leaf_st[0] = item_n.to_value() }; if cb_params >= 2 { leaf_st[1] = .Number(i.to_f64()) }; if cb_params >= 3 { leaf_st[2] = receiver }
+        let .Some(mapped) = exec_fast_leaf_cb_hot(vm, cb_cid, ops_len, mut leaf_st, mut ins, max_ins)? else { vm.instructions = ins; return false }
+        array_map_write_elem(mut vm, out_aid, oidx, i, mapped)
+        i += 1
+    }
+    vm.instructions = ins; true
+}
+
+priv fn try_array_map_fast(mut vm: Vm, aidx: u64, receiver: Value, cb_chunk_id: u32, cb_cid: u64, cb_env: EnvId, cb_params: u64, cb_locals: u64, len: u64, is_dense: bool) -> Option<Value> needs { HostBridge } fails { ExecError } {
+    let out_val = array_species_create(mut vm, receiver, len)?
+    let .Array(out_aid) = out_val else { return .None }
+    let oidx = out_aid.raw.to_u64()
+    if oidx >= vm.heap.arrays.len() || !vm.heap.arrays[oidx].alive || vm.heap.arrays[oidx].extra_props.is_some() { return .None }
+    let try_leaf = vm.call_depth < MAX_CALL_DEPTH && cb_locals <= 8
+    let leaf_st: Vec<Value> = []
+    let ops_len = vm.chunks[cb_cid].ops.len(); let max_ins = vm.max_instructions
+    if is_dense && try_leaf {
+        if try_array_map_affine_fast(mut vm, aidx, oidx, cb_cid, ops_len, len, max_ins) { return .Some(out_val) }
+        let i: u64 = 0
+        if ensure_reg_chunk(mut vm, cb_cid) && vm.reg_chunks[cb_cid].cb_fast.is_some()
+            && array_map_cb_fast_loop(mut vm, aidx, out_aid, oidx, cb_cid, cb_env, receiver, len, mut i)?
+        { return .Some(out_val) }
+        if array_map_leaf_hot_loop(mut vm, aidx, out_aid, oidx, cb_cid, cb_params, cb_locals, ops_len, receiver, len, max_ins, mut i, mut leaf_st)? { return .Some(out_val) }
+        while i < len {
+            if array_hof_present_item(mut vm, receiver, aidx, i)? is .Some(item) {
+                let mapped = array_hof_invoke_cb_chunk(mut vm, cb_chunk_id, cb_env, cb_params, cb_locals, item, i, receiver)?
+                array_map_write_elem(mut vm, out_aid, oidx, i, mapped)
+            }
+            i += 1
+        }
+        return .Some(out_val)
+    }
+    for i in 0..len {
+        let .Some(item) = array_hof_present_item(mut vm, receiver, aidx, i)? else { continue }
+        let mapped = array_hof_eval_cb_item(mut vm, cb_chunk_id, cb_cid, cb_env, cb_params, cb_locals, item, i, receiver, mut try_leaf, mut leaf_st)?
+        array_map_write_elem(mut vm, out_aid, oidx, i, mapped)
+    }
+    .Some(out_val)
+}
+
+priv fn try_array_filter_rem_eq_fast(mut vm: Vm, aidx: u64, oidx: u64, cb_cid: u64, ops_len: u64, len: u64, max_ins: u64) -> bool {
+    let ins = vm.instructions
+    if ops_len < 6 || len > vm.heap.arrays[aidx].items.len() || ins + len * 6 > max_ins { return false }
+    if !(vm.chunks[cb_cid].ops[0] is .LoadLocalFast(0)) { return false }
+    let .Const(cm) = vm.chunks[cb_cid].ops[1] else { return false }
+    if !(vm.chunks[cb_cid].ops[2] is .Rem) { return false }
+    let .Const(ce) = vm.chunks[cb_cid].ops[3] else { return false }
+    if !(vm.chunks[cb_cid].ops[4] is .StrictEq) || !(vm.chunks[cb_cid].ops[5] is .Return) { return false }
+    let .Number(rem_k) = vm.chunks[cb_cid].consts[cm.to_u64()] else { return false }
+    let .Number(eq_k) = vm.chunks[cb_cid].consts[ce.to_u64()] else { return false }
+    let all_num = for ii in 0..len {
+        let iv = vm.heap.arrays[aidx].items[ii]
+        if iv.is_number() { if (iv.as_num_f64() % rem_k) == eq_k { vm.heap.arrays[oidx].items.push(iv) } } else { break false }
+    } else { true }
+    if all_num { vm.instructions = ins + len * 6; return true }
+    vm.heap.arrays[oidx].items.clear(); false
+}
+
+priv fn array_filter_cb_fast_loop(mut vm: Vm, aidx: u64, oidx: u64, cb_cid: u64, cb_env: EnvId, receiver: Value, len: u64, mut i: u64) -> bool fails { ExecError } {
+    vm.heap.arrays[oidx].items.reserve(std.num.min(len, std.num.max(16u64, len / 2u64)))
+    let recv_raw = receiver.to_nan().raw
+    while i < len {
+        let .Some(item_n) = array_hof_dense_item_nan(vm, aidx, i) else { return false }
+        let .Some(keep_n) = cb_fast_call(mut vm, cb_cid, cb_env, item_n.raw, arr_idx_nan_raw(i), recv_raw, NAN_UNDEF.raw, 3u8)? else { return false }
+        let keep_truthy = if keep_n.is_bool() { keep_n.raw == NAN_TRUE.raw }
+            else if keep_n.is_smi() { keep_n.as_smi() != 0i32 }
+            else { fast_is_truthy(keep_n.to_value(), vm.heap) }
+        if keep_truthy { vm.heap.write_barrier_arr_nan(oidx, item_n); vm.heap.arrays[oidx].items.push(item_n) }
+        i += 1
+    }
+    true
+}
+
+priv fn array_filter_leaf_hot_loop(mut vm: Vm, aidx: u64, oidx: u64, cb_cid: u64, cb_params: u64, cb_locals: u64, ops_len: u64, receiver: Value, len: u64, max_ins: u64, mut i: u64, mut leaf_st: Vec<Value>) -> bool fails { ExecError } {
+    let ins = vm.instructions
+    ensure_leaf_stack_for_fallback(mut leaf_st, i, len, cb_locals)
+    while i < len {
+        let .Some(item_n) = array_hof_dense_item_nan(vm, aidx, i) else { vm.instructions = ins; return false }
+        leaf_st.truncate(cb_locals)
+        if cb_params >= 1 { leaf_st[0] = item_n.to_value() }; if cb_params >= 2 { leaf_st[1] = .Number(i.to_f64()) }; if cb_params >= 3 { leaf_st[2] = receiver }
+        let .Some(keep) = exec_fast_leaf_cb_hot(vm, cb_cid, ops_len, mut leaf_st, mut ins, max_ins)? else { vm.instructions = ins; return false }
+        if fast_is_truthy(keep, vm.heap) { vm.heap.write_barrier_arr_nan(oidx, item_n); vm.heap.arrays[oidx].items.push(item_n) }
+        i += 1
+    }
+    vm.instructions = ins; true
+}
+
+priv fn try_array_filter_fast(mut vm: Vm, aidx: u64, receiver: Value, cb_chunk_id: u32, cb_cid: u64, cb_env: EnvId, cb_params: u64, cb_locals: u64, len: u64, is_dense: bool) -> Option<Value> needs { HostBridge } fails { ExecError } {
+    let out_val = array_species_create(mut vm, receiver, 0)?
+    let .Array(out_aid) = out_val else { return .None }
+    let oidx = out_aid.raw.to_u64()
+    if oidx >= vm.heap.arrays.len() || !vm.heap.arrays[oidx].alive || vm.heap.arrays[oidx].extra_props.is_some() { return .None }
+    let try_leaf = vm.call_depth < MAX_CALL_DEPTH && cb_locals <= 8
+    let leaf_st: Vec<Value> = []
+    let ops_len = vm.chunks[cb_cid].ops.len(); let max_ins = vm.max_instructions
+    if is_dense && try_leaf {
+        if try_array_filter_rem_eq_fast(mut vm, aidx, oidx, cb_cid, ops_len, len, max_ins) { return .Some(out_val) }
+        let i: u64 = 0
+        if ensure_reg_chunk(mut vm, cb_cid) && vm.reg_chunks[cb_cid].cb_fast.is_some()
+            && array_filter_cb_fast_loop(mut vm, aidx, oidx, cb_cid, cb_env, receiver, len, mut i)?
+        { return .Some(out_val) }
+        if array_filter_leaf_hot_loop(mut vm, aidx, oidx, cb_cid, cb_params, cb_locals, ops_len, receiver, len, max_ins, mut i, mut leaf_st)? { return .Some(out_val) }
+        while i < len {
+            if array_hof_present_item(mut vm, receiver, aidx, i)? is .Some(item) {
+                let keep = array_hof_invoke_cb_chunk(mut vm, cb_chunk_id, cb_env, cb_params, cb_locals, item, i, receiver)?
+                if fast_is_truthy(keep, vm.heap) { let in_v = item.to_nan(); vm.heap.write_barrier_arr_nan(oidx, in_v); vm.heap.arrays[oidx].items.push(in_v) }
+            }
+            i += 1
+        }
+        return .Some(out_val)
+    }
+    for i in 0..len {
+        let .Some(item) = array_hof_present_item(mut vm, receiver, aidx, i)? else { continue }
+        let keep = array_hof_eval_cb_item(mut vm, cb_chunk_id, cb_cid, cb_env, cb_params, cb_locals, item, i, receiver, mut try_leaf, mut leaf_st)?
+        if fast_is_truthy(keep, vm.heap) { let in_v = item.to_nan(); vm.heap.write_barrier_arr_nan(oidx, in_v); vm.heap.arrays[oidx].items.push(in_v) }
+    }
+    .Some(out_val)
+}
+
+priv fn array_reduce_initial_acc(mut vm: Vm, aidx: u64, receiver: Value, args: Vec<Value>, len: u64) -> (Value, u64) needs { HostBridge } fails { ExecError } {
+    if args.len() >= 2 { return (args[1], 0u64) }
+    for k in 0..len {
+        if k < vm.heap.arrays[aidx].items.len() && !vm.heap.arrays[aidx].items[k].is_uninit() {
+            return (vm.heap.arrays[aidx].items[k].to_value(), k + 1)
+        }
+        if eval_in_op(mut vm, .Number(k.to_f64()), receiver)? { return (get_index(mut vm, receiver, .Number(k.to_f64()))?, k + 1) }
+    }
+    fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Reduce of empty array with no initial value"))
+}
+
+priv fn try_array_reduce_sum_fast(mut vm: Vm, aidx: u64, cb_cid: u64, ops_len: u64, acc: Value, k: u64, len: u64, max_ins: u64) -> Option<Value> {
+    let ins = vm.instructions
+    if ops_len < 4 || len > vm.heap.arrays[aidx].items.len() || ins + (len - k) * 2 > max_ins { return .None }
+    if !(vm.chunks[cb_cid].ops[0] is .LoadLocalFast(0)) || !(vm.chunks[cb_cid].ops[1] is .LoadLocalFast(1))
+        || !(vm.chunks[cb_cid].ops[2] is .Add) || !(vm.chunks[cb_cid].ops[3] is .Return)
+    { return .None }
+    let .Number(sum_n) = acc else { return .None }
+    let all_num = for ii in k..len {
+        let iv = vm.heap.arrays[aidx].items[ii]
+        if iv.is_number() { sum_n = sum_n + iv.as_num_f64() } else { break false }
+    } else { true }
+    if !all_num { return .None }
+    vm.instructions = ins + (len - k) * 2
+    .Some(.Number(sum_n))
+}
+
+priv fn array_reduce_cb_fast_loop(mut vm: Vm, aidx: u64, cb_cid: u64, cb_env: EnvId, receiver: Value, len: u64, mut k: u64, mut acc: Value) -> bool fails { ExecError } {
+    let recv_raw = receiver.to_nan().raw; let acc_n = acc.to_nan()
+    while k < len {
+        let .Some(item_n) = array_hof_dense_item_nan(vm, aidx, k) else { acc = acc_n.to_value(); return false }
+        let .Some(next_n) = cb_fast_call(mut vm, cb_cid, cb_env, acc_n.raw, item_n.raw, arr_idx_nan_raw(k), recv_raw, 4u8)? else { acc = acc_n.to_value(); return false }
+        acc_n = next_n; k += 1
+    }
+    acc = acc_n.to_value(); true
+}
+
+priv fn array_reduce_leaf_hot_loop(mut vm: Vm, aidx: u64, cb_cid: u64, cb_params: u64, cb_locals: u64, ops_len: u64, receiver: Value, len: u64, max_ins: u64, mut k: u64, mut acc: Value, mut leaf_st: Vec<Value>) -> bool fails { ExecError } {
+    let ins = vm.instructions
+    ensure_leaf_stack_for_fallback(mut leaf_st, k, len, cb_locals)
+    while k < len {
+        let .Some(item_n) = array_hof_dense_item_nan(vm, aidx, k) else { vm.instructions = ins; return false }
+        leaf_st.truncate(cb_locals)
+        if cb_params >= 1 { leaf_st[0] = acc }; if cb_params >= 2 { leaf_st[1] = item_n.to_value() }
+        if cb_params >= 3 { leaf_st[2] = .Number(k.to_f64()) }; if cb_params >= 4 { leaf_st[3] = receiver }
+        let .Some(next_acc) = exec_fast_leaf_cb_hot(vm, cb_cid, ops_len, mut leaf_st, mut ins, max_ins)? else { vm.instructions = ins; return false }
+        acc = next_acc; k += 1
+    }
+    vm.instructions = ins; true
+}
+
+priv fn array_reduce_invoke_cb_chunk(mut vm: Vm, cb_chunk_id: u32, cb_env: EnvId, cb_params: u64, cb_locals: u64, acc: Value, item: Value, idx: u64, receiver: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let st = vm.stack_pool.try_pop() ?? Vec.with_capacity(cb_locals + 8)
+    if cb_params >= 1 { st.push(acc) }; if cb_params >= 2 { st.push(item) }
+    if cb_params >= 3 { st.push(.Number(idx.to_f64())) }; if cb_params >= 4 { st.push(receiver) }
+    pad_stack_undef(mut st, cb_locals)
+    match run_chunk_from(mut vm, cb_chunk_id, 0, move st, [], cb_env, cb_env, false, false)? {
+        .Returned(v) => v, .Suspended { awaited, .. } => awaited, .Yielded { value, .. } => value
+    }
+}
+
+priv fn array_reduce_eval_cb_item(mut vm: Vm, cb_chunk_id: u32, cb_cid: u64, cb_env: EnvId, cb_params: u64, cb_locals: u64, acc: Value, item: Value, idx: u64, receiver: Value, mut try_leaf: bool, mut leaf_st: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if try_leaf {
+        leaf_st.clear()
+        if cb_params >= 1 { leaf_st.push(acc) }; if cb_params >= 2 { leaf_st.push(item) }
+        if cb_params >= 3 { leaf_st.push(.Number(idx.to_f64())) }; if cb_params >= 4 { leaf_st.push(receiver) }
+        pad_stack_undef(mut leaf_st, cb_locals)
+        if exec_fast_leaf_cb(mut vm, cb_cid, mut leaf_st)? is .Some(v) { return v }
+        try_leaf = false
+    }
+    array_reduce_invoke_cb_chunk(mut vm, cb_chunk_id, cb_env, cb_params, cb_locals, acc, item, idx, receiver)?
+}
+
+priv fn try_array_reduce_fast(mut vm: Vm, aidx: u64, receiver: Value, args: Vec<Value>, cb_chunk_id: u32, cb_cid: u64, cb_env: EnvId, cb_params: u64, cb_locals: u64, len: u64, is_dense: bool) -> Value needs { HostBridge } fails { ExecError } {
+    let (acc, k) = array_reduce_initial_acc(mut vm, aidx, receiver, args, len)?
+    let try_leaf = vm.call_depth < MAX_CALL_DEPTH && cb_locals <= 8
+    let leaf_st: Vec<Value> = []
+    let ops_len = vm.chunks[cb_cid].ops.len(); let max_ins = vm.max_instructions
+    if is_dense && try_leaf {
+        if try_array_reduce_sum_fast(mut vm, aidx, cb_cid, ops_len, acc, k, len, max_ins) is .Some(sv) { return sv }
+        if ensure_reg_chunk(mut vm, cb_cid) && vm.reg_chunks[cb_cid].cb_fast.is_some()
+            && array_reduce_cb_fast_loop(mut vm, aidx, cb_cid, cb_env, receiver, len, mut k, mut acc)?
+        { return acc }
+        if array_reduce_leaf_hot_loop(mut vm, aidx, cb_cid, cb_params, cb_locals, ops_len, receiver, len, max_ins, mut k, mut acc, mut leaf_st)? { return acc }
+        try_leaf = false
+    }
+    while k < len {
+        if array_hof_present_item(mut vm, receiver, aidx, k)? is .Some(item) {
+            acc = array_reduce_eval_cb_item(mut vm, cb_chunk_id, cb_cid, cb_env, cb_params, cb_locals, acc, item, k, receiver, mut try_leaf, mut leaf_st)?
+        }
+        k += 1
+    }
+    acc
+}
+
+priv fn try_call_array_hof_fast(mut vm: Vm, native_id: u32, receiver: Value, args: Vec<Value>) -> Option<Value> needs { HostBridge } fails { ExecError } {
+    let .Array(aid) = receiver else { return .None }
+    if args.is_empty() { return .None }
+    let .Function(cb_fid) = args[0] else { return .None }
+    let aidx = aid.raw.to_u64(); let cfidx = cb_fid.raw.to_u64()
+    if aidx >= vm.heap.arrays.len() || !vm.heap.arrays[aidx].alive || vm.heap.arrays[aidx].extra_props.is_some()
+        || vm.heap.arrays[aidx].custom_proto.is_some() || vm.heap.arrays[aidx].proto_proxy.is_some() || vm.heap.arrays[aidx].proto_is_null
+    { return .None }
+    if cfidx >= vm.heap.functions.len() || !vm.heap.functions[cfidx].alive || vm.heap.functions[cfidx].is_native()
+        || vm.heap.functions[cfidx].is_class_ctor || vm.heap.functions[cfidx].is_async || vm.heap.functions[cfidx].is_generator
+    { return .None }
+    let cb_chunk_id = vm.heap.functions[cfidx].chunk_id; let cb_cid = cb_chunk_id.to_u64()
+    if !vm.chunks[cb_cid].is_fast_frame || vm.chunks[cb_cid].this_slot.is_some() { return .None }
+    let cb_env = vm.heap.functions[cfidx].env ?? vm.global_env
+    let cb_params = vm.chunks[cb_cid].num_params.to_u64(); let cb_locals = vm.chunks[cb_cid].num_locals.to_u64()
+    let len = vm.heap.arrays[aidx].items.len()
+    let is_dense = vm.heap.arrays[aidx].virtual_len.is_none() && vm.heap.arrays[aidx].sparse.is_none()
+        && vm.heap.arrays[aidx].extra_props.is_none() && !vm.heap.array_proto_has_indices
+    if native_id == NAT_ARRAY_MAP { return try_array_map_fast(mut vm, aidx, receiver, cb_chunk_id, cb_cid, cb_env, cb_params, cb_locals, len, is_dense)? }
+    if native_id == NAT_ARRAY_FILTER { return try_array_filter_fast(mut vm, aidx, receiver, cb_chunk_id, cb_cid, cb_env, cb_params, cb_locals, len, is_dense)? }
+    .Some(try_array_reduce_fast(mut vm, aidx, receiver, args, cb_chunk_id, cb_cid, cb_env, cb_params, cb_locals, len, is_dense)?)
+}
+
+priv fn try_call_object_get_own_prop_names(mut vm: Vm, args: Vec<Value>) -> Option<Value> needs { HostBridge } fails { ExecError } {
+    if !args.is_empty() && args[0] is .Object(goid) && goid == vm.global_obj && vm.has_lazy_globals {
+        HostBridge.host_on_missing_global(mut vm, "")
+    }
+    if !args.is_empty() && vm.has_host {
+        let check_host = match args[0] { .Host(_, _) => true, .Object(oid) => vm.heap.obj_is_exotic(oid), _ => false }
+        if check_host && HostBridge.host_enum_keys(mut vm, args[0], "", 2u8) is .Some(hv) { return .Some(hv) }
+    }
+    if args.is_empty() || !(args[0] is .Proxy(_)) { return .Some(object_get_own_property_names_v2(mut vm, args)?) }
+    .None
+}
+
+priv fn call_native_bound_fn(mut vm: Vm, fid: FnId, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let .Some(.Object(state_oid)) = vm.heap.functions[fid.raw.to_u64()].bound_data else { return .Undefined }
+    let target_fn = vm.heap.get_prop(state_oid, "fn")
+    let bound_this = vm.heap.get_prop(state_oid, "thisArg")
+    let combined: Vec<Value> = []
+    if vm.heap.get_prop(state_oid, "args") is .Array(aid) {
+        for i in 0..vm.heap.array_len(aid) { combined.push(vm.heap.array_get(aid, i)) }
+    }
+    for a in args { combined.push(a) }
+    invoke_value(mut vm, target_fn, bound_this, combined)?
+}
+
+priv fn try_call_regexp_test_fast(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Option<Value> {
+    let .RegExp(rid) = receiver else { return .None }
+    if args.is_empty() { return .None }
+    let .Str(sid) = args[0] else { return .None }
+    let ridx = rid.raw.to_u64(); vm.heap.ensure_flat_str(sid); let sidx = sid.raw.to_u64()
+    if ridx >= vm.heap.regexps.len() || !vm.heap.regexps[ridx].alive || vm.heap.regexps[ridx].fast_kind != 0u8
+        || vm.heap.regexps[ridx].use_bt || vm.heap.regexps[ridx].options.global || vm.heap.regexps[ridx].options.sticky
+        || sidx >= vm.heap.strings.len()
+    { return .None }
+    let is_u = vm.heap.regexps[ridx].options.unicode || vm.heap.regexps[ridx].options.unicode_sets
+    if !is_u && str_has_non_bmp(vm.heap.strings[sidx]) { return .None }
+    let .Some(midx) = vm.heap.regexps[ridx].matcher_idx else { return .None }
+    let .Some(m) = vm.heap.re_matchers[midx.to_u64()] else { return .None }
+    let hit = m.is_match_bytes_at(vm.heap.strings[sidx], 0)
+    if hit && vm.heap.regexps[ridx].custom_proto.is_none() { vm.heap.legacy_re_pending = .Some((rid, sid)) }
+    .Some(.Bool(hit))
+}
+
+priv fn try_call_object_has_own_override(mut vm: Vm, native_id: u32, receiver: Value, args: Vec<Value>) -> Option<Value> needs { HostBridge } fails { ExecError } {
+    let (target_v, key_arg): (Value, Value) = if native_id == NAT_OBJECT_HAS_OWN {
+        (if args.is_empty() { Value.Undefined } else { args[0] }, if args.len() < 2 { Value.Undefined } else { args[1] })
+    } else { (receiver, if args.is_empty() { Value.Undefined } else { args[0] }) }
+    let key_pk = to_prop_key(mut vm, key_arg)?
+    let .Str(k) = key_pk else { return .None }
+    if target_v is .Object(oid) && oid == vm.global_obj {
+        let gidx = vm.global_env.raw.to_u64()
+        if gidx < vm.heap.envs.len() && vm.heap.envs[gidx].lexical_bindings.contains(k) && !vm.heap.has_prop(vm.global_obj, k) {
+            return .Some(.Bool(false))
+        }
+        return .None
+    }
+    let .Function(tfid) = target_v else { return .None }
+    if k != "prototype" { return .None }
+    let fidx = tfid.raw.to_u64()
+    if fidx >= vm.heap.functions.len() || !vm.heap.functions[fidx].alive { return .None }
+    if vm.heap.functions[fidx].props is .Some(pid) && vm.heap.has_prop(pid, "prototype") { return .Some(.Bool(true)) }
+    .Some(.Bool(!vm.heap.functions[fidx].is_native() && !vm.heap.functions[fidx].is_arrow && (vm.heap.functions[fidx].is_constructor || vm.heap.functions[fidx].is_generator)))
+}
+
+priv fn collect_fn_enum_keys(vm: Vm, fidx: u64, pid: ObjId) -> Vec<str> {
+    let fkeys: Vec<str> = []
+    if !vm.heap.functions[fidx].length_deleted && vm.heap.get_prop_meta(pid, "length") is .Some(lm) && lm.enumerable { fkeys.push("length") }
+    if !vm.heap.functions[fidx].name_deleted && vm.heap.get_prop_meta(pid, "name") is .Some(nm) && nm.enumerable { fkeys.push("name") }
+    for k in vm.heap.object_keys(pid) { if k != "length" && k != "name" { fkeys.push(k.clone()) } }
+    fkeys
+}
+
+priv fn object_keys_for_object(mut vm: Vm, oid: ObjId, target: Value) -> Value needs { HostBridge } {
+    if vm.has_host && vm.heap.obj_is_exotic(oid) && HostBridge.host_enum_keys(mut vm, target, "", 1u8) is .Some(hv) { return hv }
+    if oid == vm.global_obj { return intl_str_vec_to_array(mut vm, collect_global_keys(vm)) }
+    let oidx = oid.raw.to_u64()
+    if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive && !vm.heap.objects[oidx].has_meta {
+        let shp = vm.heap.objects[oidx].shape
+        if shp != DICT_SHAPE {
+            vm.heap.ensure_shape_enum_cache(shp)
+            let sidx = shp.raw.to_u64()
+            if sidx < vm.heap.shapes.len() {
+                let nkeys = vm.heap.shapes[sidx].enum_str_ids.len()
+                let items: Vec<Value> = Vec.with_capacity(nkeys)
+                for ki in 0u64..nkeys { items.push(.Str(vm.heap.shapes[sidx].enum_str_ids[ki])) }
+                return .Array(vm.heap.alloc_array_with(move items))
+            }
+        }
+    }
+    intl_str_vec_to_array(mut vm, vm.heap.object_keys(oid))
+}
+
+priv fn object_keys_for_array(mut vm: Vm, aid: ArrId) -> Value {
+    let len = vm.heap.array_len(aid); let items: Vec<Value> = Vec.with_capacity(len)
+    let aidx = aid.raw.to_u64(); vm.heap.materialize_arr_match_meta(aid)
+    let ep_opt: Option<ObjId> = if aidx < vm.heap.arrays.len() { vm.heap.arrays[aidx].extra_props } else { .None }
+    for i in 0..len {
+        if !vm.heap.array_has_index(aid, i) { continue }
+        let is_enum = match ep_opt { .Some(ep) => match vm.heap.get_prop_meta(ep, "$i") { .Some(m) => m.enumerable, .None => true }, .None => true }
+        if is_enum { items.push(.Str(vm.heap.alloc_str("$i"))) }
+    }
+    if ep_opt is .Some(ep) {
+        for k in vm.heap.object_keys(ep) {
+            if k != "length" && to_array_index(.Str(vm.heap.alloc_str(k)), vm.heap).is_none() { items.push(.Str(vm.heap.alloc_str(k))) }
+        }
+    }
+    .Array(vm.heap.alloc_array_with(move items))
+}
+
+priv fn call_native_object_keys(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let target = if args.is_empty() { Value.Undefined } else { args[0] }
+    require_object_coercible(mut vm, target, "Object.keys")?
+    match target {
+        .Proxy(pid) => eval_enum_keys_proxy(mut vm, pid)?
+        .Object(oid) => object_keys_for_object(mut vm, oid, target)
+        .Host(_, _) => if vm.has_host { HostBridge.host_enum_keys(mut vm, target, "", 1u8) ?? .Array(vm.heap.alloc_array()) } else { .Array(vm.heap.alloc_array()) }
+        .Uint8Array(uid) => {
+            let len = typed_array_effective_len(vm.heap, uid) ?? 0u64
+            let items: Vec<Value> = Vec.with_capacity(len)
+            for i in 0..len { items.push(.Str(vm.heap.alloc_str("$i"))) }
+            let uidx = uid.raw.to_u64()
+            if uidx < vm.heap.uint8_arrays.len() && vm.heap.uint8_arrays[uidx].extra_props is .Some(ep) {
+                for k in vm.heap.object_keys(ep) { items.push(.Str(vm.heap.alloc_str(k))) }
+            }
+            .Array(vm.heap.alloc_array_with(move items))
+        }
+        .Array(aid) => object_keys_for_array(mut vm, aid)
+        .Str(sid) => {
+            let n = str_chars(vm.heap.get_str(sid)).len(); let items: Vec<Value> = Vec.with_capacity(n)
+            for i in 0..n { items.push(.Str(vm.heap.alloc_str("$i"))) }
+            .Array(vm.heap.alloc_array_with(move items))
+        }
+        .Function(tfid) => {
+            let fidx = tfid.raw.to_u64()
+            if fidx < vm.heap.functions.len() && vm.heap.functions[fidx].props is .Some(pid) { intl_str_vec_to_array(mut vm, collect_fn_enum_keys(vm, fidx, pid)) }
+            else { .Array(vm.heap.alloc_array()) }
+        }
+        _ => .Array(vm.heap.alloc_array())
+    }
+}
+
+priv fn push_val_or_entry(mut vm: Vm, mut items: Vec<Value>, key: str, val: Value, want_entries: bool) {
+    if want_entries { let ks = vm.heap.alloc_str(key); items.push(.Array(vm.heap.alloc_array_with([.Str(ks), val]))) }
+    else { items.push(val) }
+}
+
+priv fn collect_proxy_values_or_entries(mut vm: Vm, pid: ProxyId, target: Value, want_entries: bool, mut items: Vec<Value>) -> () needs { HostBridge } fails { ExecError } {
+    let .Array(kaid) = proxy_own_keys(mut vm, pid)? else { return }
+    for i in 0..vm.heap.array_len(kaid) {
+        let kv = vm.heap.array_get(kaid, i)
+        let .Str(ksid) = kv else { continue }
+        let desc = proxy_get_own_prop_desc(mut vm, pid, value_to_prop_key_of(kv, vm.heap))?
+        if !(desc is .Object(_) && get_member(mut vm, desc, "enumerable")?.is_truthy(vm.heap)) { continue }
+        let val = proxy_get_prop(mut vm, pid, value_to_prop_key_of(kv, vm.heap), target)?
+        items.push(if want_entries { .Array(vm.heap.alloc_array_with([kv, val])) } else { val })
+    }
+}
+
+priv fn call_native_object_values_entries(mut vm: Vm, args: Vec<Value>, want_entries: bool) -> Value needs { HostBridge } fails { ExecError } {
+    let target = if args.is_empty() { Value.Undefined } else { args[0] }
+    require_object_coercible(mut vm, target, if want_entries { "Object.entries" } else { "Object.values" })?
+    let items: Vec<Value> = []
+    match target {
+        .Proxy(pid) => collect_proxy_values_or_entries(mut vm, pid, target, want_entries, mut items)?
+        .Object(oid) => {
+            for k in vm.heap.object_keys(oid) {
+                if !vm.heap.has_prop(oid, k) || (vm.heap.get_prop_meta(oid, k) is .Some(km) && !km.enumerable) { continue }
+                let val = lookup_object_prop_with_accessors(mut vm, oid, target, k)?
+                push_val_or_entry(mut vm, mut items, k, val, want_entries)
+            }
+        }
+        .Array(aid) => {
+            for i in 0..vm.heap.array_len(aid) {
+                if vm.heap.array_has_index(aid, i) {
+                    let val = get_index(mut vm, target, .Number(i.to_f64()))?
+                    push_val_or_entry(mut vm, mut items, "$i", val, want_entries)
+                }
+            }
+            let aidx = aid.raw.to_u64(); vm.heap.materialize_arr_match_meta(aid)
+            if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].extra_props is .Some(ep) {
+                for k in vm.heap.object_keys(ep) {
+                    let val = lookup_object_prop_with_accessors(mut vm, ep, target, k)?
+                    push_val_or_entry(mut vm, mut items, k, val, want_entries)
+                }
+            }
+        }
+        .Str(sid) => {
+            let chars = str_chars(vm.heap.get_str(sid))
+            for i in 0..chars.len() { push_val_or_entry(mut vm, mut items, "$i", .Str(vm.heap.alloc_str(std.text.from_scalar(chars[i]))), want_entries) }
+        }
+        .Function(tfid) => {
+            let fidx = tfid.raw.to_u64()
+            if fidx < vm.heap.functions.len() && vm.heap.functions[fidx].props is .Some(pid) {
+                for k in collect_fn_enum_keys(vm, fidx, pid) { push_val_or_entry(mut vm, mut items, k, get_member(mut vm, target, k)?, want_entries) }
+            }
+        }
+        _ => {}
+    }
+    .Array(vm.heap.alloc_array_with(move items))
+}
+
+priv fn object_assign_set_or_throw(mut vm: Vm, target: Value, k: str, v: Value) -> () needs { HostBridge } fails { ExecError } {
+    if !set_member(mut vm, target, k, v)? {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property '$k'"))
+    }
+}
+
+priv fn object_assign_from_proxy(mut vm: Vm, target: Value, src: Value, pid: ProxyId) -> () needs { HostBridge } fails { ExecError } {
+    let .Array(kaid) = proxy_own_keys(mut vm, pid)? else { return }
+    for ki in 0..vm.heap.array_len(kaid) {
+        let kv = vm.heap.array_get(kaid, ki)
+        let pk = to_prop_key(mut vm, kv)?
+        let desc = proxy_get_own_prop_desc(mut vm, pid, pk)?
+        if !(desc is .Object(doid) && (vm.heap.get_own_prop(doid, "enumerable") ?? .Bool(false)).is_truthy(vm.heap)) { continue }
+        let pv = get_member_key(mut vm, src, pk)?
+        if !set_member_key(mut vm, target, pk, pv)? { fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property")) }
+    }
+}
+
+priv fn object_assign_from_object(mut vm: Vm, target: Value, src: Value, soid: ObjId) -> () needs { HostBridge } fails { ExecError } {
+    let did_bulk = target is .Object(toid) && vm.heap.try_bulk_spread_plain(toid, soid, true)
+    if !did_bulk {
+        for k in vm.heap.object_keys(soid) { object_assign_set_or_throw(mut vm, target, k, lookup_object_prop_with_accessors(mut vm, soid, src, k)?)? }
+    }
+    for sid in vm.heap.object_own_prop_symbols(soid) {
+        if vm.heap.get_sym_prop_meta(soid, sid) is .Some(m) && !m.enumerable { continue }
+        let v = get_member_sym(mut vm, .Object(soid), sid)?
+        if !set_member_sym(mut vm, target, sid, v)? { fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property")) }
+    }
+}
+
+priv fn call_native_object_assign(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if args.is_empty() || args[0] is .Undefined || args[0] is .Null {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot convert undefined or null to object"))
+    }
+    let target = if is_js_object_like(args[0]) { args[0] } else { box_primitive_object(mut vm, args[0]) }
+    for i in 1..args.len() {
+        let src = args[i]
+        match src {
+            .Proxy(pid) => object_assign_from_proxy(mut vm, target, src, pid)?
+            .Object(soid) => object_assign_from_object(mut vm, target, src, soid)?
+            .Str(ssid) => {
+                let chars = str_chars(vm.heap.get_str(ssid))
+                for ci in 0..chars.len() { object_assign_set_or_throw(mut vm, target, "$ci", .Str(vm.heap.alloc_str(std.text.from_scalar(chars[ci]))))? }
+            }
+            .Array(said) => {
+                for ai in 0..vm.heap.array_len(said) {
+                    if vm.heap.array_has_index(said, ai) { object_assign_set_or_throw(mut vm, target, "$ai", vm.heap.array_get(said, ai))? }
+                }
+            }
+            _ => {}
+        }
+    }
+    target
+}
+
+priv fn call_native_object_create(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if args.is_empty() { fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Object prototype may only be an Object or null")) }
+    let obj: Value = match args[0] {
+        .Null => .Object(vm.heap.alloc_object_with_proto(.None))
+        .Object(pid) => .Object(vm.heap.alloc_object_with_proto(.Some(pid)))
+        .Proxy(ppid) => { let oid = vm.heap.alloc_object_with_proto(.None); vm.heap.objects[oid.raw.to_u64()].proto_proxy = .Some(ppid); .Object(oid) }
+        .Array(paid) => { let oid = vm.heap.alloc_object_with_proto(.None); vm.heap.objects[oid.raw.to_u64()].proto_arr = .Some(paid); .Object(oid) }
+        .Function(pfid) => { let oid = vm.heap.alloc_object_with_proto(.Some(vm.heap.ensure_fn_props(pfid))); vm.heap.objects[oid.raw.to_u64()].proto_val = .Some(.Function(pfid)); .Object(oid) }
+        .Uint8Array(puid) => { let oid = vm.heap.alloc_object_with_proto(.Some(typed_array_proto_for_id(vm, puid))); vm.heap.objects[oid.raw.to_u64()].proto_val = .Some(.Uint8Array(puid)); .Object(oid) }
+        other if is_js_object_like(other) => { let oid = vm.heap.alloc_object_with_proto(.None); vm.heap.objects[oid.raw.to_u64()].proto_val = .Some(other); .Object(oid) }
+        _ => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Object prototype may only be an Object or null"))
+    }
+    if args.len() >= 2 && !(args[1] is .Undefined) { return object_define_properties_impl(mut vm, obj, args[1])? }
+    obj
+}
+
+priv fn set_proto_on_object(mut vm: Vm, oid: ObjId, target: Value, proto_arg: Value) -> () needs { HostBridge } fails { ExecError } {
+    if oid == vm.object_proto {
+        if !(proto_arg is .Null) { fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Immutable prototype object '#<Object>' cannot have their prototype set")) }
+        return
+    }
+    let oidx = oid.raw.to_u64()
+    if !vm.heap.objects[oidx].extensible {
+        if !get_prototype_of_value_vm(mut vm, target)?.strict_eq(proto_arg, vm.heap) {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Object is not extensible"))
+        }
+        return
+    }
+    vm.heap.objects[oidx].proto_proxy = .None; vm.heap.objects[oidx].proto_arr = .None; vm.heap.objects[oidx].proto_val = .None
+    match proto_arg {
+        .Null => vm.heap.set_proto(oid, .None)
+        .Object(pid) => vm.heap.set_proto(oid, .Some(pid))
+        .Proxy(ppid) => { vm.heap.set_proto(oid, .None); vm.heap.objects[oidx].proto_proxy = .Some(ppid) }
+        .Function(pfid) => { vm.heap.set_proto(oid, .Some(vm.heap.ensure_fn_props(pfid))); vm.heap.objects[oidx].proto_val = .Some(.Function(pfid)) }
+        .Array(paid) => { vm.heap.set_proto(oid, .None); vm.heap.write_barrier_obj_nan(oidx, NanVal.from_arr(paid)); vm.heap.objects[oidx].proto_arr = .Some(paid) }
+        .Uint8Array(puid) => { vm.heap.set_proto(oid, .Some(typed_array_proto_for_id(vm, puid))); vm.heap.objects[oidx].proto_val = .Some(.Uint8Array(puid)) }
+        other => { vm.heap.set_proto(oid, .None); vm.heap.write_barrier_obj(oidx, other); vm.heap.objects[oidx].proto_val = .Some(other) }
+    }
+}
+
+priv fn set_proto_on_array(mut vm: Vm, aid: ArrId, target: Value, proto_arg: Value) -> () needs { HostBridge } fails { ExecError } {
+    let aidx = aid.raw.to_u64()
+    if aidx >= vm.heap.arrays.len() || !vm.heap.arrays[aidx].alive { return }
+    if !is_extensible_value_vm(mut vm, target)? {
+        if !get_prototype_of_value_vm(mut vm, target)?.strict_eq(proto_arg, vm.heap) {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Object is not extensible"))
+        }
+        return
+    }
+    vm.heap.arrays[aidx].custom_proto = .None; vm.heap.arrays[aidx].proto_proxy = .None
+    vm.heap.arrays[aidx].proto_val = .None; vm.heap.arrays[aidx].proto_is_null = false
+    match proto_arg {
+        .Null => vm.heap.arrays[aidx].proto_is_null = true
+        .Object(pid) => { vm.heap.write_barrier_arr_nan(aidx, NanVal.from_obj(pid)); vm.heap.arrays[aidx].custom_proto = .Some(pid) }
+        .Proxy(ppid) => vm.heap.arrays[aidx].proto_proxy = .Some(ppid)
+        .Function(pfid) => { let pp = vm.heap.ensure_fn_props(pfid); vm.heap.write_barrier_arr_nan(aidx, NanVal.from_obj(pp)); vm.heap.arrays[aidx].custom_proto = .Some(pp) }
+        _ => { vm.heap.write_barrier_arr_nan(aidx, proto_arg.to_nan()); vm.heap.arrays[aidx].proto_val = .Some(proto_arg) }
+    }
+}
+
+priv fn set_proto_on_function(mut vm: Vm, tfid: FnId, proto_arg: Value) {
+    let tidx = tfid.raw.to_u64()
+    if tidx >= vm.heap.functions.len() { return }
+    vm.heap.write_barrier_root(proto_arg); vm.heap.functions[tidx].fn_proto_override = .Some(proto_arg)
+    let pp = vm.heap.ensure_fn_props(tfid); let ppidx = pp.raw.to_u64()
+    vm.heap.objects[ppidx].proto_proxy = .None
+    match proto_arg {
+        .Null => vm.heap.set_proto(pp, .None)
+        .Object(pid) => vm.heap.set_proto(pp, .Some(pid))
+        .Proxy(ppid) => { vm.heap.set_proto(pp, .None); vm.heap.objects[ppidx].proto_proxy = .Some(ppid) }
+        .Function(pfid) => vm.heap.set_proto(pp, .Some(vm.heap.ensure_fn_props(pfid)))
+        _ => {}
+    }
+}
+
+priv fn set_proto_on_uint8_array(mut vm: Vm, uid: Uint8ArrayId, proto_arg: Value) {
+    let uidx = uid.raw.to_u64()
+    if uidx >= vm.heap.uint8_arrays.len() || !vm.heap.uint8_arrays[uidx].alive { return }
+    let ep = typed_array_ensure_extra_props(mut vm.heap, uid); let epidx = ep.raw.to_u64()
+    match proto_arg {
+        .Null => { vm.heap.uint8_arrays[uidx].custom_proto = .None; vm.heap.objects[epidx].proto_proxy = .None; vm.heap.set_prop(ep, "\0proto_is_null", .Bool(true)) }
+        .Object(pid) => { vm.heap.write_barrier_root(.Object(pid)); vm.heap.uint8_arrays[uidx].custom_proto = .Some(pid); vm.heap.objects[epidx].proto_proxy = .None; let _ = vm.heap.delete_prop(ep, "\0proto_is_null") }
+        .Proxy(ppid) => { vm.heap.uint8_arrays[uidx].custom_proto = .None; vm.heap.objects[epidx].proto_proxy = .Some(ppid); let _ = vm.heap.delete_prop(ep, "\0proto_is_null") }
+        _ => {}
+    }
+}
+
+priv fn call_native_object_set_proto(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let target = if args.is_empty() { Value.Undefined } else { args[0] }
+    require_object_coercible(mut vm, target, "Object.setPrototypeOf")?
+    let proto_arg = if args.len() < 2 { Value.Undefined } else { args[1] }
+    if !(proto_arg is .Null) && !is_js_object_like(proto_arg) {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Object prototype may only be an Object or null"))
+    }
+    if !is_js_object_like(target) { return target }
+    if target is .Proxy(pid) {
+        if !proxy_set_proto(mut vm, pid, proto_arg)? { fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "'setPrototypeOf' on proxy: trap returned falsish")) }
+        return target
+    }
+    if !(proto_arg is .Null) && (proto_arg.strict_eq(target, vm.heap) || is_ordinary_prototype_of(vm, target, proto_arg)) {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cyclic __proto__ value"))
+    }
+    match target {
+        .Object(oid) => set_proto_on_object(mut vm, oid, target, proto_arg)?
+        .Array(aid) => set_proto_on_array(mut vm, aid, target, proto_arg)?
+        .Function(tfid) => set_proto_on_function(mut vm, tfid, proto_arg)
+        .Uint8Array(uid) => set_proto_on_uint8_array(mut vm, uid, proto_arg)
+        .Host(_, _) => if vm.has_host { let _ = HostBridge.host_set_proto(mut vm, target, proto_arg) }
+        _ => {}
+    }
+    target
+}
+
+priv fn call_native_math_minmax(mut vm: Vm, args: Vec<Value>, is_max: bool) -> Value needs { HostBridge } fails { ExecError } {
+    if args.is_empty() { return .Number(if is_max { std.f64.NEG_INFINITY } else { std.f64.INFINITY }) }
+    let coerced: Vec<f64> = Vec.with_capacity(args.len())
+    for a in args { coerced.push(to_number_vm(mut vm, a)?) }
+    let best = if is_max { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    for n in coerced {
+        if std.f64.is_nan(n) { return .Number(std.f64.NAN) }
+        let better = if is_max { n > best || (n == 0.0 && best == 0.0 && std.f64.to_bits(n) == 0u64) }
+            else { n < best || (n == 0.0 && best == 0.0 && std.f64.to_bits(n) == 9223372036854775808u64) }
+        if better { best = n }
+    }
+    .Number(best)
+}
+
+priv fn call_native_math_unary(mut vm: Vm, native_id: u32, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let x = if args.is_empty() { std.f64.NAN } else { to_number_vm(mut vm, args[0])? }
+    .Number(match native_id {
+        NAT_MATH_FLOOR => std.f64.floor(x), NAT_MATH_CEIL => std.f64.ceil(x)
+        NAT_MATH_ROUND => js_math_round(x), NAT_MATH_TRUNC => std.f64.trunc(x), NAT_MATH_ABS => std.f64.abs(x)
+        NAT_MATH_SQRT => if x < 0.0 || std.f64.is_nan(x) { std.f64.NAN } else { std.f64.sqrt(x) }
+        NAT_MATH_SIGN => if std.f64.is_nan(x) || x == 0.0 { x } else if x > 0.0 { 1.0 } else { -1.0 }
+        NAT_MATH_SIN => fdlibm_sin(x), NAT_MATH_COS => fdlibm_cos(x), NAT_MATH_LOG => fdlibm_log(x)
+        _ => std.f64.NAN
+    })
+}
+
+priv fn call_native_promise_settle_bound(mut vm: Vm, fid: FnId, args: Vec<Value>, is_reject: bool) -> Value needs { HostBridge } fails { ExecError } {
+    let val = if args.is_empty() { Value.Undefined } else { args[0] }
+    let fidx = fid.raw.to_u64()
+    if vm.heap.functions[fidx].bound_data is .Some(.Promise(pid)) {
+        let pidx = pid.raw.to_u64()
+        if pidx < vm.heap.promises.len() && vm.heap.promises[pidx].resolve_gen == vm.heap.functions[fidx].promise_gen {
+            vm.heap.promises[pidx].resolve_gen += 1
+            if is_reject { reject_promise(mut vm, pid, val) } else { resolve_promise_spec(mut vm, pid, val)? }
+        }
+    }
+    .Undefined
+}
+
+priv fn call_native_promise_combinator_step(mut vm: Vm, fid: FnId, args: Vec<Value>, settled_mode: u8) -> Value needs { HostBridge } fails { ExecError } {
+    let val = if args.is_empty() { Value.Undefined } else { args[0] }
+    let .Some(.Object(step_oid)) = vm.heap.functions[fid.raw.to_u64()].bound_data else { return .Undefined }
+    if vm.heap.get_prop(step_oid, "called_box") is .Object(box_oid) {
+        if vm.heap.get_prop(box_oid, "called").is_truthy(vm.heap) { return .Undefined }
+        vm.heap.set_prop(box_oid, "called", .Bool(true))
+    }
+    let .Object(state_oid) = vm.heap.get_prop(step_oid, "state") else { return .Undefined }
+    let idx_n = vm.heap.get_prop(step_oid, "index").to_number(vm.heap).to_u64()
+    let stored: Value = if settled_mode == 0u8 { val } else {
+        let entry_oid = vm.heap.alloc_object(); let is_rej = settled_mode == 2u8
+        vm.heap.set_prop(entry_oid, "status", .Str(vm.heap.alloc_str(if is_rej { "rejected" } else { "fulfilled" })))
+        vm.heap.set_prop(entry_oid, if is_rej { "reason" } else { "value" }, val)
+        .Object(entry_oid)
+    }
+    if vm.heap.get_prop(state_oid, "results") is .Array(raid) { vm.heap.array_set(raid, idx_n, stored) }
+    let rem = vm.heap.get_prop(state_oid, "remaining").to_number(vm.heap) - 1.0
+    vm.heap.set_prop(state_oid, "remaining", .Number(rem))
+    if rem <= 0.0 {
+        let _ = invoke_value(mut vm, vm.heap.get_prop(state_oid, "resolve"), .Undefined, [vm.heap.get_prop(state_oid, "results")])?
+    }
+    .Undefined
+}
+
+priv fn call_native_promise_finally_step(mut vm: Vm, fid: FnId, args: Vec<Value>, is_reject: bool) -> Value needs { HostBridge } fails { ExecError } {
+    let val = if args.is_empty() { Value.Undefined } else { args[0] }
+    if vm.heap.functions[fid.raw.to_u64()].bound_data is .Some(cb)
+        && invoke_value(mut vm, cb, .Undefined, [])? is .Promise(rpid)
+    {
+        let cont_fn = vm.heap.alloc_bound_native_fn(
+            if is_reject { NAT_PROMISE_THROW_BOUND } else { NAT_PROMISE_RETURN_BOUND },
+            if is_reject { "rethrow" } else { "ret" }, .Some(val),
+        )
+        return promise_then(mut vm, rpid, .Function(cont_fn), .Undefined)
+    }
+    if is_reject { fail ExecError.JsThrow(val) }
+    val
+}
+
+priv fn call_native_regexp_ctor(mut vm: Vm, fid: FnId, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let flags_undef = args.len() < 2 || args[1] is .Undefined
+    if !args.is_empty() && is_js_object_like(args[0]) {
+        let m_v = { let sym_id = vm.sym_match; get_member_sym(mut vm, args[0], sym_id)? }
+        if if m_v is .Undefined { args[0] is .RegExp(_) } else { m_v.is_truthy(vm.heap) } {
+            if flags_undef && get_member(mut vm, args[0], "constructor")?.strict_eq(.Function(fid), vm.heap) { return args[0] }
+            if args[0] is .RegExp(rid) {
+                let ridx = rid.raw.to_u64()
+                let pat = vm.heap.regexps[ridx].pattern.clone()
+                let flg = if flags_undef { vm.heap.regexps[ridx].flags.clone() } else { to_string_vm(mut vm, args[1])? }
+                return .RegExp(compile_js_regexp_full(mut vm, pat, flg)?)
+            }
+            let src_v = get_member(mut vm, args[0], "source")?
+            let flg_v = if flags_undef { get_member(mut vm, args[0], "flags")? } else { args[1] }
+            return .RegExp(compile_js_regexp_full(mut vm, if src_v is .Undefined { "" } else { to_string_vm(mut vm, src_v)? }, if flg_v is .Undefined { "" } else { to_string_vm(mut vm, flg_v)? })?)
+        }
+    }
+    let pat = if args.is_empty() || args[0] is .Undefined { "" } else { to_string_vm(mut vm, args[0])? }
+    let flg = if flags_undef { "" } else { to_string_vm(mut vm, args[1])? }
+    .RegExp(compile_js_regexp_full(mut vm, pat, flg)?)
+}
+
+priv fn require_date_ms(mut vm: Vm, receiver: Value) -> f64 fails { ExecError } {
+    let .Some(ms) = receiver_date_ms(vm, receiver) else {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "this is not a Date object"))
+    }
+    ms
+}
+
+priv fn call_native_date_utc_part(mut vm: Vm, native_id: u32, receiver: Value) -> Value fails { ExecError } {
+    let norm = normalize_date_ms(require_date_ms(mut vm, receiver)?)
+    if std.f64.is_nan(norm) { return .Number(std.f64.NAN) }
+    let total_ms = norm.to_i64(); let day_ms: i64 = 86_400_000
+    let days = if total_ms >= 0 || total_ms % day_ms == 0 { total_ms / day_ms } else { total_ms / day_ms - 1 }
+    if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY { return .Number(std.f64.NAN) }
+    let rem_ms = (total_ms - days * day_ms).to_u64()
+    let d = std.time.civil_from_days(days)
+    .Number(match native_id {
+        NAT_DATE_GET_UTC_FULL_YEAR => d.year.to_f64(), NAT_DATE_GET_UTC_MONTH => (d.month.to_u64() - 1).to_f64()
+        NAT_DATE_GET_UTC_DATE => d.day.to_f64(), NAT_DATE_GET_UTC_HOURS => (rem_ms / 3_600_000).to_f64()
+        NAT_DATE_GET_UTC_MINUTES => ((rem_ms / 60_000) % 60).to_f64()
+        NAT_DATE_GET_UTC_SECONDS => ((rem_ms / 1000) % 60).to_f64(), _ => (rem_ms % 1000).to_f64()
+    })
+}
+
+priv fn call_native_date(mut vm: Vm, native_id: u32, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if native_id >= NAT_DATE_GET_UTC_FULL_YEAR && native_id <= NAT_DATE_GET_UTC_MS { return call_native_date_utc_part(mut vm, native_id, receiver)? }
+    match native_id {
+        NAT_DATE_CTOR => .Str(vm.heap.alloc_str(format_date_iso_ms(vm_date_now_ms(vm)) ?? "Invalid Date"))
+        NAT_DATE_NOW => .Number(vm_date_now_ms(vm))
+        NAT_DATE_PARSE => .Number(if args.is_empty() { std.f64.NAN } else { parse_date_string_ms_ext(to_string_vm(mut vm, args[0])?) })
+        NAT_DATE_GET_TIME => .Number(require_date_ms(mut vm, receiver)?)
+        NAT_DATE_TO_ISO_STRING => {
+            let .Some(iso) = format_date_iso_ms(require_date_ms(mut vm, receiver)?) else {
+                fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid time value"))
+            }
+            .Str(vm.heap.alloc_str(iso))
+        }
+        NAT_DATE_TO_STRING => {
+            let ms = require_date_ms(mut vm, receiver)?
+            .Str(vm.heap.alloc_str(if date_decompose_utc(ms).is_some() { "${format_date_only_string(ms)} ${format_time_only_string(ms)}" } else { "Invalid Date" }))
+        }
+        _ => .Undefined
+    }
+}
+
+priv fn call_native_global_conv(mut vm: Vm, native_id: u32, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    match native_id {
+        NAT_CONSOLE_LOG => {
+            let parts: Vec<str> = []; for a in args { parts.push(a.to_display(vm.heap)) }
+            vm.console_logs.push(std.text.join(parts, " ")); .Undefined
+        }
+        NAT_PARSE_INT => {
+            let s = if args.is_empty() { "undefined" } else { to_string_vm(mut vm, args[0])? }
+            let r: Value = if args.len() < 2 || args[1] is .Undefined { .Undefined } else { .Number(to_number_vm(mut vm, args[1])?) }
+            .Number(js_parse_int(s, r, vm.heap))
+        }
+        NAT_PARSE_FLOAT => .Number(js_parse_float(if args.is_empty() { "undefined" } else { to_string_vm(mut vm, args[0])? }))
+        NAT_NUMBER => {
+            if args.is_empty() { return .Number(0.0) }
+            let p = to_primitive_vm(mut vm, args[0], .Number)?
+            .Number(if p is .BigInt(bi) { bigint_to_f64(vm.heap, bi) } else { to_number_vm(mut vm, p)? })
+        }
+        NAT_STRING => {
+            if args.is_empty() { return .Str(vm.heap.empty_str_id()) }
+            if args[0] is .Str(sid) { return .Str(sid) }
+            if args[0] is .Symbol(sid) { return .Str(vm.heap.alloc_str(Value.Symbol(sid).to_display(vm.heap))) }
+            .Str(vm.heap.alloc_str_owned(to_string_vm(mut vm, args[0])?))
+        }
+        NAT_BOOLEAN => .Bool(!args.is_empty() && args[0].is_truthy(vm.heap))
+        NAT_IS_NAN => .Bool(std.f64.is_nan(if args.is_empty() { std.f64.NAN } else { to_number_vm(mut vm, args[0])? }))
+        NAT_IS_FINITE => .Bool(std.f64.is_finite(if args.is_empty() { std.f64.NAN } else { to_number_vm(mut vm, args[0])? }))
+        NAT_NUMBER_IS_NAN => .Bool(!args.is_empty() && args[0] is .Number(n) && std.f64.is_nan(n))
+        NAT_NUMBER_IS_FINITE => .Bool(!args.is_empty() && args[0] is .Number(n) && std.f64.is_finite(n))
+        NAT_NUMBER_IS_INTEGER => .Bool(!args.is_empty() && args[0] is .Number(n) && std.f64.is_finite(n) && std.f64.floor(n) == n)
+        _ => .Undefined
+    }
+}
+
+priv fn call_native_pre_es_override(mut vm: Vm, fid: FnId, native_id: u32, receiver: Value, args: Vec<Value>) -> Option<Value> needs { HostBridge } fails { ExecError } {
+    if native_id >= NAT_ANNEX_B_BASE && native_id <= NAT_ANNEX_B_END { return .Some(call_annex_b_native(mut vm, fid, native_id, receiver, args)? ?? .Undefined) }
+    if native_id >= NAT_WASM_BASE && native_id <= NAT_WASM_END { return .Some(call_wasm_native(mut vm, fid, native_id, receiver, args)? ?? .Undefined) }
+    if native_id >= NAT_TEMPORAL_BASE && native_id <= NAT_TEMPORAL_END { return .Some(call_temporal_native(mut vm, fid, native_id, receiver, args)? ?? .Undefined) }
+    if native_id >= NAT_INTL_BASE && native_id <= NAT_INTL_END { return .Some(call_intl_ext_native(mut vm, fid, native_id, receiver, args)? ?? .Undefined) }
+    match native_id {
+        NAT_GEN_SYMBOL_ITERATOR => .Some(vm.heap.functions[fid.raw.to_u64()].bound_data ?? receiver)
+        NAT_OBJECT_GET_OWN_PROP_NAMES => try_call_object_get_own_prop_names(mut vm, args)?
+        NAT_BOUND_FN => .Some(call_native_bound_fn(mut vm, fid, args)?)
+        NAT_DATE_GET_TZ_OFFSET => {
+            let ms = require_date_ms(mut vm, receiver)?
+            .Some(.Number(if std.f64.is_nan(normalize_date_ms(ms)) { std.f64.NAN } else { vm.tz_offset_minutes.to_f64() }))
+        }
+        NAT_REALM_OBJECT_CTOR => {
+            let proto = realm_ctor_proto(vm, fid) ?? vm.object_proto
+            if args.is_empty() || args[0] is .Undefined || args[0] is .Null { return .Some(.Object(vm.heap.alloc_object_with_proto(.Some(proto)))) }
+            .Some(if is_js_object_like(args[0]) { args[0] } else { box_primitive_object_in_realm(mut vm, args[0], fn_realm_global(vm, fid)) })
+        }
+        NAT_ARRAY_MAP | NAT_ARRAY_FILTER | NAT_ARRAY_REDUCE => try_call_array_hof_fast(mut vm, native_id, receiver, args)?
+        NAT_REGEXP_TEST => try_call_regexp_test_fast(mut vm, receiver, args)
+        _ => .None
+    }
+}
+
+priv fn call_native_symbol(mut vm: Vm, native_id: u32, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    match native_id {
+        NAT_SYMBOL_CTOR => .Symbol(vm.heap.alloc_symbol(if args.is_empty() || args[0] is .Undefined { .None } else { .Some(to_string_vm(mut vm, args[0])?) }))
+        NAT_SYMBOL_FOR => .Symbol(vm.heap.symbol_for(if args.is_empty() { "undefined" } else { to_string_vm(mut vm, args[0])? }))
+        NAT_SYMBOL_KEY_FOR => {
+            if !args.is_empty() && args[0] is .Symbol(sid) {
+                return match vm.heap.symbol_key_for(sid) { .Some(k) => .Str(vm.heap.alloc_str(k)), .None => .Undefined }
+            }
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Symbol.keyFor requires a symbol"))
+        }
+        _ => .Undefined
+    }
+}
+
+priv fn require_new_err(mut vm: Vm, name: str) -> ExecError {
+    .JsThrow(new_js_error(mut vm.heap, "TypeError", "Constructor $name requires 'new'"))
+}
+
+priv fn call_native_core(mut vm: Vm, fid: FnId, native_id: u32, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if native_id >= NAT_DATE_GET_UTC_FULL_YEAR && native_id <= NAT_DATE_GET_UTC_MS { return call_native_date_utc_part(mut vm, native_id, receiver)? }
+    match native_id {
+        NAT_CONSOLE_LOG | NAT_PARSE_INT | NAT_PARSE_FLOAT | NAT_NUMBER | NAT_STRING | NAT_BOOLEAN
+        | NAT_IS_NAN | NAT_IS_FINITE | NAT_NUMBER_IS_NAN | NAT_NUMBER_IS_FINITE | NAT_NUMBER_IS_INTEGER => call_native_global_conv(mut vm, native_id, args)?
+        NAT_ARRAY_IS_ARRAY => .Bool(!args.is_empty() && is_array_with_proxy(mut vm, args[0])?)
+        NAT_ARRAY_FROM => array_from_full(mut vm, receiver, args)?
+        NAT_OBJECT_KEYS => call_native_object_keys(mut vm, args)?
+        NAT_OBJECT_VALUES => call_native_object_values_entries(mut vm, args, false)?
+        NAT_OBJECT_ENTRIES => call_native_object_values_entries(mut vm, args, true)?
+        NAT_OBJECT_ASSIGN => call_native_object_assign(mut vm, args)?
+        NAT_OBJECT_CREATE => call_native_object_create(mut vm, args)?
+        NAT_OBJECT_GET_PROTO => get_prototype_of_value_vm(mut vm, if args.is_empty() { Value.Undefined } else { args[0] })?
+        NAT_OBJECT_SET_PROTO => call_native_object_set_proto(mut vm, args)?
+        NAT_JSON_STRINGIFY => json_stringify_full(mut vm, args)?
+        NAT_JSON_PARSE => json_parse_full(mut vm, args)?
+        NAT_MATH_FLOOR | NAT_MATH_CEIL | NAT_MATH_ROUND | NAT_MATH_TRUNC | NAT_MATH_ABS
+        | NAT_MATH_SQRT | NAT_MATH_SIGN | NAT_MATH_SIN | NAT_MATH_COS | NAT_MATH_LOG => call_native_math_unary(mut vm, native_id, args)?
+        NAT_MATH_MIN => call_native_math_minmax(mut vm, args, false)?
+        NAT_MATH_MAX => call_native_math_minmax(mut vm, args, true)?
+        NAT_MATH_POW => {
+            let x = if args.is_empty() { std.f64.NAN } else { to_number_vm(mut vm, args[0])? }
+            let y = if args.len() < 2 { std.f64.NAN } else { to_number_vm(mut vm, args[1])? }
+            .Number(js_pow(x, y))
+        }
+        NAT_PROMISE_CTOR => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Promise constructor cannot be invoked without 'new'"))
+        NAT_PROMISE_RESOLVE_STATIC => promise_resolve_static(mut vm, receiver, args)?
+        NAT_PROMISE_REJECT_STATIC => promise_reject_static(mut vm, receiver, args)?
+        NAT_PROMISE_ALL => promise_all_v2(mut vm, receiver, args)?
+        NAT_PROMISE_ALL_SETTLED => promise_all_settled_v2(mut vm, receiver, args)?
+        NAT_PROMISE_RACE => promise_race(mut vm, receiver, args)?
+        NAT_PROMISE_RESOLVE_BOUND => call_native_promise_settle_bound(mut vm, fid, args, false)?
+        NAT_PROMISE_REJECT_BOUND => call_native_promise_settle_bound(mut vm, fid, args, true)?
+        NAT_PROMISE_ALL_REJECT => {
+            if vm.heap.functions[fid.raw.to_u64()].bound_data is .Some(.Promise(pid)) { reject_promise(mut vm, pid, if args.is_empty() { Value.Undefined } else { args[0] }) }
+            .Undefined
+        }
+        NAT_PROMISE_ALL_STEP => call_native_promise_combinator_step(mut vm, fid, args, 0u8)?
+        NAT_PROMISE_ALL_SETTLED_FULFILL => call_native_promise_combinator_step(mut vm, fid, args, 1u8)?
+        NAT_PROMISE_ALL_SETTLED_REJECT => call_native_promise_combinator_step(mut vm, fid, args, 2u8)?
+        NAT_PROMISE_FINALLY_FULFILL => call_native_promise_finally_step(mut vm, fid, args, false)?
+        NAT_PROMISE_FINALLY_REJECT => call_native_promise_finally_step(mut vm, fid, args, true)?
+        NAT_PROMISE_RETURN_BOUND => vm.heap.functions[fid.raw.to_u64()].bound_data ?? .Undefined
+        NAT_PROMISE_THROW_BOUND => fail ExecError.JsThrow(vm.heap.functions[fid.raw.to_u64()].bound_data ?? .Undefined)
+        NAT_QUEUE_MICROTASK => {
+            if args.is_empty() || !(args[0] is .Function(_)) { fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "queueMicrotask requires a function")) }
+            vm.enqueue_callback_microtask(args[0]); .Undefined
+        }
+        NAT_REGEXP_CTOR => call_native_regexp_ctor(mut vm, fid, args)?
+        NAT_MAP_CTOR => fail require_new_err(mut vm, "Map")
+        NAT_SET_CTOR => fail require_new_err(mut vm, "Set")
+        NAT_ERROR_CTOR => construct_js_error_with_opts(mut vm, "Error", args)?
+        NAT_TYPE_ERROR_CTOR => construct_js_error_with_opts(mut vm, "TypeError", args)?
+        NAT_SYNTAX_ERROR_CTOR => construct_js_error_with_opts(mut vm, "SyntaxError", args)?
+        NAT_RANGE_ERROR_CTOR => construct_js_error_with_opts(mut vm, "RangeError", args)?
+        NAT_DATE_CTOR | NAT_DATE_NOW | NAT_DATE_PARSE | NAT_DATE_GET_TIME | NAT_DATE_TO_ISO_STRING | NAT_DATE_TO_STRING => call_native_date(mut vm, native_id, receiver, args)?
+        NAT_SYMBOL_CTOR | NAT_SYMBOL_FOR | NAT_SYMBOL_KEY_FOR => call_native_symbol(mut vm, native_id, args)?
+        NAT_ARRAY_BUFFER_CTOR => fail require_new_err(mut vm, "ArrayBuffer")
+        NAT_UINT8_ARRAY_CTOR => fail require_new_err(mut vm, "Uint8Array")
+        _ => .Undefined
+    }
+}
+
+priv fn call_native_inner(mut vm: Vm, fid: FnId, native_id: u32, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if call_native_pre_es_override(mut vm, fid, native_id, receiver, args)? is .Some(v) { return v }
+    if native_id >= 300 && call_es_native(mut vm, fid, native_id, receiver, args)? is .Some(v) { return v }
+    match native_id {
+        NAT_WEAK_MAP_CTOR => fail require_new_err(mut vm, "WeakMap")
+        NAT_WEAK_SET_CTOR => fail require_new_err(mut vm, "WeakSet")
+        NAT_OBJECT_FROM_ENTRIES => return object_from_entries_spec(mut vm, args)?
+        NAT_OBJECT_HAS_OWN | NAT_OBJECT_PROTO_HAS_OWN => if try_call_object_has_own_override(mut vm, native_id, receiver, args)? is .Some(v) { return v }
+        _ => {}
+    }
+    if native_id >= 200 && call_es_ext_native(mut vm, native_id, receiver, args)? is .Some(v) { return v }
+    call_native_core(mut vm, fid, native_id, receiver, args)?
+}

@@ -1,0 +1,178 @@
+namespace font_raster
+
+priv fn v1_read_u24(bytes: [u8], off: u64, limit: u64) -> u64 {
+    if off + 3 > limit || off + 3 > bytes.len() { return 0 }
+    (bytes[off].to_u64() << 16) | (bytes[off + 1].to_u64() << 8) | bytes[off + 2].to_u64()
+}
+
+priv fn v1_find_paint(face: Font, gid: u16) -> Option<u64> {
+    if !face.color.has_colr_v1 { return .None }
+    let bytes = face.sfnt_bytes.view_of()
+    let colr_off = face.color.colr_v1_off.to_u64()
+    let limit = std.num.min(colr_off + face.color.colr_v1_len.to_u64(), bytes.len())
+    if colr_off + 18 > limit { return .None }
+    let base_list = colr_off + color_u32(bytes, colr_off + 14, limit).to_u64()
+    if base_list + 4 > limit { return .None }
+    let num = color_u32(bytes, base_list, limit).to_u64()
+    if num == 0 || base_list + 4 + num * 6 > limit { return .None }
+    let (lo, hi) = (0u64, num)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let rec = base_list + 4 + mid * 6
+        let g = color_u16(bytes, rec, limit)
+        if g == gid {
+            let paint_abs = base_list + color_u32(bytes, rec + 2, limit).to_u64()
+            return if paint_abs < limit { .Some(paint_abs) } else { .None }
+        }
+        if g < gid { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn font_has_colr_v1_glyph(face: Font, gid: u16) -> bool { v1_find_paint(face, gid).is_some() }
+
+priv fn v1_palette_color(face: Font, pal_idx: u16, alpha_mul: f32) -> ColorRgba {
+    let base = if pal_idx == 0xFFFFu16 { ColorRgba {} }
+        else if pal_idx.to_u64() < face.color.palette.len() { face.color.palette[pal_idx.to_u64()] }
+        else { ColorRgba {} }
+    let a = std.num.clamp(std.f32.round(base.a.to_f32() * alpha_mul), 0.0, 255.0).to_u8()
+    ColorRgba { r: base.r, g: base.g, b: base.b, a }
+}
+
+priv fn v1_fill_from_mask(color: ColorRgba, mask: Option<RasterGlyph>, size_px: f32) -> RasterGlyph {
+    if mask is .Some(m) {
+        if m.width == 0u32 || m.height == 0u32 { return RasterGlyph {} }
+        let n = m.width.to_u64() * m.height.to_u64()
+        let rgba: Vec<u8> = Vec.filled(n * 4, 0u8)
+        let alpha: Vec<u8> = Vec.filled(n, 0u8)
+        for i in 0..n {
+            let cov = m.alpha[i].to_u32()
+            if cov == 0u32 { continue }
+            let a = ((cov * color.a.to_u32() + 127u32) / 255u32).to_u8()
+            let di = i * 4
+            rgba[di] = color.r; rgba[di + 1] = color.g; rgba[di + 2] = color.b; rgba[di + 3] = a
+            alpha[i] = a
+        }
+        return RasterGlyph { width: m.width, height: m.height, bearing_x: m.bearing_x, bearing_y: m.bearing_y, alpha, rgba }
+    }
+    let dim = std.num.clamp(std.f32.ceil(size_px), 1.0, 512.0).to_u64()
+    let rgba: Vec<u8> = Vec.filled(dim * dim * 4, 0u8)
+    let alpha: Vec<u8> = Vec.filled(dim * dim, color.a)
+    for i in 0..dim * dim {
+        let di = i * 4
+        rgba[di] = color.r; rgba[di + 1] = color.g; rgba[di + 2] = color.b; rgba[di + 3] = color.a
+    }
+    RasterGlyph { width: dim.to_u32(), height: dim.to_u32(), bearing_x: 0, bearing_y: dim.to_i32(), alpha, rgba }
+}
+
+priv fn v1_gradient_color(face: Font, paint_abs: u64, limit: u64, bytes: [u8]) -> ColorRgba {
+    let cl = paint_abs + v1_read_u24(bytes, paint_abs + 1, limit)
+    let n_stops = if cl + 3 <= limit { color_u16(bytes, cl + 1, limit).to_u64() } else { 0 }
+    if n_stops == 0 || cl + 3 + n_stops * 6 > limit { return ColorRgba { r: 128u8, g: 128u8, b: 128u8, a: 255u8 } }
+    let (sr, sg, sb, sa) = (0u64, 0u64, 0u64, 0u64)
+    for i in 0..n_stops {
+        let sp = cl + 3 + i * 6
+        let alpha_mul = std.num.clamp(color_u16(bytes, sp + 4, limit).to_i16().to_f32() / 16384.0, 0.0, 1.0)
+        let c = v1_palette_color(face, color_u16(bytes, sp + 2, limit), alpha_mul)
+        sr += c.r.to_u64(); sg += c.g.to_u64(); sb += c.b.to_u64(); sa += c.a.to_u64()
+    }
+    ColorRgba { r: (sr / n_stops).to_u8(), g: (sg / n_stops).to_u8(), b: (sb / n_stops).to_u8(), a: (sa / n_stops).to_u8() }
+}
+
+priv fn v1_blit_over(mut rgba: Vec<u8>, w: u64, min_x: i32, top_y: i32, src: RasterGlyph) {
+    let (ox, oy, sw) = ((src.bearing_x - min_x).to_u64(), (top_y - src.bearing_y).to_u64(), src.width.to_u64())
+    for y in 0..src.height.to_u64() {
+        for x in 0..sw {
+            let si = (y * sw + x) * 4
+            let a = src.rgba[si + 3]
+            if a != 0u8 {
+                blend_color_over(mut rgba, ((oy + y) * w + ox + x) * 4, src.rgba[si], src.rgba[si + 1], src.rgba[si + 2], a)
+            }
+        }
+    }
+}
+
+priv fn v1_over_images(top: RasterGlyph, bottom: RasterGlyph) -> RasterGlyph {
+    if top.width == 0u32 || top.height == 0u32 { return bottom.clone() }
+    if bottom.width == 0u32 || bottom.height == 0u32 { return top.clone() }
+    let min_x = std.num.min(top.bearing_x, bottom.bearing_x)
+    let max_x = std.num.max(top.bearing_x + top.width.to_i32(), bottom.bearing_x + bottom.width.to_i32())
+    let top_y = std.num.max(top.bearing_y, bottom.bearing_y)
+    let bot_y = std.num.min(top.bearing_y - top.height.to_i32(), bottom.bearing_y - bottom.height.to_i32())
+    let (w, h) = ((max_x - min_x).to_u64(), (top_y - bot_y).to_u64())
+    if w == 0 || h == 0 || w * h > COLOR_MAX_BITMAP_BYTES { return top.clone() }
+    let rgba: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    let alpha: Vec<u8> = Vec.filled(w * h, 0u8)
+    v1_blit_over(mut rgba, w, min_x, top_y, bottom)
+    v1_blit_over(mut rgba, w, min_x, top_y, top)
+    for i in 0..w * h { alpha[i] = rgba[i * 4 + 3] }
+    RasterGlyph { width: w.to_u32(), height: h.to_u32(), bearing_x: min_x, bearing_y: top_y, alpha, rgba }
+}
+
+priv fn v1_render_paint(
+    face: Font, paint_abs: u64, mask: Option<RasterGlyph>,
+    size_px: f32, subpx_x: u8, depth: u32, mut scratch: RasterScratch,
+) -> Option<RasterGlyph> {
+    if depth > 16u32 { return .None }
+    let bytes = face.sfnt_bytes.view_of()
+    let colr_off = face.color.colr_v1_off.to_u64()
+    let limit = std.num.min(colr_off + face.color.colr_v1_len.to_u64(), bytes.len())
+    if paint_abs >= limit { return .None }
+    let fmt = bytes[paint_abs]
+    if fmt == 1u8 {
+        if paint_abs + 6 > limit || colr_off + 22 > limit { return .None }
+        let num_layers = bytes[paint_abs + 1].to_u64()
+        let first_idx = color_u32(bytes, paint_abs + 2, limit).to_u64()
+        let layer_list = colr_off + color_u32(bytes, colr_off + 18, limit).to_u64()
+        if layer_list + 4 > limit { return .None }
+        let total = color_u32(bytes, layer_list, limit).to_u64()
+        let acc = RasterGlyph {}
+        for li in 0..std.num.min(num_layers, total - std.num.min(first_idx, total)) {
+            let rec = layer_list + 4 + (first_idx + li) * 4
+            if rec + 4 > limit { break }
+            let child_abs = layer_list + color_u32(bytes, rec, limit).to_u64()
+            if v1_render_paint(face, child_abs, mask, size_px, subpx_x, depth + 1u32, mut scratch) is .Some(child) {
+                acc = v1_over_images(acc, child)
+            }
+        }
+        return if acc.width == 0u32 { .None } else { .Some(acc) }
+    }
+    if fmt == 2u8 || fmt == 3u8 {
+        if paint_abs + 5 > limit { return .None }
+        let alpha_mul = std.num.clamp(color_u16(bytes, paint_abs + 3, limit).to_i16().to_f32() / 16384.0, 0.0, 1.0)
+        return .Some(v1_fill_from_mask(v1_palette_color(face, color_u16(bytes, paint_abs + 1, limit), alpha_mul), mask, size_px))
+    }
+    if fmt >= 4u8 && fmt <= 9u8 { return .Some(v1_fill_from_mask(v1_gradient_color(face, paint_abs, limit, bytes), mask, size_px)) }
+    if fmt == 10u8 {
+        if paint_abs + 6 > limit { return .None }
+        let glyph_mask = rasterize_outline_alpha(face, color_u16(bytes, paint_abs + 4, limit), size_px, subpx_x, mut scratch)
+        if glyph_mask.width == 0u32 || glyph_mask.height == 0u32 { return .None }
+        return v1_render_paint(face, paint_abs + v1_read_u24(bytes, paint_abs + 1, limit), .Some(glyph_mask), size_px, subpx_x, depth + 1u32, mut scratch)
+    }
+    if fmt == 11u8 {
+        if paint_abs + 3 > limit { return .None }
+        let .Some(child_abs) = v1_find_paint(face, color_u16(bytes, paint_abs + 1, limit)) else { return .None }
+        return v1_render_paint(face, child_abs, mask, size_px, subpx_x, depth + 1u32, mut scratch)
+    }
+    if fmt >= 12u8 && fmt <= 31u8 {
+        if paint_abs + 4 > limit { return .None }
+        return v1_render_paint(face, paint_abs + v1_read_u24(bytes, paint_abs + 1, limit), mask, size_px, subpx_x, depth + 1u32, mut scratch)
+    }
+    if fmt == 32u8 {
+        if paint_abs + 8 > limit { return .None }
+        let src = v1_render_paint(face, paint_abs + v1_read_u24(bytes, paint_abs + 1, limit), mask, size_px, subpx_x, depth + 1u32, mut scratch)
+        let back = v1_render_paint(face, paint_abs + v1_read_u24(bytes, paint_abs + 5, limit), mask, size_px, subpx_x, depth + 1u32, mut scratch)
+        return match (src, back) {
+            (.Some(s), .Some(b)) => .Some(v1_over_images(s, b))
+            (.Some(s), .None) => .Some(s)
+            (.None, .Some(b)) => .Some(b)
+            (.None, .None) => .None
+        }
+    }
+    .None
+}
+
+priv fn rasterize_colr_v1_glyph(face: Font, gid: u16, size_px: f32, subpx_x: u8, mut scratch: RasterScratch) -> Option<RasterGlyph> {
+    let .Some(paint_abs) = v1_find_paint(face, gid) else { return .None }
+    v1_render_paint(face, paint_abs, .None, size_px, subpx_x, 0u32, mut scratch)
+}

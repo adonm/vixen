@@ -1,0 +1,622 @@
+namespace js_aot_core
+
+// Try 3: TypedArray / Explicit `std.simd.f64x4` Loop Lowerer (`typedarray-math` & `matrix-dot-simd`)
+
+@derive(Copy)
+priv enum AffineOff { Zero, Const(i32), Reg(u32), MulRegs(u32, u32) }
+
+@derive(Copy)
+priv enum AffineStride { One, Const(i32), Reg(u32) }
+
+@derive(Copy)
+priv enum InnerLim { Reg(u32), Const(i32) }
+
+@derive(Copy)
+priv struct AffineIdx { off: AffineOff, stride: AffineStride, has_k: bool }
+
+priv fn emit_affine_off(mut instrs: Vec<RegInstr>, dst: u32, off: AffineOff, pc32: u32) {
+    match off {
+        .Zero => push_op(mut instrs, .ConstI32 { dst, val: 0i32 })
+        .Const(v) => push_op(mut instrs, .ConstI32 { dst, val: v })
+        .Reg(r) => push_op(mut instrs, .MoveI32 { dst, src: r })
+        .MulRegs(r1, r2) => push_op(mut instrs, .MulI32Ovf { dst, lhs: r1, rhs: r2, deopt_pc: pc32 })
+    }
+}
+
+priv fn emit_affine_stride(mut instrs: Vec<RegInstr>, dst: u32, st: AffineStride) {
+    match st {
+        .One => push_op(mut instrs, .ConstI32 { dst, val: 1i32 })
+        .Const(v) => push_op(mut instrs, .ConstI32 { dst, val: v })
+        .Reg(r) => push_op(mut instrs, .MoveI32 { dst, src: r })
+    }
+}
+
+priv fn emit_inner_lim(mut instrs: Vec<RegInstr>, tmp_lim: u32, lim: InnerLim) -> u32 {
+    match lim { .Reg(r) => r, .Const(v) => { push_op(mut instrs, .ConstI32 { dst: tmp_lim, val: v }); tmp_lim } }
+}
+
+priv struct SimdLoopScan {
+    f64_var_base: Map<str, u32>, f64_vars_raw: Vec<(str, u32, u32)>, f64_regs_raw: Vec<(u32, u32, u32)>, next_f64_base: u32
+    u8_var_base: Map<str, u32>, u8_vars_raw: Vec<(str, u32, u32)>, u8_regs_raw: Vec<(u32, u32, u32)>, next_u8_base: u32
+    written_f64_bases: Set<u32>, written_u8_bases: Set<u32>
+    env_i32_map: Map<str, u32>, env_i32_vars: Vec<(str, u32)>, next_reg: u32
+    // Reg kind: 0=i32, 1=f64, 2=f64_arr, 3=u8_arr, 4=Math, 5=Math.floor
+    reg_kind: Map<u32, u8>, reg_arr_base: Map<u32, u32>, reg_arr_len: Map<u32, u32>
+    reads: Set<u32>, writes: Set<u32>
+}
+
+@derive(Copy)
+priv struct SimdInnerDotAdd { ihdr: u64, ibe: u64, idx_r: u32, lim_spec: InnerLim, dot_r: u32, xb: u32, yb: u32, dv: f64, u8b: u32, u8m: u32 }
+
+priv struct SimdStridedDot {
+    ihdr: u64, ibe: u64, idx_r: u32, lim_spec: InnerLim, dot_r: u32
+    xb: u32, xoff: AffineOff, xstr: AffineStride, yb: u32, yoff: AffineOff, ystr: AffineStride
+}
+
+priv fn record_simd_arr_reg(mut st: SimdLoopScan, du: u32, kind: u8, base: u32, ln: u32) {
+    st.reg_kind.insert(du, kind); st.reg_arr_base.insert(du, base); st.reg_arr_len.insert(du, ln)
+}
+
+priv fn intern_simd_arr_var(vname: str, ln: u32, mut var_base: Map<str, u32>, mut vars_raw: Vec<(str, u32, u32)>, mut next_base: u32) -> u32 {
+    if var_base.get_cloned(vname) is .Some(b) { return b }
+    let b = next_base
+    var_base.insert(vname.clone(), b); vars_raw.push((vname.clone(), ln, b)); next_base += ln; b
+}
+
+priv fn prescan_simd_live_regs(vm: web_js.Vm, sess: web_js.RegSession, rc: web_js.RegChunk, header_pc: u64, backedge_pc: u64, mut st: SimdLoopScan) {
+    let (loop_reads, _) = collect_loop_io_sets(rc, header_pc, backedge_pc + 1u64)
+    for r in 0u32..rc.num_regs.to_u32() {
+        if !loop_reads.contains(r) { continue }
+        let .Some(v) = sess.reg_opt(r.to_u64()) else { continue }
+        if !v.is_uint8_array() { continue }
+        let .Some(meta) = vm.typed_array_meta(v.as_uint8_array()) else { continue }
+        let ln = meta.length.to_u32()
+        if meta.kind == .Float64 {
+            let b = st.next_f64_base; st.f64_regs_raw.push((r, ln, b)); st.next_f64_base += ln
+            record_simd_arr_reg(mut st, r, 2u8, b, ln)
+        } else if meta.kind == .Uint8 {
+            let b = st.next_u8_base; st.u8_regs_raw.push((r, ln, b)); st.next_u8_base += ln
+            record_simd_arr_reg(mut st, r, 3u8, b, ln)
+        }
+    }
+}
+
+priv fn scan_simd_get_var(vm: web_js.Vm, sess: web_js.RegSession, vname: str, du: u32, mut st: SimdLoopScan) -> bool {
+    if vname == "Math" { st.reg_kind.insert(du, 4u8); return true }
+    let .Some(nv) = vm.read_env_var_nan(sess.cur_env(), vname) else { return false }
+    if nv.is_uint8_array() {
+        let .Some(meta) = vm.typed_array_meta(nv.as_uint8_array()) else { return false }
+        let ln = meta.length.to_u32()
+        if meta.kind == .Float64 {
+            let base = intern_simd_arr_var(vname, ln, mut st.f64_var_base, mut st.f64_vars_raw, mut st.next_f64_base)
+            record_simd_arr_reg(mut st, du, 2u8, base, ln); true
+        } else if meta.kind == .Uint8 {
+            let base = intern_simd_arr_var(vname, ln, mut st.u8_var_base, mut st.u8_vars_raw, mut st.next_u8_base)
+            record_simd_arr_reg(mut st, du, 3u8, base, ln); true
+        } else { false }
+    } else if nv.is_smi() {
+        st.reg_kind.insert(du, 0u8)
+        intern_env_i32_var(vm, sess, vname, mut st.env_i32_map, mut st.env_i32_vars, mut st.next_reg)
+    } else { false }
+}
+
+priv fn scan_simd_inc_jump(vm: web_js.Vm, sess: web_js.RegSession, rc: web_js.RegChunk, ch: web_js.Chunk, tu: u64, header_pc: u64, exit_pc: u64, mut st: SimdLoopScan) -> bool {
+    if tu < header_pc { return false }
+    if tu <= exit_pc { return true }
+    if tu + 2u64 < rc.ops.len() && rc.ops[tu] is .GetVarR(_, ni_lim, _) && rc.ops[tu + 1u64] is .LtRRJumpFalse(_, _, _) && rc.ops[tu + 2u64] is .Jump(_) {
+        return intern_env_i32_var(vm, sess, ch.names[ni_lim.to_u64()], mut st.env_i32_map, mut st.env_i32_vars, mut st.next_reg)
+    }
+    tu + 1u64 < rc.ops.len() && rc.ops[tu] is .LtRIJumpFalse(_, _, _) && rc.ops[tu + 1u64] is .Jump(_)
+}
+
+priv fn is_simd_pure_i32_scan_op(op: web_js.RegOp) -> bool {
+    if reg_op_basic_bit_dst(op).is_some() || reg_op_shift_dst(op).is_some() || reg_op_is_noop_meta(op) || reg_op_is_inc_dec(op) { return true }
+    match op { .LoadSmi(_, _) | .AddRI(_, _, _) | .AddI32RR(_, _, _) | .AddI32RI(_, _, _) | .SubRI(_, _, _) | .MulRI(_, _, _) | .NegR(_, _) => true, _ => false }
+}
+
+priv fn scan_simd_elem_or_call(ch: web_js.Chunk, op: web_js.RegOp, mut st: SimdLoopScan) -> bool {
+    match op {
+        .GetElemR(dst, arr_r, _) => {
+            let ak = st.reg_kind.get_cloned(arr_r.to_u32()) ?? 99u8
+            if ak == 2u8 { st.reg_kind.insert(dst.to_u32(), 1u8); true }
+            else if ak == 3u8 { st.reg_kind.insert(dst.to_u32(), 0u8); true }
+            else { false }
+        }
+        .SetElemR(arr_r, _, _) => {
+            let aru = arr_r.to_u32(); let ak = st.reg_kind.get_cloned(aru) ?? 99u8
+            if ak == 2u8 { if st.reg_arr_base.get_cloned(aru) is .Some(ab) { st.written_f64_bases.insert(ab) }; true }
+            else if ak == 3u8 { if st.reg_arr_base.get_cloned(aru) is .Some(ab) { st.written_u8_bases.insert(ab) }; true }
+            else { false }
+        }
+        .GetPropR(dst, obj_r, ni, _) => {
+            if (st.reg_kind.get_cloned(obj_r.to_u32()) ?? 0u8) != 4u8 || ch.names[ni.to_u64()] != "floor" { return false }
+            st.reg_kind.insert(dst.to_u32(), 5u8); true
+        }
+        .CallBoundR(dst, recv, callee_r, _, argc) => {
+            if (st.reg_kind.get_cloned(recv.to_u32()) ?? 0u8) != 4u8 || (st.reg_kind.get_cloned(callee_r.to_u32()) ?? 0u8) != 5u8 || argc != 1u8 { return false }
+            st.reg_kind.insert(dst.to_u32(), 0u8); true
+        }
+        .CallMethodR(dst, recv, ni, _, argc, _) => {
+            if (st.reg_kind.get_cloned(recv.to_u32()) ?? 0u8) != 4u8 || ch.names[ni.to_u64()] != "floor" || argc != 1u8 { return false }
+            st.reg_kind.insert(dst.to_u32(), 0u8); true
+        }
+        _ => false
+    }
+}
+
+priv fn scan_simd_op(vm: web_js.Vm, sess: web_js.RegSession, rc: web_js.RegChunk, ch: web_js.Chunk, header_pc: u64, exit_pc: u64, op: web_js.RegOp, mut st: SimdLoopScan) -> bool {
+    reg_op_io_regs(op, mut st.reads, mut st.writes)
+    if is_simd_pure_i32_scan_op(op) { return true }
+    match op {
+        .GetVarR(dst, ni, _) => scan_simd_get_var(vm, sess, ch.names[ni.to_u64()], dst.to_u32(), mut st)
+        .SetVarR(ni, src, _, _) => {
+            if st.reg_kind.get_cloned(src.to_u32()) == .Some(1u8) { return false }
+            intern_env_i32_var(vm, sess, ch.names[ni.to_u64()], mut st.env_i32_map, mut st.env_i32_vars, mut st.next_reg)
+        }
+        .LoadConst(dst, ci) => {
+            let cidx = ci.to_u64()
+            if cidx >= rc.consts.len() { return false }
+            if rc.consts[cidx].is_f64() { st.reg_kind.insert(dst.to_u32(), 1u8); true } else { rc.consts[cidx].is_smi() }
+        }
+        .GetElemR(_, _, _) | .SetElemR(_, _, _) | .GetPropR(_, _, _, _) | .CallBoundR(_, _, _, _, _) | .CallMethodR(_, _, _, _, _, _) => scan_simd_elem_or_call(ch, op, mut st)
+        .AddRR(dst, a, b) | .SubRR(dst, a, b) | .MulRR(dst, a, b) | .DivRR(dst, a, b) => {
+            if (st.reg_kind.get_cloned(a.to_u32()) ?? 0u8) == 1u8 || (st.reg_kind.get_cloned(b.to_u32()) ?? 0u8) == 1u8 { st.reg_kind.insert(dst.to_u32(), 1u8) }
+            true
+        }
+        .Move(dst, src) => {
+            let su = src.to_u32(); let du = dst.to_u32()
+            if st.reg_kind.get_cloned(su) is .Some(sk) && sk >= 2u8 {
+                st.reg_kind.insert(du, sk)
+                if st.reg_arr_base.get_cloned(su) is .Some(sb) { st.reg_arr_base.insert(du, sb) }
+                if st.reg_arr_len.get_cloned(su) is .Some(sl) { st.reg_arr_len.insert(du, sl) }
+            }
+            true
+        }
+        .Jump(t) => t.to_u64() >= header_pc
+        .IncRJump(_, t) => scan_simd_inc_jump(vm, sess, rc, ch, t.to_u64(), header_pc, exit_pc, mut st)
+        .JumpIfFalse(_, t) | .LtRIJumpFalse(_, _, t) | .LeRIJumpFalse(_, _, t) | .LtRRJumpFalse(_, _, t)
+        | .IncRLtRIJump(_, _, t) | .IncRLtRRJump(_, _, t) => { let tu = t.to_u64(); tu >= header_pc && tu <= exit_pc }
+        _ => false
+    }
+}
+
+priv fn set_fk_local(du: u32, dk: u8, num_locals: u32, mut fk: Map<u32, u8>, mut reg_kind: Map<u32, u8>) {
+    fk.insert(du, dk)
+    if dk == 1u8 && du < num_locals { reg_kind.insert(du, 1u8) }
+}
+
+priv fn step_f64_local_prop_op(rc: web_js.RegChunk, ch: web_js.Chunk, op: web_js.RegOp, st: SimdLoopScan, mut fk: Map<u32, u8>, mut reg_kind: Map<u32, u8>) {
+    let num_locals = rc.num_locals.to_u32()
+    if reg_op_basic_bit_dst(op) is .Some(du) { fk.insert(du, 0u8); return }
+    if reg_op_shift_dst(op) is .Some(du) { fk.insert(du, 0u8); return }
+    match op {
+        .GetVarR(dst, ni, _) => {
+            let vn = ch.names[ni.to_u64()]
+            let k: u8 = if vn == "Math" { 4u8 } else if st.f64_var_base.contains(vn) { 2u8 } else if st.u8_var_base.contains(vn) { 3u8 } else { 0u8 }
+            fk.insert(dst.to_u32(), k)
+        }
+        .LoadConst(dst, ci) => set_fk_local(dst.to_u32(), if rc.consts[ci.to_u64()].is_f64() { 1u8 } else { 0u8 }, num_locals, mut fk, mut reg_kind)
+        .GetElemR(dst, arr_r, _) => {
+            let ak = fk.get_cloned(arr_r.to_u32()) ?? (reg_kind.get_cloned(arr_r.to_u32()) ?? 0u8)
+            set_fk_local(dst.to_u32(), if ak == 2u8 { 1u8 } else { 0u8 }, num_locals, mut fk, mut reg_kind)
+        }
+        .AddRR(d, a, b) | .SubRR(d, a, b) | .MulRR(d, a, b) => {
+            let dk: u8 = if (fk.get_cloned(a.to_u32()) ?? 0u8) == 1u8 || (fk.get_cloned(b.to_u32()) ?? 0u8) == 1u8 { 1u8 } else { 0u8 }
+            set_fk_local(d.to_u32(), dk, num_locals, mut fk, mut reg_kind)
+        }
+        .DivRR(d, _, _) => set_fk_local(d.to_u32(), 1u8, num_locals, mut fk, mut reg_kind)
+        .Move(d, s) => set_fk_local(d.to_u32(), fk.get_cloned(s.to_u32()) ?? 0u8, num_locals, mut fk, mut reg_kind)
+        .LoadSmi(d, _) => {
+            let du = d.to_u32()
+            fk.insert(du, if du < num_locals && (reg_kind.get_cloned(du) ?? 0u8) == 1u8 { 1u8 } else { 0u8 })
+        }
+        .AddRI(d, _, _) | .AddI32RR(d, _, _) | .AddI32RI(d, _, _) | .SubRI(d, _, _) | .MulRI(d, _, _)
+        | .NegR(d, _) | .CallBoundR(d, _, _, _, _) | .CallMethodR(d, _, _, _, _, _) => fk.insert(d.to_u32(), 0u8)
+        .GetPropR(d, _, _, _) => fk.insert(d.to_u32(), 5u8)
+        _ => {}
+    }
+}
+
+priv fn propagate_simd_f64_locals(rc: web_js.RegChunk, ch: web_js.Chunk, header_pc: u64, backedge_pc: u64, mut st: SimdLoopScan) {
+    let orig_regs = rc.num_regs.to_u32(); let num_locals = rc.num_locals.to_u32()
+    for _ in 0u32..3u32 {
+        let fk: Map<u32, u8> = Map.new()
+        for r in 0u32..orig_regs {
+            let rk = st.reg_kind.get_cloned(r) ?? 0u8
+            fk.insert(r, if r < num_locals || rk >= 2u8 { rk } else { 0u8 })
+        }
+        for pc in header_pc..(backedge_pc + 1u64) { step_f64_local_prop_op(rc, ch, rc.ops[pc], st, mut fk, mut st.reg_kind) }
+    }
+}
+
+priv fn match_simd_inc_r_inner_header(rc: web_js.RegChunk, ch: web_js.Chunk, header_pc: u64, exit_pc: u64, pc: u64, ir: u16, ih: u64, env_i32_map: Map<str, u32>) -> Option<(u64, u16, InnerLim)> {
+    if ih > header_pc && ih < pc {
+        if rc.ops[ih] is .LtRRJumpFalse(cr, lr, _) && cr == ir { return .Some((ih, ir, .Reg(lr.to_u32()))) }
+        if rc.ops[ih] is .LtRIJumpFalse(cr, lim_imm, _) && cr == ir { return .Some((ih, ir, .Const(lim_imm))) }
+        if ih + 1u64 < pc && rc.ops[ih] is .GetVarR(_, ni_lim, _) && rc.ops[ih + 1u64] is .LtRRJumpFalse(cr, _, _) && cr == ir {
+            if env_i32_map.get_cloned(ch.names[ni_lim.to_u64()]) is .Some(lim_sreg) { return .Some((ih, ir, .Reg(lim_sreg))) }
+        }
+        return .None
+    }
+    if ih <= exit_pc || ih + 1u64 >= rc.ops.len() { return .None }
+    if ih + 2u64 < rc.ops.len() && rc.ops[ih] is .GetVarR(_, ni_lim, _) && rc.ops[ih + 1u64] is .LtRRJumpFalse(cr, _, _) && cr == ir && rc.ops[ih + 2u64] is .Jump(fb_body) {
+        let fbu = fb_body.to_u64()
+        if fbu >= header_pc + 2u64 && fbu < pc {
+            if env_i32_map.get_cloned(ch.names[ni_lim.to_u64()]) is .Some(lim_sreg) { return .Some((fbu - 2u64, ir, .Reg(lim_sreg))) }
+        }
+    } else if rc.ops[ih] is .LtRIJumpFalse(cr, lim_imm, _) && cr == ir && rc.ops[ih + 1u64] is .Jump(fb_body) {
+        let fbu = fb_body.to_u64()
+        if fbu >= header_pc + 1u64 && fbu < pc { return .Some((fbu - 1u64, ir, .Const(lim_imm))) }
+    }
+    .None
+}
+
+priv fn match_simd_inner_backedge(rc: web_js.RegChunk, ch: web_js.Chunk, header_pc: u64, exit_pc: u64, pc: u64, env_i32_map: Map<str, u32>) -> Option<(u64, u16, InnerLim)> {
+    match rc.ops[pc] {
+        .IncRLtRRJump(ir, lr, ihdr_u32) => .Some((ihdr_u32.to_u64(), ir, .Reg(lr.to_u32())))
+        .IncRLtRIJump(ir, lim_imm, ihdr_u32) => .Some((ihdr_u32.to_u64(), ir, .Const(lim_imm)))
+        .IncRJump(ir, ihdr_u32) => match_simd_inc_r_inner_header(rc, ch, header_pc, exit_pc, pc, ir, ihdr_u32.to_u64(), env_i32_map)
+        _ => .None
+    }
+}
+
+priv struct InnerBodyAnalysis {
+    ir: u16, ir_u: u32, fa_b: Option<u32>, fb_b: Option<u32>, delta_v: Option<f64>, dot_r_opt: Option<u32>
+    u8_b: Option<u32>, u8_m: u32, has_inner_set_f64: bool, has_inner_u8: bool
+    aff_map: Map<u32, AffineIdx>, sym_reg: Map<u32, u32>, sym_mul: Map<u32, (u32, u32)>, const_i32: Map<u32, i32>
+    dot_loads: Vec<(u32, AffineIdx)>, scan_kind: Map<u32, u8>, scan_base: Map<u32, u32>
+}
+
+priv fn clear_affine_reg(mut a: InnerBodyAnalysis, du: u32) {
+    let _ = a.const_i32.remove(du); let _ = a.sym_reg.remove(du); let _ = a.sym_mul.remove(du); let _ = a.aff_map.remove(du)
+}
+
+priv fn make_affine_off(sym_reg: Map<u32, u32>, sym_mul: Map<u32, (u32, u32)>, r: u32) -> AffineOff {
+    if sym_mul.get_cloned(r) is .Some((m1, m2)) { .MulRegs(m1, m2) } else { .Reg(sym_reg.get_cloned(r) ?? r) }
+}
+
+priv fn track_inner_add_rr(rc: web_js.RegChunk, reg_kind: Map<u32, u8>, k: u64, pc: u64, d: u16, av: u16, bv: u16, mut a: InnerBodyAnalysis) {
+    let du = d.to_u32(); let au = av.to_u32(); let bu = bv.to_u32()
+    let afa_opt = a.aff_map.get_cloned(au); let afb_opt = a.aff_map.get_cloned(bu)
+    let off_a = make_affine_off(a.sym_reg, a.sym_mul, au); let off_b = make_affine_off(a.sym_reg, a.sym_mul, bu)
+    clear_affine_reg(mut a, du)
+    if bu == a.ir_u && au != a.ir_u { a.aff_map.insert(du, AffineIdx { off: off_a, stride: .One, has_k: true }) }
+    else if au == a.ir_u && bu != a.ir_u { a.aff_map.insert(du, AffineIdx { off: off_b, stride: .One, has_k: true }) }
+    else if afa_opt is .Some(af) && af.has_k && af.off is .Zero && bu != a.ir_u { a.aff_map.insert(du, AffineIdx { off: off_b, stride: af.stride, has_k: true }) }
+    else if afb_opt is .Some(af) && af.has_k && af.off is .Zero && au != a.ir_u { a.aff_map.insert(du, AffineIdx { off: off_a, stride: af.stride, has_k: true }) }
+    if du < rc.num_locals.to_u32() && (d == av || d == bv) && (reg_kind.get_cloned(du) ?? 0u8) == 1u8 { a.dot_r_opt = .Some(du); return }
+    let next_k = k + 1u64
+    if next_k < pc && rc.ops[next_k] is .CheckInit(_) { next_k += 1u64 }
+    if next_k < pc && rc.ops[next_k] is .Move(md, ms) && ms == d && (md == av || md == bv) && md < rc.num_locals && (reg_kind.get_cloned(md.to_u32()) ?? 0u8) == 1u8 {
+        a.dot_r_opt = .Some(md.to_u32())
+    }
+}
+
+priv fn step_inner_move_op(du: u32, su: u32, mut a: InnerBodyAnalysis) {
+    let sc = a.const_i32.get_cloned(su); let sr = a.sym_reg.get_cloned(su); let sm = a.sym_mul.get_cloned(su)
+    let af = a.aff_map.get_cloned(su); let sk = a.scan_kind.get_cloned(su); let sb = a.scan_base.get_cloned(su)
+    clear_affine_reg(mut a, du)
+    if sc is .Some(v) { a.const_i32.insert(du, v) }; if sr is .Some(v) { a.sym_reg.insert(du, v) }
+    if sm is .Some(v) { a.sym_mul.insert(du, v) }; if af is .Some(v) { a.aff_map.insert(du, v) }
+    if sk is .Some(v) { a.scan_kind.insert(du, v) }; if sb is .Some(v) { a.scan_base.insert(du, v) }
+}
+
+priv fn step_inner_mul_rr(du: u32, au: u32, bu: u32, mut a: InnerBodyAnalysis) {
+    let sa = a.sym_reg.get_cloned(au) ?? au; let sb = a.sym_reg.get_cloned(bu) ?? bu
+    let ca = a.const_i32.get_cloned(au); let cb = a.const_i32.get_cloned(bu)
+    clear_affine_reg(mut a, du)
+    if au == a.ir_u && bu != a.ir_u { a.aff_map.insert(du, AffineIdx { off: .Zero, stride: if cb is .Some(cv) { .Const(cv) } else { .Reg(sb) }, has_k: true }) }
+    else if bu == a.ir_u && au != a.ir_u { a.aff_map.insert(du, AffineIdx { off: .Zero, stride: if ca is .Some(cv) { .Const(cv) } else { .Reg(sa) }, has_k: true }) }
+    else if au != a.ir_u && bu != a.ir_u { a.sym_mul.insert(du, (sa, sb)) }
+}
+
+priv fn step_inner_get_elem(st: SimdLoopScan, arr_r: u16, idx_r: u16, mut a: InnerBodyAnalysis) {
+    let ak = a.scan_kind.get_cloned(arr_r.to_u32()) ?? (st.reg_kind.get_cloned(arr_r.to_u32()) ?? 0u8)
+    let ab = a.scan_base.get_cloned(arr_r.to_u32()) ?? (st.reg_arr_base.get_cloned(arr_r.to_u32()) ?? 0u32)
+    if ak == 2u8 {
+        if idx_r == a.ir {
+            if a.fa_b.is_none() { a.fa_b = .Some(ab) } else if a.fb_b.is_none() && a.fa_b != .Some(ab) { a.fb_b = .Some(ab) }
+            a.dot_loads.push((ab, AffineIdx { off: .Zero, stride: .One, has_k: true }))
+        } else if a.aff_map.get_cloned(idx_r.to_u32()) is .Some(af) && af.has_k { a.dot_loads.push((ab, af)) }
+    } else if ak == 3u8 { a.has_inner_u8 = true; if idx_r == a.ir { a.u8_b = .Some(ab) } }
+}
+
+priv fn step_inner_body_op(rc: web_js.RegChunk, ch: web_js.Chunk, st: SimdLoopScan, k: u64, pc: u64, mut a: InnerBodyAnalysis) {
+    match rc.ops[k] {
+        .GetVarR(dst, ni, _) => {
+            let vn = ch.names[ni.to_u64()]; let du = dst.to_u32(); let _ = a.const_i32.remove(du)
+            if st.f64_var_base.get_cloned(vn) is .Some(b) { a.scan_kind.insert(du, 2u8); a.scan_base.insert(du, b) }
+            else if st.u8_var_base.get_cloned(vn) is .Some(b) { a.scan_kind.insert(du, 3u8); a.scan_base.insert(du, b) }
+            else if st.env_i32_map.get_cloned(vn) is .Some(sreg) { a.sym_reg.insert(du, sreg); let _ = a.sym_mul.remove(du); let _ = a.aff_map.remove(du) }
+        }
+        .LoadSmi(d, iv) => { let du = d.to_u32(); clear_affine_reg(mut a, du); a.const_i32.insert(du, iv) }
+        .Move(d, s) => step_inner_move_op(d.to_u32(), s.to_u32(), mut a)
+        .ShlRR(d, av, bv) => {
+            let du = d.to_u32(); let sh_opt = a.const_i32.get_cloned(bv.to_u32()); clear_affine_reg(mut a, du)
+            if av.to_u32() == a.ir_u && sh_opt is .Some(sh) && sh >= 0i32 && sh <= 30i32 { a.aff_map.insert(du, AffineIdx { off: .Zero, stride: .Const(1i32 << sh), has_k: true }) }
+        }
+        .MulRI(d, av, imm) => {
+            let du = d.to_u32(); clear_affine_reg(mut a, du)
+            if av.to_u32() == a.ir_u && imm > 0i32 { a.aff_map.insert(du, AffineIdx { off: .Zero, stride: .Const(imm), has_k: true }) }
+        }
+        .MulRR(d, av, bv) => step_inner_mul_rr(d.to_u32(), av.to_u32(), bv.to_u32(), mut a)
+        .AddRI(d, av, imm) => {
+            let du = d.to_u32(); clear_affine_reg(mut a, du)
+            if av.to_u32() == a.ir_u { a.aff_map.insert(du, AffineIdx { off: .Const(imm), stride: .One, has_k: true }) }
+        }
+        .AddRR(d, av, bv) => track_inner_add_rr(rc, st.reg_kind, k, pc, d, av, bv, mut a)
+        .GetElemR(_, arr_r, idx_r) => step_inner_get_elem(st, arr_r, idx_r, mut a)
+        .SetElemR(arr_r, _, _) => {
+            let ak = a.scan_kind.get_cloned(arr_r.to_u32()) ?? (st.reg_kind.get_cloned(arr_r.to_u32()) ?? 0u8)
+            if ak == 2u8 { a.has_inner_set_f64 = true } else if ak == 3u8 { a.has_inner_u8 = true }
+        }
+        .LoadConst(d, ci) => {
+            let c = rc.consts[ci.to_u64()]
+            if c.is_f64() && a.delta_v.is_none() { a.delta_v = .Some(c.as_f64()) } else if c.is_smi() { a.const_i32.insert(d.to_u32(), c.as_smi()) }
+        }
+        .BitAndRI(_, av, imm) => { if av == a.ir { a.u8_m = imm.cast_unsigned() } }
+        _ => {}
+    }
+}
+
+priv fn detect_simd_inner_patterns(rc: web_js.RegChunk, ch: web_js.Chunk, header_pc: u64, backedge_pc: u64, exit_pc: u64, mut st: SimdLoopScan) -> (Option<SimdInnerDotAdd>, Option<SimdStridedDot>) {
+    for pc in (header_pc + 1u64)..backedge_pc {
+        let .Some((ihdr, ir, lim_spec)) = match_simd_inner_backedge(rc, ch, header_pc, exit_pc, pc, st.env_i32_map) else { continue }
+        if ihdr <= header_pc || ihdr >= pc { continue }
+        let a = InnerBodyAnalysis {
+            ir, ir_u: ir.to_u32(), fa_b: .None, fb_b: .None, delta_v: .None, dot_r_opt: .None, u8_b: .None, u8_m: 0u32
+            has_inner_set_f64: false, has_inner_u8: false, aff_map: Map.new(), sym_reg: Map.new(), sym_mul: Map.new()
+            const_i32: Map.new(), dot_loads: [], scan_kind: Map.new(), scan_base: Map.new()
+        }
+        for (r_i, _, b_i) in st.f64_regs_raw { a.scan_kind.insert(r_i, 2u8); a.scan_base.insert(r_i, b_i) }
+        for (r_i, _, b_i) in st.u8_regs_raw { a.scan_kind.insert(r_i, 3u8); a.scan_base.insert(r_i, b_i) }
+        for k in ihdr..pc { step_inner_body_op(rc, ch, st, k, pc, mut a) }
+        if a.fa_b is .Some(xb) && a.fb_b is .Some(yb) && a.delta_v is .Some(dv) && a.dot_r_opt is .Some(dr) && a.has_inner_set_f64 {
+            let u8b = a.u8_b ?? 0xFFFF_FFFFu32
+            st.written_f64_bases.insert(xb); if u8b != 0xFFFF_FFFFu32 { st.written_u8_bases.insert(u8b) }
+            return (.Some(SimdInnerDotAdd { ihdr, ibe: pc, idx_r: a.ir_u, lim_spec, dot_r: dr, xb, yb, dv, u8b, u8m: a.u8_m }), .None)
+        }
+        if !a.has_inner_set_f64 && !a.has_inner_u8 && a.dot_loads.len() == 2u64 && a.dot_r_opt is .Some(dr) {
+            let dl0 = a.dot_loads[0]; let dl1 = a.dot_loads[1]
+            return (.None, .Some(SimdStridedDot {
+                ihdr, ibe: pc, idx_r: a.ir_u, lim_spec, dot_r: dr
+                xb: dl0.0, xoff: dl0.1.off, xstr: dl0.1.stride, yb: dl1.0, yoff: dl1.1.off, ystr: dl1.1.stride
+            }))
+        }
+    }
+    (.None, .None)
+}
+
+@derive(Copy)
+priv struct SimdTemps { alu: LoopEmitTemps, tmp_box: u32, tmp_f0: u32, tmp_f1: u32, tmp_u0: u32, tmp_u1: u32, tmp_lim: u32 }
+
+priv fn ensure_f64_reg(reg: u32, tmp_f: u32, cur_kind: Map<u32, u8>, mut instrs: Vec<RegInstr>) -> u32 {
+    if (cur_kind.get_cloned(reg) ?? 0u8) == 1u8 { reg } else { push_op(mut instrs, .Int32ToF64 { dst: tmp_f, src: reg }); tmp_f }
+}
+
+priv fn emit_simd_f64_or_i32_binop(op: web_js.RegOp, pc32: u32, temps: SimdTemps, mut cur_kind: Map<u32, u8>, mut instrs: Vec<RegInstr>) -> bool {
+    match op {
+        .AddRR(dst, a, b) | .SubRR(dst, a, b) | .MulRR(dst, a, b) => {
+            let du = dst.to_u32(); let au = a.to_u32(); let bu = b.to_u32()
+            if (cur_kind.get_cloned(au) ?? 0u8) == 1u8 || (cur_kind.get_cloned(bu) ?? 0u8) == 1u8 {
+                let la = ensure_f64_reg(au, temps.tmp_f0, cur_kind, mut instrs)
+                let rb = ensure_f64_reg(bu, temps.tmp_f1, cur_kind, mut instrs)
+                let fop: Op = match op { .AddRR(_, _, _) => .AddF64 { dst: du, lhs: la, rhs: rb }, .SubRR(_, _, _) => .SubF64 { dst: du, lhs: la, rhs: rb }, _ => .MulF64 { dst: du, lhs: la, rhs: rb } }
+                push_op(mut instrs, fop); cur_kind.insert(du, 1u8)
+            } else {
+                let iop: Op = match op { .AddRR(_, _, _) => .AddI32Ovf { dst: du, lhs: au, rhs: bu, deopt_pc: pc32 }, .SubRR(_, _, _) => .SubI32Ovf { dst: du, lhs: au, rhs: bu, deopt_pc: pc32 }, _ => .MulI32Ovf { dst: du, lhs: au, rhs: bu, deopt_pc: pc32 } }
+                push_op(mut instrs, iop); cur_kind.insert(du, 0u8)
+            }
+            true
+        }
+        .DivRR(dst, a, b) => {
+            let du = dst.to_u32()
+            let la = ensure_f64_reg(a.to_u32(), temps.tmp_f0, cur_kind, mut instrs)
+            let rb = ensure_f64_reg(b.to_u32(), temps.tmp_f1, cur_kind, mut instrs)
+            push_op(mut instrs, .DivF64 { dst: du, lhs: la, rhs: rb }); cur_kind.insert(du, 1u8); true
+        }
+        _ => false
+    }
+}
+
+priv fn emit_simd_elem_op(op: web_js.RegOp, pc32: u32, temps: SimdTemps, st: SimdLoopScan, mut cur_kind: Map<u32, u8>, cur_arr_base: Map<u32, u32>, mut instrs: Vec<RegInstr>) -> bool {
+    match op {
+        .GetElemR(dst, arr_r, idx_r) => {
+            let du = dst.to_u32()
+            let ak = cur_kind.get_cloned(arr_r.to_u32()) ?? (st.reg_kind.get_cloned(arr_r.to_u32()) ?? 0u8)
+            let ab = cur_arr_base.get_cloned(arr_r.to_u32()) ?? (st.reg_arr_base.get_cloned(arr_r.to_u32()) ?? 0u32)
+            if ak == 2u8 { push_op(mut instrs, .LoadTypedF64 { dst: du, idx_reg: idx_r.to_u32(), base_offset: ab, deopt_pc: pc32 }); cur_kind.insert(du, 1u8); true }
+            else if ak == 3u8 {
+                push_op(mut instrs, .LoadSlotIndexed { dst: temps.tmp_box, idx_reg: idx_r.to_u32(), base_offset: ab, deopt_pc: pc32 })
+                push_op(mut instrs, .UnboxInt32 { dst: du, src: temps.tmp_box, deopt_pc: pc32 }); cur_kind.insert(du, 0u8); true
+            } else { false }
+        }
+        .SetElemR(arr_r, idx_r, val_r) => {
+            let ak = cur_kind.get_cloned(arr_r.to_u32()) ?? (st.reg_kind.get_cloned(arr_r.to_u32()) ?? 0u8)
+            let ab = cur_arr_base.get_cloned(arr_r.to_u32()) ?? (st.reg_arr_base.get_cloned(arr_r.to_u32()) ?? 0u32)
+            let vu = val_r.to_u32()
+            if ak == 2u8 {
+                let fsrc = ensure_f64_reg(vu, temps.tmp_f0, cur_kind, mut instrs)
+                push_op(mut instrs, .StoreTypedF64 { idx_reg: idx_r.to_u32(), base_offset: ab, src: fsrc, deopt_pc: pc32 }); true
+            } else if ak == 3u8 {
+                push_op(mut instrs, .BoxInt32 { dst: temps.tmp_box, src: vu })
+                push_op(mut instrs, .StoreSlotIndexed { idx_reg: idx_r.to_u32(), base_offset: ab, src: temps.tmp_box, deopt_pc: pc32 }); true
+            } else { false }
+        }
+        _ => false
+    }
+}
+
+priv fn emit_simd_loop_op(
+    rc: web_js.RegChunk, ch: web_js.Chunk, op: web_js.RegOp, header_pc: u64, exit_pc: u64, pc_rel: u64, pc32: u32,
+    temps: SimdTemps, st: SimdLoopScan, mut cur_kind: Map<u32, u8>, mut cur_arr_base: Map<u32, u32>, mut instrs: Vec<RegInstr>,
+) -> bool {
+    if reg_op_is_noop_meta(op) || emit_i32_inc_dec_op(mut instrs, op, temps.alu.tmp_imm0, pc32) { return true }
+    if emit_simd_f64_or_i32_binop(op, pc32, temps, mut cur_kind, mut instrs) || emit_simd_elem_op(op, pc32, temps, st, mut cur_kind, cur_arr_base, mut instrs) { return true }
+    if emit_i32_alu_op(mut instrs, op, temps.alu, pc32) is .Some(du) { cur_kind.insert(du, 0u8); return true }
+    if (op is .Jump(t) && t.to_u64() > exit_pc) || (op is .IncRJump(_, t) && t.to_u64() > exit_pc) { return false }
+    if emit_loop_branch_op(mut instrs, op, temps.alu, header_pc, pc_rel, pc32) { return true }
+    let num_locals = rc.num_locals.to_u32()
+    match op {
+        .GetVarR(dst, ni, _) => {
+            let vname = ch.names[ni.to_u64()]; let du = dst.to_u32()
+            if st.env_i32_map.get_cloned(vname) is .Some(sreg) { push_op(mut instrs, .MoveI32 { dst: du, src: sreg }); cur_kind.insert(du, 0u8) }
+            else if st.f64_var_base.get_cloned(vname) is .Some(b) { cur_kind.insert(du, 2u8); cur_arr_base.insert(du, b) }
+            else if st.u8_var_base.get_cloned(vname) is .Some(b) { cur_kind.insert(du, 3u8); cur_arr_base.insert(du, b) }
+            else if vname == "Math" { cur_kind.insert(du, 4u8) }
+            true
+        }
+        .SetVarR(ni, src, _, _) => {
+            if cur_kind.get_cloned(src.to_u32()) == .Some(1u8) { return false }
+            if st.env_i32_map.get_cloned(ch.names[ni.to_u64()]) is .Some(sreg) { push_op(mut instrs, .MoveI32 { dst: sreg, src: src.to_u32() }) }
+            true
+        }
+        .LoadSmi(dst, iv) => {
+            let du = dst.to_u32()
+            if du < num_locals && (st.reg_kind.get_cloned(du) ?? 0u8) == 1u8 { push_op(mut instrs, op_const_f64(du, iv.to_f64())); cur_kind.insert(du, 1u8) }
+            else { push_op(mut instrs, .ConstI32 { dst: du, val: iv }); cur_kind.insert(du, 0u8) }
+            true
+        }
+        .LoadConst(dst, ci) => {
+            let c = rc.consts[ci.to_u64()]; let du = dst.to_u32()
+            if c.is_f64() { push_op(mut instrs, op_const_f64(du, c.as_f64())); cur_kind.insert(du, 1u8) }
+            else if du < num_locals && (st.reg_kind.get_cloned(du) ?? 0u8) == 1u8 { push_op(mut instrs, op_const_f64(du, c.as_smi().to_f64())); cur_kind.insert(du, 1u8) }
+            else { push_op(mut instrs, .ConstI32 { dst: du, val: c.as_smi() }); cur_kind.insert(du, 0u8) }
+            true
+        }
+        .Move(dst, src) => {
+            let du = dst.to_u32(); let su = src.to_u32(); let sk = cur_kind.get_cloned(su) ?? 0u8
+            if sk == 1u8 { push_op(mut instrs, .MoveF64 { dst: du, src: su }); cur_kind.insert(du, 1u8) }
+            else if du < num_locals && (st.reg_kind.get_cloned(du) ?? 0u8) == 1u8 && sk == 0u8 { push_op(mut instrs, .Int32ToF64 { dst: du, src: su }); cur_kind.insert(du, 1u8) }
+            else if sk == 0u8 { push_op(mut instrs, .MoveI32 { dst: du, src: su }); cur_kind.insert(du, 0u8) }
+            else { cur_kind.insert(du, sk) }
+            true
+        }
+        .GetPropR(_, _, _, _) => true
+        .CallBoundR(dst, _, _, arg_base, _) | .CallMethodR(dst, _, _, arg_base, _, _) => {
+            let fsrc = ensure_f64_reg(arg_base.to_u32(), temps.tmp_f0, cur_kind, mut instrs)
+            push_op(mut instrs, .FloorF64ToI32 { dst: dst.to_u32(), src: fsrc, deopt_pc: pc32 }); cur_kind.insert(dst.to_u32(), 0u8); true
+        }
+        _ => false
+    }
+}
+
+priv fn emit_simd_inner_dot_add(pat: SimdInnerDotAdd, pc32: u32, temps: SimdTemps, mut orig_to_snap: Vec<u32>, mut cur_kind: Map<u32, u8>, mut instrs: Vec<RegInstr>) {
+    let start_snap = instrs.len().to_u32()
+    for _ in pat.ihdr..(pat.ibe + 1u64) { orig_to_snap.push(start_snap) }
+    let lim_r = emit_inner_lim(mut instrs, temps.tmp_lim, pat.lim_spec)
+    push_op(mut instrs, op_const_f64(temps.tmp_f0, pat.dv))
+    push_op(mut instrs, .VecF64DotAdd { dst: pat.dot_r, len_reg: lim_r, delta_reg: temps.tmp_f0, x_base: pat.xb, y_base: pat.yb, deopt_pc: pc32 })
+    cur_kind.insert(pat.dot_r, 1u8)
+    if pat.u8b != 0xFFFF_FFFFu32 { push_op(mut instrs, .VecU8AddMask { len_reg: lim_r, mask_val: pat.u8m.cast_signed(), base_offset: pat.u8b, deopt_pc: pc32 }) }
+    push_op(mut instrs, .MoveI32 { dst: pat.idx_r, src: lim_r }); cur_kind.insert(pat.idx_r, 0u8)
+}
+
+priv fn emit_simd_strided_dot(pat: SimdStridedDot, pc32: u32, temps: SimdTemps, mut orig_to_snap: Vec<u32>, mut cur_kind: Map<u32, u8>, mut instrs: Vec<RegInstr>) {
+    let start_snap = instrs.len().to_u32()
+    for _ in pat.ihdr..(pat.ibe + 1u64) { orig_to_snap.push(start_snap) }
+    let lim_r = emit_inner_lim(mut instrs, temps.tmp_lim, pat.lim_spec)
+    emit_affine_off(mut instrs, temps.tmp_u0, pat.xoff, pc32); emit_affine_stride(mut instrs, temps.tmp_u1, pat.xstr)
+    emit_affine_off(mut instrs, temps.alu.tmp_imm0, pat.yoff, pc32); emit_affine_stride(mut instrs, temps.alu.tmp_imm1, pat.ystr)
+    push_op(mut instrs, .VecF64StridedDot {
+        dst: temps.tmp_f0, len_reg: lim_r, x_off_reg: temps.tmp_u0, x_stride_reg: temps.tmp_u1, x_base: pat.xb
+        y_off_reg: temps.alu.tmp_imm0, y_stride_reg: temps.alu.tmp_imm1, y_base: pat.yb, deopt_pc: pc32
+    })
+    push_op(mut instrs, .AddF64 { dst: pat.dot_r, lhs: pat.dot_r, rhs: temps.tmp_f0 }); cur_kind.insert(pat.dot_r, 1u8)
+    push_op(mut instrs, .MoveI32 { dst: pat.idx_r, src: lim_r }); cur_kind.insert(pat.idx_r, 0u8)
+}
+
+priv fn build_simd_live_regs_and_guards(
+    sess: web_js.RegSession, rc: web_js.RegChunk, header_pc: u64, st: SimdLoopScan,
+    mut live_in_regs: Vec<u32>, mut live_out_regs: Vec<u32>, mut live_in_f64_regs: Vec<u32>,
+    mut live_out_f64_regs: Vec<u32>, mut ic_guards: Vec<IcGuard>, mut instrs: Vec<RegInstr>,
+) {
+    let orig_regs = rc.num_regs.to_u32(); let num_locals = rc.num_locals.to_u32(); let h32 = header_pc.to_u32()
+    for r in 0u32..orig_regs {
+        let rk = st.reg_kind.get_cloned(r) ?? 0u8
+        if rk >= 2u8 { continue }
+        let v = sess.reg_or_undef(r.to_u64())
+        if rk == 0u8 {
+            if (r < num_locals || !st.writes.contains(r)) && st.reads.contains(r) && v.is_smi() {
+                live_in_regs.push(r); push_i32_guard(mut ic_guards, mut instrs, r, h32)
+            }
+            if r < num_locals && st.writes.contains(r) { live_out_regs.push(r) }
+        } else if rk == 1u8 && r < num_locals {
+            if st.reads.contains(r) && v.is_number() {
+                live_in_f64_regs.push(r); ic_guards.push(IcGuard { kind: .Float64, reg: r, deopt_pc: h32 })
+                push_op(mut instrs, .UnboxFloat64 { dst: r, src: r, deopt_pc: h32 })
+            }
+            if st.writes.contains(r) { live_out_f64_regs.push(r) }
+        }
+    }
+    emit_env_i32_guards(st.env_i32_vars, header_pc, mut ic_guards, mut instrs)
+}
+
+priv fn init_simd_pass1_maps(rc: web_js.RegChunk, st: SimdLoopScan) -> (Map<u32, u8>, Map<u32, u32>) {
+    let cur_kind: Map<u32, u8> = Map.new(); let cur_arr_base: Map<u32, u32> = Map.new()
+    for (r_i, _, b_i) in st.f64_regs_raw { cur_kind.insert(r_i, 2u8); cur_arr_base.insert(r_i, b_i) }
+    for (r_i, _, b_i) in st.u8_regs_raw { cur_kind.insert(r_i, 3u8); cur_arr_base.insert(r_i, b_i) }
+    let num_locals = rc.num_locals.to_u32()
+    for r in 0u32..rc.num_regs.to_u32() {
+        if cur_kind.get_cloned(r).is_some() { continue }
+        cur_kind.insert(r, if (st.reg_kind.get_cloned(r) ?? 0u8) == 1u8 && r < num_locals { 1u8 } else { 0u8 })
+    }
+    (cur_kind, cur_arr_base)
+}
+
+priv fn try_lower_typedarray_simd_loop(vm: web_js.Vm, sess: web_js.RegSession, cid: u64, header_pc: u64, backedge_pc: u64, exit_pc: u64) -> Option<LiveLoopPlan> {
+    let rc = vm.reg_chunks[cid]; let ch = vm.chunks[cid]; let orig_regs = rc.num_regs.to_u32()
+    let st = SimdLoopScan {
+        f64_var_base: Map.new(), f64_vars_raw: [], f64_regs_raw: [], next_f64_base: 0u32
+        u8_var_base: Map.new(), u8_vars_raw: [], u8_regs_raw: [], next_u8_base: 0u32
+        written_f64_bases: Set.new(), written_u8_bases: Set.new()
+        env_i32_map: Map.new(), env_i32_vars: [], next_reg: orig_regs + 9u32
+        reg_kind: Map.new(), reg_arr_base: Map.new(), reg_arr_len: Map.new(), reads: Set.new(), writes: Set.new()
+    }
+    prescan_simd_live_regs(vm, sess, rc, header_pc, backedge_pc, mut st)
+    for pc in header_pc..(backedge_pc + 1u64) { if !scan_simd_op(vm, sess, rc, ch, header_pc, exit_pc, rc.ops[pc], mut st) { return .None } }
+    if st.f64_vars_raw.is_empty() && st.f64_regs_raw.is_empty() { return .None }
+    propagate_simd_f64_locals(rc, ch, header_pc, backedge_pc, mut st)
+    let (simd_inner_opt, strided_dot_opt) = detect_simd_inner_patterns(rc, ch, header_pc, backedge_pc, exit_pc, mut st)
+    let total_regs = st.next_reg
+    if total_regs > MAX_REGS { return .None }
+    let temps = SimdTemps {
+        alu: mk_temps(orig_regs), tmp_box: orig_regs + 3u32, tmp_f0: orig_regs + 4u32, tmp_f1: orig_regs + 5u32
+        tmp_u0: orig_regs + 6u32, tmp_u1: orig_regs + 7u32, tmp_lim: orig_regs + 8u32
+    }
+    let try3_rbw = collect_read_before_write(rc, header_pc, backedge_pc + 1u64)
+    for r in rc.num_locals.to_u32()..orig_regs {
+        if try3_rbw.contains(r) && st.writes.contains(r) && (st.reg_kind.get_cloned(r) ?? 0u8) < 2u8 { return .None }
+    }
+    let live_in_regs: Vec<u32> = []; let live_out_regs: Vec<u32> = []; let live_in_f64_regs: Vec<u32> = []
+    let live_out_f64_regs: Vec<u32> = []; let ic_guards: Vec<IcGuard> = []; let instrs: Vec<RegInstr> = []
+    build_simd_live_regs_and_guards(sess, rc, header_pc, st, mut live_in_regs, mut live_out_regs, mut live_in_f64_regs, mut live_out_f64_regs, mut ic_guards, mut instrs)
+    let (cur_kind, cur_arr_base) = init_simd_pass1_maps(rc, st)
+    let span = (backedge_pc - header_pc) + 1u64
+    let orig_to_snap: Vec<u32> = Vec.with_capacity(span + 1u64); let pc_rel = 0u64
+    while pc_rel < span {
+        let pc = header_pc + pc_rel; let pc32 = pc.to_u32()
+        if simd_inner_opt is .Some(pat) && pc == pat.ihdr {
+            emit_simd_inner_dot_add(pat, pc32, temps, mut orig_to_snap, mut cur_kind, mut instrs); pc_rel = (pat.ibe - header_pc) + 1u64; continue
+        }
+        if strided_dot_opt is .Some(pat) && pc == pat.ihdr {
+            emit_simd_strided_dot(pat, pc32, temps, mut orig_to_snap, mut cur_kind, mut instrs); pc_rel = (pat.ibe - header_pc) + 1u64; continue
+        }
+        orig_to_snap.push(instrs.len().to_u32())
+        if !emit_simd_loop_op(rc, ch, rc.ops[pc], header_pc, exit_pc, pc_rel, pc32, temps, st, mut cur_kind, mut cur_arr_base, mut instrs) { return .None }
+        pc_rel += 1u64
+    }
+    orig_to_snap.push(instrs.len().to_u32())
+    for r in live_out_f64_regs { push_op(mut instrs, .WriteBackReg { reg: r, kind: .Float64 }) }
+    emit_loop_i32_writeback_and_return(live_out_regs, st.env_i32_vars, mut instrs)
+    let meta = LoopModuleMeta { fn_prefix: "taloop_", mod_prefix: "osr_ta_", total_regs, ic_hash_salt: st.next_f64_base.to_u64() ^ (st.next_u8_base.to_u64() << 32u64) }
+    let .Some(mspec) = finalize_single_fn_loop_module(rc, ch, cid, header_pc, backedge_pc, meta, orig_to_snap, move instrs, move ic_guards) else { return .None }
+    let f64_vars: Vec<(str, u32, u32, bool)> = []; for (vn, ln, bo) in st.f64_vars_raw { f64_vars.push((vn.clone(), ln, bo, st.written_f64_bases.contains(bo))) }
+    let u8_vars: Vec<(str, u32, u32, bool)> = []; for (vn, ln, bo) in st.u8_vars_raw { u8_vars.push((vn.clone(), ln, bo, st.written_u8_bases.contains(bo))) }
+    let f64_regs: Vec<(u32, u32, u32, bool)> = []; for (rg, ln, bo) in st.f64_regs_raw { f64_regs.push((rg, ln, bo, st.written_f64_bases.contains(bo))) }
+    let u8_regs: Vec<(u32, u32, u32, bool)> = []; for (rg, ln, bo) in st.u8_regs_raw { u8_regs.push((rg, ln, bo, st.written_u8_bases.contains(bo))) }
+    .Some(LiveLoopPlan {
+        mspec, cid, header_pc, backedge_pc, exit_pc, num_regs: orig_regs
+        kind: .TypedArraySimdLoop { f64_vars, u8_vars, f64_regs, u8_regs, env_i32_vars: st.env_i32_vars, live_in_regs, live_out_regs, live_in_f64_regs, live_out_f64_regs }
+    })
+}

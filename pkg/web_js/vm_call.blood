@@ -1,0 +1,747 @@
+namespace web_js
+
+priv fn script_envs(vm: Vm, realm: Option<ObjId>) -> (EnvId, EnvId) {
+    if realm is .Some(global)
+        && vm.realm_envs.lookup(global.raw) is .Some(vars)
+        && vm.realm_lex_envs.lookup(global.raw) is .Some(lexical)
+    {
+        return (lexical, vars)
+    }
+    (vm.global_lex_env, vm.global_env)
+}
+
+priv fn global_obj_has_own(vm: Vm, name: str) -> bool {
+    let gidx = vm.global_env.raw.to_u64()
+    (gidx < vm.heap.envs.len() && vm.heap.envs[gidx].alive && vm.heap.envs[gidx].bindings.contains(name))
+        || vm.heap.has_prop(vm.global_obj, name)
+}
+
+priv fn script_global_has_own(vm: Vm, global: ObjId, name: str) -> bool {
+    if global == vm.global_obj { global_obj_has_own(vm, name) } else { vm.heap.get_own_prop(global, name).is_some() }
+}
+
+priv fn validate_global_fn_and_var_decls(mut vm: Vm, realm: Option<ObjId>, global: ObjId, extensible: bool, fns: Vec<str>, vars: Vec<str>) -> () fails { ExecError } {
+    let fn_names: Vec<str> = []
+    for name in fns {
+        if fn_names.contains(name) { continue }
+        fn_names.push(name.clone())
+        let allowed = if script_global_has_own(vm, global, name) {
+            match vm.heap.get_prop_meta(global, name) { .Some(m) => m.configurable || (!m.is_accessor && m.writable && m.enumerable), .None => true }
+        } else { extensible }
+        if !allowed { fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "TypeError", "Cannot declare global function '$name'")) }
+    }
+    for name in vars {
+        if !fn_names.contains(name) && !extensible && !script_global_has_own(vm, global, name) {
+            fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "TypeError", "Cannot declare global var '$name' on non-extensible global"))
+        }
+    }
+}
+
+priv fn validate_global_declaration_instantiation(mut vm: Vm, chunk_id: u32, realm: Option<ObjId>, lexical: EnvId) -> () fails { ExecError } {
+    let cid = chunk_id.to_u64()
+    if cid >= vm.chunks.len() { return }
+    if vm.chunks[cid].script_lex_names.is_empty() && vm.chunks[cid].script_var_names.is_empty()
+        && vm.chunks[cid].script_fn_names.is_empty() && vm.chunks[cid].script_annex_b_fns.is_empty()
+    {
+        return
+    }
+    let lex = vm.chunks[cid].script_lex_names.clone()
+    let vars = vm.chunks[cid].script_var_names.clone()
+    let fns = vm.chunks[cid].script_fn_names.clone()
+    let global = realm ?? vm.global_obj
+    let extensible = vm.heap.objects[global.raw.to_u64()].extensible
+    let lex_idx = lexical.raw.to_u64()
+    for name in lex {
+        let restricted = script_global_has_own(vm, global, name) && vm.heap.get_prop_meta(global, name) is .Some(m) && !m.configurable
+        let declared_var = vm.realm_var_names.get_view(global.raw) is .Some(names) && names.contains(name)
+        if vm.heap.envs[lex_idx].bindings.contains(name) || restricted || declared_var {
+            fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "SyntaxError", "Identifier '$name' has already been declared"))
+        }
+    }
+    for name in vars {
+        if vm.heap.envs[lex_idx].bindings.contains(name) {
+            fail ExecError.JsThrow(new_realm_js_error(mut vm, realm, "SyntaxError", "Identifier '$name' has already been declared"))
+        }
+    }
+    validate_global_fn_and_var_decls(mut vm, realm, global, extensible, fns, vars)?
+    let ab_fns = vm.chunks[cid].script_annex_b_fns.clone()
+    if realm.is_some() && (!vars.is_empty() || !ab_fns.is_empty()) {
+        let names = vm.realm_var_names.remove(global.raw) ?? Set.new()
+        for name in vars { let _ = names.insert(name.clone()) }
+        for name in ab_fns {
+            if !vm.heap.envs[lex_idx].bindings.contains(name) && (extensible || script_global_has_own(vm, global, name)) {
+                let _ = names.insert(name.clone())
+            }
+        }
+        vm.realm_var_names.insert(global.raw, move names)
+    }
+}
+
+priv fn define_isolated_global_var(mut vm: Vm, cid: u64, global: ObjId, name: str, value: Option<Value>) -> () needs { HostBridge } fails { ExecError } {
+    let is_function = value.is_some() && vm.chunks[cid].script_fn_names.contains(name)
+    let has_own = vm.heap.get_own_prop(global, name).is_some()
+    let replace = is_function && (vm.heap.get_prop_meta(global, name) ?? PropMeta {}).configurable
+    if !has_own || replace {
+        vm.heap.set_prop(global, name, value ?? .Undefined)
+        vm.heap.set_prop_meta(global, name, PropMeta { writable: true, enumerable: true, configurable: vm.chunks[cid].is_eval })
+    } else if value is .Some(val) {
+        let ok = set_object_prop_with_accessors(mut vm, global, .Object(global), name, val)?
+        if !ok && vm.chunks[cid].is_strict {
+            fail ExecError.JsThrow(new_realm_js_error(mut vm, .Some(global), "TypeError", "Cannot assign to read only property '$name'"))
+        }
+    }
+}
+
+pub fn run_chunk(mut vm: Vm, chunk_id: u32, start_env: EnvId, fn_env: EnvId) -> Value needs { HostBridge } fails { ExecError } {
+    let realm = vm.realm_by_env.lookup(fn_env.raw)
+    let (lexical, vars) = script_envs(vm, realm)
+    let eff_start_env = if start_env == vars && fn_env == vars { lexical } else { start_env }
+    if fn_env == vars && eff_start_env == lexical && chunk_id.to_u64() < vm.chunks.len() && !vm.chunks[chunk_id.to_u64()].is_eval {
+        validate_global_declaration_instantiation(mut vm, chunk_id, realm, lexical)?
+    }
+    match run_chunk_from(mut vm, chunk_id, 0, [], [], eff_start_env, fn_env, false, false)? {
+        .Returned(v) => v, .Suspended { awaited, .. } => awaited, .Yielded { value, .. } => value
+    }
+}
+
+priv fn run_field_init_chunk(mut vm: Vm, init_cid: u32, parent_env: EnvId, this_val: Value) -> () needs { HostBridge } fails { ExecError } {
+    let env = vm.heap.alloc_env(.Some(parent_env))
+    vm.heap.env_define(env, "this", this_val)
+    vm.heap.env_define(env, "\0in_field_init", .Bool(true))
+    vm.heap.env_define(env, "\0new_target", .Undefined)
+    if this_val is .Function(cfid) {
+        vm.heap.env_define(env, "\0home_obj", this_val)
+        let cidx = cfid.raw.to_u64()
+        if cidx < vm.heap.functions.len() && vm.heap.functions[cidx].alive {
+            let cname = vm.heap.functions[cidx].name.clone()
+            if !cname.is_empty() && !cname.starts_with("<") { vm.heap.env_define(env, cname, this_val) }
+        }
+    } else if this_val is .Object(ioid) && vm.heap.get_proto(ioid) is .Some(poid) {
+        vm.heap.env_define(env, "\0home_obj", .Object(poid))
+    }
+    let _ = run_chunk(mut vm, init_cid, env, env)?
+}
+
+priv fn pop_spread_args(mut vm: Vm) -> Vec<Value> { vm.spread_buf.try_pop() ?? [] }
+
+priv fn eval_instanceof_vm(mut vm: Vm, lhs: Value, rhs: Value) -> bool needs { HostBridge } fails { ExecError } {
+    if !is_js_object_like(rhs) { fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Right-hand side of 'instanceof' is not an object")) }
+    let has_inst = { let sym_id = vm.sym_has_instance; get_member_sym(mut vm, rhs, sym_id)? }
+    if !(has_inst is .Undefined) && !(has_inst is .Null) {
+        if !(has_inst is .Function(_)) && !is_callable_proxy(vm, has_inst) {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Symbol.hasInstance is not a function"))
+        }
+        return invoke_value(mut vm, has_inst, rhs, [lhs])?.is_truthy(vm.heap)
+    }
+    if !(rhs is .Function(_)) && !is_callable_proxy(vm, rhs) {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Right-hand side of 'instanceof' is not callable"))
+    }
+    call_es_native_ext(mut vm, FnId { raw: 0 }, NAT_FN_HAS_INSTANCE, rhs, [lhs])? is .Some(.Bool(true))
+}
+
+pub fn construct_value(mut vm: Vm, callee: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    construct_value_with_new_target(mut vm, callee, args, callee)?
+}
+
+priv fn construct_other_native(mut vm: Vm, fid: FnId, native: NativeFn, args: Vec<Value>, new_target: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let res: Result<Value, ExecError> = try {
+        match native {
+            .Host(host_id) => HostBridge.call_host_native(mut vm, fid, host_id, .Undefined, args, true, new_target)?
+            .Module(mod_fn) => construct_module_native(mut vm, mod_fn)?
+            .ShadowRealm(sr_fn) => construct_shadow_realm_native(mut vm, fid, sr_fn, args, new_target)?
+            .Atomics(af) => construct_sab_native(mut vm, fid, af, args, new_target)?
+            .Legacy(nat) => {
+                if nat >= NAT_TEMPORAL_BASE && nat <= NAT_TEMPORAL_END { construct_temporal_native(mut vm, fid, nat, args, new_target)? }
+                else if nat >= NAT_INTL_BASE && nat <= NAT_INTL_END { construct_intl_ext_native(mut vm, fid, nat, args, new_target)? }
+                else { construct_native_fallback(mut vm, fid, nat, args, new_target)? }
+            }
+        }
+    }
+    match move res {
+        .Ok(v) => { ensure_error_stack_captured(mut vm, v); v }
+        .Err(.JsThrow(thrown)) => { ensure_error_stack_captured(mut vm, thrown); fail ExecError.JsThrow(thrown) }
+        .Err(e) => fail e
+    }
+}
+
+priv fn apply_obj_proto_override(mut vm: Vm, oid: ObjId, p_val: Value) {
+    match p_val {
+        .Object(poid) => vm.heap.set_proto(oid, .Some(poid))
+        .Proxy(ppid) => { vm.heap.set_proto(oid, .None); vm.heap.objects[oid.raw.to_u64()].proto_proxy = .Some(ppid) }
+        _ => {}
+    }
+}
+
+priv fn construct_object_ctor(mut vm: Vm, fid: FnId, nat: u32, args: Vec<Value>, new_target: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let default_obj_proto = if nat == NAT_REALM_OBJECT_CTOR { realm_ctor_proto(vm, fid) ?? vm.object_proto } else { vm.object_proto }
+    if !new_target.strict_eq(.Function(fid), vm.heap) {
+        let p = get_prototype_from_constructor(mut vm, new_target, "Object", .Object(default_obj_proto))?
+        return .Object(alloc_obj_with_val_proto(mut vm, p, default_obj_proto))
+    }
+    if !args.is_empty() && is_js_object_like(args[0]) { return args[0] }
+    if !args.is_empty() && !(args[0] is .Undefined) && !(args[0] is .Null) {
+        let rg: Option<ObjId> = if nat == NAT_REALM_OBJECT_CTOR { fn_realm_global(vm, fid) } else { .None }
+        return box_primitive_object_in_realm(mut vm, args[0], rg)
+    }
+    .Object(vm.heap.alloc_object_with_proto(.Some(default_obj_proto)))
+}
+
+priv fn construct_array_ctor(mut vm: Vm, fid: FnId, nat: u32, args: Vec<Value>, new_target: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let arr_v = if nat == NAT_REALM_ARRAY_CTOR {
+        call_native(mut vm, fid, .Legacy(NAT_REALM_ARRAY_CTOR), .Undefined, args)?
+    } else {
+        call_es_native(mut vm, fid, NAT_ARRAY_CTOR, .Undefined, args)? ?? .Array(vm.heap.alloc_array())
+    }
+    if !new_target.strict_eq(.Function(fid), vm.heap) && arr_v is .Array(aid) {
+        let p = get_prototype_from_constructor(mut vm, new_target, "Array", .Object(vm.array_proto))?
+        let aidx = aid.raw.to_u64()
+        if aidx < vm.heap.arrays.len() {
+            match p {
+                .Object(poid) => { vm.heap.write_barrier_arr_nan(aidx, NanVal.from_obj(poid)); vm.heap.arrays[aidx].custom_proto = .Some(poid) }
+                .Proxy(ppid) => vm.heap.arrays[aidx].proto_proxy = .Some(ppid)
+                _ => {}
+            }
+        }
+    }
+    arr_v
+}
+
+priv fn construct_fn_ctor(mut vm: Vm, fid: FnId, nat: u32, args: Vec<Value>, new_target: Value, is_async: bool, is_gen: bool, intrinsic_name: str, default_proto: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let fn_v = construct_function_from_strings_in_realm(mut vm, fid, args, is_async, is_gen)?
+    if fn_v is .Function(rfid) {
+        if !new_target.strict_eq(.Function(fid), vm.heap) {
+            let p = get_prototype_from_constructor(mut vm, new_target, intrinsic_name, default_proto)?
+            vm.heap.write_barrier_root(p)
+            vm.heap.functions[rfid.raw.to_u64()].fn_proto_override = .Some(p)
+        } else if nat == NAT_REALM_FUNCTION_CTOR && realm_ctor_proto(vm, fid) is .Some(rfp) {
+            vm.heap.functions[rfid.raw.to_u64()].fn_proto_override = .Some(.Object(rfp))
+        }
+    }
+    fn_v
+}
+
+priv fn construct_regexp_ctor(mut vm: Vm, args: Vec<Value>, new_target: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let pat_is_re = if !args.is_empty() && is_js_object_like(args[0]) {
+        let m_v = { let sym_id = vm.sym_match; get_member_sym(mut vm, args[0], sym_id)? }
+        if m_v is .Undefined { args[0] is .RegExp(_) } else { m_v.is_truthy(vm.heap) }
+    } else { false }
+    let flags_undef = args.len() < 2 || args[1] is .Undefined
+    let (pat_arg, flg_arg): (Value, Value) = if !args.is_empty() && args[0] is .RegExp(erid) {
+        let eidx = erid.raw.to_u64()
+        let p_s = vm.heap.regexps[eidx].pattern.clone()
+        let f_v = if flags_undef { Value.Str(vm.heap.alloc_str(vm.heap.regexps[eidx].flags.clone())) } else { args[1] }
+        (.Str(vm.heap.alloc_str(p_s)), f_v)
+    } else if pat_is_re {
+        (get_member(mut vm, args[0], "source")?, if flags_undef { get_member(mut vm, args[0], "flags")? } else { args[1] })
+    } else {
+        (if args.is_empty() { Value.Undefined } else { args[0] }, if args.len() < 2 { Value.Undefined } else { args[1] })
+    }
+    let p_val = get_prototype_from_constructor(mut vm, new_target, "RegExp", .Object(vm.regexp_proto))?
+    let custom_p: Option<ObjId> = if p_val is .Object(poid) && poid != vm.regexp_proto { .Some(poid) } else { .None }
+    let pat = if pat_arg is .Undefined { "" } else { to_string_vm(mut vm, pat_arg)? }
+    let flg = if flg_arg is .Undefined { "" } else { to_string_vm(mut vm, flg_arg)? }
+    let rid = compile_js_regexp_full(mut vm, pat, flg)?
+    if custom_p is .Some(poid) { vm.heap.write_barrier_root(.Object(poid)) }
+    vm.heap.regexps[rid.raw.to_u64()].custom_proto = custom_p
+    .RegExp(rid)
+}
+
+priv fn construct_error_ctor(mut vm: Vm, fid: FnId, nat: u32, args: Vec<Value>, new_target: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let (kind, fallback): (str, ObjId) = match nat {
+        NAT_TYPE_ERROR_CTOR => ("TypeError", vm.type_error_proto), NAT_SYNTAX_ERROR_CTOR => ("SyntaxError", vm.syntax_error_proto),
+        NAT_RANGE_ERROR_CTOR => ("RangeError", vm.range_error_proto), NAT_REF_ERROR_CTOR => ("ReferenceError", vm.reference_error_proto),
+        NAT_URI_ERROR_CTOR => ("URIError", vm.uri_error_proto), NAT_EVAL_ERROR_CTOR => ("EvalError", vm.eval_error_proto),
+        NAT_AGG_ERROR_CTOR => ("AggregateError", vm.aggregate_error_proto), _ => ("Error", vm.error_proto)
+    }
+    let err_v = construct_js_error_with_opts(mut vm, kind, args)?
+    if !new_target.strict_eq(.Function(fid), vm.heap) && err_v is .Object(eoid) {
+        let p = get_prototype_from_constructor(mut vm, new_target, kind, .Object(fallback))?
+        apply_obj_proto_override(mut vm, eoid, p)
+    }
+    err_v
+}
+
+priv fn construct_date_ctor(mut vm: Vm, fid: FnId, args: Vec<Value>, new_target: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let p_val: Value = if !new_target.strict_eq(.Function(fid), vm.heap) {
+        get_prototype_from_constructor(mut vm, new_target, "Date", .Object(vm.date_proto))?
+    } else { .Object(vm.date_proto) }
+    let d_val = construct_date_v2(mut vm, args)?
+    if d_val is .Object(doid) && !(p_val is .Object(poid) && poid == vm.date_proto) {
+        apply_obj_proto_override(mut vm, doid, p_val)
+    }
+    d_val
+}
+
+priv fn construct_primitive_wrapper_ctor(mut vm: Vm, nat: u32, args: Vec<Value>, new_target: Value) -> Value needs { HostBridge } fails { ExecError } {
+    if nat == NAT_NUMBER {
+        let n: f64 = if args.is_empty() { 0.0 } else {
+            let p = to_primitive_vm(mut vm, args[0], .Number)?
+            if p is .BigInt(bi) { bigint_to_f64(vm.heap, bi) } else { to_number_vm(mut vm, p)? }
+        }
+        return box_primitive_object(mut vm, .Number(n))
+    }
+    if nat == NAT_BOOLEAN { return box_primitive_object(mut vm, .Bool(!args.is_empty() && args[0].is_truthy(vm.heap))) }
+    let s = if args.is_empty() { "" } else { to_string_vm(mut vm, args[0])? }
+    let boxed = box_primitive_object(mut vm, .Str(vm.heap.alloc_str(s)))
+    if boxed is .Object(boid) {
+        let p_val = get_prototype_from_constructor(mut vm, new_target, "String", .Object(vm.string_proto))?
+        apply_obj_proto_override(mut vm, boid, p_val)
+    }
+    boxed
+}
+
+priv fn construct_map_or_set_ctor(mut vm: Vm, nat: u32, args: Vec<Value>, new_target: Value) -> Value needs { HostBridge } fails { ExecError } {
+    if nat == NAT_MAP_CTOR {
+        let p_val = get_prototype_from_constructor(mut vm, new_target, "Map", .Object(vm.map_proto))?
+        let res = construct_map(mut vm, args)?
+        if res is .Map(mid) && p_val is .Object(poid) && poid != vm.map_proto {
+            vm.heap.write_barrier_root(.Object(poid)); vm.heap.maps[mid.raw.to_u64()].custom_proto = .Some(poid)
+        }
+        return res
+    }
+    let p_val = get_prototype_from_constructor(mut vm, new_target, "Set", .Object(vm.set_proto))?
+    let res = construct_set(mut vm, args)?
+    if res is .Set(sid) && p_val is .Object(poid) && poid != vm.set_proto {
+        vm.heap.write_barrier_root(.Object(poid)); vm.heap.sets[sid.raw.to_u64()].custom_proto = .Some(poid)
+    }
+    res
+}
+
+priv fn construct_disposable_or_weak_ctor(mut vm: Vm, nat: u32, args: Vec<Value>, new_target: Value) -> Value needs { HostBridge } fails { ExecError } {
+    if nat == NAT_DISP_STACK_CTOR || nat == NAT_ADISP_STACK_CTOR {
+        let (ctor_nm, fb, dk, sk) = if nat == NAT_DISP_STACK_CTOR {
+            ("DisposableStack", vm.disposable_stack_proto, "\0disp_disposed", "\0disp_stack")
+        } else {
+            ("AsyncDisposableStack", vm.async_disposable_stack_proto, "\0adisp_disposed", "\0adisp_stack")
+        }
+        let p = get_prototype_from_constructor(mut vm, new_target, ctor_nm, .Object(fb))?
+        let oid = alloc_obj_with_val_proto(mut vm, p, fb)
+        vm.heap.set_prop(oid, dk, .Bool(false))
+        vm.heap.set_prop(oid, sk, .Array(vm.heap.alloc_array()))
+        return .Object(oid)
+    }
+    let arg0 = if args.is_empty() { Value.Undefined } else { args[0] }
+    if nat == NAT_WEAK_REF_CTOR {
+        if !is_weak_key(arg0, vm.heap) { fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Invalid value used as weak reference target")) }
+        let p = get_prototype_from_constructor(mut vm, new_target, "WeakRef", .Object(vm.weak_ref_proto))?
+        let oid = alloc_obj_with_val_proto(mut vm, p, vm.weak_ref_proto)
+        vm.heap.set_prop(oid, "\0weak_target", arg0)
+        return .Object(oid)
+    }
+    if !is_callable_value(vm, arg0) { fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "FinalizationRegistry cleanup callback must be callable")) }
+    let p = get_prototype_from_constructor(mut vm, new_target, "FinalizationRegistry", .Object(vm.finalization_registry_proto))?
+    let oid = alloc_obj_with_val_proto(mut vm, p, vm.finalization_registry_proto)
+    vm.heap.set_prop(oid, "\0fr_cb", arg0)
+    vm.heap.set_prop(oid, "\0fr_cells", .Array(vm.heap.alloc_array()))
+    .Object(oid)
+}
+
+priv fn construct_bound_fn_ctor(mut vm: Vm, fid: FnId, idx: u64, args: Vec<Value>, new_target: Value) -> Value needs { HostBridge } fails { ExecError } {
+    if vm.heap.functions[idx].bound_data is .Some(.Object(state_oid)) {
+        let target_fn = vm.heap.get_prop(state_oid, "fn")
+        let combined: Vec<Value> = []
+        if vm.heap.get_prop(state_oid, "args") is .Array(aid) {
+            for i in 0..vm.heap.array_len(aid) { combined.push(vm.heap.array_get(aid, i)) }
+        }
+        for a in args { combined.push(a) }
+        let eff_nt = if new_target.strict_eq(.Function(fid), vm.heap) { target_fn } else { new_target }
+        return construct_value_with_new_target(mut vm, target_fn, combined, eff_nt)?
+    }
+    construct_other_native(mut vm, fid, .Legacy(NAT_BOUND_FN), args, new_target)?
+}
+
+priv fn construct_iterator_ctor(mut vm: Vm, fid: FnId, new_target: Value) -> Value needs { HostBridge } fails { ExecError } {
+    if new_target.strict_eq(.Function(fid), vm.heap) {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Abstract class Iterator not directly constructable"))
+    }
+    let p = get_prototype_from_constructor(mut vm, new_target, "Iterator", .Object(vm.iterator_proto))?
+    .Object(alloc_obj_with_val_proto(mut vm, p, vm.iterator_proto))
+}
+
+priv fn construct_native_legacy(mut vm: Vm, fid: FnId, idx: u64, nat: u32, args: Vec<Value>, new_target: Value) -> Value needs { HostBridge } fails { ExecError } {
+    match nat {
+        NAT_OBJECT_CTOR | NAT_REALM_OBJECT_CTOR => construct_object_ctor(mut vm, fid, nat, args, new_target)?
+        NAT_ARRAY_CTOR | NAT_REALM_ARRAY_CTOR => construct_array_ctor(mut vm, fid, nat, args, new_target)?
+        NAT_FUNCTION_CTOR | NAT_REALM_FUNCTION_CTOR => construct_fn_ctor(mut vm, fid, nat, args, new_target, false, false, "Function", .Function(vm.function_proto_fn))?
+        NAT_ASYNC_FUNCTION_CTOR => construct_fn_ctor(mut vm, fid, nat, args, new_target, true, false, "AsyncFunction", .Object(vm.async_function_proto))?
+        NAT_GENERATOR_FUNCTION_CTOR => construct_fn_ctor(mut vm, fid, nat, args, new_target, false, true, "GeneratorFunction", .Object(vm.generator_function_proto))?
+        NAT_ASYNC_GENERATOR_FUNCTION_CTOR => construct_fn_ctor(mut vm, fid, nat, args, new_target, true, true, "AsyncGeneratorFunction", .Object(vm.async_generator_function_proto))?
+        NAT_ITERATOR_CTOR => construct_iterator_ctor(mut vm, fid, new_target)?
+        NAT_PROXY_CTOR => construct_proxy(mut vm, args)?
+        NAT_SYMBOL_CTOR => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Symbol is not a constructor"))
+        NAT_BIGINT_CTOR => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "${vm.heap.functions[idx].name} is not a constructor"))
+        NAT_NUMBER | NAT_STRING | NAT_BOOLEAN => construct_primitive_wrapper_ctor(mut vm, nat, args, new_target)?
+        NAT_PROMISE_CTOR => construct_promise_v2(mut vm, args, new_target)?
+        NAT_REGEXP_CTOR => construct_regexp_ctor(mut vm, args, new_target)?
+        NAT_MAP_CTOR | NAT_SET_CTOR => construct_map_or_set_ctor(mut vm, nat, args, new_target)?
+        NAT_WEAK_MAP_CTOR => construct_weak_map(mut vm, args)?
+        NAT_WEAK_SET_CTOR => construct_weak_set(mut vm, args)?
+        NAT_DATE_CTOR => construct_date_ctor(mut vm, fid, args, new_target)?
+        NAT_ARRAY_BUFFER_CTOR => construct_array_buffer_v2(mut vm, args, new_target)?
+        NAT_DV_CTOR => construct_data_view(mut vm, args, new_target)?
+        NAT_TA_BASE_CTOR => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Abstract class TypedArray not directly constructable"))
+        NAT_SUPPRESSED_ERROR_CTOR => construct_suppressed_error_nt(mut vm, args, new_target)?
+        NAT_DISP_STACK_CTOR | NAT_ADISP_STACK_CTOR | NAT_WEAK_REF_CTOR | NAT_FIN_REG_CTOR => construct_disposable_or_weak_ctor(mut vm, nat, args, new_target)?
+        NAT_ERROR_CTOR | NAT_TYPE_ERROR_CTOR | NAT_SYNTAX_ERROR_CTOR | NAT_RANGE_ERROR_CTOR
+        | NAT_REF_ERROR_CTOR | NAT_URI_ERROR_CTOR | NAT_EVAL_ERROR_CTOR | NAT_AGG_ERROR_CTOR => construct_error_ctor(mut vm, fid, nat, args, new_target)?
+        NAT_BOUND_FN => construct_bound_fn_ctor(mut vm, fid, idx, args, new_target)?
+        _ => {
+            if typed_array_kind_from_ctor_nat(nat) is .Some(ta_kind) { return construct_typed_array_kind(mut vm, ta_kind, args, new_target)? }
+            construct_other_native(mut vm, fid, .Legacy(nat), args, new_target)?
+        }
+    }
+}
+
+priv fn construct_value_with_new_target(mut vm: Vm, callee: Value, args: Vec<Value>, new_target: Value) -> Value needs { HostBridge } fails { ExecError } {
+    if callee is .Proxy(pid) { return proxy_construct_nt(mut vm, pid, args, new_target)? }
+    let .Function(fid) = callee else { fail realm_type_err(mut vm, "${callee.to_display(vm.heap)} is not a constructor") }
+    let idx = fid.raw.to_u64()
+    if idx >= vm.heap.functions.len() || !vm.heap.functions[idx].alive { fail ExecError.VmError(Error.Runtime("invalid constructor handle")) }
+    if !is_constructor_value(vm, callee) { fail realm_type_err(mut vm, "${callee.to_display(vm.heap)} is not a constructor") }
+    match vm.heap.functions[idx].native {
+        .None | .Some(.Legacy(0u32)) => {}
+        .Some(.Legacy(nat)) => return construct_native_legacy(mut vm, fid, idx, nat, args, new_target)?
+        .Some(native) => return construct_other_native(mut vm, fid, native, args, new_target)?
+    }
+    let is_derived = vm.heap.functions[idx].super_ctor.is_some() || vm.heap.functions[idx].is_derived_ctor
+    let inst_oid: ObjId = if is_derived {
+        vm.heap.alloc_object_with_proto(.None)
+    } else {
+        alloc_constructed_obj_with_proto(mut vm, get_prototype_from_constructor(mut vm, new_target, "Object", .Object(vm.object_proto))?)
+    }
+    if !is_derived && vm.heap.functions[idx].field_init_chunk is .Some(fcid) {
+        run_field_init_chunk(mut vm, fcid, vm.heap.functions[idx].env ?? vm.global_env, .Object(inst_oid))?
+    }
+    call_fn_construct_nt(mut vm, fid, inst_oid, is_derived, new_target, args)?
+}
+
+priv fn alloc_constructed_obj_with_proto(mut vm: Vm, proto_val: Value) -> ObjId {
+    match proto_val {
+        .Object(poid) => vm.heap.alloc_object_with_proto(.Some(poid))
+        .Proxy(ppid) => { let ioid = vm.heap.alloc_object_with_proto(.None); vm.heap.objects[ioid.raw.to_u64()].proto_proxy = .Some(ppid); ioid }
+        .Array(paid) => { let ioid = vm.heap.alloc_object_with_proto(.None); vm.heap.objects[ioid.raw.to_u64()].proto_arr = .Some(paid); ioid }
+        .Function(pfid) => {
+            let pp = vm.heap.ensure_fn_props(pfid)
+            let ioid = vm.heap.alloc_object_with_proto(.Some(pp))
+            vm.heap.objects[ioid.raw.to_u64()].proto_val = .Some(.Function(pfid))
+            ioid
+        }
+        _ => vm.heap.alloc_object_with_proto(.Some(vm.object_proto))
+    }
+}
+
+priv fn set_derived_custom_proto_on_value(mut vm: Vm, eff_this: Value, cproto: ObjId, nt_is_cur: bool) {
+    match eff_this {
+        .Object(eoid) => {
+            if nt_is_cur && vm.heap.get_proto(eoid) is .Some(ep)
+                && (ep == vm.object_proto || ep == vm.string_proto || ep == vm.number_proto || ep == vm.boolean_proto || ep == vm.date_proto)
+            { vm.heap.set_proto(eoid, .Some(cproto)) }
+        }
+        .Uint8Array(u) => { let i = u.raw.to_u64(); if i < vm.heap.uint8_arrays.len() && vm.heap.uint8_arrays[i].alive && vm.heap.uint8_arrays[i].custom_proto.is_none() { vm.heap.write_barrier_root(.Object(cproto)); vm.heap.uint8_arrays[i].custom_proto = .Some(cproto) } }
+        .Promise(p) => { let i = p.raw.to_u64(); if i < vm.heap.promises.len() && vm.heap.promises[i].alive { vm.heap.write_barrier_root(.Object(cproto)); vm.heap.promises[i].custom_proto = .Some(cproto) } }
+        .WeakSet(w) => { let i = w.raw.to_u64(); if i < vm.heap.weak_sets.len() && vm.heap.weak_sets[i].alive { vm.heap.write_barrier_root(.Object(cproto)); vm.heap.weak_sets[i].custom_proto = .Some(cproto) } }
+        .WeakMap(w) => { let i = w.raw.to_u64(); if i < vm.heap.weak_maps.len() && vm.heap.weak_maps[i].alive { vm.heap.write_barrier_root(.Object(cproto)); vm.heap.weak_maps[i].custom_proto = .Some(cproto) } }
+        .Array(a) => { let i = a.raw.to_u64(); if i < vm.heap.arrays.len() && vm.heap.arrays[i].alive { vm.heap.write_barrier_arr_nan(i, NanVal.from_obj(cproto)); vm.heap.arrays[i].custom_proto = .Some(cproto) } }
+        .Map(m) => { let i = m.raw.to_u64(); if i < vm.heap.maps.len() && vm.heap.maps[i].alive { vm.heap.write_barrier_root(.Object(cproto)); vm.heap.maps[i].custom_proto = .Some(cproto) } }
+        .Set(s) => { let i = s.raw.to_u64(); if i < vm.heap.sets.len() && vm.heap.sets[i].alive { vm.heap.write_barrier_root(.Object(cproto)); vm.heap.sets[i].custom_proto = .Some(cproto) } }
+        .ArrayBuffer(b) => { let i = b.raw.to_u64(); if i < vm.heap.array_buffers.len() && vm.heap.array_buffers[i].alive { vm.heap.write_barrier_root(.Object(cproto)); vm.heap.array_buffers[i].custom_proto = .Some(cproto) } }
+        .RegExp(r) => { let i = r.raw.to_u64(); if i < vm.heap.regexps.len() && vm.heap.regexps[i].alive { vm.heap.write_barrier_root(.Object(cproto)); vm.heap.regexps[i].custom_proto = .Some(cproto) } }
+        _ => {}
+    }
+}
+
+priv fn apply_derived_native_super_proto(mut vm: Vm, cur_ctor: FnId, nt: Value, eff_this: Value) -> () needs { HostBridge } fails { ExecError } {
+    if eff_this is .Host(_, _) { return }
+    let nt_is_cur = nt.strict_eq(.Function(cur_ctor), vm.heap)
+    let target_proto: Option<ObjId> = if nt_is_cur { .Some(vm.heap.ensure_fn_prototype(cur_ctor)) }
+        else if is_js_object_like(nt) && get_member(mut vm, nt, "prototype")? is .Object(poid) { .Some(poid) }
+        else { .None }
+    if target_proto is .Some(cproto) { set_derived_custom_proto_on_value(mut vm, eff_this, cproto, nt_is_cur) }
+}
+
+priv fn do_super_call(mut vm: Vm, cur_env: EnvId, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let this_val = vm.heap.env_get(cur_env, "this") ?? .Undefined
+    let derived_inst = vm.heap.env_get(cur_env, "\0derived_inst")
+    let raw_inst = derived_inst ?? this_val
+    let cur_ctor_opt = vm.heap.env_get(cur_env, "\0ctor")
+    let super_val: Value = if cur_ctor_opt is .Some(.Function(cur_ctor)) {
+        get_prototype_of_value_vm(mut vm, .Function(cur_ctor))?
+    } else { vm.heap.env_get(cur_env, "\0super") ?? .Undefined }
+    if !is_constructor_value(vm, super_val) { fail realm_type_err(mut vm, "Super constructor is not a constructor") }
+    let nt = vm.heap.env_get(cur_env, "\0new_target") ?? cur_ctor_opt ?? super_val
+    let is_native_super = super_val is .Function(sfid) && {
+        let sidx = sfid.raw.to_u64()
+        sidx < vm.heap.functions.len() && vm.heap.functions[sidx].alive && vm.heap.functions[sidx].is_native()
+    }
+    let res: Value = match super_val {
+        .Function(super_fid) if !is_native_super => {
+            let sidx = super_fid.raw.to_u64()
+            let is_super_derived = sidx < vm.heap.functions.len() && vm.heap.functions[sidx].alive
+                && (vm.heap.functions[sidx].super_ctor.is_some() || vm.heap.functions[sidx].is_derived_ctor)
+            if is_super_derived {
+                let inst_oid = if raw_inst is .Object(roid) { roid } else { vm.heap.alloc_object() }
+                call_fn_construct_nt(mut vm, super_fid, inst_oid, true, nt, args)?
+            } else {
+                let inst_oid = alloc_constructed_obj_with_proto(mut vm, get_prototype_from_constructor(mut vm, nt, "Object", .Object(vm.object_proto))?)
+                if sidx < vm.heap.functions.len() && vm.heap.functions[sidx].alive && vm.heap.functions[sidx].field_init_chunk is .Some(sfcid) {
+                    run_field_init_chunk(mut vm, sfcid, vm.heap.functions[sidx].env ?? vm.global_env, .Object(inst_oid))?
+                }
+                call_fn_construct_nt(mut vm, super_fid, inst_oid, false, nt, args)?
+            }
+        }
+        _ => construct_value_with_new_target(mut vm, super_val, args, nt)?
+    }
+    let cur_this_after = vm.heap.env_get(cur_env, "this") ?? .Undefined
+    if derived_inst.is_some() && !(cur_this_after is .Uninitialized) {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "ReferenceError", "Super constructor may only be called once"))
+    }
+    let eff_this = if is_js_object_like(res) { res } else { raw_inst }
+    if cur_ctor_opt is .Some(.Function(cur_ctor)) {
+        if is_native_super { apply_derived_native_super_proto(mut vm, cur_ctor, nt, eff_this)? }
+        let _ = vm.heap.env_set(cur_env, "this", eff_this)
+        let cidx = cur_ctor.raw.to_u64()
+        if cidx < vm.heap.functions.len() && vm.heap.functions[cidx].alive && vm.heap.functions[cidx].field_init_chunk is .Some(cfcid) {
+            run_field_init_chunk(mut vm, cfcid, vm.heap.functions[cidx].env ?? vm.global_env, eff_this)?
+        }
+    }
+    eff_this
+}
+
+priv fn do_super_check_this(mut vm: Vm, cur_env: EnvId) -> Value fails { ExecError } {
+    let this_val = vm.heap.env_get(cur_env, "this") ?? .Undefined
+    if this_val is .Uninitialized {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor"))
+    }
+    this_val
+}
+
+priv fn do_super_base(mut vm: Vm, cur_env: EnvId, this_val: Value) -> Value needs { HostBridge } fails { ExecError } {
+    if vm.heap.env_get(cur_env, "\0home_obj") is .Some(.Object(hoid)) {
+        if vm.heap.get_own_prop(hoid, "\0owner_fn") is .Some(ofn) { return get_prototype_of_value_vm(mut vm, ofn)? }
+        return get_prototype_of_value_vm(mut vm, .Object(hoid))?
+    }
+    if vm.heap.env_get(cur_env, "\0home_obj") is .Some(.Function(hfid)) { return get_prototype_of_value_vm(mut vm, .Function(hfid))? }
+    let .Some(.Function(super_fid)) = vm.heap.env_get(cur_env, "\0super") else {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "super is not available"))
+    }
+    if this_val is .Function(_) { .Function(super_fid) } else { .Object(vm.heap.ensure_fn_prototype(super_fid)) }
+}
+
+priv fn do_super_get_prop(mut vm: Vm, cur_env: EnvId, key: PropKey) -> Value needs { HostBridge } fails { ExecError } {
+    let this_val = do_super_check_this(mut vm, cur_env)?
+    let base = do_super_base(mut vm, cur_env, this_val)?
+    if base is .Null || base is .Undefined {
+        let label = prop_key_label(vm.heap, key)
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot read properties of null (reading '$label')"))
+    }
+    get_member_with_receiver_key(mut vm, base, key, this_val)?
+}
+
+priv fn do_super_set_prop(mut vm: Vm, cid: u64, cur_env: EnvId, key: PropKey, val: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let this_val = do_super_check_this(mut vm, cur_env)?
+    do_super_set_prop_with_base(mut vm, cid, do_super_base(mut vm, cur_env, this_val)?, this_val, key, val)?
+}
+
+priv fn do_super_set_prop_with_base(mut vm: Vm, cid: u64, base: Value, this_val: Value, key: PropKey, val: Value) -> Value needs { HostBridge } fails { ExecError } {
+    if base is .Null || base is .Undefined {
+        let label = prop_key_label(vm.heap, key)
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot set properties of ${base.to_display(vm.heap)} (setting '$label')"))
+    }
+    if !set_member_with_receiver_key(mut vm, base, key, val, this_val)? && vm.chunks[cid].is_strict {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to property on super"))
+    }
+    val
+}
+
+priv fn pop_n_args(mut stack: Vec<Value>, argc: u32) -> Vec<Value> {
+    let n = argc.to_u64()
+    let args: Vec<Value> = Vec.with_capacity(n)
+    let base = if stack.len() >= n { stack.len() - n } else { 0 }
+    for i in base..stack.len() { args.push(stack[i]) }
+    stack.truncate(base)
+    args
+}
+
+pub fn invoke_value(mut vm: Vm, callee: Value, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    match callee {
+        .Function(fid) => call_fn(mut vm, fid, receiver, args)?
+        .Proxy(pid) => proxy_apply(mut vm, pid, receiver, args)?
+        _ => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "${callee.to_display(vm.heap)} is not a function"))
+    }
+}
+
+pub fn call_fn(mut vm: Vm, fid: FnId, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let idx = fid.raw.to_u64()
+    if idx >= vm.heap.functions.len() || !vm.heap.functions[idx].alive { fail ExecError.VmError(Error.Runtime("invalid function handle")) }
+    if vm.heap.functions[idx].is_class_ctor {
+        fail ExecError.JsThrow(new_realm_js_error(mut vm, fn_realm_global(vm, fid), "TypeError", "Class constructor cannot be invoked without 'new'"))
+    }
+    if vm.heap.functions[idx].native is .Some(native) { return call_native(mut vm, fid, native, receiver, args)? }
+    call_fn_js(mut vm, fid, receiver, .None, args)?
+}
+
+priv fn call_fn_construct_nt(mut vm: Vm, fid: FnId, inst_oid: ObjId, is_derived: bool, new_target: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let init_this: Value = if is_derived { .Uninitialized } else { .Object(inst_oid) }
+    let derived_inst: Option<Value> = if is_derived { .Some(.Object(inst_oid)) } else { .None }
+    let (ret, call_env) = call_fn_js_with_env_nt(mut vm, fid, init_this, derived_inst, new_target, args)?
+    if is_derived {
+        if is_js_object_like(ret) { return ret }
+        if !(ret is .Undefined) { fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Derived constructors may only return object or undefined")) }
+        return do_super_check_this(mut vm, call_env)?
+    }
+    if is_js_object_like(ret) { ret } else { .Object(inst_oid) }
+}
+
+priv fn call_fn_js(mut vm: Vm, fid: FnId, receiver: Value, derived_inst: Option<Value>, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    call_fn_js_with_env_nt(mut vm, fid, receiver, derived_inst, .Undefined, args)?.0
+}
+
+priv fn build_arguments_object(mut vm: Vm, fid: FnId, cid: u64, call_env: EnvId, nparams: u64, args: Vec<Value>) -> ObjId {
+    let args_oid = vm.heap.alloc_object()
+    let ne = PropMeta { writable: true, enumerable: false, configurable: true }
+    for i in 0..args.len() { vm.heap.set_prop(args_oid, "$i", args[i]) }
+    vm.heap.set_prop(args_oid, "length", .Number(args.len().to_f64())); vm.heap.set_prop_meta(args_oid, "length", ne)
+    vm.heap.set_prop(args_oid, "\0is_arguments", .Bool(true))
+    vm.heap.set_sym_prop(args_oid, vm.sym_iterator, vm.heap.get_own_sym_prop(vm.array_proto, vm.sym_iterator) ?? .Undefined)
+    vm.heap.set_sym_prop_meta(args_oid, vm.sym_iterator, ne)
+    if vm.chunks[cid].is_strict || vm.chunks[cid].has_param_exprs || !vm.chunks[cid].rest_param.is_empty() {
+        let tte_fn: FnId = if fn_realm_global(vm, fid) is .Some(goid) && vm.heap.get_own_prop(goid, "\0ThrowTypeError") is .Some(.Function(rfid)) { rfid } else { vm.throw_type_error_fn }
+        heap_define_accessor(mut vm.heap, args_oid, "callee", .Getter, .Function(tte_fn), false)
+        heap_define_accessor(mut vm.heap, args_oid, "callee", .Setter, .Function(tte_fn), false)
+        vm.heap.set_prop_meta(args_oid, "callee", PropMeta {
+            getter: .Some(.Function(tte_fn)), setter: .Some(.Function(tte_fn)),
+            writable: false, enumerable: false, configurable: false, is_accessor: true,
+        })
+        return args_oid
+    }
+    vm.heap.set_prop(args_oid, "callee", .Function(fid)); vm.heap.set_prop_meta(args_oid, "callee", ne)
+    vm.heap.set_prop(args_oid, "\0arg_env", .Number(call_env.raw.to_f64()))
+    let map_limit = std.num.min(args.len(), nparams)
+    for mi in 0..map_limit {
+        let pname = vm.chunks[cid].params[mi]
+        if pname.starts_with("\0") { continue }
+        let is_last = for mj in (mi + 1)..nparams { if vm.chunks[cid].params[mj] == pname { break false } } else { true }
+        if is_last { vm.heap.set_prop(args_oid, "\0arg_map_$mi", .Str(vm.heap.alloc_str(pname))) }
+    }
+    args_oid
+}
+
+priv fn bind_call_rest_param(mut vm: Vm, call_env: EnvId, name: str, nparams: u64, args: Vec<Value>) {
+    let rest_items: Vec<Value> = []
+    for i in nparams..args.len() { rest_items.push(args[i]) }
+    vm.heap.env_define(call_env, name, .Array(vm.heap.alloc_array_with(move rest_items)))
+}
+
+priv fn coerce_call_this(mut vm: Vm, fid: FnId, receiver: Value, is_strict: bool) -> Value {
+    if receiver is .Uninitialized || is_strict { return receiver }
+    let r_glob = fn_realm_global(vm, fid)
+    match receiver {
+        .Undefined | .Null => .Object(r_glob ?? vm.global_obj)
+        .Bool(_) | .Number(_) | .Str(_) | .Symbol(_) | .BigInt(_) => box_primitive_object_in_realm(mut vm, receiver, r_glob)
+        _ => receiver
+    }
+}
+
+priv fn prepare_js_call_env(mut vm: Vm, fid: FnId, receiver: Value, derived_inst: Option<Value>, new_target: Value, args: Vec<Value>) -> EnvId {
+    let idx = fid.raw.to_u64()
+    let cid = vm.heap.functions[idx].chunk_id.to_u64()
+    let parent_env = vm.heap.functions[idx].env ?? vm.global_env
+    let super_ctor = vm.heap.functions[idx].super_ctor
+    let home_obj = vm.heap.functions[idx].home_obj
+    let nparams = vm.chunks[cid].params.len()
+    let self_name = vm.chunks[cid].self_name.clone()
+    let rest_param = vm.chunks[cid].rest_param.clone()
+    let call_parent = if !self_name.is_empty() {
+        let self_env = vm.heap.alloc_env(.Some(parent_env))
+        vm.heap.env_define_sloppy_immut(self_env, self_name, .Function(fid))
+        self_env
+    } else { parent_env }
+    let call_env = vm.heap.alloc_env(.Some(call_parent))
+    if !vm.chunks[cid].is_arrow {
+        vm.heap.env_define(call_env, "this", coerce_call_this(mut vm, fid, receiver, vm.chunks[cid].is_strict))
+        vm.heap.env_define(call_env, "\0new_target", new_target)
+        vm.heap.env_define(call_env, "\0in_field_init", .Bool(false))
+        if derived_inst is .Some(di) { vm.heap.env_define(call_env, "\0derived_inst", di) }
+        vm.heap.env_define(call_env, "\0ctor", .Function(fid))
+        if super_ctor is .Some(sfid) { vm.heap.env_define(call_env, "\0super", .Function(sfid)) }
+        if home_obj is .Some(hoid) { vm.heap.env_define(call_env, "\0home_obj", .Object(hoid)) }
+        if vm.chunks[cid].uses_arguments {
+            vm.heap.env_define(call_env, "arguments", .Object(build_arguments_object(mut vm, fid, cid, call_env, nparams, args)))
+        }
+    }
+    if vm.chunks[cid].has_param_exprs {
+        for bname in vm.chunks[cid].param_bound_names { vm.heap.env_define(call_env, bname, .Uninitialized) }
+        for i in 0..nparams { vm.heap.env_define(call_env, "\0parg_$i", if i < args.len() { args[i] } else { Value.Undefined }) }
+        if !rest_param.is_empty() { bind_call_rest_param(mut vm, call_env, "\0prest", nparams, args) }
+        vm.heap.envs[call_env.raw.to_u64()].is_param_scope = true
+    } else {
+        for i in 0..nparams { vm.heap.env_define(call_env, vm.chunks[cid].params[i], if i < args.len() { args[i] } else { Value.Undefined }) }
+        if !rest_param.is_empty() { bind_call_rest_param(mut vm, call_env, rest_param, nparams, args) }
+    }
+    call_env
+}
+
+priv fn call_fn_js_with_env_nt(mut vm: Vm, fid: FnId, receiver: Value, derived_inst: Option<Value>, new_target: Value, args: Vec<Value>) -> (Value, EnvId) needs { HostBridge } fails { ExecError } {
+    let idx = fid.raw.to_u64()
+    let chunk_id = vm.heap.functions[idx].chunk_id
+    let is_async = vm.heap.functions[idx].is_async
+    let is_generator = vm.heap.functions[idx].is_generator
+    let cid = chunk_id.to_u64()
+    if cid < vm.chunks.len() && vm.chunks[cid].lazy_desc.is_some() { ensure_chunk_compiled(mut vm, cid)? }
+    if !is_async && !is_generator && derived_inst.is_none() && vm.chunks[cid].is_fast_frame {
+        let parent_env = vm.heap.functions[idx].env ?? vm.global_env
+        let num_params = vm.chunks[cid].num_params.to_u64()
+        let num_locals = vm.chunks[cid].num_locals.to_u64()
+        let init_stack: Vec<Value> = vm.stack_pool.try_pop() ?? Vec.with_capacity(num_locals + 8)
+        let copy_n = if args.len() < num_params { args.len() } else { num_params }
+        for i in 0..copy_n { init_stack.push(args[i]) }
+        pad_stack_undef(mut init_stack, num_locals)
+        let eff_this = compute_fast_this(mut vm, fid, cid, receiver)
+        if vm.chunks[cid].this_slot is .Some(ts) { init_stack[ts.to_u64()] = eff_this }
+        vm.next_frame_meta = NextFrameMeta { valid: true, func: .Some(fid), receiver: eff_this, is_constructor: !(new_target is .Undefined) }
+        let r = match run_chunk_from(mut vm, chunk_id, 0, move init_stack, [], parent_env, parent_env, false, false)? {
+            .Returned(v) => v, .Suspended { awaited, .. } => awaited, .Yielded { value, .. } => value
+        }
+        return (r, parent_env)
+    }
+    let call_env = prepare_js_call_env(mut vm, fid, receiver, derived_inst, new_target, args)
+    if is_generator {
+        let gid = vm.heap.alloc_generator(chunk_id, call_env, call_env)
+        let is_ag = vm.chunks[cid].is_async
+        let gidx = gid.raw.to_u64()
+        vm.heap.generators[gidx].is_async = is_ag
+        if vm.chunks[cid].has_param_exprs {
+            match run_chunk_from(mut vm, chunk_id, 0, [], [], call_env, call_env, false, true)? {
+                .Yielded { pc, stack, handlers, cur_env, .. } => {
+                    vm.heap.generators[gidx].pc = pc; vm.heap.generators[gidx].stack = move stack
+                    vm.heap.write_barrier_gen_stack(gidx); vm.heap.generators[gidx].handlers = move handlers
+                    vm.heap.generators[gidx].cur_env = cur_env; vm.heap.generators[gidx].state = .SuspendedStart
+                }
+                .Returned(_) | .Suspended { .. } => vm.heap.generators[gidx].state = .Completed
+            }
+        }
+        let gp_opt: Option<ObjId> = if get_member(mut vm, .Function(fid), "prototype")? is .Object(gp_oid) {
+            .Some(gp_oid)
+        } else if fn_realm_global(vm, fid) is .Some(rg)
+            && vm.heap.get_own_prop(rg, if is_ag { "\0AsyncGeneratorProto" } else { "\0GeneratorProto" }) is .Some(.Object(rp))
+        { .Some(rp) } else { .None }
+        if gp_opt is .Some(gp) { vm.heap.write_barrier_root(.Object(gp)) }
+        vm.heap.generators[gidx].proto_override = gp_opt
+        return (.Generator(gid), call_env)
+    }
+    if is_async {
+        let out_pid = vm.heap.alloc_promise()
+        let frame = AsyncFrame {
+            alive: true, chunk_id, pc: 0, cur_env: call_env, fn_env: call_env,
+            promise: out_pid, func: .Some(fid), receiver: vm.heap.env_get(call_env, "this") ?? receiver,
+        }
+        run_async_frame(mut vm, move frame, .None, false)?
+        return (.Promise(out_pid), call_env)
+    }
+    vm.next_frame_meta = NextFrameMeta {
+        valid: true, func: .Some(fid),
+        receiver: vm.heap.env_get(call_env, "this") ?? receiver,
+        is_constructor: !(new_target is .Undefined),
+    }
+    (run_chunk(mut vm, chunk_id, call_env, call_env)?, call_env)
+}

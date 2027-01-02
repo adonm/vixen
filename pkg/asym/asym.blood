@@ -1,0 +1,351 @@
+/// Pure-Blood asymmetric cryptography for `asym` (`caps: []`), delegating core primitives to `web_crypto`.
+namespace asym
+
+@derive(Copy, Eq)
+priv enum HashKind { Sha256, Sha384, Sha512 }
+
+priv fn hash_kind_to_alg(kind: HashKind) -> web_crypto.HashAlgorithm {
+    match kind { .Sha256 => .Sha256, .Sha384 => .Sha384, .Sha512 => .Sha512 }
+}
+
+priv fn message_digest(kind: web_crypto.HashAlgorithm, message_type: str, message: [u8]) -> Option<Vec<u8>> {
+    if message_type == "DIGEST" {
+        if message.len() != kind.byte_len() { return .None }
+        return .Some(web_crypto.wc_slice_vec(message, 0u64, message.len()))
+    }
+    .Some(web_crypto.wc_digest_alg(kind, message))
+}
+
+// --- BigInt Modular Arithmetic (delegated to web_crypto) ---
+
+pub fn bigint_from_be_bytes(bytes: [u8]) -> std.bigint.BigInt { web_crypto.bi_from_be_bytes(bytes) }
+
+pub fn bigint_to_be_bytes(x: std.bigint.BigInt, out_len: u64) -> Vec<u8> {
+    if out_len == 0u64 { web_crypto.bi_to_be_bytes_min(x) } else { web_crypto.bi_to_be_bytes_padded(x, out_len) }
+}
+
+pub fn bigint_mod_add(a: std.bigint.BigInt, b: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt { web_crypto.bi_mod_add(a, b, m) }
+pub fn bigint_mod_sub(a: std.bigint.BigInt, b: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt { web_crypto.bi_mod_sub(a, b, m) }
+pub fn bigint_mod_mul(a: std.bigint.BigInt, b: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt { web_crypto.bi_mod_mul(a, b, m) }
+pub fn bigint_mod_pow(base: std.bigint.BigInt, exp: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt { web_crypto.bi_mod_pow(base, exp, m) }
+pub fn bigint_mod_inv(a: std.bigint.BigInt, m: std.bigint.BigInt) -> Option<std.bigint.BigInt> { web_crypto.bi_mod_inv(a, m) }
+
+// --- ASN.1 DER Encoding & Decoding (delegated to web_crypto) ---
+
+pub fn der_wrap(tag: u8, body: [u8]) -> Vec<u8> { web_crypto.der_tlv(tag, body) }
+pub fn der_integer(x: std.bigint.BigInt) -> Vec<u8> { web_crypto.der_integer_pos(web_crypto.bi_to_be_bytes_min(x)) }
+pub fn der_bit_string(bytes: [u8]) -> Vec<u8> { web_crypto.der_bit_string(bytes) }
+
+@derive(Copy, Eq, Show)
+pub struct DerTlv { pub tag: u8, pub val_start: u64, pub val_end: u64, pub next_pos: u64 }
+
+pub fn der_read_tlv(data: [u8], pos: u64) -> Option<DerTlv> {
+    let .Some((tag, val_start, val_end)) = web_crypto.der_read_tlv_span(data, pos) else { return .None }
+    .Some(DerTlv { tag, val_start, val_end, next_pos: val_end })
+}
+
+pub fn der_read_nonneg_int(data: [u8], pos: u64) -> Option<(std.bigint.BigInt, u64)> {
+    web_crypto.der_read_nonneg_int_span(data, pos)
+}
+
+pub fn der_parse_spki_bit_string(der: [u8], expected_alg_id: [u8]) -> Option<Vec<u8>> {
+    let .Some(outer) = der_read_tlv(der, 0u64) else { return .None }
+    if outer.tag != 0x30u8 || outer.next_pos != der.len() { return .None }
+    let .Some(alg) = der_read_tlv(der, outer.val_start) else { return .None }
+    if !std.crypto.ct_eq(der[outer.val_start..alg.next_pos], expected_alg_id) { return .None }
+    let .Some(bs) = der_read_tlv(der, alg.next_pos) else { return .None }
+    if bs.tag != 0x03u8 || bs.next_pos != outer.val_end || bs.val_end <= bs.val_start || der[bs.val_start] != 0u8 { return .None }
+    .Some(web_crypto.wc_slice_vec(der, bs.val_start + 1u64, bs.val_end))
+}
+
+pub fn der_parse_sig_rs(der: [u8]) -> Option<(std.bigint.BigInt, std.bigint.BigInt)> {
+    let .Some(seq) = der_read_tlv(der, 0u64) else { return .None }
+    if seq.tag != 0x30u8 || seq.next_pos != der.len() { return .None }
+    let .Some((r, p1)) = der_read_nonneg_int(der, seq.val_start) else { return .None }
+    let .Some((s, p2)) = der_read_nonneg_int(der, p1) else { return .None }
+    if p2 != seq.val_end { return .None }
+    .Some((r, s))
+}
+
+// --- Elliptic Curves & ECDSA (P-256, P-384, P-521, secp256k1) ---
+
+priv fn ec_curve_and_alg_id(key_spec: str) -> Option<(web_crypto.EcCurve, Vec<u8>)> {
+    let .Ok(parsed) = try web_crypto.Algorithm.parse(key_spec) else { return .None }
+    let .Some(curve_id) = parsed.curve() else { return .None }
+    let curve = web_crypto.ec_get_curve_by_id(curve_id)
+    let coid = web_crypto.ec_curve_oid_by_id(curve_id)
+    let alg = web_crypto.der_sequence([web_crypto.der_oid([0x2Au8, 0x86u8, 0x48u8, 0xCEu8, 0x3Du8, 0x02u8, 0x01u8]), web_crypto.der_oid(coid)])
+    .Some((curve, alg))
+}
+
+priv fn ec_derive_scalar(domain: str, key_spec: str, seed: [u8], extra: [u8], n: std.bigint.BigInt) -> std.bigint.BigInt {
+    let wide = std.bytes.Bytes.with_capacity(128u64)
+    for tag in [1u8, 2u8] {
+        let inp = std.bytes.Bytes.with_capacity(domain.len() + key_spec.len() + seed.len() + extra.len() + 8u64)
+        inp.push_str(domain); inp.push_byte(tag); inp.push_str(key_spec); inp.push_byte(0u8)
+        inp.push_bytes(seed); inp.push_byte(0u8); inp.push_bytes(extra)
+        wide.push_bytes(std.crypto.sha512(inp.view_of()))
+    }
+    let one = std.bigint.BigInt.one()
+    web_crypto.bi_mod(bigint_from_be_bytes(wide.view_of()), n.sub(one)).add(one)
+}
+
+pub fn ecc_spki_der_from_seed(key_spec: str, seed: [u8]) -> Vec<u8> {
+    let .Some((curve, alg_id)) = ec_curve_and_alg_id(key_spec) else { return [] }
+    let d = ec_derive_scalar("BKMS-EC-PRIV", key_spec, seed, [], curve.n)
+    let q = web_crypto.ec_scalar_mul_g(curve, d)
+    if q.inf { return [] }
+    web_crypto.der_sequence([alg_id, der_bit_string(web_crypto.ec_point_encode_uncompressed(curve, q))])
+}
+
+priv fn ecdsa_sign_det(key_spec: str, seed: [u8], algorithm: str, digest: [u8], target_len: u64) -> Vec<u8> {
+    let .Some((curve, _)) = ec_curve_and_alg_id(key_spec) else { return [] }
+    let d = ec_derive_scalar("BKMS-EC-PRIV", key_spec, seed, [], curve.n)
+    let fallback: Vec<u8> = []
+    for counter in 0u64..64u64 {
+        let extra = std.bytes.Bytes.with_capacity(algorithm.len() + digest.len() + 10u64)
+        extra.push_str(algorithm); extra.push_byte(0u8); extra.push_bytes(digest); extra.push_u64_be(counter)
+        let k = ec_derive_scalar("BKMS-ECDSA-K", key_spec, seed, extra.view_of(), curve.n)
+        if web_crypto.ec_sign_rs_with_k(curve, d, k, digest) is .Some((r, s)) {
+            let sig = web_crypto.der_sequence([der_integer(r), der_integer(s)])
+            if target_len == 0u64 || sig.len() == target_len { return sig }
+            if fallback.is_empty() { fallback = sig }
+        }
+    }
+    fallback
+}
+
+pub fn ecdsa_sign(key_spec: str, seed: [u8], algorithm: str, message_type: str, message: [u8]) -> Vec<u8> {
+    let .Ok(parsed) = try web_crypto.Algorithm.parse(algorithm) else { return [] }
+    if !(parsed is .EcdsaSha256 | .EcdsaSha384 | .EcdsaSha512) { return [] }
+    let .Some(hash) = parsed.hash() else { return [] }
+    let .Some(digest) = message_digest(hash, message_type, message) else { return [] }
+    ecdsa_sign_det(key_spec, seed, parsed.name(), digest, 0u64)
+}
+
+pub fn ecdsa_verify(key_spec: str, public_key_der: [u8], algorithm: str, message_type: str, message: [u8], signature: [u8]) -> bool {
+    let .Some((curve, alg_id)) = ec_curve_and_alg_id(key_spec) else { return false }
+    let .Ok(parsed) = try web_crypto.Algorithm.parse(algorithm) else { return false }
+    if !(parsed is .EcdsaSha256 | .EcdsaSha384 | .EcdsaSha512) { return false }
+    let .Some(kind) = parsed.hash() else { return false }
+    let .Some(digest) = message_digest(kind, message_type, message) else { return false }
+    let .Some(pt_bytes) = der_parse_spki_bit_string(public_key_der, alg_id) else { return false }
+    if pt_bytes.len() != 1u64 + 2u64 * curve.coord_bytes || pt_bytes[0u64] != 0x04u8 { return false }
+    let .Ok(q) = try web_crypto.ec_point_decode_uncompressed(curve, pt_bytes) else { return false }
+    let .Some((r, s)) = der_parse_sig_rs(signature) else { return false }
+    web_crypto.ec_verify_rs(curve, q, digest, r, s)
+}
+
+pub fn ecdsa_p384_compressed_pub(seed: [u8]) -> Vec<u8> {
+    let .Some((curve, _)) = ec_curve_and_alg_id("ECC_NIST_P384") else { return [] }
+    let d = ec_derive_scalar("BKMS-EC-PRIV", "ECC_NIST_P384", seed, [], curve.n)
+    let q = web_crypto.ec_scalar_mul_g(curve, d)
+    if q.inf { return [] }
+    let out: Vec<u8> = [if (q.y.to_u64_wrapping() & 1u64) != 0u64 { 0x03u8 } else { 0x02u8 }]
+    for b in bigint_to_be_bytes(q.x, 48u64) { out.push(b) }
+    out
+}
+
+pub fn ecdsa_p384_sign_fixed_len(seed: [u8], message: [u8], target_len: u64) -> Vec<u8> {
+    let .Some(digest) = message_digest(.Sha384, "RAW", message) else { return [] }
+    ecdsa_sign_det("ECC_NIST_P384", seed, "ECDSA_SHA_384", digest, target_len)
+}
+
+// --- Raw P-256 helpers ---
+
+pub fn p256_public_key_uncompressed(priv_scalar_be: [u8]) -> Vec<u8> {
+    let .Ok(curve) = try web_crypto.ec_get_curve("P-256") else { return [] }
+    let d = web_crypto.bi_mod(bigint_from_be_bytes(priv_scalar_be), curve.n)
+    if d.is_zero() { return [] }
+    let p = web_crypto.ec_scalar_mul_g(curve, d)
+    if p.inf { [] } else { web_crypto.ec_point_encode_uncompressed(curve, p) }
+}
+
+pub fn p256_ecdsa_sign_der(priv_key_be: [u8], message: [u8]) -> Vec<u8> {
+    let .Ok(curve) = try web_crypto.ec_get_curve("P-256") else { return [] }
+    let d = web_crypto.bi_mod(bigint_from_be_bytes(priv_key_be), curve.n)
+    if d.is_zero() { return [] }
+    let digest = std.crypto.sha256(message)
+    for counter in 0u64..64u64 {
+        let extra = std.bytes.Bytes.with_capacity(128u64)
+        extra.push_str("blood-crypto-p256-k-v1"); extra.push_byte(0u8)
+        extra.push_bytes(priv_key_be); extra.push_bytes(digest); extra.push_byte(counter.to_u8())
+        let k = web_crypto.bi_mod(bigint_from_be_bytes(std.crypto.sha256(extra.view_of())), curve.n)
+        if !k.is_zero() {
+            if web_crypto.ec_sign_rs_with_k(curve, d, k, digest) is .Some((r, s)) {
+                return web_crypto.der_sequence([der_integer(r), der_integer(s)])
+            }
+        }
+    }
+    []
+}
+
+pub fn p256_ecdsa_verify_der(pub_uncompressed: [u8], message: [u8], sig_der: [u8]) -> bool {
+    if pub_uncompressed.len() != 65u64 || pub_uncompressed[0u64] != 0x04u8 { return false }
+    let .Ok(curve) = try web_crypto.ec_get_curve("P-256") else { return false }
+    let .Ok(q) = try web_crypto.ec_point_decode_uncompressed(curve, pub_uncompressed) else { return false }
+    let .Some((r, s)) = der_parse_sig_rs(sig_der) else { return false }
+    web_crypto.ec_verify_rs(curve, q, std.crypto.sha256(message), r, s)
+}
+
+// --- RSA (RSA_2048, RSA_3072, RSA_4096) with CRT Signing, PKCS#1 v1.5 & PSS ---
+
+pub const RSA_PUB_EXP: u64 = 65537u64
+pub const RSA_2048_MOD_BITS: u64 = 2048u64
+pub const RSA_2048_MOD_BYTES: u64 = 256u64
+
+priv fn rsa_prime_hex(key_spec: str, idx: u64) -> str {
+    let table: [str; 6] = if key_spec == "RSA_2048" {
+        [
+            "f8bec5d54191e4047ca4d05aace2b9a29bd6c8e66408a89c7670377cbf06aec6bb31bea72762617bcce033823e8cb2e7703e482f03299c8ba327e7e9fadac43976311576ceb3dfe5cb60e4119b81cc7ffc6111f0fa667b2b0402c9501747ca58c047e4d912868303aee71745d05d09deb7b81ec23a555fd8532c35a564961349",
+            "e7b1c905d4ac3c16692455ef90105c842035554ecb8c49e82a961bd884ff0316e5ac0ab2dd981800b8c2e78bd2e045afe03e05fdde42c52775798263a035fc49d5fb3c764905dd3a8ef50d29c9f0d1a27ab40999797415ad2a26564ff754695bfd0095749960b77f170255470ae191be2667965d003b8dcc393daf90f08c6b21",
+            "f171452f0ecb61ce75ebb47b364449535b5c0ed560269c5584b70a0944bf3a51a2de60d1fe2330d3ff470de567e05e2a3a229211404f5aa4bb5478015aeaac0a561908d58ec0357876d9b83cfd624b237415d17fc672a91efdf5e09693246ed2e0c985d0095464364ef0b937718dd591e86c99f08de96370cccba09ec2e40807",
+            "c28e9c43a37a4a5082405ba6fd2fbdfb203ed6a0fc4246fe4d4047c92751c3e387c281373090af1b3373bda4c162fbec63ea70a52f818f7d6ef3d7f23e430e3e5ff10b260213a447c50e6fbd03912a69b430d48a3d79bf316ce1b457b713a809e103f855b4c85207fbb00870ac3105900e4937450fb6afe5ed340eff378473e1",
+            "c968053e5c2e0d7e61a76c79cde57920b35acb6884dd0a53fa7370f4cae15390367c226818579d19dbc1bad2480309180362db13181bb37c11c379059d395ee3a68fae0eb4e479610b6fedeee2f0082a99bfb03aa9d2d74fb32fa7119bbd35fa939ad93eeda051234e7fbca9ea646e534a835df9ea0625b89eef2a3bc2542559",
+            "b790ccb6e8fb126af64c7a6d36f22110c05db3c49ab2f542cba82dabb56016f66c1afe5940b7290c5164675ab1a941527fb778641de73ba939d1cf5ba208743fa9bc59d1deff3fae75ceb01ecbd2f908002465da02096d73a87e6f9a017e965e2e5ae5440e0d2db80e603e1886e06097f7459dfa1d4852b4c78880681516cc39",
+        ]
+    } else if key_spec == "RSA_3072" {
+        [
+            "e7934dcb902bf620318456ae7d2b015ac4eaae14d6fcb3028ffa6f49d91ac7801cde38aa9877444ae009037308541c4b9b7b9af79996e405d959d48e6c9861a768e14ec41d38cc34d028ba271cc03c4bf80cb111759e15bac681e27f86517f070793bbe39e2128080478cc753e2f233824a7758765d1f4e2bd7f6a452ee328cad8c2b91233b8d8c5d4613005fa3386bac8ddc4a3ce0d4bdf62a108ba830a0cf272df8ee423bec9ea57de569f0852e375d795e2beb7cdd6a865e7bff139ebaf0d",
+            "d5fa6314fc9c5ccb53fa4588d61deb019470a29213e85d3ccfe78004e44373df4270197957284fa04d54b66389217e18cfc0a0d96d17148b5588b81f73667f0b7ad6894b201508ed524353f41c2c8479545347ebee396673d38017b706daa6c9a9c3ee551d5f39847bef846d888de32d804966e80e72f0b27e94770517cd8567118bba3e0f65690295c29717638b5fc341c236fef6eef0f812c226122d8f2c874abf0492179d248d6c9a898edf2996790a21b354f0df2d3f668bd0a017af465d",
+            "f4fde3583f61ad3f0f988511ed22ea55a12a8ff5fba225fed47b3ba8bb4bf849ecfe24a3242d54c25f779978d3f9c5a4ead9ad581ce6fd8454d2221166a225b747f7e91a402a760a19ec57501a98cda3e7d56df822c803264d97d4e7ae5a45a6dfa3069365094ccb0c3f38619d3dcd8298bbbe4259c8eb744a663fdf2e4590bdec6d8826f775f83b89298e9bc82478754d1b364f4d99d87eb390133df46bfe804f2172c59b227f5fe39a407e9fda3abfc166c8d41b66ccb89154134ba4259551",
+            "eb3049cfc6f797b34ce7fc63d6d507b20d809f5c47ae931aaae3f5d9e8d6a87e22a7dd2cbf35582189b5d2bbb531bedd470222d01ce3ea5ac343f84140013ae2a8bef245aa4bf5c7db3d1ae8a8f094e3f95cf8e901e3d7e1a906691c55b8058999c3efd2bfe05d9c8ce0688aceaded5261a18273673382d166ddc54ce274793ecdf6b149f970db41118127920b0686467d1e595ba3761a309b0659cc663333a06e5efd9d6471ee3d8c46846098d34295457f05b5b81fc394122750d9ea88ee1b",
+            "d7bc4477e20a5899c58f8babcc5c5cba7723f8f7f2b43fd4ea04136f1a831e2b8de3b90f009b30b25463c04d83a6490faaaebc755eea0b0bad7b50bd790cb1a552036fc0df3e67966f727e66e6434c34491512f6b95557e000ec5d017da99f20912721ec61ffaf7743d544a942ac10bacff6661315610afc5abdedd2c145905bcb2446ed3df07092fc5eaae81e76135548b5161680e1e55251e83c87207073527be5cf52e852a04b39c2bee8531c9d19f98084dbd03e08069d700ad41c46eadd",
+            "d677bcd95221248800001f6fb24ba05d0e65c5a20831653da421440d03e1ebada174a9a170eefa02e9c502b7cba3f162545bfccd91452642097847c62d0fe07e75069b88dddd60c68fb100296f96ae4956ca09d47755b7ce167191d7ae080c3244acc308f3e97c0604178d57a8e5e555cbe908148a8042154c31a6e807fb0cf39d6a8b90897e9843ad29830fe6eb288ed16012e54c8a49a02ee398b73e1decde3d3813f110bb16a5b8487c36018fe6157d54ba5e9f399448c089d773e7539b3b",
+        ]
+    } else {
+        [
+            "e4723c8df7bf372c73a1c7a21dd2004c4f299437cba368cb41834e8501ba0e2091394176e142db263ede8b9aacebf04f6c9eecd22dd7ef8ffdc8c52259ad9a114f0fc49975ed250106c173d1b065f042a74d2943a78c5110149155e8f215729afc9a1ee39bdf3b71c9951077e451bc15d59651e4bd32fe91483e22cabc57331680c37f84bb27079495f93bf1c96d2d5b670fd1c255d92b6c77c4ec924f48018287c812bea279452ab77bcc1fac1b47a02016923cd692e1e407e12c9f2b8e54b15b58c69571a8018481b45dc5f214d1434a2994f07c2d862f150459311c0f023f191dc33a9287e7b8028860d0a46d73fadd5c6ad2a7915226df6f33186efc4023",
+            "d037002b62aa68813a8796d610b6ec9158aafeabc43dc83d788d23a1088a143e33105743df152e2bfd068a6b0dd9d9c7a4ed41337250a33223ad0ebea762942ac22a719382868804a22cdf115b2ef4b255504c197aeb709e8425131b4d61d6fa821daedd0c2ea0325eae72681626e9659a6bca56fb21ae3c3b7f407e8c8b1b2576cb670901e70d965837563097899c7b479073c1aed56fb4193b7b4613ada00b66053779a83401b55f4d027dbcdc6664bdcc1a66cb3ab82c2de01919e53f9ec927b7d6083953b7ed40092c7d050e638aeeead6dce19e29a9c272aea476aed5b82dbcb0e3a6bfcf5832ba48de5759af4ec8c11ce90ddcfeebb378f199e9a42e4f",
+            "f823a997a81d1ef266246aabd6685368937dafcd1d085600fda9a542d278999aab28f9744c67d88711f12de93b3414dd24f35a0a65c786360a510ca1bc1fa643b06e811a67e1249571a5102715ce3d1abecc1fabea1545f77af5a0850137dc9855f5a7a443abc391a61d2004c3b1afe9054308d1eaf6db13642ee5e029f5ec5147b98d3b90d48d7d36ddd6a0ab3c48f32a4ff783ada4d008bcf5ae770035ba452666eeae3af6723cc0fa9f402aa68391682a53ac9068f4ac240d5f251e423173f9ce97f08c784c5642de055dfd50b83417dd342c8514c97ce6e06369fb1adc8247e243607e9351e7993e22358d7419900767b8b4a927ac212618b8b2d695e56b",
+            "ec8c59f321ff8832ed3ef8b859b545148dc267e0549330f46c6e6a27a02af3ec1d0274f624ce73c202c97cae6084d16d76ce5e560de89d8884f08dcd5242ac56e52596617bd39fd27a72483daff325738b0f55c7ac66c9ac42745ebb660e44b7e95fa93b7d23a917ed6a2b0ca0a96a0c093193496638e02fdb2d927186cf0428b73f62de1a0db0635b33806ff21cbbb70deedaee99eddcb595c37e8851d7ce37bc8f17af7edbadfc5ccc7879299c74b96fb467108bf5d48d54af10390cbe14ed75458a07d28dcb9859d957ecb00a4dc782e098b05c1ebbf9b99e7654b8e610002aa71d3fe5463fbcc9d8a8ea670406b5846aa791d615f7b46340c1019f6c3db9",
+            "f31a396767496ba4f5393e127ae58f3702ca02e0214aebee411b038c42d6fd7d6a58349fa0d60e3cfaba7e6806175db610643dee97add40f320b3f5bdc524defa67517e5142e03693271f0a20b77d069759415a7e954e80bb102d64e3fd41e7a96a97612b67def8f927d7749efa8a8b13be65d8d79eca702245dc9eaac2902abb7377e6eed0dff6c0f56358108eb76dee11c0c38ff87abd7de988eb52ea43cb0994a7e5be52c83c28ec420e00be6e7c78d4ceee87777b6c45bd60830c16d36cf9305926bb88e668d8e8e4fd04883f92458130e0e30b99fbe86edebcd309a166565003a4c0f1c21a02e4a033a63a75e0bfcbcf0a56d80cb14becfa5e221006a5b",
+            "c7bae90533cdca1f9f2f54d6699b52dc480a63214f445ff5a557316c26f4f3f67241f49c8ff3aa996dcbb5aa381d47f1c9f79960f9cef7f807d23c1bbd39dca4bd8532ac9b65ec13fdc3055c4ccffc98ba57ba0872769d58a8bd573718e0d3e1c547e28d5f99da016b2c5bd754e03563b393552105dca19e36a9ea086b00b71e6cdbba5caa4f326de3ce6e4ed12bd15565a458d80207bbfaf0c9c7dc5895f4351220f0ff927122b68c14b4239b653c6e43d89cbea8a3b41208ed98c2af10fe7513f6383523bc127e668982308c7687c45852f5e387c1acf2bb02f3c6c4d2c4d658d25f5a9f51dde8c1919e6b008879a0feb1a0f8956814941c48061494f976f9",
+        ]
+    }
+    table[if idx < 6u64 { idx } else { 5u64 }].clone()
+}
+
+priv fn rsa_mod_bits_for_spec(key_spec: str) -> Option<u64> {
+    let .Ok(parsed) = try web_crypto.Algorithm.parse(key_spec) else { return .None }
+    match parsed {
+        .RsaKey2048 => .Some(2048u64),
+        .RsaKey3072 => .Some(3072u64),
+        .RsaKey4096 => .Some(4096u64),
+        _ => .None,
+    }
+}
+
+pub fn rsa_prime_pair_from_seed(key_spec: str, seed: [u8]) -> (std.bigint.BigInt, std.bigint.BigInt) {
+    let h = std.crypto.sha256(seed)
+    let pick: u64 = ((h[0u64].to_u64() << 8u64) | h[1u64].to_u64()) % 15u64
+    let i_idx: u64 = 0u64; let j_idx: u64 = 1u64; let cur: u64 = 0u64
+    for a in 0u64..6u64 {
+        for b in (a + 1u64)..6u64 {
+            if cur == pick { i_idx = a; j_idx = b }
+            cur += 1u64
+        }
+    }
+    (web_crypto.bi_from_hex(rsa_prime_hex(key_spec, i_idx)), web_crypto.bi_from_hex(rsa_prime_hex(key_spec, j_idx)))
+}
+
+priv const RSA_ALG_ID_DER: [u8; 15] = [0x30u8, 0x0Du8, 0x06u8, 0x09u8, 0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x01u8, 0x01u8, 0x05u8, 0x00u8]
+
+pub fn rsa_spki_der_from_seed(key_spec: str, seed: [u8]) -> Vec<u8> {
+    if rsa_mod_bits_for_spec(key_spec) is .None { return [] }
+    let (p, q) = rsa_prime_pair_from_seed(key_spec, seed)
+    let pkcs1_seq = web_crypto.der_sequence([der_integer(p.mul(q)), der_integer(std.bigint.BigInt.from_u64(RSA_PUB_EXP))])
+    web_crypto.der_sequence([web_crypto.wc_slice_vec(RSA_ALG_ID_DER, 0u64, 15u64), der_bit_string(pkcs1_seq)])
+}
+
+priv fn rsa_parse_spki_der(der: [u8]) -> Option<(std.bigint.BigInt, std.bigint.BigInt)> {
+    let .Some(pkcs1) = der_parse_spki_bit_string(der, RSA_ALG_ID_DER) else { return .None }
+    let .Some(inner) = der_read_tlv(pkcs1, 0u64) else { return .None }
+    if inner.tag != 0x30u8 || inner.next_pos != pkcs1.len() { return .None }
+    let .Some((n, p1)) = der_read_nonneg_int(pkcs1, inner.val_start) else { return .None }
+    let .Some((e, p2)) = der_read_nonneg_int(pkcs1, p1) else { return .None }
+    if p2 != inner.val_end || !e.is_pos() { return .None }
+    .Some((n, e))
+}
+
+pub fn rsa_crt_sign(m: std.bigint.BigInt, p: std.bigint.BigInt, q: std.bigint.BigInt) -> Option<std.bigint.BigInt> {
+    let e = std.bigint.BigInt.from_u64(RSA_PUB_EXP)
+    let one = std.bigint.BigInt.one()
+    let .Some(dp) = bigint_mod_inv(e, p.sub(one)) else { return .None }
+    let .Some(dq) = bigint_mod_inv(e, q.sub(one)) else { return .None }
+    let .Some(qinv) = bigint_mod_inv(q, p) else { return .None }
+    let m1 = bigint_mod_pow(web_crypto.bi_mod(m, p), dp, p)
+    let m2 = bigint_mod_pow(web_crypto.bi_mod(m, q), dq, q)
+    let h = bigint_mod_mul(qinv, bigint_mod_sub(m1, m2, p), p)
+    .Some(m2.add(h.mul(q)))
+}
+
+pub fn emsa_pkcs1_v1_5_encode(kind: HashKind, m_hash: [u8], k: u64) -> Option<Vec<u8>> {
+    let alg = hash_kind_to_alg(kind)
+    (try web_crypto.rsa_pkcs1_encode_digest(alg.name(), m_hash, k)).ok()
+}
+
+priv fn derive_pss_salt(key_spec: str, alg: str, seed: [u8], m_hash: [u8], s_len: u64) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(32u64 + key_spec.len() + alg.len() + seed.len() + m_hash.len())
+    buf.push_str("BKMS-PSS-SALT\x00"); buf.push_str(key_spec); buf.push_byte(0u8)
+    buf.push_str(alg); buf.push_byte(0u8); buf.push_bytes(seed); buf.push_byte(0u8); buf.push_bytes(m_hash)
+    web_crypto.wc_slice_vec(std.crypto.sha512(buf.view_of()), 0u64, s_len)
+}
+
+pub fn rsa_sign(key_spec: str, seed: [u8], algorithm: str, message_type: str, message: [u8]) -> Vec<u8> {
+    let .Some(mod_bits) = rsa_mod_bits_for_spec(key_spec) else { return [] }
+    let .Ok(parsed) = try web_crypto.Algorithm.parse(algorithm) else { return [] }
+    if !(parsed is .RsaPkcs1Sha256 | .RsaPkcs1Sha384 | .RsaPkcs1Sha512 | .RsaPssSha256 | .RsaPssSha384 | .RsaPssSha512) { return [] }
+    let .Some(hash) = parsed.hash() else { return [] }
+    let .Some(m_hash) = message_digest(hash, message_type, message) else { return [] }
+    let k = mod_bits / 8u64
+    let em_opt: Option<Vec<u8>> = if parsed is .RsaPkcs1Sha256 | .RsaPkcs1Sha384 | .RsaPkcs1Sha512 {
+        (try web_crypto.rsa_pkcs1_encode_digest(hash.name(), m_hash, k)).ok()
+    } else {
+        let salt = derive_pss_salt(key_spec, parsed.name(), seed, m_hash, hash.byte_len())
+        (try web_crypto.rsa_pss_encode_digest(hash.name(), m_hash, mod_bits - 1u64, salt)).ok()
+    }
+    let .Some(em) = em_opt else { return [] }
+    let (p, q) = rsa_prime_pair_from_seed(key_spec, seed)
+    let .Some(sig_int) = rsa_crt_sign(bigint_from_be_bytes(em), p, q) else { return [] }
+    bigint_to_be_bytes(sig_int, k)
+}
+
+pub fn rsa_verify(key_spec: str, public_key_der: [u8], algorithm: str, message_type: str, message: [u8], signature: [u8]) -> bool {
+    let .Some(mod_bits) = rsa_mod_bits_for_spec(key_spec) else { return false }
+    let .Ok(parsed) = try web_crypto.Algorithm.parse(algorithm) else { return false }
+    if !(parsed is .RsaPkcs1Sha256 | .RsaPkcs1Sha384 | .RsaPkcs1Sha512 | .RsaPssSha256 | .RsaPssSha384 | .RsaPssSha512) { return false }
+    let .Some(hash) = parsed.hash() else { return false }
+    let .Some(m_hash) = message_digest(hash, message_type, message) else { return false }
+    let k = mod_bits / 8u64
+    if signature.len() != k { return false }
+    let .Some((n, e)) = rsa_parse_spki_der(public_key_der) else { return false }
+    if n.bit_len() != mod_bits { return false }
+    let s_int = bigint_from_be_bytes(signature)
+    if !(s_int.cmp(n) is .Less) { return false }
+    let em = bigint_to_be_bytes(bigint_mod_pow(s_int, e, n), k)
+    if parsed is .RsaPkcs1Sha256 | .RsaPkcs1Sha384 | .RsaPkcs1Sha512 {
+        let .Some(expected) = (try web_crypto.rsa_pkcs1_encode_digest(hash.name(), m_hash, k)).ok() else { return false }
+        std.crypto.ct_eq(em, expected)
+    } else {
+        (try web_crypto.rsa_pss_verify_digest(hash.name(), m_hash, em, mod_bits - 1u64, hash.byte_len())).ok() ?? false
+    }
+}
+
+pub fn rsa_sign_rs256(seed: [u8], message: [u8]) -> Vec<u8> {
+    rsa_sign("RSA_2048", seed, "RSASSA_PKCS1_V1_5_SHA_256", "RAW", message)
+}
+
+pub fn rsa_verify_rs256(n: std.bigint.BigInt, e: std.bigint.BigInt, message: [u8], sig_bytes: [u8]) -> bool {
+    if n.bit_len() != RSA_2048_MOD_BITS || !e.is_pos() || sig_bytes.len() != RSA_2048_MOD_BYTES { return false }
+    let s_int = bigint_from_be_bytes(sig_bytes)
+    if !(s_int.cmp(n) is .Less) { return false }
+    let em = bigint_to_be_bytes(bigint_mod_pow(s_int, e, n), RSA_2048_MOD_BYTES)
+    let .Some(expected) = emsa_pkcs1_v1_5_encode(.Sha256, std.crypto.sha256(message), RSA_2048_MOD_BYTES) else { return false }
+    std.crypto.ct_eq(em, expected)
+}
+
+pub fn rsa_public_jwk_bytes(seed: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let (p, q) = rsa_prime_pair_from_seed("RSA_2048", seed)
+    (bigint_to_be_bytes(p.mul(q), RSA_2048_MOD_BYTES), bigint_to_be_bytes(std.bigint.BigInt.from_u64(RSA_PUB_EXP), 0u64))
+}

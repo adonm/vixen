@@ -1,0 +1,485 @@
+namespace automation
+
+@derive(Copy, Eq, Show)
+pub enum ActionRefusalKind { NotFound, Hidden, Disabled, ZeroSize, Occluded }
+
+pub fn ActionRefusalKind.as_str(k: ActionRefusalKind) -> str {
+    match k {
+        .NotFound => "not_found", .Hidden => "hidden", .Disabled => "disabled",
+        .ZeroSize => "zero_size", .Occluded => "occluded",
+    }
+}
+
+@derive(Eq, Show)
+pub struct ActionRefused {
+    pub kind: ActionRefusalKind
+    pub target: str
+    pub node_id: Option<web_html.NodeId> = .None
+    pub reason: str
+    pub occluded_by: Option<web_html.NodeId> = .None
+    pub occluded_by_tag: str = ""
+}
+
+pub fn ActionRefused.to_json(r: ActionRefused) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("refused", true)
+    w.field_str("reason_kind", r.kind.as_str())
+    w.field_str("target", r.target)
+    w.field_str("reason", r.reason)
+    if r.node_id is .Some(nid) { w.field_u64("node_id", nid.raw.to_u64()) }
+    if r.occluded_by is .Some(oid) {
+        w.field_u64("occluded_by", oid.raw.to_u64())
+        if !r.occluded_by_tag.is_empty() { w.field_str("occluded_by_tag", r.occluded_by_tag) }
+    }
+    w.end_object()
+    w.finish()
+}
+
+@derive(Eq, Show)
+pub enum ActionResult {
+    Ok { node_id: web_html.NodeId, diff: str = "" }
+    Refused(ActionRefused)
+}
+
+@derive(Copy, Eq, Show)
+pub enum AuditKind { OccludedInteractive, HorizontalOverflow, ClippedContent, MissingAccessibleName, ZeroSizeInteractive }
+
+pub fn AuditKind.as_str(k: AuditKind) -> str {
+    match k {
+        .OccludedInteractive => "occluded_interactive", .HorizontalOverflow => "horizontal_overflow",
+        .ClippedContent => "clipped_content", .MissingAccessibleName => "missing_accessible_name",
+        .ZeroSizeInteractive => "zero_size_interactive",
+    }
+}
+
+@derive(Eq, Show)
+pub struct AuditIssue {
+    pub kind: AuditKind
+    pub severity: str
+    pub node_id: web_html.NodeId
+    pub ref_id: str = ""
+    pub tag: str = ""
+    pub message: str
+    pub bbox: Option<A11yBox> = .None
+    pub related_node_id: Option<web_html.NodeId> = .None
+}
+
+pub struct AuditReport {
+    pub url: str
+    pub viewport_width: f32
+    pub viewport_height: f32
+    pub issues: Vec<AuditIssue> = []
+    pub has_horizontal_overflow: bool = false
+    pub summary: str = ""
+}
+
+pub fn AuditReport.to_compact_summary(report: AuditReport) -> str {
+    if report.issues.is_empty() { return "ok: 0 issues" }
+    let lines: Vec<str> = Vec.with_capacity(report.issues.len())
+    for iss in report.issues { lines.push("! ${iss.kind.as_str()}: ${iss.message}") }
+    std.text.join(lines, "\n")
+}
+
+pub fn AuditReport.to_json(report: AuditReport) -> str {
+    let summary = if report.summary.is_empty() { report.to_compact_summary() } else { report.summary.clone() }
+    let w = std.json.Writer.with_capacity(report.issues.len() * 192 + 256)
+    w.begin_object()
+    w.field_str("url", report.url)
+    w.key("viewport"); w.begin_object()
+    w.field_f32("width", report.viewport_width); w.field_f32("height", report.viewport_height)
+    w.end_object()
+    w.field_u64("issue_count", report.issues.len())
+    w.field_bool("has_horizontal_overflow", report.has_horizontal_overflow)
+    w.field_str("summary", summary)
+    w.key("issues"); w.begin_array()
+    for iss in report.issues {
+        w.begin_object()
+        w.field_str("kind", iss.kind.as_str())
+        w.field_str("severity", iss.severity)
+        w.field_u64("node_id", iss.node_id.raw.to_u64())
+        if !iss.ref_id.is_empty() { w.field_str("ref", iss.ref_id) }
+        if !iss.tag.is_empty() { w.field_str("tag", iss.tag) }
+        w.field_str("message", iss.message)
+        if iss.bbox is .Some(b) { write_a11y_box(mut w, b) }
+        if iss.related_node_id is .Some(rid) { w.field_u64("related_node_id", rid.raw.to_u64()) }
+        w.end_object()
+    }
+    w.end_array(); w.end_object()
+    w.finish()
+}
+
+pub fn is_node_connected(doc: web_html.Arena, nid: web_html.NodeId) -> bool {
+    let idx = nid.index()
+    if idx >= doc.nodes.len() { return false }
+    if nid == web_html.ROOT_NODE { return true }
+    let cur = doc.nodes[idx].parent
+    let guard: u32 = 0
+    while cur is .Some(pid) && guard < 256 {
+        if pid == web_html.ROOT_NODE { return true }
+        let pi = pid.index()
+        if pi >= doc.nodes.len() { return false }
+        cur = doc.nodes[pi].parent
+        guard += 1
+    }
+    false
+}
+
+pub fn is_same_or_descendant(doc: web_html.Arena, candidate: web_html.NodeId, ancestor: web_html.NodeId) -> bool {
+    if candidate == ancestor { return true }
+    let cur_opt: Option<web_html.NodeId> = .Some(candidate)
+    let guard: u32 = 0
+    while cur_opt is .Some(cid) && guard < 256 {
+        if cid == ancestor { return true }
+        let ci = cid.index()
+        if ci >= doc.nodes.len() { return false }
+        cur_opt = doc.nodes[ci].parent
+        guard += 1
+    }
+    false
+}
+
+priv fn describe_node_tag(doc: web_html.Arena, nid: web_html.NodeId) -> str {
+    let idx = nid.index()
+    if idx >= doc.nodes.len() { return "#node" }
+    match doc.nodes[idx].kind {
+        .Element(el) => if el.id() is .Some(idv) && !idv.is_empty() { "<${el.tag}#$idv>" } else { "<${el.tag}>" }
+        .Text(_) => "#text"
+        .Document => "#document"
+        .Comment(_) => "#comment"
+    }
+}
+
+priv fn element_hidden_reason(doc: web_html.Arena, styles: css.Tree, nid: web_html.NodeId) -> Option<str> {
+    let idx = nid.index()
+    if idx >= doc.nodes.len() { return .Some("node out of bounds") }
+    if idx < styles.styles.len() && (styles.styles[idx].visibility_hidden || styles.styles[idx].visibility_collapse) {
+        return .Some("element has visibility: hidden")
+    }
+    let cur_opt: Option<web_html.NodeId> = .Some(nid)
+    let guard: u32 = 0
+    while cur_opt is .Some(cid) && guard < 256 {
+        let ci = cid.index()
+        if ci >= doc.nodes.len() { break }
+        if doc.nodes[ci].kind is .Element(el) {
+            if is_non_content_tag(el.tag) { return .Some("element is non-content tag <${el.tag}>") }
+            if el.attr("hidden").is_some() { return .Some("element has [hidden] attribute") }
+            if el.attr("aria-hidden") is .Some(ah) && web_cap.eq_ignore_ascii_case(ah.trim(), "true") {
+                return .Some("element has aria-hidden=\"true\"")
+            }
+        }
+        if ci < styles.styles.len() {
+            if styles.styles[ci].display == .None { return .Some("element has display: none") }
+            if styles.styles[ci].opacity <= 0.0 { return .Some("element has opacity: 0") }
+        }
+        cur_opt = doc.nodes[ci].parent; guard += 1
+    }
+    .None
+}
+
+priv fn element_disabled_reason(doc: web_html.Arena, nid: web_html.NodeId) -> Option<str> {
+    let idx = nid.index()
+    if idx >= doc.nodes.len() { return .None }
+    if doc.nodes[idx].kind is .Element(el) {
+        if el.attr("disabled").is_some() { return .Some("element has [disabled] attribute") }
+        if el.attr("aria-disabled") is .Some(ad) && web_cap.eq_ignore_ascii_case(ad.trim(), "true") {
+            return .Some("element has aria-disabled=\"true\"")
+        }
+    }
+    let cur_opt = doc.nodes[idx].parent
+    let guard: u32 = 0
+    while cur_opt is .Some(pid) && guard < 128 {
+        let pi = pid.index()
+        if pi >= doc.nodes.len() { break }
+        if doc.nodes[pi].kind is .Element(pel) && pel.tag == "fieldset" && pel.attr("disabled").is_some() {
+            return .Some("element is inside disabled <fieldset>")
+        }
+        cur_opt = doc.nodes[pi].parent; guard += 1
+    }
+    .None
+}
+
+priv fn lookup_node_bbox_full(doc: web_html.Arena, tab: browser.TabState, nid: web_html.NodeId) -> Option<A11yBox> {
+    if lookup_node_bbox(tab, nid) is .Some(b) { return .Some(b) }
+    if tab.bounding_box(nid) is .Some(r) { return .Some(A11yBox { x: r.x, y: r.y, width: r.width, height: r.height }) }
+    let idx = nid.index()
+    if idx < doc.nodes.len() && doc.nodes[idx].kind is .Element(el) && el.tag == "a" {
+        if el.attr("href") is .Some(href) {
+            let trimmed = href.trim()
+            for blk in tab.doc.blocks {
+                for lb in blk.link_boxes {
+                    if lb.href == trimmed {
+                        return .Some(A11yBox { x: lb.rect.x, y: lb.rect.y, width: lb.rect.width, height: lb.rect.height })
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct PositionedOverlay { dom_id: web_html.NodeId, rect: layout.Rect, z_index: i32 }
+
+priv fn collect_positioned_overlays(doc: web_html.Arena, styles: css.Tree, tree: layout.FragmentTree) -> Vec<PositionedOverlay> {
+    let out: Vec<PositionedOverlay> = []
+    for f in tree.fragments {
+        if f.dom_id.raw == 0 || f.visibility_hidden || f.is_root_or_body { continue }
+        let di = f.dom_id.index()
+        if di >= styles.styles.len() || di >= doc.nodes.len() { continue }
+        let st = styles.styles[di]
+        if st.display == .None || st.opacity <= 0.0 || st.visibility_hidden { continue }
+        if st.position != .Static || st.z_index > 0 {
+            let r = tree.bounding_box(f.dom_id) ?? f.rect
+            if r.width > 0.0 && r.height > 0.0 { out.push(PositionedOverlay { dom_id: f.dom_id, rect: r, z_index: st.z_index }) }
+        }
+    }
+    out
+}
+
+priv fn effective_z_index(doc: web_html.Arena, styles: css.Tree, nid: web_html.NodeId) -> i32 {
+    let cur_opt: Option<web_html.NodeId> = .Some(nid)
+    let guard: u32 = 0
+    while cur_opt is .Some(cid) && guard < 128 {
+        let ci = cid.index()
+        if ci < styles.styles.len() && styles.styles[ci].position != .Static && styles.styles[ci].z_index != 0 {
+            return styles.styles[ci].z_index
+        }
+        if ci >= doc.nodes.len() { break }
+        cur_opt = doc.nodes[ci].parent; guard += 1
+    }
+    0
+}
+
+priv fn find_occluding_node(
+    doc: web_html.Arena, styles: css.Tree, tab: browser.TabState, nid: web_html.NodeId, bbox: A11yBox, overlays: Vec<PositionedOverlay>,
+) -> Option<web_html.NodeId> {
+    let cx = bbox.x + bbox.width * 0.5
+    let cy = bbox.y + bbox.height * 0.5
+    let has_own_frag = tab.layout_state.fragment_for_node(nid).is_some()
+    let best_z = effective_z_index(doc, styles, nid)
+    let best_overlay: Option<web_html.NodeId> = .None
+    for ov in overlays {
+        let in_r = cx >= ov.rect.x && cx <= ov.rect.x + ov.rect.width && cy >= ov.rect.y && cy <= ov.rect.y + ov.rect.height
+        if !in_r || is_same_or_descendant(doc, ov.dom_id, nid) || is_same_or_descendant(doc, nid, ov.dom_id) { continue }
+        if ov.z_index > best_z { best_z = ov.z_index; best_overlay = .Some(ov.dom_id) }
+    }
+    if best_overlay.is_some() { return best_overlay }
+    if tab.layout_state.hit_test(cx, cy) is .Some(hit_nid) {
+        if is_same_or_descendant(doc, hit_nid, nid) { return .None }
+        if !has_own_frag && is_same_or_descendant(doc, nid, hit_nid) { return .None }
+        let hi = hit_nid.index()
+        if hi < styles.styles.len() && styles.styles[hi].opacity <= 0.0 { return .None }
+        return .Some(hit_nid)
+    }
+    .None
+}
+
+priv fn mk_refused(kind: ActionRefusalKind, target: str, nid: web_html.NodeId, reason: str) -> Option<ActionRefused> {
+    .Some(ActionRefused { kind, target: target.clone(), node_id: .Some(nid), reason: reason.clone() })
+}
+
+pub fn check_actionability(doc: web_html.Arena, styles: css.Tree, tab: browser.TabState, nid: web_html.NodeId, target_label: str) -> Option<ActionRefused> {
+    if !is_node_connected(doc, nid) { return mk_refused(.NotFound, target_label, nid, "element is detached from the document") }
+    if element_hidden_reason(doc, styles, nid) is .Some(why) { return mk_refused(.Hidden, target_label, nid, why) }
+    if element_disabled_reason(doc, nid) is .Some(why) { return mk_refused(.Disabled, target_label, nid, why) }
+    let .Some(bbox) = lookup_node_bbox_full(doc, tab, nid) else {
+        return mk_refused(.ZeroSize, target_label, nid, "element has no laid-out geometry (0x0)")
+    }
+    if bbox.width <= 0.0 || bbox.height <= 0.0 {
+        return mk_refused(.ZeroSize, target_label, nid, "element has zero size (${bbox.width}x${bbox.height})")
+    }
+    let overlays = collect_positioned_overlays(doc, styles, tab.layout_state.cache.tree)
+    if find_occluding_node(doc, styles, tab, nid, bbox, overlays) is .Some(blocker) {
+        let blocker_tag = describe_node_tag(doc, blocker)
+        let target_tag = describe_node_tag(doc, nid)
+        return .Some(ActionRefused {
+            kind: .Occluded, target: target_label.clone(), node_id: .Some(nid),
+            reason: "$target_tag is occluded at center by $blocker_tag", occluded_by: .Some(blocker), occluded_by_tag: blocker_tag,
+        })
+    }
+    .None
+}
+
+priv fn is_interactive_tag_el(el: web_html.ElementData) -> bool {
+    if el.tag == "button" || el.tag == "textarea" || el.tag == "select" { return true }
+    if el.tag == "a" { return el.attr("href").is_some() || el.attr("onclick").is_some() }
+    if el.tag == "input" { return web_html.ascii_lower((el.attr("type") ?? "text").trim()) != "hidden" }
+    if el.attr("role") is .Some(r) {
+        let lr = web_html.ascii_lower(r.trim())
+        return lr == "button" || lr == "link" || lr == "textbox" || lr == "checkbox" || lr == "radio" || lr == "combobox"
+    }
+    false
+}
+
+@derive(Copy)
+priv struct ClipEntry { dom_id: web_html.NodeId, rect: layout.Rect, is_hidden_overflow: bool }
+
+@derive(Copy, Eq)
+priv enum XClipState { Open, ClippedAncestor }
+
+pub fn has_horizontal_overflow(doc: web_html.Arena, styles: css.Tree, tab: browser.TabState, viewport_w: f32) -> bool {
+    if doc.nodes.is_empty() || viewport_w <= 0.0 { return false }
+    find_overflow_x_dfs(doc, styles, tab, doc.body_or_root(), viewport_w, .Open).is_some()
+}
+
+priv fn find_overflow_x_dfs(doc: web_html.Arena, styles: css.Tree, tab: browser.TabState, nid: web_html.NodeId, viewport_w: f32, clip_state: XClipState) -> Option<web_html.NodeId> {
+    let idx = nid.index()
+    if idx >= doc.nodes.len() || is_subtree_skipped(doc, styles, nid) { return .None }
+    let next_clips = clip_state
+    if doc.nodes[idx].kind is .Element(el) && !is_self_hidden(styles, nid) {
+        let transparent = idx < styles.styles.len() && styles.styles[idx].opacity <= 0.0
+        if clip_state is .Open && el.tag != "html" && el.tag != "body" && !transparent {
+            if tab.layout_state.bounding_box(nid) is .Some(r) && r.width > 0.0 && r.height > 0.0 && (r.x + r.width) > viewport_w + 1.0 {
+                return .Some(nid)
+            }
+        }
+        if idx < styles.styles.len() && (styles.styles[idx].overflow != .Visible || styles.styles[idx].overflow_x_scroll_container) {
+            if tab.layout_state.bounding_box(nid) is .Some(r) && (r.x + r.width) <= viewport_w + 1.0 { next_clips = .ClippedAncestor }
+        }
+    }
+    let ccur = doc.nodes[idx].first_child
+    while ccur is .Some(cid) {
+        if find_overflow_x_dfs(doc, styles, tab, cid, viewport_w, next_clips) is .Some(hit) { return .Some(hit) }
+        ccur = doc.nodes[cid.index()].next_sibling
+    }
+    .None
+}
+
+priv struct AuditCtx {
+    viewport_w: f32
+    labels: std.SecureMap<str, str>
+    node_to_ref: Map<u32, str>
+    overlays: Vec<PositionedOverlay>
+}
+
+pub fn audit_page(
+    doc: web_html.Arena, styles: css.Tree, tab: browser.TabState, viewport_w: f32, viewport_h: f32, ref_map: std.SecureMap<str, web_html.NodeId>,
+) -> AuditReport {
+    let report = AuditReport { url: tab.url.href(), viewport_width: viewport_w, viewport_height: viewport_h }
+    if doc.nodes.is_empty() { report.summary = "ok: 0 issues"; return report }
+    let node_to_ref: Map<u32, str> = Map.new()
+    ref_map.for_each { ref_k, nid_v => node_to_ref.insert(nid_v.raw, ref_k.clone()) }
+    let ctx = AuditCtx {
+        viewport_w, labels: collect_label_map(doc, styles), node_to_ref,
+        overlays: collect_positioned_overlays(doc, styles, tab.layout_state.cache.tree),
+    }
+    let clip_stack: Vec<ClipEntry> = []
+    audit_walk_dfs(doc, styles, tab, ctx, mut clip_stack, doc.body_or_root(), mut report)
+    report.summary = report.to_compact_summary()
+    report
+}
+
+priv fn push_audit_issue(
+    mut report: AuditReport, kind: AuditKind, severity: str, nid: web_html.NodeId,
+    ref_id: str, tag: str, message: str, bbox: Option<A11yBox>, related_node_id: Option<web_html.NodeId>,
+) {
+    report.issues.push(AuditIssue { kind, severity: severity.clone(), node_id: nid, ref_id: ref_id.clone(), tag: tag.clone(), message: message.clone(), bbox, related_node_id })
+}
+
+priv fn audit_missing_accessible_name(
+    doc: web_html.Arena, styles: css.Tree, nid: web_html.NodeId, el: web_html.ElementData, interactive: bool,
+    labels: std.SecureMap<str, str>, ref_id: str, label: str, bbox_opt: Option<A11yBox>, mut report: AuditReport,
+) {
+    if el.tag == "img" {
+        let has_aria = match el.attr("aria-label") { .Some(s) => !s.trim().is_empty(), .None => false }
+        if el.attr("alt").is_none() && !has_aria {
+            push_audit_issue(mut report, .MissingAccessibleName, "warning", nid, ref_id, el.tag, "$label missing alt attribute", bbox_opt, .None)
+        }
+        return
+    }
+    if !interactive { return }
+    let role = infer_a11y_role(el) ?? el.tag.clone()
+    if compute_accessible_name(doc, styles, nid, el, role, labels).is_empty() {
+        push_audit_issue(mut report, .MissingAccessibleName, "warning", nid, ref_id, el.tag, "$label has empty accessible name", bbox_opt, .None)
+    }
+}
+
+priv fn audit_interactive_geometry(
+    doc: web_html.Arena, styles: css.Tree, tab: browser.TabState, nid: web_html.NodeId, el: web_html.ElementData,
+    overlays: Vec<PositionedOverlay>, ref_id: str, label: str, bbox_opt: Option<A11yBox>, mut report: AuditReport,
+) {
+    let is_zero = match bbox_opt { .Some(b) => b.width <= 0.0 || b.height <= 0.0, .None => true }
+    if is_zero {
+        push_audit_issue(mut report, .ZeroSizeInteractive, "error", nid, ref_id, el.tag, "$label rendered with 0x0 geometry", bbox_opt, .None)
+        return
+    }
+    let .Some(b) = bbox_opt else { return }
+    if find_occluding_node(doc, styles, tab, nid, b, overlays) is .Some(blocker) {
+        let btag = describe_node_tag(doc, blocker)
+        push_audit_issue(mut report, .OccludedInteractive, "error", nid, ref_id, el.tag, "$label is occluded by $btag", .Some(b), .Some(blocker))
+    }
+}
+
+priv fn rect_exceeds_clip(b: A11yBox, r: layout.Rect) -> bool {
+    r.width > 0.0 && r.height > 0.0
+        && ((b.x + b.width) > (r.x + r.width + 1.0) || (b.y + b.height) > (r.y + r.height + 1.0)
+            || b.x < (r.x - 1.0) || b.y < (r.y - 1.0))
+}
+
+priv fn audit_overflow_and_clipping(
+    doc: web_html.Arena, nid: web_html.NodeId, el: web_html.ElementData, viewport_w: f32,
+    clip_stack: Vec<ClipEntry>, ref_id: str, label: str, bbox_opt: Option<A11yBox>, mut report: AuditReport,
+) {
+    if el.tag == "html" || el.tag == "body" { return }
+    let .Some(b) = bbox_opt else { return }
+    if b.width <= 0.0 || b.height <= 0.0 { return }
+    let clipped_in_vp = for ce in clip_stack { if (ce.rect.x + ce.rect.width) <= viewport_w + 1.0 { break true } } else { false }
+    if !clipped_in_vp && (b.x + b.width) > viewport_w + 1.0 {
+        report.has_horizontal_overflow = true
+        push_audit_issue(mut report, .HorizontalOverflow, "warning", nid, ref_id, el.tag, "$label overflows viewport width (${b.x + b.width}px > ${viewport_w}px)", .Some(b), .None)
+    }
+    let k = clip_stack.len()
+    while k > 0 {
+        k -= 1
+        let ce = clip_stack[k]
+        if ce.is_hidden_overflow && rect_exceeds_clip(b, ce.rect) {
+            let anc = describe_node_tag(doc, ce.dom_id)
+            push_audit_issue(mut report, .ClippedContent, "warning", nid, ref_id, el.tag, "$label is clipped by overflow:hidden ancestor $anc", .Some(b), .Some(ce.dom_id))
+            break
+        }
+    }
+}
+
+priv fn audit_element_node(
+    doc: web_html.Arena, styles: css.Tree, tab: browser.TabState, ctx: AuditCtx,
+    mut clip_stack: Vec<ClipEntry>, nid: web_html.NodeId, el: web_html.ElementData, mut report: AuditReport,
+) -> bool {
+    let idx = nid.index()
+    if is_self_hidden(styles, nid) || (idx < styles.styles.len() && styles.styles[idx].opacity <= 0.0) { return false }
+    let ref_id = ctx.node_to_ref.get_cloned(nid.raw) ?? ""
+    let tag_desc = describe_node_tag(doc, nid)
+    let label = if ref_id.is_empty() { tag_desc } else { "$tag_desc $ref_id" }
+    let bbox_opt = lookup_node_bbox_full(doc, tab, nid)
+    let interactive = is_interactive_tag_el(el)
+    audit_missing_accessible_name(doc, styles, nid, el, interactive, ctx.labels, ref_id, label, bbox_opt, mut report)
+    if interactive { audit_interactive_geometry(doc, styles, tab, nid, el, ctx.overlays, ref_id, label, bbox_opt, mut report) }
+    audit_overflow_and_clipping(doc, nid, el, ctx.viewport_w, clip_stack, ref_id, label, bbox_opt, mut report)
+    if idx < styles.styles.len() {
+        let st = styles.styles[idx]
+        if st.overflow != .Visible || st.overflow_x_scroll_container || st.overflow_y_scroll_container {
+            if tab.layout_state.bounding_box(nid) is .Some(r) {
+                clip_stack.push(ClipEntry { dom_id: nid, rect: r, is_hidden_overflow: st.overflow == .Hidden })
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn audit_walk_dfs(
+    doc: web_html.Arena, styles: css.Tree, tab: browser.TabState, ctx: AuditCtx,
+    mut clip_stack: Vec<ClipEntry>, nid: web_html.NodeId, mut report: AuditReport,
+) {
+    let idx = nid.index()
+    if idx >= doc.nodes.len() || is_subtree_skipped(doc, styles, nid) { return }
+    let pushed_clip = if doc.nodes[idx].kind is .Element(el) {
+        audit_element_node(doc, styles, tab, ctx, mut clip_stack, nid, el, mut report)
+    } else { false }
+    let ccur = doc.nodes[idx].first_child
+    while ccur is .Some(cid) {
+        audit_walk_dfs(doc, styles, tab, ctx, mut clip_stack, cid, mut report)
+        ccur = doc.nodes[cid.index()].next_sibling
+    }
+    if pushed_clip { let _ = (try clip_stack.pop()).ok() }
+}

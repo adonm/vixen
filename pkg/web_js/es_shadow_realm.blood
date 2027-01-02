@@ -1,0 +1,301 @@
+namespace web_js
+
+@derive(Copy, Eq)
+pub enum ShadowRealmFn { Ctor, Evaluate, ImportValue, WrappedFn }
+
+priv fn sr_err(mut vm: Vm, realm: Option<ObjId>, kind: str, msg: str) -> ExecError {
+    ExecError.JsThrow(new_realm_js_error(mut vm, realm, kind, msg))
+}
+
+priv fn sr_set_prop(mut heap: Heap, oid: ObjId, key: str, val: Value, rw: bool) {
+    heap.set_prop(oid, key, val)
+    heap.set_prop_meta(oid, key, PropMeta { writable: rw, enumerable: false, configurable: rw })
+}
+
+priv fn sr_init_fn(mut heap: Heap, fid: FnId, is_ctor: bool, arity: u32, fn_proto: Option<ObjId>) {
+    let idx = fid.raw.to_u64()
+    heap.functions[idx].is_constructor = is_ctor
+    heap.functions[idx].arity = .Some(arity)
+    if fn_proto is .Some(fp) { heap.functions[idx].fn_proto_override = .Some(.Object(fp)) }
+}
+
+priv fn build_shadow_realm_pair(mut heap: Heap, obj_proto: ObjId, fn_proto: Option<ObjId>, sym_to_string_tag: SymId, realm_bound: Option<Value>) -> (FnId, ObjId) {
+    let sr_proto = heap.alloc_object_with_proto(.Some(obj_proto))
+    set_to_string_tag(mut heap, sr_proto, sym_to_string_tag, "ShadowRealm")
+    let sr_ctor = heap.alloc_bound_native_fn_typed(.ShadowRealm(.Ctor), "ShadowRealm", realm_bound)
+    sr_init_fn(mut heap, sr_ctor, true, 0, fn_proto)
+    let ctor_props = heap.ensure_fn_props(sr_ctor)
+    sr_set_prop(mut heap, ctor_props, "prototype", .Object(sr_proto), false)
+    sr_set_prop(mut heap, sr_proto, "constructor", .Function(sr_ctor), true)
+    let methods: [(str, ShadowRealmFn, u32)] = [("evaluate", .Evaluate, 1), ("importValue", .ImportValue, 2)]
+    for e in methods { let mname = e.0; let mfn = e.1; let marity = e.2
+        let mfid = heap.alloc_bound_native_fn_typed(.ShadowRealm(mfn), mname, realm_bound)
+        sr_init_fn(mut heap, mfid, false, marity, fn_proto)
+        sr_set_prop(mut heap, sr_proto, mname, .Function(mfid), true)
+    }
+    (sr_ctor, sr_proto)
+}
+
+priv fn init_shadow_realm_builtins(mut heap: Heap, global_env: EnvId, global_obj: ObjId, object_proto: ObjId, sym_to_string_tag: SymId) {
+    let (sr_ctor, sr_proto) = build_shadow_realm_pair(mut heap, object_proto, .None, sym_to_string_tag, .None)
+    heap.env_define(global_env, "ShadowRealm", .Function(sr_ctor))
+    sr_set_prop(mut heap, global_obj, "\0ShadowRealmProto", .Object(sr_proto), false)
+}
+
+priv fn install_realm_shadow_realm(mut vm: Vm, goid: ObjId) {
+    let r_obj_proto: ObjId = match vm.heap.get_own_prop(goid, "\0ObjectProto") { .Some(.Object(p)) => p, _ => vm.object_proto }
+    let r_fn_proto: Option<ObjId> = match vm.heap.get_own_prop(goid, "\0FunctionProto") { .Some(.Object(p)) => .Some(p), _ => .None }
+    let (sr_ctor, sr_proto) = build_shadow_realm_pair(mut vm.heap, r_obj_proto, r_fn_proto, vm.sym_to_string_tag, .Some(.Object(goid)))
+    sr_set_prop(mut vm.heap, goid, "ShadowRealm", .Function(sr_ctor), true)
+    sr_set_prop(mut vm.heap, goid, "\0ShadowRealmProto", .Object(sr_proto), false)
+    let uri_globals: [(str, u32)] = [
+        ("decodeURI", NAT_DECODE_URI), ("decodeURIComponent", NAT_DECODE_URI_COMP),
+        ("encodeURI", NAT_ENCODE_URI), ("encodeURIComponent", NAT_ENCODE_URI_COMP),
+    ]
+    for e in uri_globals { let uname = e.0; let unat = e.1
+        if vm.heap.get_own_prop(goid, uname).is_none() {
+            let ufid = vm.heap.alloc_bound_native_fn(unat, uname, .Some(.Object(goid)))
+            sr_init_fn(mut vm.heap, ufid, false, 1, r_fn_proto)
+            sr_set_prop(mut vm.heap, goid, uname, .Function(ufid), true)
+        }
+    }
+}
+
+priv fn shadow_realm_intrinsic_proto(vm: Vm, realm_global: Option<ObjId>) -> ObjId {
+    let owner = realm_global ?? vm.global_obj
+    if vm.heap.get_own_prop(owner, "\0ShadowRealmProto") is .Some(.Object(p)) { return p }
+    if vm.heap.get_own_prop(vm.global_obj, "\0ShadowRealmProto") is .Some(.Object(p)) { return p }
+    vm.object_proto
+}
+
+priv fn get_shadow_realm_global(vm: Vm, receiver: Value) -> Option<ObjId> {
+    let .Object(oid) = receiver else { return .None }
+    let .Some(.Object(eval_goid)) = vm.heap.get_own_prop(oid, "\0shadow_realm_global") else { return .None }
+    if !vm.realm_envs.contains(eval_goid.raw) { return .None }
+    .Some(eval_goid)
+}
+
+priv fn construct_shadow_realm_native(mut vm: Vm, fid: FnId, sr_fn: ShadowRealmFn, _args: Vec<Value>, new_target: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let ctor_realm = fn_realm_global(vm, fid)
+    if sr_fn != .Ctor { fail sr_err(mut vm, ctor_realm, "TypeError", "Function is not a constructor") }
+    let fallback_proto = shadow_realm_intrinsic_proto(vm, ctor_realm)
+    let proto_val = get_prototype_from_constructor(mut vm, new_target, "ShadowRealm", .Object(fallback_proto))?
+    let sr_oid = alloc_obj_with_val_proto(mut vm, proto_val, fallback_proto)
+    let eval_goid = vm.create_realm()
+    sr_set_prop(mut vm.heap, sr_oid, "\0shadow_realm_global", .Object(eval_goid), false)
+    .Object(sr_oid)
+}
+
+priv fn copy_wrapped_fn_meta(mut vm: Vm, target_fn: Value) -> (str, f64) needs { HostBridge } fails { ExecError } {
+    let len_desc = object_get_own_prop_descriptor(mut vm, target_fn, Value.Str(vm.heap.alloc_str("length")))?
+    let out_len: f64 = if !(len_desc is .Undefined) {
+        if get_member(mut vm, target_fn, "length")? is .Number(n) {
+            if std.f64.is_nan(n) || n <= 0.0 { 0.0 }
+            else if std.f64.is_infinite(n) { std.f64.INFINITY }
+            else { std.f64.trunc(n) }
+        } else { 0.0 }
+    } else { 0.0 }
+    let name_v = get_member(mut vm, target_fn, "name")?
+    let out_name = if name_v is .Str(nsid) { vm.heap.get_str(nsid) } else { "" }
+    (out_name, out_len)
+}
+
+priv fn wrapped_function_create(mut vm: Vm, wrap_realm: Option<ObjId>, error_realm: Option<ObjId>, target_fn: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let meta_res = try copy_wrapped_fn_meta(mut vm, target_fn)
+    let (fn_name, fn_len) = match move meta_res {
+        .Ok(pair) => pair
+        .Err(.JsThrow(_)) => fail sr_err(mut vm, error_realm, "TypeError", "Failed to copy name or length from wrapped function target")
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+    let state_oid = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.set_prop(state_oid, "\0wf_target", target_fn)
+    if wrap_realm is .Some(goid) {
+        vm.heap.set_prop(state_oid, "\0wf_realm", .Object(goid))
+        vm.heap.set_prop(state_oid, "\0realm_global", .Object(goid))
+    } else {
+        vm.heap.set_prop(state_oid, "\0wf_realm", .Undefined)
+    }
+    let arity_u32: u32 = if std.f64.is_finite(fn_len) && fn_len <= 4294967295.0 { fn_len.to_u32() } else { 0u32 }
+    let wfid = vm.heap.alloc_native_fn_meta_typed(.ShadowRealm(.WrappedFn), fn_name, arity_u32, false)
+    vm.heap.functions[wfid.raw.to_u64()].bound_data = .Some(.Object(state_oid))
+    if wrap_realm is .Some(goid) {
+        let fn_proto = realm_intrinsic_proto_val(vm, .Some(goid), "Function", .Function(vm.function_proto_fn))
+        vm.heap.functions[wfid.raw.to_u64()].fn_proto_override = .Some(fn_proto)
+    }
+    if !std.f64.is_finite(fn_len) || fn_len > 2147483647.0 {
+        let wp = vm.heap.ensure_fn_props(wfid)
+        vm.heap.set_prop(wp, "length", .Number(fn_len))
+        vm.heap.set_prop_meta(wp, "length", PropMeta { writable: false, enumerable: false, configurable: true })
+    }
+    .Function(wfid)
+}
+
+priv fn get_wrapped_value(mut vm: Vm, wrap_realm: Option<ObjId>, error_realm: Option<ObjId>, val: Value) -> Value needs { HostBridge } fails { ExecError } {
+    if is_js_primitive(val) { return val }
+    if !is_callable_value(vm, val) {
+        fail sr_err(mut vm, error_realm, "TypeError", "ShadowRealm cannot pass non-callable object across realm boundary")
+    }
+    wrapped_function_create(mut vm, wrap_realm, error_realm, val)?
+}
+
+priv fn call_wrapped_function(mut vm: Vm, fid: FnId, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let .Some(.Object(state_oid)) = vm.heap.functions[fid.raw.to_u64()].bound_data else {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Invalid WrappedFunction state"))
+    }
+    let target = vm.heap.get_own_prop(state_oid, "\0wf_target") ?? .Undefined
+    let caller_realm: Option<ObjId> = match vm.heap.get_own_prop(state_oid, "\0wf_realm") { .Some(.Object(goid)) => .Some(goid), _ => .None }
+    let target_realm_res = try get_function_realm_global(mut vm, target)
+    let target_realm = match move target_realm_res {
+        .Ok(r) => r
+        .Err(.JsThrow(_)) => fail sr_err(mut vm, caller_realm, "TypeError", "Wrapped function target realm is inaccessible")
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+    let wrapped_args: Vec<Value> = []
+    for arg in args { wrapped_args.push(get_wrapped_value(mut vm, target_realm, caller_realm, arg)?) }
+    let call_res = {
+        let realm_guard = realm_global_enter(mut vm, target_realm)
+        defer { realm_global_leave(move realm_guard, mut vm) }
+        try invoke_value(mut vm, target, .Undefined, wrapped_args)
+    }
+    match move call_res {
+        .Ok(ret_val) => get_wrapped_value(mut vm, caller_realm, caller_realm, ret_val)?
+        .Err(.JsThrow(_)) => fail sr_err(mut vm, caller_realm, "TypeError", "Wrapped function call threw an exception")
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+}
+
+priv fn validate_shadow_realm_eval_decls(mut vm: Vm, cidx: u64, eval_goid: ObjId, caller_realm: Option<ObjId>) -> () fails { ExecError } {
+    let g_extensible = vm.heap.objects[eval_goid.raw.to_u64()].extensible
+    for oi in 0..vm.chunks[cidx].ops.len() {
+        let (ni, is_fn_hoist): (u32, bool) = match vm.chunks[cidx].ops[oi] {
+            .DefineVar(n) => (n, oi > 0 && vm.chunks[cidx].ops[oi - 1] is .MakeClosure(_))
+            .DefineVarIfAbsent(n) => (n, false)
+            _ => continue
+        }
+        let vname = vm.chunks[cidx].names[ni.to_u64()].clone()
+        if is_fn_hoist && vm.heap.get_prop_meta(eval_goid, vname) is .Some(gm) {
+            if !gm.configurable && (!gm.writable || !gm.enumerable || gm.is_accessor) {
+                fail sr_err(mut vm, caller_realm, "TypeError", "Cannot declare global function '$vname' in ShadowRealm")
+            }
+            continue
+        }
+        if !g_extensible && !script_global_has_own(vm, eval_goid, vname) {
+            let what = if is_fn_hoist { "function" } else { "var" }
+            fail sr_err(mut vm, caller_realm, "TypeError", "Cannot declare global $what '$vname' on non-extensible ShadowRealm global")
+        }
+    }
+}
+
+priv fn shadow_realm_evaluate(mut vm: Vm, fid: FnId, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let caller_realm = fn_realm_global(vm, fid)
+    let .Some(eval_goid) = get_shadow_realm_global(vm, receiver) else {
+        fail sr_err(mut vm, caller_realm, "TypeError", "ShadowRealm.prototype.evaluate called on incompatible receiver")
+    }
+    if args.is_empty() { fail sr_err(mut vm, caller_realm, "TypeError", "ShadowRealm.prototype.evaluate requires a string argument") }
+    let .Str(sid) = args[0] else {
+        fail sr_err(mut vm, caller_realm, "TypeError", "ShadowRealm.prototype.evaluate requires a string argument")
+    }
+    let src = vm.heap.get_str(sid)
+    let compiled = try compile_source_with_eval_ctx(src, false, false, false, false, false, [], mut vm.ast, mut vm.chunks, mut vm.heap)
+    let chunk_id = match move compiled {
+        .Ok(cid) => cid
+        .Err(.Syntax(msg)) => fail sr_err(mut vm, caller_realm, "SyntaxError", msg)
+        .Err(.Parse(pe)) => fail sr_err(mut vm, caller_realm, "SyntaxError", pe.message)
+        .Err(e) => fail ExecError.VmError(e)
+    }
+    let cidx = chunk_id.to_u64()
+    vm.chunks[cidx].is_eval = true
+    let (global_lex, global_vars) = script_envs(vm, .Some(eval_goid))
+    let eval_env = vm.heap.alloc_env(.Some(global_lex))
+    vm.heap.env_define(eval_env, "this", .Object(eval_goid))
+    let eval_fn_env = if vm.chunks[cidx].is_strict { eval_env } else { global_vars }
+    if eval_fn_env == global_vars { validate_shadow_realm_eval_decls(mut vm, cidx, eval_goid, caller_realm)? }
+    let eval_res = try run_chunk(mut vm, chunk_id, eval_env, eval_fn_env)
+    match move eval_res {
+        .Ok(res_val) => get_wrapped_value(mut vm, caller_realm, caller_realm, res_val)?
+        .Err(.JsThrow(_)) => fail sr_err(mut vm, caller_realm, "TypeError", "ShadowRealm evaluation threw an uncaught exception")
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+}
+
+priv fn make_rejected_sr_promise(mut vm: Vm, caller_realm: Option<ObjId>, msg: str) -> Value {
+    let pid = vm.heap.alloc_promise()
+    let err = new_realm_js_error(mut vm, caller_realm, "TypeError", msg)
+    reject_promise(mut vm, pid, err)
+    .Promise(pid)
+}
+
+priv fn load_or_eval_shadow_realm_module(mut vm: Vm, eval_goid: ObjId, specifier: str) -> ObjId needs { HostBridge } fails { ExecError } {
+    let sr_mods_oid: ObjId = match vm.heap.get_own_prop(eval_goid, "\0sr_modules") {
+        .Some(.Object(oid)) => oid
+        _ => {
+            let oid = vm.heap.alloc_object_with_proto(.None)
+            vm.heap.set_prop(eval_goid, "\0sr_modules", .Object(oid))
+            oid
+        }
+    }
+    if vm.heap.get_own_prop(sr_mods_oid, specifier) is .Some(.Object(existing_ns)) { return existing_ns }
+    let src: str = match vm.module_sources.lookup(specifier) {
+        .Some(s) => s
+        .None => match HostBridge.host_load_module(mut vm, specifier) {
+            .Some(body) => { vm.module_sources.insert(specifier.clone(), body.clone()); body }
+            .None => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot resolve ES module '$specifier'"))
+        }
+    }
+    let ns_oid = vm.heap.alloc_object_with_proto(.None)
+    set_to_string_tag(mut vm.heap, ns_oid, vm.sym_to_string_tag, "Module")
+    vm.heap.set_prop(sr_mods_oid, specifier, .Object(ns_oid))
+    let (_, global_vars) = script_envs(vm, .Some(eval_goid))
+    let mod_env = vm.heap.alloc_env(.Some(global_vars))
+    vm.heap.env_define(mod_env, "\0module_exports", .Object(ns_oid))
+    vm.heap.env_define(mod_env, "this", .Undefined)
+    let compiled = try compile_source_with_strict(src, true, mut vm.ast, mut vm.chunks, mut vm.heap)
+    let cid = match move compiled {
+        .Ok(c) => c
+        .Err(.Syntax(msg)) => { let _ = vm.heap.delete_prop(sr_mods_oid, specifier); fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", msg)) }
+        .Err(.Parse(pe)) => { let _ = vm.heap.delete_prop(sr_mods_oid, specifier); fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", pe.message)) }
+        .Err(e) => { let _ = vm.heap.delete_prop(sr_mods_oid, specifier); fail ExecError.VmError(e) }
+    }
+    let run_res = try run_chunk(mut vm, cid, mod_env, mod_env)
+    match move run_res {
+        .Ok(_) => ns_oid
+        .Err(err) => { let _ = vm.heap.delete_prop(sr_mods_oid, specifier); fail err }
+    }
+}
+
+priv fn shadow_realm_import_value(mut vm: Vm, fid: FnId, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let caller_realm = fn_realm_global(vm, fid)
+    let .Some(eval_goid) = get_shadow_realm_global(vm, receiver) else {
+        fail sr_err(mut vm, caller_realm, "TypeError", "ShadowRealm.prototype.importValue called on incompatible receiver")
+    }
+    let specifier = to_string_vm(mut vm, if args.is_empty() { Value.Undefined } else { args[0] })?
+    let bind_arg = if args.len() < 2 { Value.Undefined } else { args[1] }
+    let .Str(bind_sid) = bind_arg else {
+        fail sr_err(mut vm, caller_realm, "TypeError", "ShadowRealm.prototype.importValue exportName must be a string")
+    }
+    let binding_name = vm.heap.get_str(bind_sid)
+    let mod_res = try load_or_eval_shadow_realm_module(mut vm, eval_goid, specifier)
+    let ns_oid = match move mod_res {
+        .Ok(oid) => oid
+        .Err(.JsThrow(_)) => return make_rejected_sr_promise(mut vm, caller_realm, "Failed to import module '$specifier' in ShadowRealm")
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+    let .Some(exported) = vm.heap.get_own_prop(ns_oid, binding_name) else {
+        return make_rejected_sr_promise(mut vm, caller_realm, "Module '$specifier' does not export binding '$binding_name'")
+    }
+    let wrap_res = try get_wrapped_value(mut vm, caller_realm, caller_realm, exported)
+    match move wrap_res {
+        .Ok(wrapped) => new_fulfilled_promise(mut vm, wrapped)
+        .Err(.JsThrow(err)) => { let pid = vm.heap.alloc_promise(); reject_promise(mut vm, pid, err); .Promise(pid) }
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+}
+
+priv fn call_shadow_realm_native(mut vm: Vm, fid: FnId, sr_fn: ShadowRealmFn, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    match sr_fn {
+        .Ctor => fail sr_err(mut vm, fn_realm_global(vm, fid), "TypeError", "Constructor ShadowRealm requires 'new'")
+        .Evaluate => shadow_realm_evaluate(mut vm, fid, receiver, args)?
+        .ImportValue => shadow_realm_import_value(mut vm, fid, receiver, args)?
+        .WrappedFn => call_wrapped_function(mut vm, fid, args)?
+    }
+}

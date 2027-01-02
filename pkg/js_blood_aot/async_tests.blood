@@ -1,0 +1,196 @@
+namespace js_blood_aot
+
+priv fn capture_fn_snap(src: str, name: str, arg0: i32) -> Option<(u64, js_aot_core.ChunkCompileSnapshot)> {
+    let vm = web_js.Vm.new()
+    let .Ok(_) = try vm.eval_standalone(src) else { return .None }
+    for ci in 0u64..vm.chunks.len() {
+        if vm.chunks[ci].name == name {
+            if js_aot_core.capture_fn_compile_snapshot(vm, ci, vm.global_env_id(), [web_js.NanVal.from_smi(arg0)]) is .Some(snap) {
+                return .Some((ci, snap))
+            }
+        }
+    }
+    .None
+}
+
+priv fn capture_script_loop_snap(src: str, loop_thresh: u32) -> Option<js_aot_core.ChunkCompileSnapshot> {
+    let vm = web_js.Vm.new()
+    let .Ok(cid32) = try vm.compile_script_for_tier2(src) else { return .None }
+    let .Some(sess) = vm.start_reg_session(cid32, [], vm.global_lex_env_id(), vm.global_env_id(), 10_000u32, loop_thresh) else { return .None }
+    defer { vm.finish_reg_session(move sess) }
+    loop {
+        let .Ok(ev) = try vm.step_reg_session(mut sess) else { return .None }
+        match ev {
+            .Done(_) => return .None
+            .NeedTier2Call { callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env, .. } => {
+                vm.fallback_tier2_call(mut sess, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
+            }
+            .NeedTier2Loop { cid, header_pc, backedge_pc, exit_pc, .. } => {
+                return js_aot_core.capture_osr_compile_snapshot(vm, sess, cid, header_pc, backedge_pc, exit_pc)
+            }
+        }
+    }
+}
+
+priv fn check_async_parity_twice(
+    mut eng: Tier2Engine,
+    src: str,
+    require_second_hit: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, js_aot_dl.Tier2Loader, std.tasks.Tasks } {
+    let vm0 = web_js.Vm.new()
+    let .Ok(v0) = try vm0.eval_standalone(src) else { assert false; return }
+    let expect = vm0.display(v0)
+    let vm1 = web_js.Vm.new()
+    let .Ok(v1) = try eng.eval_js_async(mut vm1, src) else { assert false; return }
+    assert vm1.display(v1) == expect
+    let hits_before = eng.tier2_hits
+    let vm2 = web_js.Vm.new()
+    let .Ok(v2) = try eng.eval_js_async(mut vm2, src) else { assert false; return }
+    assert vm2.display(v2) == expect
+    if require_second_hit { assert eng.tier2_hits > hits_before }
+}
+
+test "Wave 5D: compile_snapshots_parallel builds multiple snapshots concurrently across PoolTasks worker slots" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader, std.tasks.PoolTasks } {
+        let cache_td = make_temp_cache_dir("wave5d_par_snaps")?
+        defer cleanup_cache_dir(move cache_td)
+        let cfg = CacheConfig { cache_dir: std.r#test.TempDir.path(cache_td), opt_tier: .Dev, verify_check_and_lint: false, use_persistent_db: true, blood_bin: "blood" }
+        let _ = prewarm_tier2_cache(cfg)?
+
+        let .Some((cid_a, snap_a)) = capture_fn_snap(
+            "function fnHash(n){let h=2166136261|0;for(let i=0;i<n;i++){h=Math.imul(h^i,16777619);}return h;} fnHash(20);",
+            "fnHash", 20i32,
+        ) else { assert false; return }
+        let .Some((_, snap_b)) = capture_fn_snap(
+            "function fnPoint(n){let s=0;for(let i=0;i<n;i++){const pt={x:i,y:(i+3)|0};const step=(pt.x+pt.y)|0;s=(s+step)|0;}return s;} fnPoint(20);",
+            "fnPoint", 20i32,
+        ) else { assert false; return }
+        let .Some(snap_c) = capture_script_loop_snap("let acc=0;for(let i=0;i<120;i++){acc=(acc+i*3)|0;} acc;", 8u32) else { assert false; return }
+        let .Some(snap_d) = capture_script_loop_snap("let sum=0;for(let i=0;i<120;i++){if((i%4)===0)continue;if(i===95)break;sum=(sum+i)|0;} sum;", 8u32) else { assert false; return }
+
+        let snaps = [snap_a.clone(), snap_b, snap_c, snap_d]
+        let cold = compile_snapshots_parallel(snaps, cfg, 2u32)
+        assert cold.len() == 4u64
+        let fn_ready = 0u32
+        let loop_ready = 0u32
+        for res in cold {
+            match res {
+                .FnReady { so_path, .. } => { assert !so_path.is_empty(); fn_ready += 1u32 }
+                .LoopReady { so_path, .. } => { assert !so_path.is_empty(); loop_ready += 1u32 }
+                _ => assert false
+            }
+        }
+        assert fn_ready == 2u32 && loop_ready == 2u32
+
+        let warm = compile_snapshots_parallel(snaps, cfg, 2u32)
+        assert warm.len() == 4u64
+        for res in warm {
+            match res {
+                .FnReady { cache_hit, .. } | .LoopReady { cache_hit, .. } => assert cache_hit
+                _ => assert false
+            }
+        }
+        assert run_async_compile_job(.FnSnapshot { job_id: 99u64, cid: cid_a, had_loop: false, snap: snap_a, config: cfg }, 0u32) is .FnReady { cache_hit: true, .. }
+    }
+}
+
+test "Wave 5D: non-blocking eval_js_async, eval_chunk_async, and call_hot_async Tier-0 == Tier-2 parity" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader, std.tasks.PoolTasks } {
+        let cache_td = make_temp_cache_dir("wave5d_async_eval")?
+        defer cleanup_cache_dir(move cache_td)
+        let eng = Tier2Engine.with_async(std.r#test.TempDir.path(cache_td), .Dev, 4u32, 32u32, 2u32)
+        eng.async_wait_on_exit = true
+        defer Tier2Engine.close(move eng)
+        let _ = eng.prewarm()?
+
+        let loop_js = "let sum=0;for(let i=0;i<600000;i++){sum=(sum+(i&255)*3-(i&7))|0;} sum;"
+        let vm0 = web_js.Vm.new()
+        let .Ok(v0) = try vm0.eval_standalone(loop_js) else { assert false; return }
+        let expect_loop = vm0.display(v0)
+        let vm1 = web_js.Vm.new()
+        let .Ok(v1) = try eng.eval_js_async(mut vm1, loop_js) else { assert false; return }
+        assert vm1.display(v1) == expect_loop && eng.async_enqueued >= 1u64 && eng.async_completed >= 1u64
+
+        let hits_before = eng.tier2_hits
+        let osr_before = eng.async_osr_entries
+        let vm2 = web_js.Vm.new()
+        let .Ok(v2) = try eng.eval_js_async(mut vm2, loop_js) else { assert false; return }
+        assert vm2.display(v2) == expect_loop && eng.tier2_hits > hits_before && eng.async_osr_entries > osr_before
+
+        let fn_js = "function step(a,b){return (Math.imul(a^b,2654435761)+(a&63))|0;} function driver(n){let acc=17;for(let i=0;i<n;i++){acc=step(acc,i);}return acc;} driver;"
+        let vm_ref = web_js.Vm.new()
+        let .Ok(_) = try vm_ref.eval_standalone(fn_js) else { assert false; return }
+        let .Ok(ref_v) = try vm_ref.eval_standalone("driver(200);") else { assert false; return }
+        let expect_fn = vm_ref.display(ref_v)
+
+        let vm_a = web_js.Vm.new()
+        let .Ok(chunk_id) = try vm_a.compile_script_for_tier2(fn_js) else { assert false; return }
+        let .Ok(driver_val) = try eng.eval_chunk_async(mut vm_a, chunk_id) else { assert false; return }
+        let .Ok(call1) = try eng.call_hot_async(mut vm_a, driver_val, [.Number(200.0)]) else { assert false; return }
+        assert vm_a.display(call1) == expect_fn
+        let hits_fn_before = eng.tier2_hits
+        let .Ok(call2) = try eng.call_hot_async(mut vm_a, driver_val, [.Number(200.0)]) else { assert false; return }
+        assert vm_a.display(call2) == expect_fn && eng.tier2_hits > hits_fn_before
+        let .Ok(call_sync) = try eng.call_hot(mut vm_a, driver_val, [.Number(200.0)]) else { assert false; return }
+        assert vm_a.display(call_sync) == expect_fn
+    }
+}
+
+test "Wave 5D: multi-exit OSR loops (break, continue, early return, mid-loop overflow deopt) parity" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader, std.tasks.PoolTasks } {
+        let cache_td = make_temp_cache_dir("wave5d_multi_exit_osr")?
+        defer cleanup_cache_dir(move cache_td)
+        let eng = Tier2Engine.with_async(std.r#test.TempDir.path(cache_td), .Dev, 8u32, 16u32, 2u32)
+        eng.async_wait_on_exit = true
+        eng.async_prefer_snapshot = true
+        defer Tier2Engine.close(move eng)
+        let _ = eng.prewarm()?
+
+        for src in [
+            "let acc=0;let k=11;for(let i=0;i<400;i++){if((i%7)===0)continue;if(acc>25000)break;acc=(acc+i*3+k)|0;} acc;",
+            "function findTarget(limit,stopAt){let s=0;for(let i=0;i<limit;i++){if((i%3)===0)continue;s=(s+i*5)|0;if(i===stopAt)return s+99;}return s;} findTarget(500,211);",
+            "let big=0;for(let i=0;i<80;i++){big=big+50000000;} big;",
+        ] {
+            check_async_parity_twice(mut eng, src, false)
+        }
+        assert eng.deopt_count >= 1u64 && eng.async_osr_entries >= 1u64
+    }
+}
+
+test "Wave 5D: local-object PEA scalarization & OSR Float64Array SIMD mid-loop parity" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader, std.tasks.PoolTasks } {
+        let cache_td = make_temp_cache_dir("wave5d_pea_simd_osr")?
+        defer cleanup_cache_dir(move cache_td)
+        let eng = Tier2Engine.with_async(std.r#test.TempDir.path(cache_td), .Dev, 4u32, 16u32, 2u32)
+        eng.async_wait_on_exit = true
+        eng.async_prefer_snapshot = true
+        defer Tier2Engine.close(move eng)
+        let _ = eng.prewarm()?
+
+        for src in [
+            "let total=0;for(let i=0;i<300;i++){const p={x:i,y:(i+7)|0};const d=(p.x+p.y)|0;total=(total+d)|0;} total;",
+            "const a=new Float64Array(512);const b=new Float64Array(512);const c=new Float64Array(512);for(let k=0;k<512;k++){a[k]=k*0.25;b[k]=(k&15)*0.5;}for(let i=0;i<512;i++){c[i]=a[i]*2.0+b[i];} c[0]+c[31]+c[32]+c[33]+c[255]+c[511];",
+        ] {
+            check_async_parity_twice(mut eng, src, true)
+        }
+    }
+}
+
+test "Wave 5D: async Tier2Engine works cleanly under deterministic fibers (Tasks.Deterministic)" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader, std.tasks.Tasks.Deterministic } {
+        let cache_td = make_temp_cache_dir("wave5d_det_fibers")?
+        defer cleanup_cache_dir(move cache_td)
+        let eng = Tier2Engine.with_async(std.r#test.TempDir.path(cache_td), .Dev, 16u32, 16u32, 1u32)
+        eng.async_wait_on_exit = true
+        defer Tier2Engine.close(move eng)
+        let _ = eng.prewarm()?
+
+        let src = "let s=0;for(let i=0;i<200;i++){s=(s+i)|0;} s;"
+        let vm1 = web_js.Vm.new()
+        let .Ok(v1) = try eng.eval_js_async(mut vm1, src) else { assert false; return }
+        assert vm1.display(v1) == "19900" && eng.async_completed >= 1u64
+        let vm2 = web_js.Vm.new()
+        let .Ok(v2) = try eng.eval_js_async(mut vm2, src) else { assert false; return }
+        assert vm2.display(v2) == "19900" && eng.async_osr_entries >= 1u64
+    }
+}

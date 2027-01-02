@@ -1,0 +1,597 @@
+namespace web_runtime
+
+priv fn phase12_sync_win_scroll(mut vm: web_js.Vm, web: WebState) {
+    for k in ["scrollX", "pageXOffset"] { vm.heap.env_define(vm.global_env, k, .Number(web.scroll_x)) }
+    for k in ["scrollY", "pageYOffset"] { vm.heap.env_define(vm.global_env, k, .Number(web.scroll_y)) }
+}
+
+priv fn phase12_parse_scroll_args(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, args: Vec<web_js.Value>, is_by: bool, cur_x: f64, cur_y: f64) -> (f64, f64, bool) needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let dx = 0.0; let dy = 0.0; let is_smooth = false
+    if args.len() >= 1 && args[0] is .Object(opts_oid) {
+        let lv = vm.heap.get_prop(opts_oid, "left"); let tv = vm.heap.get_prop(opts_oid, "top"); let bv = vm.heap.get_prop(opts_oid, "behavior")
+        if !(bv is .Undefined) && std.text.ascii_lower_str(bv.to_display(vm.heap).trim()) == "smooth" { is_smooth = true }
+        if !(lv is .Undefined) { dx = dom_to_number_vm(mut vm, mut web, mut dom, lv)? } else if !is_by { dx = cur_x }
+        if !(tv is .Undefined) { dy = dom_to_number_vm(mut vm, mut web, mut dom, tv)? } else if !is_by { dy = cur_y }
+    } else {
+        if args.len() >= 1 { dx = dom_to_number_vm(mut vm, mut web, mut dom, args[0])? }
+        if args.len() >= 2 { dy = dom_to_number_vm(mut vm, mut web, mut dom, args[1])? }
+    }
+    (if std.f64.is_finite(dx) { dx } else { 0.0 }, if std.f64.is_finite(dy) { dy } else { 0.0 }, is_smooth)
+}
+
+priv fn phase12_detach_transfer_buffers(mut vm: web_js.Vm, args: Vec<web_js.Value>) {
+    if args.len() < 2 { return }
+    let .Array(taid) = args[1] else { return }
+    for ti in 0..vm.heap.array_len(taid) {
+        if vm.heap.array_get(taid, ti) is .ArrayBuffer(bid) {
+            let bidx = bid.raw.to_u64()
+            if bidx < vm.heap.array_buffers.len() { vm.heap.array_buffers[bidx].detached = true; vm.heap.array_buffers[bidx].bytes = [] }
+        }
+    }
+}
+
+priv fn phase12_dispatch_msg_timer(mut vm: web_js.Vm, mut web: WebState, fid: web_js.FnId, mut dom: web_html.Arena, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let fidx = fid.raw.to_u64()
+    if fidx >= vm.heap.functions.len() { return }
+    let .Some(.Object(holder)) = vm.heap.functions[fidx].bound_data else { return }
+    let .Some(toid) = heap_own_obj(vm.heap, holder, "\0target") else { return }
+    let .Some(eoid) = heap_own_obj(vm.heap, holder, "\0event") else { return }
+    let prev_msg_rg = vm.current_realm_global
+    if toid != vm.global_obj { vm.current_realm_global = .Some(toid) }
+    let _ = obj_dispatch_event(mut vm, mut web, toid, [.Object(eoid)], mut dom, has_dom)?
+    if toid != vm.global_obj && vm.heap.get_own_prop(toid, "\0owner_iframe_raw").is_none() {
+        let onmsg = vm.heap.get_prop(toid, "onmessage")
+        if onmsg is .Function(_) || web_js.is_callable_proxy(vm, onmsg) { invoke_event_listener(mut vm, mut web, onmsg, .Object(toid), .Object(eoid), mut dom, has_dom)? }
+    }
+    vm.current_realm_global = prev_msg_rg
+}
+
+priv fn phase12_message_port_post(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let poid = webapi_require_obj(mut vm, receiver, "Illegal invocation on MessagePort")?
+    if heap_own_bool(vm.heap, poid, "\0closed", false) { return .Undefined }
+    let .Some(peer_oid) = heap_own_obj(vm.heap, poid, "\0peer") else { return .Undefined }
+    if heap_own_bool(vm.heap, peer_oid, "\0closed", false) { return .Undefined }
+    let seen: Map<u64, web_js.Value> = Map.new()
+    let data = structured_clone_val(mut vm, mut web, mut dom, if args.is_empty() { web_js.Value.Undefined } else { args[0] }, mut seen, 0)?
+    phase12_detach_transfer_buffers(mut vm, args)
+    let ev_oid = make_message_event_object(mut vm, mut web, "message", data, "", "", true)
+    enqueue_message_dispatch_timer(mut vm, mut web, peer_oid, ev_oid)
+    .Undefined
+}
+
+priv fn phase12_window_post_message(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    webapi_idl_require_args(mut vm, args, 1, "window.postMessage requires at least 1 argument")?
+    let target_oid = if receiver is .Object(roid) { roid } else { vm.current_realm_global ?? vm.global_obj }
+    let seen: Map<u64, web_js.Value> = Map.new()
+    let data = structured_clone_val(mut vm, mut web, mut dom, args[0], mut seen, 0)?
+    let ev_oid = make_message_event_object(mut vm, mut web, "message", data, vm.heap.get_prop(web.location_obj, "origin").to_display(vm.heap), "", true)
+    vm.heap.set_prop(ev_oid, "source", .Object(vm.current_realm_global ?? vm.global_obj))
+    enqueue_message_dispatch_timer(mut vm, mut web, target_oid, ev_oid)
+    .Undefined
+}
+
+priv fn phase12_el_client_rects(mut vm: web_js.Vm, mut web: WebState, is_bounding: bool, receiver: web_js.Value, dom: web_html.Arena, has_dom: bool) -> web_js.Value fails { web_js.ExecError } {
+    let .Some(nid) = js_value_to_dom_node(vm, web, receiver) else { fail webapi_idl_type_error(mut vm, "Illegal invocation on Element") }
+    if is_bounding {
+        let (vx, vy, w, h): (f64, f64, f64, f64) = if has_dom { s16_element_client_rect_flat(mut vm, mut web, dom, nid) } else { (0.0, 0.0, 0.0, 0.0) }
+        return .Object(s12_make_dom_rect(mut vm, mut web, vx, vy, w, h, true))
+    }
+    let rects: Vec<web_js.Value> = []
+    if has_dom && dom.is_connected(nid) {
+        let rules = collect_document_css_rules_for_root(vm, web, dom, dom_get_root_node(vm, web, dom, nid, true))
+        let disp = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, 0)
+        if disp != "none" {
+            let split_rects = s20_split_inline_client_rects(mut vm, mut web, dom, nid, disp, rules)
+            if !split_rects.is_empty() { for (vx, vy, w, h) in split_rects { rects.push(ev_make_rect_obj(mut vm, vx, vy, w, h)) } }
+            else { let (vx, vy, w, h) = s12_element_client_rect(mut vm, mut web, dom, nid); rects.push(ev_make_rect_obj(mut vm, vx, vy, w, h)) }
+        }
+    }
+    .Array(vm.heap.alloc_array_with(move rects))
+}
+
+priv fn phase12_dispatch_msg_and_rects(mut vm: web_js.Vm, mut web: WebState, fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> Option<web_js.Value> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    for (nid, nm) in [(NAT_WEBSOCKET_CTOR, "WebSocket"), (NAT_EVENT_SOURCE_CTOR, "EventSource"), (NAT_MESSAGE_EVENT_CTOR, "MessageEvent"), (NAT_CLOSE_EVENT_CTOR, "CloseEvent"), (NAT_MESSAGE_CHANNEL_CTOR, "MessageChannel")] {
+        if native_id == nid { fail webapi_idl_throw_require_new(mut vm, nm) }
+    }
+    if native_id == NAT_WS_SEND { return .Some(ws_send(mut vm, mut web, receiver, args, mut dom, has_dom)?) }
+    if native_id == NAT_WS_CLOSE { return .Some(ws_close(mut vm, mut web, receiver, args, mut dom, has_dom)?) }
+    if native_id == NAT_ES_CLOSE { return .Some(es_close(mut vm, mut web, receiver)?) }
+    if native_id == NAT_MESSAGE_PORT_START { return .Some(.Undefined) }
+    if native_id == NAT_MESSAGE_PORT_CLOSE {
+        if receiver is .Object(poid) { vm.heap.set_prop(poid, "\0closed", .Bool(true)) }
+        return .Some(.Undefined)
+    }
+    if native_id == NAT_DISPATCH_MSG_TIMER { phase12_dispatch_msg_timer(mut vm, mut web, fid, mut dom, has_dom)?; return .Some(.Undefined) }
+    if native_id == NAT_MESSAGE_PORT_POST { return .Some(phase12_message_port_post(mut vm, mut web, receiver, args, mut dom)?) }
+    if native_id == NAT_WINDOW_POST_MESSAGE { return .Some(phase12_window_post_message(mut vm, mut web, receiver, args, mut dom)?) }
+    if native_id == NAT_EL_GET_BOUNDING_CLIENT_RECT || native_id == NAT_EL_GET_CLIENT_RECTS {
+        return .Some(phase12_el_client_rects(mut vm, mut web, native_id == NAT_EL_GET_BOUNDING_CLIENT_RECT, receiver, dom, has_dom)?)
+    }
+    .None
+}
+
+priv fn phase12_clamp_scroll_axis(v: f64, max_v: f64, allow_neg: bool) -> f64 {
+    if allow_neg { if v > 0.0 { 0.0 } else if v < -max_v { -max_v } else { v } } else { if v < 0.0 { 0.0 } else if v > max_v { max_v } else { v } }
+}
+
+priv fn phase12_el_scroll_limits(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, tag_lw: str) -> (f64, f64, bool, bool) {
+    let sw = dom_compute_element_metric(vm, web, dom, nid, "scrollWidth"); let cw = dom_compute_element_metric(vm, web, dom, nid, "clientWidth")
+    let sh = dom_compute_element_metric(vm, web, dom, nid, "scrollHeight"); let ch = dom_compute_element_metric(vm, web, dom, nid, "clientHeight")
+    let max_x = std.f64.max(0.0, sw - cw); let max_y = std.f64.max(0.0, sh - ch)
+    if tag_lw == "input" && max_x <= 0.5 {
+        let est_w = (dom.get_element_attr(nid, "value") ?? "").len().to_f64() * 8.0
+        if est_w > cw { max_x = est_w - cw }
+    }
+    let el_wm = std.text.ascii_lower_str(compute_element_css_prop(vm, web, dom, nid, .None, "writing-mode").trim())
+    let el_dir = std.text.ascii_lower_str(compute_element_css_prop(vm, web, dom, nid, .None, "direction").trim())
+    let allow_neg_x = el_wm == "vertical-rl" || el_wm == "sideways-rl" || (el_wm == "horizontal-tb" && el_dir == "rtl")
+    let allow_neg_y = (el_wm == "sideways-lr" && el_dir != "rtl") || ((el_wm == "vertical-lr" || el_wm == "vertical-rl" || el_wm == "sideways-rl") && el_dir == "rtl")
+    if (allow_neg_x && max_x <= 0.5) || (allow_neg_y && max_y <= 0.5) {
+        let r_sc = collect_document_css_rules_for_root(vm, web, dom, dom_get_root_node(vm, web, dom, nid, true))
+        let rtl_cw: f64 = 0.0; let rtl_ch: f64 = 0.0
+        css.css_measure_scroll_descendants(dom, nid, r_sc, css.ScrollMeasureOpts { is_vert: el_wm != "horizontal-tb", recurse_body: false }, cw, ch, mut rtl_cw, mut rtl_ch)
+        if allow_neg_x && max_x <= 0.5 && rtl_cw > cw + 0.5 { max_x = rtl_cw - cw }
+        if allow_neg_y && max_y <= 0.5 && rtl_ch > ch + 0.5 { max_y = rtl_ch - ch }
+    }
+    (max_x, max_y, allow_neg_x, allow_neg_y)
+}
+
+priv fn phase12_el_scroll_snap_x(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, cx: f64, max_x: f64) -> f64 {
+    let snap_t = std.text.ascii_lower_str(compute_element_css_prop(vm, web, dom, nid, .None, "scroll-snap-type").trim())
+    if !(snap_t.contains("x") || snap_t.contains("both") || snap_t.contains("inline")) || !(snap_t.contains("mandatory") || snap_t.contains("proximity")) { return cx }
+    let best_snap: Option<f64> = .None; let best_dist = 1.0e18
+    for ch_nid in dom.children_ids(nid) {
+        if ch_nid.index() >= dom.nodes.len() || !(dom.nodes[ch_nid.index()].kind is .Element(_)) { continue }
+        if !std.text.ascii_lower_str(compute_element_css_prop(vm, web, dom, ch_nid, .None, "scroll-snap-align").trim()).contains("start") { continue }
+        let cl_cand = phase12_clamp_scroll_axis(dom_compute_element_metric(vm, web, dom, ch_nid, "offsetLeft"), max_x, false)
+        let dist = std.f64.abs(cl_cand - cx)
+        if dist < best_dist { best_dist = dist; best_snap = .Some(cl_cand) }
+    }
+    best_snap ?? cx
+}
+
+priv fn phase12_apply_el_scroll(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, nid: web_html.NodeId, tag_lw: str, is_html: bool, ep_s: web_js.ObjId, sgen: f64, cur_x: f64, cur_y: f64, nx: f64, ny: f64, is_by: bool, is_smooth: bool) {
+    let (fx, fy): (f64, f64) = if is_html {
+        (std.f64.max(0.0, nx), std.f64.max(0.0, ny))
+    } else {
+        let (max_x, max_y, neg_x, neg_y) = phase12_el_scroll_limits(vm, web, dom, nid, tag_lw)
+        (phase12_el_scroll_snap_x(vm, web, dom, nid, phase12_clamp_scroll_axis(nx, max_x, neg_x), max_x), phase12_clamp_scroll_axis(ny, max_y, neg_y))
+    }
+    let changed = fx != cur_x || fy != cur_y
+    if is_smooth && changed {
+        let mx = (cur_x + fx) * 0.5; let my = (cur_y + fy) * 0.5
+        if is_html { web.scroll_x = mx; web.scroll_y = my; phase12_sync_win_scroll(mut vm, web) }
+        else { web.el_scroll_left.insert(nid.raw, mx); web.el_scroll_top.insert(nid.raw, my) }
+        dom.scroll_states.insert(nid.raw, (mx, my, 0.0, 0.0))
+        vm.heap.set_prop(ep_s, "\0smooth_pending", .Bool(true))
+        s13_queue_scroll_event(mut vm, mut web, nid)
+        s16_enqueue_smooth_scroll_finish(mut vm, mut web, nid, sgen, fx, fy)
+        return
+    }
+    vm.heap.set_prop(ep_s, "\0smooth_pending", .Bool(false))
+    if is_html { web.scroll_x = fx; web.scroll_y = fy; phase12_sync_win_scroll(mut vm, web) }
+    else { web.el_scroll_left.insert(nid.raw, fx); web.el_scroll_top.insert(nid.raw, fy) }
+    let (_, _, old_dx, old_dy) = dom.scroll_states.lookup(nid.raw) ?? (0.0, 0.0, 0.0, 0.0)
+    let (rec_dx, rec_dy): (f64, f64) = if is_by {
+        let ddx = fx - cur_x; let ddy = fy - cur_y
+        if ddx == 0.0 && ddy == 0.0 { (old_dx, old_dy) }
+        else if is_html { (ddx, ddy) }
+        else { (if ddx != 0.0 { ddx } else { old_dx }, if ddy != 0.0 { ddy } else { old_dy }) }
+    } else { (0.0, 0.0) }
+    dom.scroll_states.insert(nid.raw, (fx, fy, rec_dx, rec_dy))
+    if changed { s13_queue_scroll_event(mut vm, mut web, nid) }
+}
+
+priv fn phase12_scroll_into_view_anc(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, m: layout.ElementBoxMetrics, align_top: bool) -> bool {
+    let anc = dom.nodes[nid.index()].parent
+    let guard: u32 = 0
+    while anc is .Some(pid) && guard < 128 {
+        if pid.index() >= dom.nodes.len() || !(dom.nodes[pid.index()].kind is .Element(_)) { break }
+        let ptag = std.text.ascii_lower_str(dom.tag_of(pid) ?? "")
+        if ptag != "html" && ptag != "body" {
+            let sh = dom_compute_element_metric(vm, web, dom, pid, "scrollHeight")
+            let ch = dom_compute_element_metric(vm, web, dom, pid, "clientHeight")
+            if sh > ch + 0.5 {
+                let pm = dom_compute_element_metrics_mut(mut vm, mut web, dom, pid)
+                let rel_y = m.y.to_f64() - (pm.y.to_f64() + pm.client_top.to_f64())
+                let ny = if align_top { rel_y } else { rel_y + m.height.to_f64() - ch }
+                web.el_scroll_top.insert(pid.raw, phase12_clamp_scroll_axis(ny, sh - ch, false))
+                return true
+            }
+        }
+        anc = dom.nodes[pid.index()].parent; guard += 1
+    }
+    false
+}
+
+priv fn phase12_win_scroll(mut vm: web_js.Vm, mut web: WebState, is_by: bool, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let (dx, dy, _) = phase12_parse_scroll_args(mut vm, mut web, mut dom, args, is_by, web.scroll_x, web.scroll_y)?
+    let cx = std.f64.max(0.0, if is_by { web.scroll_x + dx } else { dx })
+    let cy = std.f64.max(0.0, if is_by { web.scroll_y + dy } else { dy })
+    if has_dom && css.dom_find_first_tag_in(dom, web_html.ROOT_NODE, "html") is .Some(html_nid) {
+        let hm = dom_compute_element_metrics_mut(mut vm, mut web, dom, html_nid)
+        let max_x = std.f64.max(0.0, hm.scroll_width.to_f64() - web.viewport_width)
+        let max_y = std.f64.max(0.0, hm.scroll_height.to_f64() - web.viewport_height)
+        if max_x > 0.0 && cx > max_x { cx = max_x }
+        if max_y > 0.0 && cy > max_y { cy = max_y }
+    }
+    web.scroll_x = cx; web.scroll_y = cy
+    phase12_sync_win_scroll(mut vm, web)
+    web.dom_mutation_epoch += 1
+    .Undefined
+}
+
+priv fn phase12_el_scroll(mut vm: web_js.Vm, mut web: WebState, is_by: bool, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let .Some(nid) = js_value_to_dom_node(vm, web, receiver) else { return .Undefined }
+    if !has_dom || nid.index() >= dom.nodes.len() { return .Undefined }
+    let tag_lw = std.text.ascii_lower_str(dom.tag_of(nid) ?? "")
+    let is_quirks = match dom.doctype_name { .Some(dn) if web_html.eq_ignore_ascii_case(dn, "html") => false, _ => true }
+    let is_html = tag_lw == "html" || (tag_lw == "body" && is_quirks)
+    let cur_x = if is_html { web.scroll_x } else { web.el_scroll_left.lookup(nid.raw) ?? 0.0 }
+    let cur_y = if is_html { web.scroll_y } else { web.el_scroll_top.lookup(nid.raw) ?? 0.0 }
+    let (dx, dy, is_smooth) = phase12_parse_scroll_args(mut vm, mut web, mut dom, args, is_by, cur_x, cur_y)?
+    let ep_s = ce_ensure_extra_props(mut vm, mut web, nid)
+    let sgen = heap_own_num(vm.heap, ep_s, "\0smooth_gen", 0.0) + 1.0
+    vm.heap.set_prop(ep_s, "\0smooth_gen", .Number(sgen))
+    phase12_apply_el_scroll(mut vm, mut web, mut dom, nid, tag_lw, is_html, ep_s, sgen, cur_x, cur_y, if is_by { cur_x + dx } else { dx }, if is_by { cur_y + dy } else { dy }, is_by, is_smooth)
+    web.dom_mutation_epoch += 1
+    .Undefined
+}
+
+priv fn phase12_dispatch_scroll(mut vm: web_js.Vm, mut web: WebState, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id == NAT_WIN_SCROLL_TO || native_id == NAT_WIN_SCROLL_BY {
+        return .Some(phase12_win_scroll(mut vm, mut web, native_id == NAT_WIN_SCROLL_BY, args, mut dom, has_dom)?)
+    }
+    if native_id == NAT_EL_SCROLL_TO || native_id == NAT_EL_SCROLL_BY {
+        return .Some(phase12_el_scroll(mut vm, mut web, native_id == NAT_EL_SCROLL_BY, receiver, args, mut dom, has_dom)?)
+    }
+    if native_id == NAT_EL_SCROLL_INTO_VIEW { phase12_scroll_into_view(mut vm, mut web, receiver, args, dom, has_dom); return .Some(.Undefined) }
+    .None
+}
+
+priv fn phase12_scroll_into_view(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value, args: Vec<web_js.Value>, dom: web_html.Arena, has_dom: bool) {
+    if !has_dom { return }
+    let .Some(nid) = js_value_to_dom_node(vm, web, receiver) else { return }
+    if nid.index() >= dom.nodes.len() { return }
+    let m = dom_compute_element_metrics_mut(mut vm, mut web, dom, nid)
+    if std.text.ascii_lower_str(compute_element_css_prop(vm, web, dom, nid, .None, "position").trim()) == "sticky" {
+        let tree_unsh = css.resolve_styles_with_context(dom, dom_collect_adopted_css(vm, web), css.Palette.light(), css.MediaContext { viewport_width: web.viewport_width.to_f32(), viewport_height: web.viewport_height.to_f32(), dark_mode: false })
+        let unsh_boxes = layout.compute_element_boxes_unshifted(dom, tree_unsh, web.viewport_width.to_f32(), web.viewport_height.to_f32())
+        if nid.index() < unsh_boxes.len() { if unsh_boxes[nid.index()] is .Some(um) { m = um } }
+    }
+    let align_top = if args.is_empty() { true } else if args[0] is .Bool(b) { b } else if args[0] is .Object(o) { vm.heap.get_prop(o, "block").to_display(vm.heap) != "end" } else { true }
+    if !phase12_scroll_into_view_anc(mut vm, mut web, dom, nid, m, align_top) {
+        web.scroll_y = std.f64.max(0.0, if align_top { m.y.to_f64() } else { m.y.to_f64() + m.height.to_f64() - web.viewport_height })
+        for k in ["scrollY", "pageYOffset"] { vm.heap.env_define(vm.global_env, k, .Number(web.scroll_y)) }
+    }
+    web.dom_mutation_epoch += 1
+}
+
+priv fn phase12_require_sheet(mut vm: web_js.Vm, receiver: web_js.Value) -> web_js.ObjId fails { web_js.ExecError } {
+    let soid = webapi_require_obj(mut vm, receiver, "Illegal invocation on CSSStyleSheet")?
+    if !heap_own_bool(vm.heap, soid, "\0is_css_stylesheet", false) { fail webapi_idl_type_error(mut vm, "Illegal invocation on CSSStyleSheet") }
+    soid
+}
+
+priv fn phase12_sheet_rules_arr(mut vm: web_js.Vm, soid: web_js.ObjId) -> web_js.ArrId {
+    match s20_sheet_prop(vm, soid, "\0sheet_css_rules", "cssRules") {
+        .Some(.Array(aid)) => aid
+        _ => { let fresh = vm.heap.alloc_array(); vm.heap.set_prop(soid, "\0sheet_css_rules", .Array(fresh)); fresh }
+    }
+}
+
+priv fn phase12_sheet_fail_or_reject(mut vm: web_js.Vm, is_async: bool, err: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+    if !is_async { fail web_js.ExecError.JsThrow(err) }
+    let pid = vm.heap.alloc_promise()
+    web_js.reject_promise(mut vm, pid, err)
+    .Promise(pid)
+}
+
+priv fn phase12_sheet_ctor(mut vm: web_js.Vm, mut web: WebState, fid: web_js.FnId, args: Vec<web_js.Value>, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let oid = vm.heap.alloc_object_with_proto(.Some(web.css_stylesheet_proto))
+    vm.heap.set_prop(oid, "\0is_css_stylesheet", .Bool(true)); vm.heap.set_prop(oid, "\0is_constructed_sheet", .Bool(true))
+    let ctor_doc = heap_own_obj(vm.heap, vm.heap.ensure_fn_props(fid), "\0ctor_doc") ?? web.document_obj
+    vm.heap.set_prop(oid, "\0sheet_ctor_doc", .Object(ctor_doc))
+    heap_set_strs(mut vm.heap, oid, [("\0css_text", ""), ("\0sheet_type", "text/css")])
+    for k in ["\0sheet_href", "\0sheet_owner_node", "\0sheet_owner_rule", "\0sheet_parent_sheet", "\0sheet_title"] { vm.heap.set_prop(oid, k, .Null) }
+    let disabled = false; let media_raw = ""
+    if !args.is_empty() && (args[0] is .Object(_) || args[0] is .Proxy(_)) {
+        if s12_dict_opt(mut vm, mut web, args[0], "disabled", mut dom)? is .Some(dv) { disabled = dv.is_truthy(vm.heap) }
+        if s12_dict_opt(mut vm, mut web, args[0], "media", mut dom)? is .Some(mv) { media_raw = dom_to_string_vm(mut vm, mut web, mut dom, mv)? }
+        if s12_dict_opt(mut vm, mut web, args[0], "baseURL", mut dom)? is .Some(bv) && !(bv is .Null) && !(bv is .Undefined) {
+            let bu = dom_to_string_vm(mut vm, mut web, mut dom, bv)?
+            let loc_href = vm.heap.get_prop(web.location_obj, "href").to_display(vm.heap)
+            let base_p = if loc_href.is_empty() || loc_href == "about:blank" { "file:///index.html" } else { loc_href }
+            match try construct_url(mut vm, mut web, [webapi_idl_str_val(mut vm, bu), webapi_idl_str_val(mut vm, base_p)]) {
+                .Ok(.Object(uobj)) => webapi_idl_set_str(mut vm, oid, "\0base_url", heap_own_str_or(vm.heap, uobj, "href", bu))
+                _ => fail web_dom_ex_err(mut vm, mut web, "NotAllowedError", "Invalid baseURL for CSSStyleSheet")
+            }
+        }
+    }
+    vm.heap.set_prop(oid, "\0sheet_disabled", .Bool(disabled))
+    vm.heap.set_prop(oid, "media", .Object(s12_make_media_list(mut vm, mut web, media_raw, .None)))
+    let rules = vm.heap.alloc_array()
+    vm.heap.set_prop(oid, "\0sheet_css_rules", s12_attach_list_item(mut vm, mut web, rules))
+    .Object(oid)
+}
+
+priv fn phase12_sheet_parse_rule_idx(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, is_insert: bool, op: str, args: Vec<web_js.Value>, cur_len: u64) -> u64 needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if is_insert && (args.len() < 2 || args[1] is .Undefined) { return 0 }
+    let n = dom_to_number_vm(mut vm, mut web, mut dom, args[if is_insert { 1 } else { 0 }])?
+    if !std.f64.is_finite(n) || n < 0.0 { fail web_dom_ex_err(mut vm, mut web, "IndexSizeError", "Failed to execute '$op' on 'CSSStyleSheet': The index provided is out of range.") }
+    let iu = std.f64.trunc(n).to_u64()
+    if is_insert && iu > cur_len { fail web_dom_ex_err(mut vm, mut web, "IndexSizeError", "Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided ($iu) is larger than the maximum index ($cur_len).") }
+    if !is_insert && iu >= cur_len { fail web_dom_ex_err(mut vm, mut web, "IndexSizeError", "Failed to execute 'deleteRule' on 'CSSStyleSheet': The index provided ($iu) is larger than the maximum index.") }
+    iu
+}
+
+priv fn phase12_sheet_insert_rule_at(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool, soid: web_js.ObjId, aidx: u64, idx_u: u64, cur_len: u64, rule_txt: str) -> web_js.Value fails { web_js.ExecError } {
+    let parsed = css_build_cssom_rules_ex(mut vm, mut web, rule_txt, web_html.ROOT_NODE, web.css_rule_style_proto, 0, .Some(soid), .None, false)
+    if parsed.len() != 1 { fail web_dom_ex_err(mut vm, mut web, "SyntaxError", "Failed to parse CSS rule") }
+    if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive {
+        let next: Vec<web_js.NanVal> = Vec.with_capacity(cur_len + 1)
+        for i in 0..idx_u { next.push(vm.heap.arrays[aidx].items[i]) }
+        next.push(parsed[0].to_nan())
+        for i in idx_u..cur_len { next.push(vm.heap.arrays[aidx].items[i]) }
+        vm.heap.arrays[aidx].items = move next
+    }
+    css_sync_sheet_or_dom(mut vm, mut web, mut dom, has_dom, soid)
+    .Number(idx_u.to_f64())
+}
+
+priv fn phase12_sheet_rule_mut(mut vm: web_js.Vm, mut web: WebState, is_insert: bool, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let soid = phase12_require_sheet(mut vm, receiver)?
+    let op = if is_insert { "insertRule" } else { "deleteRule" }
+    if args.is_empty() { fail webapi_idl_type_error(mut vm, "Failed to execute '$op' on 'CSSStyleSheet': 1 argument required, but only 0 present.") }
+    let rule_txt = if is_insert { dom_to_string_vm(mut vm, mut web, mut dom, args[0])? } else { "" }
+    if is_insert && heap_own_bool(vm.heap, soid, "\0is_constructed_sheet", false) && std.text.ascii_lower_str(rule_txt.trim()).starts_with("@import") {
+        fail web_dom_ex_err(mut vm, mut web, "SyntaxError", "@import rules are not allowed in constructed stylesheets")
+    }
+    let rules_aid = phase12_sheet_rules_arr(mut vm, soid)
+    let cur_len = vm.heap.array_len(rules_aid)
+    let idx_u = phase12_sheet_parse_rule_idx(mut vm, mut web, mut dom, is_insert, op, args, cur_len)?
+    let aidx = rules_aid.raw.to_u64()
+    if is_insert { return phase12_sheet_insert_rule_at(mut vm, mut web, mut dom, has_dom, soid, aidx, idx_u, cur_len, rule_txt)? }
+    if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive {
+        if vm.heap.arrays[aidx].items.try_remove(idx_u) is .Some(del_v) && del_v.is_obj() {
+            let del_oid = del_v.as_obj()
+            vm.heap.set_prop(del_oid, "parentRule", .Null); vm.heap.set_prop(del_oid, "parentStyleSheet", .Null)
+        }
+    }
+    css_stylesheet_sync_text_from_rules(mut vm, mut web, soid, rules_aid)
+    if has_dom { resync_all_adopted_sheets(mut vm, mut web, mut dom) }
+    web.dom_mutation_epoch += 1; web.style_epoch += 1
+    .Undefined
+}
+
+priv fn phase12_dispatch_stylesheet(mut vm: web_js.Vm, mut web: WebState, fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id == NAT_CSS_STYLESHEET_CTOR { return .Some(phase12_sheet_ctor(mut vm, mut web, fid, args, mut dom)?) }
+    if native_id == NAT_CSS_STYLESHEET_REPLACE_SYNC || native_id == NAT_CSS_STYLESHEET_REPLACE {
+        let is_async = native_id == NAT_CSS_STYLESHEET_REPLACE
+        let soid = phase12_require_sheet(mut vm, receiver)?
+        if !heap_own_bool(vm.heap, soid, "\0is_constructed_sheet", false) {
+            return .Some(phase12_sheet_fail_or_reject(mut vm, is_async, make_dom_exception(mut vm, mut web, "NotAllowedError", "Can't call replace or replaceSync on a non-constructed CSSStyleSheet"))?)
+        }
+        if args.is_empty() {
+            return .Some(phase12_sheet_fail_or_reject(mut vm, is_async, web_js.new_js_error(mut vm.heap, "TypeError", "Failed to execute 'replace' on 'CSSStyleSheet': 1 argument required, but only 0 present."))?)
+        }
+        let text = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+        webapi_idl_set_str(mut vm, soid, "\0css_text", text)
+        css_stylesheet_sync_rules_from_text(mut vm, mut web, soid, text)
+        if has_dom { resync_all_adopted_sheets(mut vm, mut web, mut dom) }
+        web.dom_mutation_epoch += 1; web.style_epoch += 1
+        if is_async { let pid = vm.heap.alloc_promise(); dom_resolve_promise_vm(mut vm, mut web, mut dom, pid, .Object(soid))?; return .Some(.Promise(pid)) }
+        return .Some(.Undefined)
+    }
+    if native_id == NAT_CSS_STYLESHEET_INSERT_RULE || native_id == NAT_CSS_STYLESHEET_DELETE_RULE {
+        return .Some(phase12_sheet_rule_mut(mut vm, mut web, native_id == NAT_CSS_STYLESHEET_INSERT_RULE, receiver, args, mut dom, has_dom)?)
+    }
+    .None
+}
+
+priv fn s12_event_iface_name(native_id: u32, ctor_name: str) -> str {
+    for (nid, nm) in [
+        (NAT_S12_UI_EVENT_CTOR, "UIEvent"), (NAT_S12_MOUSE_EVENT_CTOR, "MouseEvent"), (NAT_S12_POINTER_EVENT_CTOR, "PointerEvent"),
+        (NAT_S12_WHEEL_EVENT_CTOR, "WheelEvent"), (NAT_S12_FOCUS_EVENT_CTOR, "FocusEvent"), (NAT_S12_KEYBOARD_EVENT_CTOR, "KeyboardEvent"),
+        (NAT_S12_INPUT_EVENT_CTOR, "InputEvent"), (NAT_S12_COMPOSITION_EVENT_CTOR, "CompositionEvent"), (NAT_S12_DRAG_EVENT_CTOR, "DragEvent"),
+        (NAT_S12_TOUCH_EVENT_CTOR, "TouchEvent"), (NAT_S12_ANIMATION_EVENT_CTOR, "AnimationEvent"), (NAT_S12_TRANSITION_EVENT_CTOR, "TransitionEvent"),
+        (NAT_S12_ERROR_EVENT_CTOR, "ErrorEvent"), (NAT_S12_PROGRESS_EVENT_CTOR, "ProgressEvent"), (NAT_S12_POPSTATE_EVENT_CTOR, "PopStateEvent"),
+        (NAT_S12_HASHCHANGE_EVENT_CTOR, "HashChangeEvent"), (NAT_S12_PAGETRANSITION_EVENT_CTOR, "PageTransitionEvent"), (NAT_S12_STORAGE_EVENT_CTOR, "StorageEvent"),
+        (NAT_S12_PROMISEREJ_EVENT_CTOR, "PromiseRejectionEvent"), (NAT_S12_SUBMIT_EVENT_CTOR, "SubmitEvent"), (NAT_S12_FORMDATA_EVENT_CTOR, "FormDataEvent"),
+        (NAT_S12_TOGGLE_EVENT_CTOR, "ToggleEvent"),
+    ] { if nid == native_id { return nm.clone() } }
+    if !ctor_name.is_empty() { ctor_name.clone() } else { "Event" }
+}
+
+priv fn s12_dict_bool(mut vm: web_js.Vm, mut web: WebState, init_val: web_js.Value, key: str, mut dom: web_html.Arena, def: bool) -> bool needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if init_val is .Object(oid) { return webapi_idl_dict_bool(mut vm, mut web, mut dom, oid, key, def)? }
+    match s12_dict_opt(mut vm, mut web, init_val, key, mut dom)? { .Some(v) => v.is_truthy(vm.heap), .None => def }
+}
+priv fn s12_dict_f64(mut vm: web_js.Vm, mut web: WebState, init_val: web_js.Value, key: str, mut dom: web_html.Arena, def: f64) -> f64 needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if init_val is .Object(oid) { return webapi_idl_dict_f64(mut vm, mut web, mut dom, oid, key, def)? }
+    match s12_dict_opt(mut vm, mut web, init_val, key, mut dom)? { .Some(v) => dom_to_number_vm(mut vm, mut web, mut dom, v)?, .None => def }
+}
+priv fn s12_dict_str(mut vm: web_js.Vm, mut web: WebState, init_val: web_js.Value, key: str, mut dom: web_html.Arena, def: str) -> str needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if init_val is .Object(oid) { return webapi_idl_dict_str(mut vm, mut web, mut dom, oid, key, def)? }
+    match s12_dict_opt(mut vm, mut web, init_val, key, mut dom)? { .Some(v) => dom_to_string_vm(mut vm, mut web, mut dom, v)?, .None => def }
+}
+
+priv fn s12_apply_ev_fields(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, init_val: web_js.Value, ev_oid: web_js.ObjId, spec: str) -> () needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    for item in spec.split(",") {
+        if item.is_empty() { continue }
+        let kind: view str = item[0..1]
+        let rest: view str = item[2..item.len()]
+        let parts = rest.to_owned().split("=")
+        let dk = parts[0].clone()
+        let pk = if parts.len() > 1 { parts[1].clone() } else { dk.clone() }
+        if kind == "s" { webapi_idl_set_str(mut vm, ev_oid, pk, s12_dict_str(mut vm, mut web, init_val, dk, mut dom, "")?) }
+        else if kind == "b" { vm.heap.set_prop(ev_oid, pk, .Bool(s12_dict_bool(mut vm, mut web, init_val, dk, mut dom, false)?)) }
+        else if kind == "n" { vm.heap.set_prop(ev_oid, pk, .Number(s12_dict_f64(mut vm, mut web, init_val, dk, mut dom, 0.0)?)) }
+        else if kind == "o" { vm.heap.set_prop(ev_oid, pk, s12_dict_opt(mut vm, mut web, init_val, dk, mut dom)? ?? .Null) }
+        else if kind == "u" { vm.heap.set_prop(ev_oid, pk, s12_dict_opt(mut vm, mut web, init_val, dk, mut dom)? ?? .Undefined) }
+    }
+}
+
+priv fn s12_init_ev_anim_or_trans(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, init_val: web_js.Value, ev_oid: web_js.ObjId, name_key: str, hidden_key: str) -> () needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let nm = s12_dict_str(mut vm, mut web, init_val, name_key, mut dom, "")?
+    let et = s12_dict_f64(mut vm, mut web, init_val, "elapsedTime", mut dom, 0.0)?
+    if !std.f64.is_finite(et) { fail webapi_idl_type_error(mut vm, "elapsedTime must be a finite floating-point value") }
+    let pe = s12_dict_str(mut vm, mut web, init_val, "pseudoElement", mut dom, "")?
+    let anim_v: web_js.Value = match s12_dict_opt(mut vm, mut web, init_val, "animation", mut dom)? { .Some(v) if !(v is .Undefined) => v, _ => .Null }
+    heap_set_strs(mut vm.heap, ev_oid, [(hidden_key.clone(), nm), ("\0ev_pseudo", pe)])
+    vm.heap.set_prop(ev_oid, "\0ev_elapsed", .Number(et)); vm.heap.set_prop(ev_oid, "\0ev_anim_obj", anim_v)
+}
+
+priv fn s12_init_ev_all(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, native_id: u32, iface: str, init_val: web_js.Value, ev_oid: web_js.ObjId) -> () needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let is_ui = for id in [NAT_S12_UI_EVENT_CTOR, NAT_S12_MOUSE_EVENT_CTOR, NAT_S12_POINTER_EVENT_CTOR, NAT_S12_WHEEL_EVENT_CTOR, NAT_S12_FOCUS_EVENT_CTOR, NAT_S12_KEYBOARD_EVENT_CTOR, NAT_S12_INPUT_EVENT_CTOR, NAT_S12_COMPOSITION_EVENT_CTOR, NAT_S12_DRAG_EVENT_CTOR, NAT_S12_TOUCH_EVENT_CTOR] { if id == native_id { break true } } else { false }
+    if is_ui {
+        let view_v = s12_dict_opt(mut vm, mut web, init_val, "view", mut dom)? ?? .Null
+        if !(view_v is .Null) && !(view_v is .Undefined) && !s13_is_window_value(vm, web, view_v) { fail webapi_idl_type_error(mut vm, "Failed to construct '$iface': member view is not of type Window.") }
+        vm.heap.set_prop(ev_oid, "view", view_v)
+        s12_apply_ev_fields(mut vm, mut web, mut dom, init_val, ev_oid, "n:detail,n:which")?
+    }
+    if native_id == NAT_S12_MOUSE_EVENT_CTOR || native_id == NAT_S12_POINTER_EVENT_CTOR || native_id == NAT_S12_WHEEL_EVENT_CTOR || native_id == NAT_S12_DRAG_EVENT_CTOR {
+        s12_apply_ev_fields(mut vm, mut web, mut dom, init_val, ev_oid, "n:screenX,n:screenY,n:clientX,n:clientY,b:ctrlKey,b:shiftKey,b:altKey,b:metaKey,b:modifierAltGraph=\0mod_altgraph,b:modifierCapsLock=\0mod_capslock,n:button,n:buttons,o:relatedTarget,n:movementX,n:movementY")?
+        let cx = heap_own_num(vm.heap, ev_oid, "clientX", 0.0); let cy = heap_own_num(vm.heap, ev_oid, "clientY", 0.0)
+        for (k, v) in [("x", cx), ("y", cy), ("pageX", cx + web.scroll_x), ("pageY", cy + web.scroll_y), ("offsetX", cx), ("offsetY", cy)] { vm.heap.set_prop(ev_oid, k, .Number(v)) }
+    }
+    if native_id == NAT_S12_POINTER_EVENT_CTOR { s12_init_ev_pointer(mut vm, mut web, mut dom, init_val, ev_oid)?; return }
+    if native_id == NAT_S12_ANIMATION_EVENT_CTOR { s12_init_ev_anim_or_trans(mut vm, mut web, mut dom, init_val, ev_oid, "animationName", "\0ev_anim_name")?; return }
+    if native_id == NAT_S12_TRANSITION_EVENT_CTOR { s12_init_ev_anim_or_trans(mut vm, mut web, mut dom, init_val, ev_oid, "propertyName", "\0ev_prop_name")?; return }
+    if native_id == NAT_S12_INPUT_EVENT_CTOR {
+        let data_v: web_js.Value = match s12_dict_opt(mut vm, mut web, init_val, "data", mut dom)? { .Some(.Null) | .None => .Null, .Some(v) => webapi_idl_str_val(mut vm, dom_to_string_vm(mut vm, mut web, mut dom, v)?) }
+        vm.heap.set_prop(ev_oid, "data", data_v)
+        s12_apply_ev_fields(mut vm, mut web, mut dom, init_val, ev_oid, "b:isComposing,s:inputType,o:dataTransfer")?
+        vm.heap.set_prop(ev_oid, "\0target_ranges", .Array(s12_copy_dict_seq(mut vm, mut web, init_val, "targetRanges", mut dom)?))
+        return
+    }
+    for (nid, spec) in [
+        (NAT_S12_WHEEL_EVENT_CTOR, "n:deltaX,n:deltaY,n:deltaZ,n:deltaMode"), (NAT_S12_FOCUS_EVENT_CTOR, "o:relatedTarget"),
+        (NAT_S12_KEYBOARD_EVENT_CTOR, "s:key,s:code,n:location,b:ctrlKey,b:shiftKey,b:altKey,b:metaKey,b:modifierAltGraph=\0mod_altgraph,b:modifierCapsLock=\0mod_capslock,b:repeat,b:isComposing,n:charCode,n:keyCode"),
+        (NAT_S12_COMPOSITION_EVENT_CTOR, "s:data"), (NAT_S12_DRAG_EVENT_CTOR, "o:dataTransfer"),
+        (NAT_S12_ERROR_EVENT_CTOR, "s:message,s:filename,n:lineno,n:colno,o:error"),
+        (NAT_S12_PROGRESS_EVENT_CTOR, "b:lengthComputable,n:loaded,n:total"), (NAT_S12_POPSTATE_EVENT_CTOR, "o:state"),
+        (NAT_S12_HASHCHANGE_EVENT_CTOR, "s:oldURL,s:newURL"), (NAT_S12_PAGETRANSITION_EVENT_CTOR, "b:persisted"),
+        (NAT_S12_STORAGE_EVENT_CTOR, "o:key,o:oldValue,o:newValue,s:url,o:storageArea"),
+        (NAT_S12_PROMISEREJ_EVENT_CTOR, "u:promise,u:reason"), (NAT_S12_SUBMIT_EVENT_CTOR, "o:submitter"),
+        (NAT_S12_FORMDATA_EVENT_CTOR, "o:formData"), (NAT_S12_TOGGLE_EVENT_CTOR, "s:oldState,s:newState,o:source"),
+    ] { if nid == native_id { s12_apply_ev_fields(mut vm, mut web, mut dom, init_val, ev_oid, spec)?; return } }
+    if native_id == NAT_S12_GENERIC_EVENT_SUB_CTOR {
+        if iface == "CommandEvent" { s12_apply_ev_fields(mut vm, mut web, mut dom, init_val, ev_oid, "o:source,s:command")? }
+        else if iface == "InterestEvent" { s12_apply_ev_fields(mut vm, mut web, mut dom, init_val, ev_oid, "o:source")? }
+    }
+}
+
+priv fn s12_pointer_tilt_to_angles(tx: f64, ty: f64) -> (f64, f64) {
+    let pi = std.f64.PI; let ax = std.f64.abs(tx); let ay = std.f64.abs(ty)
+    if ax == 90.0 || ay == 90.0 {
+        let az = if tx == 0.0 { if ty > 0.0 { pi / 2.0 } else if ty < 0.0 { 3.0 * pi / 2.0 } else { 0.0 } } else if ty == 0.0 && tx < 0.0 { pi } else { 0.0 }
+        return (0.0, az)
+    }
+    if tx == 0.0 { return (pi / 2.0 - ay * pi / 180.0, if ty > 0.0 { pi / 2.0 } else if ty < 0.0 { 3.0 * pi / 2.0 } else { 0.0 }) }
+    if ty == 0.0 { return (pi / 2.0 - ax * pi / 180.0, if tx < 0.0 { pi } else { 0.0 }) }
+    let rx = tx * pi / 180.0; let ry = ty * pi / 180.0
+    let tanx = std.f64.sin(rx) / std.f64.cos(rx); let tany = std.f64.sin(ry) / std.f64.cos(ry)
+    let a = std.f64.atan2(tany, tanx)
+    (std.f64.atan(1.0 / std.f64.sqrt(tanx * tanx + tany * tany)), if a < 0.0 { a + 2.0 * pi } else { a })
+}
+
+priv fn s12_pointer_angles_to_tilt(alt_val: f64, az_val: f64) -> (f64, f64) {
+    let pi = std.f64.PI
+    if alt_val == 0.0 {
+        let c = std.f64.cos(az_val); let s = std.f64.sin(az_val)
+        return (if c > 1e-12 { 90.0 } else if c < -1e-12 { -90.0 } else { 0.0 }, if s > 1e-12 { 90.0 } else if s < -1e-12 { -90.0 } else { 0.0 })
+    }
+    let rad_to_deg = 180.0 / pi
+    let tan_alt = std.f64.sin(alt_val) / std.f64.cos(alt_val)
+    (std.f64.round(std.f64.atan(std.f64.cos(az_val) / tan_alt) * rad_to_deg), std.f64.round(std.f64.atan(std.f64.sin(az_val) / tan_alt) * rad_to_deg))
+}
+
+priv fn s12_init_ev_pointer(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, init_val: web_js.Value, ev_oid: web_js.ObjId) -> () needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    s12_apply_ev_fields(mut vm, mut web, mut dom, init_val, ev_oid, "n:pointerId")?
+    vm.heap.set_prop(ev_oid, "width", .Number(s12_dict_f64(mut vm, mut web, init_val, "width", mut dom, 1.0)?))
+    vm.heap.set_prop(ev_oid, "height", .Number(s12_dict_f64(mut vm, mut web, init_val, "height", mut dom, 1.0)?))
+    s12_apply_ev_fields(mut vm, mut web, mut dom, init_val, ev_oid, "n:pressure,n:tangentialPressure")?
+    let tx_opt = s12_dict_opt(mut vm, mut web, init_val, "tiltX", mut dom)?
+    let ty_opt = s12_dict_opt(mut vm, mut web, init_val, "tiltY", mut dom)?
+    let alt_opt = s12_dict_opt(mut vm, mut web, init_val, "altitudeAngle", mut dom)?
+    let az_opt = s12_dict_opt(mut vm, mut web, init_val, "azimuthAngle", mut dom)?
+    let tx = match tx_opt { .Some(v) => dom_to_number_vm(mut vm, mut web, mut dom, v)?, .None => 0.0 }
+    let ty = match ty_opt { .Some(v) => dom_to_number_vm(mut vm, mut web, mut dom, v)?, .None => 0.0 }
+    let has_tilt = tx_opt.is_some() || ty_opt.is_some()
+    let has_angles = alt_opt.is_some() || az_opt.is_some()
+    let (def_alt, def_az): (f64, f64) = if has_tilt && !has_angles { s12_pointer_tilt_to_angles(tx, ty) } else { (std.f64.PI / 2.0, 0.0) }
+    let alt_val = match alt_opt { .Some(v) => dom_to_number_vm(mut vm, mut web, mut dom, v)?, .None => def_alt }
+    let az_val = match az_opt { .Some(v) => dom_to_number_vm(mut vm, mut web, mut dom, v)?, .None => def_az }
+    let (final_tx, final_ty) = if !has_tilt && has_angles { s12_pointer_angles_to_tilt(alt_val, az_val) } else { (tx, ty) }
+    s12_apply_ev_fields(mut vm, mut web, mut dom, init_val, ev_oid, "n:twist,s:pointerType,b:isPrimary,n:persistentDeviceId")?
+    for (k, v) in [("tiltX", if final_tx == 0.0 { 0.0 } else { final_tx }), ("tiltY", if final_ty == 0.0 { 0.0 } else { final_ty }), ("altitudeAngle", alt_val), ("azimuthAngle", az_val)] {
+        vm.heap.set_prop(ev_oid, k, .Number(v))
+    }
+    for (dk, pk) in [("coalescedEvents", "\0coalesced_events"), ("predictedEvents", "\0predicted_events")] {
+        vm.heap.set_prop(ev_oid, pk, .Array(s12_copy_dict_seq(mut vm, mut web, init_val, dk, mut dom)?))
+    }
+    let is_sec_ctx = vm.heap.get_own_prop(vm.global_obj, "isSecureContext") != .Some(.Bool(false))
+        && (vm.heap.get_prop(web.location_obj, "protocol").to_display(vm.heap) == "https:" || vm.heap.get_prop(web.location_obj, "href").to_display(vm.heap).contains(".https."))
+    if !is_sec_ctx { if s12_proto_of(vm, "PointerEvent") is .Some(pp) { let _ = vm.heap.delete_prop(pp, "getCoalescedEvents") } }
+}
+
+priv fn s12_copy_dict_seq(mut vm: web_js.Vm, mut web: WebState, init_val: web_js.Value, key: str, mut dom: web_html.Arena) -> web_js.ArrId needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let out: Vec<web_js.Value> = []
+    if s12_dict_opt(mut vm, mut web, init_val, key, mut dom)? is .Some(.Array(aid)) {
+        for i in 0..vm.heap.array_len(aid) { out.push(vm.heap.array_get(aid, i)) }
+    }
+    vm.heap.alloc_array_with(out)
+}
+
+priv fn s16_expand_subroot_tr_specs(vm: web_js.Vm, specs: Vec<CssTransSpec>, cmap: css.CascadedProps, snap_oid: web_js.ObjId) -> Vec<CssTransSpec> {
+    let out: Vec<CssTransSpec> = []
+    for ts in specs {
+        if ts.prop == "none" { continue }
+        if ts.prop != "all" { out.push(ts.clone()); continue }
+        let seen_p: Set<str> = Set.new()
+        for ck in cmap.keys_view() {
+            if ck.starts_with("transition") || ck.starts_with("animation") { continue }
+            let prop_k = if ck == "background" { "background-color" } else { ck.clone() }
+            if !seen_p.contains(prop_k) { seen_p.insert(prop_k.clone()); let ts2 = ts.clone(); ts2.prop = prop_k; out.push(ts2) }
+        }
+        for sk in vm.heap.object_keys(snap_oid) {
+            if sk.starts_with("\0") || seen_p.contains(sk) { continue }
+            seen_p.insert(sk.clone()); let ts2 = ts.clone(); ts2.prop = sk.clone(); out.push(ts2)
+        }
+    }
+    out
+}
+
+priv fn s16_sync_subroot_tr_one(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, ts: CssTransSpec, cmap: css.CascadedProps, rules: Vec<css.CssRawRule>, empty_vars: CssResolvedVars, reg_props: Map<str, css.PropertyDefinition>, tr_ctx: CssMathCtx, snap_oid: web_js.ObjId, tr_active: web_js.ObjId) {
+    let prop = ts.prop.clone()
+    if prop == "none" || prop == "all" { return }
+    let (new_v, new_t) = s14_transition_prop_canonical_val(vm, web, dom, nid, prop, cmap, rules, empty_vars, empty_vars, reg_props, tr_ctx)
+    let .Some(prev) = heap_own_obj(vm.heap, snap_oid, prop) else {
+        let entry = vm.heap.alloc_object_with_proto(.None)
+        heap_set_str(mut vm.heap, entry, "v", new_v); vm.heap.set_prop(entry, "t", .Bool(new_t))
+        vm.heap.set_prop(snap_oid, prop, .Object(entry))
+        return
+    }
+    let old_v = (vm.heap.get_own_prop(prev, "v") ?? .Undefined).to_display(vm.heap)
+    let old_t = heap_own_bool(vm.heap, prev, "t", false)
+    if (new_v != old_v || new_t != old_t) && ts.dur_ms + ts.delay_ms > 0.0 {
+        let from_v = old_v.clone()
+        if heap_own_obj(vm.heap, tr_active, prop) is .Some(cur_tr) && !heap_own_bool(vm.heap, cur_tr, "done", false) {
+            if css_eval_active_transition(vm, nid, prop, .None, tr_ctx) is .Some(cv) { from_v = cv.0 }
+            if heap_own_obj(vm.heap, vm.global_obj, "\0css_tr_anim_${nid.raw}_$prop") is .Some(prev_ta) { s13_cancel_anim_obj(mut vm, mut web, prev_ta, nid, true) }
+        }
+        let rec = vm.heap.alloc_object_with_proto(.None)
+        heap_set_strs(mut vm.heap, rec, [("from", from_v), ("to", new_v.clone()), ("easing", ts.easing.clone()), ("\0tr_orig_from", old_v.clone())])
+        for (k, v) in [("from_taint", old_t), ("to_taint", new_t), ("discrete", ts.allow_discrete), ("done", false)] { vm.heap.set_prop(rec, k, .Bool(v)) }
+        let gen = s13_next_tr_gen(mut vm, mut web)
+        for (k, v) in [("dur", ts.dur_ms), ("delay", ts.delay_ms), ("start", vm.now_ms.to_f64()), ("\0tr_gen", gen), ("\0tr_rev_factor", 1.0)] { vm.heap.set_prop(rec, k, .Number(v)) }
+        vm.heap.set_prop(tr_active, prop, .Object(rec))
+        let ta = s12_make_css_transition_anim(mut vm, mut web, nid, prop, rec)
+        s13_schedule_anim_lifecycle(mut vm, mut web, ta, 0)
+        let eff_combined = ts.dur_ms + ts.delay_ms
+        if ts.delay_ms > 0.0 && ts.delay_ms <= 5000.0 { s13_schedule_anim_lifecycle(mut vm, mut web, ta, ts.delay_ms.to_u64()) }
+        if eff_combined > 0.0 && eff_combined <= 5000.0 { s13_schedule_anim_lifecycle(mut vm, mut web, ta, eff_combined.to_u64()) }
+    }
+    heap_set_str(mut vm.heap, prev, "v", new_v); vm.heap.set_prop(prev, "t", .Bool(new_t))
+}

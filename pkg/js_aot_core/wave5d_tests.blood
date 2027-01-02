@@ -1,0 +1,159 @@
+namespace js_aot_core
+
+// ============================================================================
+// Wave 5D Pure VM Tests: Feedback Snapshots, Canonical OSR Headers, Multi-Exit
+// OSR Deopt Spills, Local-Object PEA Scalarization, and OSR-Aware SIMD Plans.
+// ============================================================================
+
+priv fn find_chunk_id_by_name(vm: web_js.Vm, name: str) -> Option<u64> {
+    for ci in 0u64..vm.chunks.len() { if vm.chunks[ci].name == name { return .Some(ci) } }
+    .None
+}
+
+priv fn capture_first_loop_snapshot(src: str, loop_thresh: u32) -> Option<ChunkCompileSnapshot> {
+    let vm = web_js.Vm.new()
+    let .Ok(cid32) = try vm.compile_script_for_tier2(src) else { return .None }
+    let .Some(sess) = vm.start_reg_session(cid32, [], vm.global_lex_env_id(), vm.global_env_id(), 10_000u32, loop_thresh) else { return .None }
+    defer { vm.finish_reg_session(move sess) }
+    loop {
+        let .Ok(ev) = try vm.step_reg_session(mut sess) else { return .None }
+        match ev {
+            .Done(_) => return .None
+            .NeedTier2Call { callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env, .. } => vm.fallback_tier2_call(mut sess, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
+            .NeedTier2Loop { cid, header_pc, backedge_pc, exit_pc, .. } => return capture_osr_compile_snapshot(vm, sess, cid, header_pc, backedge_pc, exit_pc)
+        }
+    }
+}
+
+test "Wave 5D: feedback snapshot encoding & hashing are deterministic and sensitive to feedback changes" {
+    let src = "function mix(a, b) { let s = 0; for (let i = 0; i < b; i++) { s = (s + Math.imul(a ^ i, 31) + Math.abs(i - 4)) | 0; } return s; } mix(11, 20);"
+    let vm = web_js.Vm.new()
+    let .Ok(_) = try vm.eval_standalone(src) else { assert false; return }
+    let .Some(cid) = find_chunk_id_by_name(vm, "mix") else { assert false; return }
+    let samples = [web_js.NanVal.from_smi(11i32), web_js.NanVal.from_smi(20i32)]
+    let .Some(snap1) = capture_fn_compile_snapshot(vm, cid, vm.global_env_id(), samples) else { assert false; return }
+    let .Some(snap2) = capture_fn_compile_snapshot(vm, cid, vm.global_env_id(), samples) else { assert false; return }
+    assert snap1 == snap2
+    assert snap1.feedback.feedback_hash == compute_feedback_hash(snap1.feedback)
+    assert snap1.snapshot_hash == compute_snapshot_hash(snap1)
+    assert encode_feedback_snapshot(snap1.feedback) == encode_feedback_snapshot(snap2.feedback)
+    assert encode_compile_snapshot(snap1) == encode_compile_snapshot(snap2)
+    assert snap1.feedback.verified_math_methods.contains("imul")
+    assert snap1.feedback.verified_math_methods.contains("abs")
+
+    let f64_samples = [web_js.NanVal.from_f64(11.5), web_js.NanVal.from_smi(20i32)]
+    let .Some(snap_f64) = capture_fn_compile_snapshot(vm, cid, vm.global_env_id(), f64_samples) else { assert false; return }
+    assert snap_f64.feedback.feedback_hash != snap1.feedback.feedback_hash
+    assert snap_f64.snapshot_hash != snap1.snapshot_hash
+
+    let .Some(plan_snap) = lower_from_feedback_snapshot(snap1) else { assert false; return }
+    let .Some(plan_live) = lower_live_reg_fn(vm, cid, vm.global_env_id(), samples) else { assert false; return }
+    assert plan_snap.spec == plan_live.spec
+    assert (try verify_fn(plan_snap.spec)).is_ok()
+}
+
+test "Wave 5D: method snapshot capture & pure lowering preserve monomorphic shape guards" {
+    let src = "class Vec2 { constructor(x, y) { this.x = x; this.y = y; } dot(ox, oy) { return (this.x * ox + this.y * oy) | 0; } } let v = new Vec2(3, 4); let acc = 0; for (let i = 0; i < 12; i++) { acc = (acc + v.dot(i, i + 1)) | 0; } acc;"
+    let vm = web_js.Vm.new()
+    let .Ok(_) = try vm.eval_standalone(src) else { assert false; return }
+    let .Some(cid) = find_chunk_id_by_name(vm, "dot") else { assert false; return }
+    let .Some(v_nv) = vm.read_env_var_nan(vm.global_lex_env_id(), "v") else { assert false; return }
+    assert v_nv.is_obj()
+    let shape = vm.object_shape_raw(v_nv.as_obj()).to_u64()
+    assert shape != 0u64
+    let .Some(msnap) = capture_method_compile_snapshot(vm, cid, vm.global_env_id(), shape) else { assert false; return }
+    assert msnap.feedback.this_shape == .Some(shape)
+    let .Some(mplan) = lower_from_feedback_snapshot(msnap) else { assert false; return }
+    assert mplan.has_this_param && (try verify_fn(mplan.spec)).is_ok()
+}
+
+test "Wave 5D: canonical OSR loop header discovery groups multi-backedge continue, side exits, and nesting" {
+    let rc = web_js.RegChunk {
+        ops: [
+            .LoadSmi(0u16, 0i32), .LtRIJumpFalse(0u16, 20i32, 10u32), .LoadSmi(1u16, 0i32), .LtRIJumpFalse(1u16, 10i32, 9u32)
+            .StrictEqRIJumpFalse(1u16, 3i32, 6u32), .IncRJump(1u16, 3u32), .StrictEqRIJumpFalse(1u16, 7i32, 8u32), .Jump(9u32)
+            .IncRLtRIJump(1u16, 10i32, 3u32), .IncRLtRIJump(0u16, 20i32, 1u32), .ReturnR(0u16)
+        ]
+    }
+    let loops = discover_canonical_osr_loops(rc)
+    assert loops.len() == 2u64
+    let outer = loops[0]
+    let inner = loops[1]
+    assert outer.header_pc == 1u64 && outer.backedge_pc == 9u64 && outer.exit_pc == 10u64
+    assert outer.nesting_depth == 0u32 && outer.enclosing_header.is_none() && !outer.is_innermost && outer.is_guarded_header
+    assert inner.header_pc == 3u64 && inner.backedge_pc == 8u64 && inner.backedges.len() == 2u64
+    assert inner.backedges[0] == 5u64 && inner.backedges[1] == 8u64 && inner.side_exits.contains(9u64)
+    assert inner.nesting_depth == 1u32 && inner.enclosing_header == .Some(1u64) && inner.is_innermost && inner.is_guarded_header
+    let .Some(sel) = select_osr_loop_header(rc, 3u64, 5u64) else { assert false; return }
+    assert sel.header_pc == 3u64 && sel.backedge_pc == 8u64
+}
+
+test "Wave 5D: multi-exit OSR snapshot lowering emits OsrExit deopt_maps and safe Blood" {
+    let src = "let sum = 0; let extra = 7; for (let i = 0; i < 200; i++) { if ((i % 5) === 0) continue; if (i === 140) break; sum = (sum + i + extra) | 0; } sum;"
+    let .Some(snap) = capture_first_loop_snapshot(src, 8u32) else { assert false; return }
+    let .Some(hdr) = snap.osr_loop else { assert false; return }
+    assert !hdr.side_exits.is_empty()
+    let .Some(plan) = lower_osr_from_snapshot(snap) else { assert false; return }
+    assert plan.mspec.fns.len() == 1u64
+    let fspec = plan.mspec.fns[0]
+    assert (try verify_fn(fspec)).is_ok() && !fspec.deopt_maps.is_empty()
+    let .Ok(em) = try emit_aot_module(fspec, "osr_multi_exit_test") else { assert false; return }
+    assert !em.blood_source.contains("unsafe") && !em.blood_source.contains("extern")
+}
+
+test "Wave 5D: local-object PEA scalar replacement & t2_fold_unbox_box eliminate allocations" {
+    let f = T2Fn { name: "fold_unbox_box_unit", blocks: [T2Block { id: 0u32, phis: [], ops: [], term: .Return { val: 0u32, repr: .I32 }, frame_state_deopt_id: .None }], entry: 0u32, values: [], deopt_table: [], osr_sites: [], vec_plans: [], arg_count: 1u32, orig_reg_count: 2u32, source_hash: 0x5D01u64, feedback_hash: 0x5D02u64 }
+    let p0 = t2_push(mut f, 0u64, .I32, .Param { idx: 0u32, reg_hint: 0u32 }, 0u32, .Some(0u32))
+    let b0 = t2_push(mut f, 0u64, .Tagged, .Box { src: p0 }, 1u32, .None)
+    let did = t2_add_deopt(mut f, 2u32, .Eager, [], false)
+    let u0 = t2_push(mut f, 0u64, .I32, .Unbox { src: b0, to: .I32, deopt_id: did }, 2u32, .None)
+    let u1 = t2_push(mut f, 0u64, .F64, .Unbox { src: b0, to: .F64, deopt_id: did }, 3u32, .None)
+    f.blocks[0].term = .Return { val: u0, repr: .I32 }
+    assert (try verify_t2fn(f)).is_ok()
+    assert t2_fold_unbox_box(mut f) == 2u32
+    assert f.values[u0.to_u64()].op is .Copy { src } && src == p0
+    assert f.values[u1.to_u64()].op is .Int32ToF64 { src } && src == p0
+    assert (try verify_t2fn(f)).is_ok()
+
+    let fn_src = "function pointSum(n) { let total = 0; for (let i = 0; i < n; i++) { const p = { x: i, y: (i + 1) | 0 }; const s = (p.x + p.y) | 0; total = (total + s) | 0; } return total; } pointSum(25);"
+    let vm = web_js.Vm.new()
+    let .Ok(_) = try vm.eval_standalone(fn_src) else { assert false; return }
+    let .Some(cid) = find_chunk_id_by_name(vm, "pointSum") else { assert false; return }
+    let .Some(fsnap) = capture_fn_compile_snapshot(vm, cid, vm.global_env_id(), [web_js.NanVal.from_smi(25i32)]) else { assert false; return }
+    let .Some(fplan) = lower_from_feedback_snapshot(fsnap) else { assert false; return }
+    let .Ok(fem) = try emit_aot_module(fplan.spec, "pea_point_sum") else { assert false; return }
+    assert !fem.blood_source.contains("alloc_top")
+
+    let loop_src = "let total = 0; for (let i = 0; i < 80; i++) { const p = { x: i, y: (i + 3) | 0 }; const s = (p.x + p.y) | 0; total = (total + s) | 0; } total;"
+    let .Some(lsnap) = capture_first_loop_snapshot(loop_src, 8u32) else { assert false; return }
+    let .Some(lplan) = lower_osr_from_snapshot(lsnap) else { assert false; return }
+    let .Ok(lem) = try emit_aot_module(lplan.mspec.fns[0], "pea_osr_loop") else { assert false; return }
+    assert !lem.blood_source.contains("alloc_top")
+}
+
+test "Wave 5D: OSR-aware VecPlanLoop SIMD emits vstart mid-loop entry and preserves IV guard" {
+    let src = "const a = new Float64Array(256); const b = new Float64Array(256); const c = new Float64Array(256); for (let k = 0; k < 256; k++) { a[k] = k * 0.5; b[k] = k * 0.25; } for (let i = 0; i < 256; i++) { c[i] = a[i] * 2.0 + b[i]; } c[255];"
+    let vm = web_js.Vm.new()
+    let .Ok(cid32) = try vm.compile_script_for_tier2(src) else { assert false; return }
+    let .Some(sess) = vm.start_reg_session(cid32, [], vm.global_lex_env_id(), vm.global_env_id(), 10_000u32, 16u32) else { assert false; return }
+    defer { vm.finish_reg_session(move sess) }
+    let (seen_loops, saw_simd_osr) = (0u32, false)
+    loop {
+        let .Ok(ev) = try vm.step_reg_session(mut sess) else { assert false; return }
+        match ev {
+            .Done(_) => break
+            .NeedTier2Call { callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env, .. } => vm.fallback_tier2_call(mut sess, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
+            .NeedTier2Loop { cid, header_pc, backedge_pc, exit_pc, .. } => {
+                seen_loops += 1u32; sess.set_skip_osr_key((cid << 32u64) | header_pc); sess.set_loop_backedge_hits(0u32)
+                if capture_osr_compile_snapshot(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(snap) && lower_osr_from_snapshot(snap) is .Some(plan) {
+                    let .Ok(em) = try emit_aot_module(plan.mspec.fns[0], "osr_simd_loop") else { assert false; return }
+                    if em.blood_source.contains("std.simd.f64x4") {
+                        assert em.blood_source.contains("vstart_") && em.blood_source.contains(".to_u64()")
+                        saw_simd_osr = true
+                    }
+                }
+            }
+        }
+    }
+    assert seen_loops >= 2u32 && saw_simd_osr
+}

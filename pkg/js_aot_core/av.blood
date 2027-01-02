@@ -1,0 +1,699 @@
+namespace js_aot_core
+
+// ============================================================================
+// Fixed-Point `AV` Abstract Value & Range Analysis (`P04 §2.2`)
+// Widening at loop headers + 2 narrowing rounds + symbolic IV-vs-length bounds.
+// ============================================================================
+
+pub const SAFE_INT_MIN: i64 = -9_007_199_254_740_991i64
+pub const SAFE_INT_MAX: i64 = 9_007_199_254_740_991i64
+pub const I32_MIN_I64: i64 = -2_147_483_648i64
+pub const I32_MAX_I64: i64 = 2_147_483_647i64
+
+@derive(Copy, Eq, Show)
+pub enum Bound { NegInf, Finite { bits: u64 }, PosInf }
+
+@derive(Copy, Eq, Show)
+pub struct AV { pub lo: Bound, pub hi: Bound, pub int: bool, pub nan: bool, pub nz: bool, pub und: bool, pub t: bool, pub f: bool }
+
+@derive(Copy, Eq, Show)
+pub struct AvOptStats {
+    pub eliminated_ovf_checks: u32
+    pub eliminated_bounds_checks: u32
+    pub eliminated_av_guards: u32
+    pub folded_branches: u32
+    pub proved_safe_int53: u32
+    pub fixpoint_iterations: u32
+    pub hoisted_invariants: u32 = 0u32
+}
+
+pub struct AvResult {
+    pub val_av: Vec<AV>
+    pub block_av: Vec<Map<u32, AV>>
+    pub block_sym_lt: Vec<Map<u32, Set<u32>>>
+    pub iterations: u32
+}
+
+// ============================================================================
+// Bound & AV Constructors / Predicates
+// ============================================================================
+
+pub fn bound_finite(v: f64) -> Bound {
+    if std.f64.is_nan(v) { return .PosInf }
+    if v == 0.0 { return .Finite { bits: 0u64 } }
+    if std.f64.is_infinite(v) { return if v < 0.0 { .NegInf } else { .PosInf } }
+    .Finite { bits: std.f64.to_bits(v) }
+}
+
+pub fn bound_from_i64(v: i64) -> Bound { bound_finite(v.to_f64()) }
+pub fn bound_as_f64(b: Bound) -> Option<f64> { match b { .Finite { bits } => .Some(std.f64.from_bits(bits)), _ => .None } }
+
+pub fn bound_lt(a: Bound, b: Bound) -> bool {
+    match (a, b) {
+        (.NegInf, .NegInf) | (_, .NegInf) | (.PosInf, _) => false
+        (.NegInf, _) | (_, .PosInf) => true
+        (.Finite { bits: ab }, .Finite { bits: bb }) => std.f64.from_bits(ab) < std.f64.from_bits(bb)
+    }
+}
+
+pub fn bound_le(a: Bound, b: Bound) -> bool { !bound_lt(b, a) }
+pub fn bound_min(a: Bound, b: Bound) -> Bound { if bound_lt(a, b) { a } else { b } }
+pub fn bound_max(a: Bound, b: Bound) -> Bound { if bound_lt(b, a) { a } else { b } }
+
+priv fn bound_add(a: Bound, b: Bound, inf_lo: bool) -> Bound {
+    match (a, b) {
+        (.Finite { bits: ab }, .Finite { bits: bb }) => bound_finite(std.f64.from_bits(ab) + std.f64.from_bits(bb))
+        (.NegInf, _) | (_, .NegInf) if inf_lo => .NegInf
+        (.PosInf, _) | (_, .PosInf) if !inf_lo => .PosInf
+        (.NegInf, _) | (_, .NegInf) => .NegInf
+        _ => .PosInf
+    }
+}
+
+priv fn bound_neg(b: Bound) -> Bound {
+    match b { .NegInf => .PosInf, .PosInf => .NegInf, .Finite { bits } => bound_finite(0.0 - std.f64.from_bits(bits)) }
+}
+
+priv fn corners_minmax(p0: f64, p1: f64, p2: f64, p3: f64) -> (f64, f64) {
+    (std.f64.min(std.f64.min(p0, p1), std.f64.min(p2, p3)), std.f64.max(std.f64.max(p0, p1), std.f64.max(p2, p3)))
+}
+
+priv fn av_num(lo: Bound, hi: Bound, int: bool, nan: bool, nz: bool) -> AV { AV { lo, hi, int, nan, nz, und: false, t: false, f: false } }
+priv fn av_int(lo: Bound, hi: Bound) -> AV { av_num(lo, hi, true, false, false) }
+priv fn av_i64_range(lo: i64, hi: i64) -> AV { av_int(bound_from_i64(lo), bound_from_i64(hi)) }
+priv fn av_has_zero(a: AV) -> bool { !av_num_empty(a) && bound_le(a.lo, bound_from_i64(0i64)) && bound_le(bound_from_i64(0i64), a.hi) }
+
+pub fn av_bottom() -> AV { av_int(.PosInf, .NegInf) }
+pub fn av_top() -> AV { AV { lo: .NegInf, hi: .PosInf, int: false, nan: true, nz: true, und: true, t: true, f: true } }
+pub fn av_const_i32(v: i32) -> AV { let b = bound_from_i64(v.to_i64()); av_int(b, b) }
+pub fn av_i32_full() -> AV { av_i64_range(I32_MIN_I64, I32_MAX_I64) }
+pub fn av_f64_full() -> AV { av_num(.NegInf, .PosInf, false, true, true) }
+pub fn av_bool(v: bool) -> AV { AV { lo: .PosInf, hi: .NegInf, int: false, nan: false, nz: false, und: false, t: v, f: !v } }
+pub fn av_undef() -> AV { AV { lo: .PosInf, hi: .NegInf, int: false, nan: false, nz: false, und: true, t: false, f: false } }
+pub fn av_num_empty(a: AV) -> bool { bound_lt(a.hi, a.lo) }
+pub fn av_is_bottom(a: AV) -> bool { av_num_empty(a) && !a.nan && !a.nz && !a.und && !a.t && !a.f }
+pub fn av_clz32() -> AV { av_i64_range(0i64, 32i64) }
+priv fn av_const_range_01() -> AV { av_i64_range(0i64, 1i64) }
+
+pub fn av_const_f64_bits(bits: u64) -> AV {
+    let x = std.f64.from_bits(bits)
+    if std.f64.is_nan(x) { return av_num(.PosInf, .NegInf, false, true, false) }
+    let is_neg_zero = bits == 0x8000_0000_0000_0000u64
+    let is_exact_int = std.f64.is_finite(x) && !is_neg_zero && std.f64.trunc(x) == x && x >= SAFE_INT_MIN.to_f64() && x <= SAFE_INT_MAX.to_f64()
+    let b = bound_finite(x)
+    av_num(b, b, is_exact_int, false, is_neg_zero)
+}
+
+pub fn av_fits_i32(a: AV) -> bool {
+    !av_num_empty(a) && a.int && !a.nan && !a.nz && !a.und && !a.t && !a.f && bound_le(bound_from_i64(I32_MIN_I64), a.lo) && bound_le(a.hi, bound_from_i64(I32_MAX_I64))
+}
+
+pub fn av_fits_safe_int53(a: AV) -> bool {
+    !av_num_empty(a) && a.int && !a.nan && !a.und && !a.t && !a.f && bound_le(bound_from_i64(SAFE_INT_MIN), a.lo) && bound_le(a.hi, bound_from_i64(SAFE_INT_MAX))
+}
+
+pub fn av_is_non_neg_int(a: AV) -> bool {
+    !av_num_empty(a) && a.int && !a.nan && !a.und && !a.t && !a.f && bound_le(bound_from_i64(0i64), a.lo)
+}
+
+pub fn av_fixed_truthy(a: AV) -> Option<bool> {
+    if av_is_bottom(a) { return .None }
+    let z = bound_from_i64(0i64)
+    let may_true = a.t || (!av_num_empty(a) && (bound_lt(a.lo, z) || bound_lt(z, a.hi)))
+    let may_false = a.f || a.und || a.nan || a.nz || av_has_zero(a)
+    if may_true && !may_false { .Some(true) } else if may_false && !may_true { .Some(false) } else { .None }
+}
+
+// ============================================================================
+// Lattice Join, Widening (with Thresholds), and Narrowing
+// ============================================================================
+
+pub fn av_join(a: AV, b: AV) -> AV {
+    if av_is_bottom(a) { return b }
+    if av_is_bottom(b) { return a }
+    let (ea, eb) = (av_num_empty(a), av_num_empty(b))
+    let lo = if ea { b.lo } else if eb { a.lo } else { bound_min(a.lo, b.lo) }
+    let hi = if ea { b.hi } else if eb { a.hi } else { bound_max(a.hi, b.hi) }
+    let both_int = if ea { b.int } else if eb { a.int } else { a.int && b.int }
+    AV { lo, hi, int: both_int, nan: a.nan || b.nan, nz: a.nz || b.nz, und: a.und || b.und, t: a.t || b.t, f: a.f || b.f }
+}
+
+priv fn widen_threshold(target: Bound, thresholds: [f64], up: bool) -> Bound {
+    let best: Bound = if up { .PosInf } else { .NegInf }
+    for t in thresholds {
+        let tb = bound_finite(t)
+        let ok = if up { bound_le(target, tb) && bound_lt(tb, best) } else { bound_le(tb, target) && bound_lt(best, tb) }
+        if ok { best = tb }
+    }
+    best
+}
+
+pub fn av_widen(old: AV, new_val: AV, thresholds: [f64]) -> AV {
+    if av_is_bottom(old) { return new_val }
+    if av_is_bottom(new_val) { return old }
+    let j = av_join(old, new_val)
+    let lo = if !av_num_empty(old) && bound_lt(j.lo, old.lo) { widen_threshold(j.lo, thresholds, false) } else { j.lo }
+    let hi = if !av_num_empty(old) && bound_lt(old.hi, j.hi) { widen_threshold(j.hi, thresholds, true) } else { j.hi }
+    AV { lo, hi, int: j.int, nan: j.nan, nz: j.nz, und: j.und, t: j.t, f: j.f }
+}
+
+pub fn av_narrow(old: AV, refined: AV) -> AV {
+    if av_is_bottom(refined) { return refined }
+    if av_is_bottom(old) { return old }
+    let lo = if old.lo == .NegInf || (!av_num_empty(refined) && bound_lt(old.lo, refined.lo)) { refined.lo } else { old.lo }
+    let hi = if old.hi == .PosInf || (!av_num_empty(refined) && bound_lt(refined.hi, old.hi)) { refined.hi } else { old.hi }
+    let res_int = old.int || (refined.int && bound_le(bound_from_i64(SAFE_INT_MIN), lo) && bound_le(hi, bound_from_i64(SAFE_INT_MAX)))
+    AV { lo, hi, int: res_int, nan: old.nan && refined.nan, nz: old.nz && refined.nz, und: old.und && refined.und, t: old.t && refined.t, f: old.f && refined.f }
+}
+
+// ============================================================================
+// Sound Abstract Transfer Functions (`P04 §2.2`)
+// ============================================================================
+
+pub fn av_add_exact(a: AV, b: AV) -> AV {
+    if av_is_bottom(a) || av_is_bottom(b) { return av_bottom() }
+    let (lo, hi) = (bound_add(a.lo, b.lo, true), bound_add(a.hi, b.hi, false))
+    let nan = a.nan || b.nan || (a.lo == .NegInf && b.hi == .PosInf) || (a.hi == .PosInf && b.lo == .NegInf)
+    let exact_int = a.int && b.int && !nan && bound_le(bound_from_i64(SAFE_INT_MIN), lo) && bound_le(hi, bound_from_i64(SAFE_INT_MAX))
+    av_num(lo, hi, exact_int, nan, a.nz && b.nz)
+}
+
+pub fn av_sub_exact(a: AV, b: AV) -> AV { av_add_exact(a, av_num(bound_neg(b.hi), bound_neg(b.lo), b.int, b.nan, b.nz)) }
+
+pub fn av_mul_exact(a: AV, b: AV) -> AV {
+    if av_is_bottom(a) || av_is_bottom(b) { return av_bottom() }
+    let nan = a.nan || b.nan
+    let z = bound_from_i64(0i64)
+    let (a_neg, b_neg) = (bound_lt(a.lo, z) || a.nz, bound_lt(b.lo, z) || b.nz)
+    let (a_zero, b_zero) = (av_has_zero(a), av_has_zero(b))
+    let nz = a.nz || b.nz || (a_zero && b_neg) || (b_zero && a_neg)
+    match (bound_as_f64(a.lo), bound_as_f64(a.hi), bound_as_f64(b.lo), bound_as_f64(b.hi)) {
+        (.Some(al), .Some(ah), .Some(bl), .Some(bh)) => {
+            let (mn, mx) = corners_minmax(al * bl, al * bh, ah * bl, ah * bh)
+            let (lo, hi) = (bound_finite(mn), bound_finite(mx))
+            let exact_int = a.int && b.int && !nan && bound_le(bound_from_i64(SAFE_INT_MIN), lo) && bound_le(hi, bound_from_i64(SAFE_INT_MAX))
+            av_num(lo, hi, exact_int, nan, nz)
+        }
+        _ => {
+            let inf_zero = ((a.lo == .NegInf || a.hi == .PosInf) && b_zero) || ((b.lo == .NegInf || b.hi == .PosInf) && a_zero)
+            av_num(.NegInf, .PosInf, false, nan || inf_zero, nz)
+        }
+    }
+}
+
+pub fn av_div_f64(a: AV, b: AV) -> AV {
+    if av_is_bottom(a) || av_is_bottom(b) { return av_bottom() }
+    if a.nan || b.nan || b.nz || av_has_zero(b) { return av_f64_full() }
+    match (bound_as_f64(a.lo), bound_as_f64(a.hi), bound_as_f64(b.lo), bound_as_f64(b.hi)) {
+        (.Some(al), .Some(ah), .Some(bl), .Some(bh)) => {
+            let (mn, mx) = corners_minmax(al / bl, al / bh, ah / bl, ah / bh)
+            let may_nz = a.nz || (av_has_zero(a) && bound_lt(b.lo, bound_from_i64(0i64)))
+            av_num(bound_finite(mn), bound_finite(mx), false, false, may_nz)
+        }
+        _ => av_f64_full()
+    }
+}
+
+pub fn av_bit_and(a: AV, b: AV) -> AV {
+    match (bound_as_f64(a.lo), bound_as_f64(a.hi), bound_as_f64(b.lo), bound_as_f64(b.hi)) {
+        (.Some(al), .Some(ah), .Some(bl), .Some(bh)) => {
+            if al >= 0.0 && bl >= 0.0 { return av_int(bound_from_i64(0i64), bound_finite(std.f64.min(ah, bh))) }
+            if bl >= 0.0 && bh <= I32_MAX_I64.to_f64() { return av_int(bound_from_i64(0i64), bound_finite(bh)) }
+            if al >= 0.0 && ah <= I32_MAX_I64.to_f64() { return av_int(bound_from_i64(0i64), bound_finite(ah)) }
+            av_i32_full()
+        }
+        _ => av_i32_full()
+    }
+}
+
+pub fn av_ushr(a: AV, b: AV) -> AV {
+    let _ = a
+    if bound_as_f64(b.lo) is .Some(bl) && bound_as_f64(b.hi) is .Some(bh) && bl == bh && bl >= 1.0 && bl <= 31.0 {
+        return av_i64_range(0i64, (0xFFFF_FFFFu64 >> bl.to_u32().to_u64()).to_i64())
+    }
+    av_i64_range(0i64, 4_294_967_295i64)
+}
+
+pub fn av_rem_i32(a: AV, b: AV) -> AV {
+    if av_is_bottom(a) || av_is_bottom(b) { return av_bottom() }
+    if !a.nan && !b.nan && bound_as_f64(b.lo) is .Some(bl) && bound_as_f64(b.hi) is .Some(bh) && bl >= 1.0 && bh <= I32_MAX_I64.to_f64() {
+        let max_mag = bh - 1.0
+        let lo_val = if bound_le(bound_from_i64(0i64), a.lo) && !a.nz { 0.0 } else { -max_mag }
+        let hi_val = if bound_le(a.hi, bound_from_i64(0i64)) { 0.0 } else { max_mag }
+        let hi_clamped = match bound_as_f64(a.hi) { .Some(ah) if ah >= 0.0 && ah < hi_val => ah, _ => hi_val }
+        if lo_val <= hi_clamped { return av_int(bound_finite(lo_val), bound_finite(hi_clamped)) }
+    }
+    av_i32_full()
+}
+
+pub fn av_abs_exact(a: AV) -> AV {
+    if av_is_bottom(a) { return av_bottom() }
+    if a.nan { return av_num(bound_from_i64(0i64), .PosInf, false, true, false) }
+    match (bound_as_f64(a.lo), bound_as_f64(a.hi)) {
+        (.Some(al), .Some(ah)) => {
+            let lo_v = if al <= 0.0 && ah >= 0.0 { 0.0 } else { std.f64.min(std.f64.abs(al), std.f64.abs(ah)) }
+            av_num(bound_finite(lo_v), bound_finite(std.f64.max(std.f64.abs(al), std.f64.abs(ah))), a.int, false, false)
+        }
+        _ => av_num(bound_from_i64(0i64), .PosInf, false, false, false)
+    }
+}
+
+pub fn av_min_exact(a: AV, b: AV) -> AV {
+    if av_is_bottom(a) || av_is_bottom(b) { return av_bottom() }
+    let nan = a.nan || b.nan
+    av_num(bound_min(a.lo, b.lo), bound_min(a.hi, b.hi), a.int && b.int && !nan, nan, a.nz || b.nz)
+}
+
+pub fn av_max_exact(a: AV, b: AV) -> AV {
+    if av_is_bottom(a) || av_is_bottom(b) { return av_bottom() }
+    let nan = a.nan || b.nan
+    av_num(bound_max(a.lo, b.lo), bound_max(a.hi, b.hi), a.int && b.int && !nan, nan, a.nz && b.nz)
+}
+
+pub fn av_bit_nonneg(a: AV, b: AV) -> AV {
+    if av_is_non_neg_int(a) && av_is_non_neg_int(b) && bound_le(a.hi, bound_from_i64(I32_MAX_I64)) && bound_le(b.hi, bound_from_i64(I32_MAX_I64)) {
+        av_i64_range(0i64, I32_MAX_I64)
+    } else { av_i32_full() }
+}
+
+priv fn av_cmp_ord(a: AV, b: AV, strict: bool) -> AV {
+    if a.nan || b.nan || av_num_empty(a) || av_num_empty(b) { return av_const_range_01() }
+    if (strict && bound_lt(a.hi, b.lo)) || (!strict && bound_le(a.hi, b.lo)) { return av_const_i32(1i32) }
+    if (strict && bound_le(b.hi, a.lo)) || (!strict && bound_lt(b.hi, a.lo)) { return av_const_i32(0i32) }
+    av_const_range_01()
+}
+
+priv fn clamp_wrap_to_i32_av(a: AV) -> AV { if av_fits_i32(a) { a } else { av_i32_full() } }
+
+priv fn clamp_ovf_to_i32_av(a: AV) -> AV {
+    if av_is_bottom(a) { return av_bottom() }
+    if av_num_empty(a) { return av_i32_full() }
+    let (lo, hi) = (bound_max(a.lo, bound_from_i64(I32_MIN_I64)), bound_min(a.hi, bound_from_i64(I32_MAX_I64)))
+    if bound_lt(hi, lo) { av_bottom() } else { av_int(lo, hi) }
+}
+
+priv fn av_lookup_env(env: Map<u32, AV>, val_av: [AV], id: u32) -> AV {
+    if env.get_cloned(id) is .Some(v) { v } else if id.to_u64() < val_av.len { val_av[id.to_u64()] } else { av_top() }
+}
+
+priv fn av_lookup_block(f: T2Fn, b_env: Map<u32, AV>, val_av: [AV], id: u32) -> AV { av_lookup_env(b_env, val_av, t2_resolve_copy(f, id)) }
+
+priv fn eval_t2_op_av(op: T2Op, env: Map<u32, AV>, val_av: [AV]) -> AV {
+    match op {
+        .ConstI32 { val } => av_const_i32(val)
+        .ConstF64 { bits } => av_const_f64_bits(bits)
+        .ConstTagged { bits } => if is_int32(bits) { av_const_i32(unbox_int32(bits)) } else if is_float64(bits) { av_const_f64_bits(bits) } else if bits == VAL_TRUE { av_bool(true) } else if bits == VAL_FALSE { av_bool(false) } else if bits == VAL_UNDEFINED { av_undef() } else { av_top() }
+        .ConstBool { val } => av_bool(val)
+        .ConstUndef => av_undef()
+        .Param { .. } => av_top()
+        .Phi { .. } => av_bottom()
+        .Copy { src } | .Box { src } => av_lookup_env(env, val_av, src)
+        .Int32ToF64 { src } => { let s = av_lookup_env(env, val_av, src); if av_fits_i32(s) { s } else { av_i32_full() } }
+        .FloorF64ToI32 { src, .. } => {
+            let s = av_lookup_env(env, val_av, src)
+            if !av_num_empty(s) && !s.nan && bound_as_f64(s.lo) is .Some(lo_f) && bound_as_f64(s.hi) is .Some(hi_f) {
+                let (fl, fh) = (std.f64.floor(lo_f), std.f64.floor(hi_f))
+                if fl >= I32_MIN_I64.to_f64() && fh <= I32_MAX_I64.to_f64() { return av_int(bound_finite(fl), bound_finite(fh)) }
+            }
+            av_i32_full()
+        }
+        .Guard { kind, src, .. } => {
+            let s = av_lookup_env(env, val_av, src)
+            match kind {
+                .IsInt32 => clamp_ovf_to_i32_av(s)
+                .IsFloat64 => av_num(s.lo, s.hi, s.int, s.nan, s.nz)
+                .NonNaN => AV { lo: s.lo, hi: s.hi, int: s.int, nan: false, nz: s.nz, und: s.und, t: s.t, f: s.f }
+                .NonNegZero => AV { lo: s.lo, hi: s.hi, int: s.int, nan: s.nan, nz: false, und: s.und, t: s.t, f: s.f }
+                _ => s
+            }
+        }
+        .Unbox { src, to, .. } => {
+            let s = av_lookup_env(env, val_av, src)
+            if to == .F64 { if !av_num_empty(s) { av_num(s.lo, s.hi, s.int, s.nan, s.nz) } else { av_f64_full() } } else { clamp_ovf_to_i32_av(s) }
+        }
+        .AddI32Ovf { lhs, rhs, .. } => clamp_ovf_to_i32_av(av_add_exact(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs)))
+        .SubI32Ovf { lhs, rhs, .. } => clamp_ovf_to_i32_av(av_sub_exact(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs)))
+        .MulI32Ovf { lhs, rhs, .. } => clamp_ovf_to_i32_av(av_mul_exact(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs)))
+        .NegI32Ovf { src, .. } => clamp_ovf_to_i32_av(av_sub_exact(av_const_i32(0i32), av_lookup_env(env, val_av, src)))
+        .AddI32Wrap { lhs, rhs } => clamp_wrap_to_i32_av(av_add_exact(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs)))
+        .SubI32Wrap { lhs, rhs } => clamp_wrap_to_i32_av(av_sub_exact(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs)))
+        .MulI32Wrap { lhs, rhs } => clamp_wrap_to_i32_av(av_mul_exact(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs)))
+        .AddF64 { lhs, rhs } => av_add_exact(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs))
+        .SubF64 { lhs, rhs } => av_sub_exact(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs))
+        .MulF64 { lhs, rhs } => av_mul_exact(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs))
+        .DivF64 { lhs, rhs } => av_div_f64(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs))
+        .BitAnd { lhs, rhs } => av_bit_and(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs))
+        .BitOr { lhs, rhs } | .BitXor { lhs, rhs } => av_bit_nonneg(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs))
+        .Shl { .. } | .Shr { .. } | .BitNot { .. } | .F64ToI32Wrap { .. } => av_i32_full()
+        .Ushr { lhs, rhs } => av_ushr(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs))
+        .RemI32Ovf { lhs, rhs, .. } | .RemI32Unchecked { lhs, rhs } => av_rem_i32(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs))
+        .RemF64 { .. } | .FloorF64 { .. } | .CeilF64 { .. } | .TruncF64 { .. } | .SqrtF64 { .. } => av_f64_full()
+        .NegF64 { src } => { let s = av_lookup_env(env, val_av, src); av_num(bound_neg(s.hi), bound_neg(s.lo), s.int, s.nan, true) }
+        .AbsI32Ovf { src, .. } => clamp_ovf_to_i32_av(av_abs_exact(av_lookup_env(env, val_av, src)))
+        .AbsF64 { src } => av_abs_exact(av_lookup_env(env, val_av, src))
+        .MinI32 { lhs, rhs } => clamp_ovf_to_i32_av(av_min_exact(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs)))
+        .MaxI32 { lhs, rhs } => clamp_ovf_to_i32_av(av_max_exact(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs)))
+        .MinF64 { lhs, rhs } => av_min_exact(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs))
+        .MaxF64 { lhs, rhs } => av_max_exact(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs))
+        .Clz32 { .. } => av_clz32()
+        .LtI32 { lhs, rhs } | .LtF64 { lhs, rhs } => av_cmp_ord(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs), true)
+        .LeI32 { lhs, rhs } | .LeF64 { lhs, rhs } => av_cmp_ord(av_lookup_env(env, val_av, lhs), av_lookup_env(env, val_av, rhs), false)
+        .EqI32 { .. } | .NeI32 { .. } | .EqF64 { .. } | .NeF64 { .. } | .NotI32 { .. } | .NotF64 { .. } => av_const_range_01()
+        .LoadTyped { kind, .. } => match kind { .F64 => av_f64_full(), .I32 => av_i32_full(), .U8 => av_i64_range(0i64, 255i64) }
+        _ => av_top()
+    }
+}
+
+// ============================================================================
+// Branch Refinement, Symbolic Propagation & Fixed-Point Solver
+// ============================================================================
+
+priv fn collect_thresholds(f: T2Fn) -> Vec<f64> {
+    let ts: Vec<f64> = [SAFE_INT_MIN.to_f64(), I32_MIN_I64.to_f64(), -65535.0, -255.0, -1.0, 0.0, 1.0, 255.0, 65535.0, I32_MAX_I64.to_f64(), SAFE_INT_MAX.to_f64()]
+    for v in f.values {
+        match v.op {
+            .ConstI32 { val } => { ts.push(val.to_f64()); if val > -2_147_483_647i32 { ts.push((val.to_i64() - 1i64).to_f64()) } }
+            .ConstF64 { bits } => { let x = std.f64.from_bits(bits); if std.f64.is_finite(x) { ts.push(x) } }
+            _ => {}
+        }
+    }
+    ts
+}
+
+priv fn av_tighten(mut env: Map<u32, AV>, id: u32, cur: AV, lo: Bound, hi: Bound) {
+    let (nl, nh) = (bound_max(cur.lo, lo), bound_min(cur.hi, hi))
+    if bound_le(nl, nh) { env.insert(id, AV { lo: nl, hi: nh, int: cur.int, nan: cur.nan, nz: cur.nz, und: cur.und, t: cur.t, f: cur.f }) }
+}
+
+priv fn apply_branch_refinement(f: T2Fn, cond_id: u32, is_then: bool, mut env: Map<u32, AV>, mut sym_lt: Map<u32, Set<u32>>, val_av: [AV]) {
+    let cid = t2_resolve_copy(f, cond_id)
+    if cid.to_u64() >= f.values.len() { return }
+    match f.values[cid.to_u64()].op {
+        .LtI32 { lhs, rhs } => {
+            let (l, r) = (t2_resolve_copy(f, lhs), t2_resolve_copy(f, rhs))
+            let (lav, rav) = (av_lookup_env(env, val_av, l), av_lookup_env(env, val_av, r))
+            if !is_then { av_tighten(mut env, l, lav, rav.lo, .PosInf); return }
+            if bound_as_f64(rav.hi) is .Some(rh) { av_tighten(mut env, l, lav, .NegInf, bound_finite(rh - 1.0)) }
+            if bound_as_f64(lav.lo) is .Some(ll) { av_tighten(mut env, r, rav, bound_finite(ll + 1.0), .PosInf) }
+            let s = sym_lt.get_cloned(l) ?? Set.new(); s.insert(r); sym_lt.insert(l, s)
+        }
+        .LeI32 { lhs, rhs } => {
+            let (l, r) = (t2_resolve_copy(f, lhs), t2_resolve_copy(f, rhs))
+            let (lav, rav) = (av_lookup_env(env, val_av, l), av_lookup_env(env, val_av, r))
+            if is_then { av_tighten(mut env, l, lav, .NegInf, rav.hi) }
+            else if bound_as_f64(rav.lo) is .Some(rl) { av_tighten(mut env, l, lav, bound_finite(rl + 1.0), .PosInf) }
+        }
+        .EqI32 { lhs, rhs } if is_then => refine_eq_i32(f, lhs, rhs, mut env, val_av)
+        .NeI32 { lhs, rhs } if !is_then => refine_eq_i32(f, lhs, rhs, mut env, val_av)
+        .NotI32 { src } => apply_branch_refinement(f, src, !is_then, mut env, mut sym_lt, val_av)
+        _ => {}
+    }
+}
+
+priv fn refine_eq_i32(f: T2Fn, lhs: u32, rhs: u32, mut env: Map<u32, AV>, val_av: [AV]) {
+    let (l, r) = (t2_resolve_copy(f, lhs), t2_resolve_copy(f, rhs))
+    let (lav, rav) = (av_lookup_env(env, val_av, l), av_lookup_env(env, val_av, r))
+    let (lo, hi) = (bound_max(lav.lo, rav.lo), bound_min(lav.hi, rav.hi))
+    if bound_le(lo, hi) { let met = av_num(lo, hi, lav.int || rav.int, false, false); env.insert(l, met); env.insert(r, met) }
+}
+
+priv fn intersect_sym_lt(a: Map<u32, Set<u32>>, b: Map<u32, Set<u32>>) -> Map<u32, Set<u32>> {
+    let out: Map<u32, Set<u32>> = Map.new()
+    for k in a.keys_view() {
+        if a.get_view(k) is .Some(sa) && b.get_view(k) is .Some(sb) {
+            let inter: Set<u32> = Set.new()
+            for v in sa.items_view() { if sb.contains(v) { inter.insert(v) } }
+            if !inter.is_empty() { out.insert(k, inter) }
+        }
+    }
+    out
+}
+
+priv fn join_av_maps(a: Map<u32, AV>, b: Map<u32, AV>) -> Map<u32, AV> {
+    let out: Map<u32, AV> = Map.new()
+    for k in a.keys_view() { if a.get_cloned(k) is .Some(va) && b.get_cloned(k) is .Some(vb) { out.insert(k, av_join(va, vb)) } }
+    out
+}
+
+priv fn av_compute_block_entry(f: T2Fn, cfg: T2Graph, bid: u32, b: T2Block, val_av: [AV], out_av: [Map<u32, AV>], out_sym: [Map<u32, Set<u32>>], visited_block: [bool]) -> (Map<u32, AV>, Map<u32, Set<u32>>) {
+    let (cur_env, cur_sym): (Map<u32, AV>, Map<u32, Set<u32>>) = (Map.new(), Map.new())
+    let first_pred = true
+    for p in cfg.preds[bid.to_u64()] {
+        let pu = p.to_u64()
+        if !cfg.reachable[pu] || !visited_block[pu] { continue }
+        let (edge_env, edge_sym) = (out_av[pu].clone(), out_sym[pu].clone())
+        if f.blocks[pu].term is .Branch { cond, then_bb, else_bb } && then_bb != else_bb {
+            if bid == then_bb { apply_branch_refinement(f, cond, true, mut edge_env, mut edge_sym, val_av) }
+            else if bid == else_bb { apply_branch_refinement(f, cond, false, mut edge_env, mut edge_sym, val_av) }
+        }
+        if first_pred { cur_env = edge_env; cur_sym = edge_sym; first_pred = false }
+        else { cur_env = join_av_maps(cur_env, edge_env); cur_sym = intersect_sym_lt(cur_sym, edge_sym) }
+    }
+    if bid == f.entry {
+        for g in f.entry_guards {
+            let gav = match g.kind { .Int32 => av_i32_full(), .Float64 => av_f64_full(), _ => av_top() }
+            if gav != av_top() {
+                for oid in b.ops { if f.values[oid.to_u64()].op is .Param { idx, .. } && idx == g.reg { cur_env.insert(oid, gav) } }
+            }
+        }
+    }
+    (cur_env, cur_sym)
+}
+
+priv fn av_eval_block(f: T2Fn, cfg: T2Graph, b: T2Block, is_hdr: bool, mode: u8, thresholds: [f64], out_av: [Map<u32, AV>], mut val_av: Vec<AV>, mut in_av_b: Map<u32, AV>, mut work_env: Map<u32, AV>) -> bool {
+    let changed = false
+    for pid in b.phis {
+        let pv = f.values[pid.to_u64()]
+        if pv.dead { continue }
+        let .Phi { inputs } = pv.op else { continue }
+        let joined = av_bottom()
+        for (pb, iv) in inputs {
+            let pu = pb.to_u64()
+            if pu < f.blocks.len() && cfg.reachable[pu] {
+                let r = t2_resolve_copy(f, iv)
+                joined = av_join(joined, out_av[pu].get_cloned(r) ?? val_av[r.to_u64()])
+            }
+        }
+        let prev = val_av[pid.to_u64()]
+        let next_v = if mode != 0u8 { av_narrow(prev, joined) } else if is_hdr { av_widen(prev, joined, thresholds) } else { av_join(prev, joined) }
+        if next_v != prev { val_av[pid.to_u64()] = next_v; changed = true }
+        work_env.insert(pid, next_v)
+    }
+    in_av_b = work_env.clone()
+    for oid in b.ops {
+        let v = f.values[oid.to_u64()]
+        if v.dead { continue }
+        let computed = if v.op is .Param { .. } { work_env.get_cloned(oid) ?? av_top() } else { eval_t2_op_av(v.op, work_env, val_av) }
+        let prev = val_av[oid.to_u64()]
+        let next_v = if mode == 0u8 { av_join(prev, computed) } else { av_narrow(prev, computed) }
+        if next_v != prev { val_av[oid.to_u64()] = next_v; changed = true }
+        work_env.insert(oid, next_v)
+        if v.op is .Guard { src, .. } { work_env.insert(t2_resolve_copy(f, src), next_v) }
+    }
+    changed
+}
+
+priv fn run_av_pass(f: T2Fn, cfg: T2Graph, thresholds: [f64], mode: u8, mut val_av: Vec<AV>, mut in_av: Vec<Map<u32, AV>>, mut out_av: Vec<Map<u32, AV>>, mut in_sym: Vec<Map<u32, Set<u32>>>, mut out_sym: Vec<Map<u32, Set<u32>>>, mut visited_block: Vec<bool>) -> bool {
+    let changed = false
+    for bid in cfg.rpo {
+        let bu = bid.to_u64()
+        let b = f.blocks[bu]
+        let (cur_env, cur_sym) = av_compute_block_entry(f, cfg, bid, b, val_av, out_av, out_sym, visited_block)
+        in_av[bu] = cur_env; in_sym[bu] = cur_sym
+        let work_env = in_av[bu].clone()
+        let saved_in = in_av[bu].clone()
+        if av_eval_block(f, cfg, b, cfg.loop_headers.contains(bid), mode, thresholds, out_av, mut val_av, mut saved_in, mut work_env) { changed = true }
+        in_av[bu] = saved_in; out_av[bu] = work_env; out_sym[bu] = in_sym[bu].clone(); visited_block[bu] = true
+    }
+    changed
+}
+
+/// Run fixed-point `AV` abstract interpretation over `f`: ascending widening (budget 32) + 2 narrowing rounds.
+pub fn analyze_av(f: T2Fn) -> AvResult {
+    let cfg = compute_t2_graph(f.blocks, f.entry)
+    let thresholds = collect_thresholds(f)
+    let val_av: Vec<AV> = Vec.filled(f.values.len(), av_bottom())
+    let (in_av, out_av): (Vec<Map<u32, AV>>, Vec<Map<u32, AV>>) = ([], [])
+    let (in_sym, out_sym): (Vec<Map<u32, Set<u32>>>, Vec<Map<u32, Set<u32>>>) = ([], [])
+    let visited_block: Vec<bool> = Vec.filled(f.blocks.len(), false)
+    for _ in 0u64..f.blocks.len() { in_av.push(Map.new()); out_av.push(Map.new()); in_sym.push(Map.new()); out_sym.push(Map.new()) }
+    let iters = 0u32
+    while iters < 32u32 {
+        iters += 1u32
+        if !run_av_pass(f, cfg, thresholds, 0u8, mut val_av, mut in_av, mut out_av, mut in_sym, mut out_sym, mut visited_block) { break }
+    }
+    for _ in 0u32..2u32 { let _ = run_av_pass(f, cfg, thresholds, 1u8, mut val_av, mut in_av, mut out_av, mut in_sym, mut out_sym, mut visited_block) }
+    AvResult { val_av, block_av: in_av, block_sym_lt: in_sym, iterations: iters }
+}
+
+// ============================================================================
+// Sound AV Rewrite Pass & Loop-Invariant Code Motion
+// ============================================================================
+
+priv fn find_loop_preheader(cfg: T2Graph, hdr: u32, body: Set<u32>) -> Option<u32> {
+    let pre: Option<u32> = .None
+    for p in cfg.preds[hdr.to_u64()] {
+        if !body.contains(p) && cfg.reachable[p.to_u64()] {
+            if pre.is_some() { return .None }
+            pre = .Some(p)
+        }
+    }
+    pre
+}
+
+priv fn value_def_block(f: T2Fn, vid: u32) -> Option<u32> {
+    for b in f.blocks {
+        for p in b.phis { if p == vid { return .Some(b.id) } }
+        for o in b.ops { if o == vid { return .Some(b.id) } }
+    }
+    .None
+}
+
+priv fn is_value_loop_invariant(f: T2Fn, cfg: T2Graph, val_id: u32, preheader: u32, body: Set<u32>) -> bool {
+    value_def_block(f, val_id) is .Some(db) && !body.contains(db) && cfg.dom[preheader.to_u64()][db.to_u64()]
+}
+
+priv struct AvRewriteCtx { block_to_hdr: Map<u32, u32>, hoisted_ranges: Set<u64>, pending_guards: Vec<(u32, u32, u32, u32)>, stats: AvOptStats }
+
+priv fn av_record_hoisted_range(mut ctx: AvRewriteCtx, ph: u32, base_offset: u32, bound_v: u32, deopt_id: u32) {
+    let hkey = (ph.to_u64() << 40u64) | (base_offset.to_u64() << 16u64) | bound_v.to_u64()
+    if !ctx.hoisted_ranges.contains(hkey) { ctx.hoisted_ranges.insert(hkey); ctx.pending_guards.push((ph, base_offset, bound_v, deopt_id)) }
+}
+
+priv fn try_prove_typed_f64_bounds(f: T2Fn, cfg: T2Graph, bid: u32, b_env: Map<u32, AV>, b_sym: Map<u32, Set<u32>>, val_av: [AV], block_to_hdr: Map<u32, u32>, idx: u32, kind: TypedKind, len_val: Option<u32>, bounds_checked: bool) -> Option<(u32, u32)> {
+    if !bounds_checked || kind != .F64 { return .None }
+    let ridx = t2_resolve_copy(f, idx)
+    if !av_is_non_neg_int(av_lookup_block(f, b_env, val_av, ridx)) { return .None }
+    let .Some(hdr) = block_to_hdr.get_cloned(bid) else { return .None }
+    let .Some(body) = cfg.loop_bodies.get_view(hdr) else { return .None }
+    let .Some(ph) = find_loop_preheader(cfg, hdr, body) else { return .None }
+    let .Some(upper_set) = b_sym.get_view(ridx) else { return .None }
+    if len_val is .Some(lv) {
+        let rlv = t2_resolve_copy(f, lv)
+        if upper_set.contains(rlv) && is_value_loop_invariant(f, cfg, rlv, ph, body) { return .Some((ph, rlv)) }
+    }
+    for cand in upper_set.items_view() {
+        let rc = t2_resolve_copy(f, cand)
+        if is_value_loop_invariant(f, cfg, rc, ph, body) { return .Some((ph, rc)) }
+    }
+    .None
+}
+
+priv fn av_rewrite_single_op(mut f: T2Fn, cfg: T2Graph, bid: u32, oid: u32, b_env: Map<u32, AV>, b_sym: Map<u32, Set<u32>>, val_av: [AV], mut ctx: AvRewriteCtx) {
+    let v = f.values[oid.to_u64()].clone()
+    if v.dead { return }
+    let vav = av_lookup_block(f, b_env, val_av, oid)
+    if v.repr == .F64 && av_fits_safe_int53(vav) && v.proof == .Unproved { f.values[oid.to_u64()].proof = .AvSafeInt53; ctx.stats.proved_safe_int53 += 1u32 }
+    match v.op {
+        .AddI32Ovf { lhs, rhs, .. } | .SubI32Ovf { lhs, rhs, .. } | .MulI32Ovf { lhs, rhs, .. } => {
+            let (lav, rav) = (av_lookup_block(f, b_env, val_av, lhs), av_lookup_block(f, b_env, val_av, rhs))
+            let (exact, wrapped): (AV, T2Op) = match v.op {
+                .AddI32Ovf { .. } => (av_add_exact(lav, rav), .AddI32Wrap { lhs, rhs })
+                .SubI32Ovf { .. } => (av_sub_exact(lav, rav), .SubI32Wrap { lhs, rhs })
+                _ => (av_mul_exact(lav, rav), .MulI32Wrap { lhs, rhs })
+            }
+            if av_fits_i32(exact) { f.values[oid.to_u64()].op = wrapped; f.values[oid.to_u64()].proof = .AvI32Range; ctx.stats.eliminated_ovf_checks += 1u32 }
+        }
+        .RemI32Ovf { lhs, rhs, .. } => {
+            let (lav, rav) = (av_lookup_block(f, b_env, val_av, lhs), av_lookup_block(f, b_env, val_av, rhs))
+            if av_is_non_neg_int(lav) && av_fits_i32(rav) && bound_le(bound_from_i64(1i64), rav.lo) {
+                f.values[oid.to_u64()].op = .RemI32Unchecked { lhs, rhs }; f.values[oid.to_u64()].proof = .AvI32Range; ctx.stats.eliminated_ovf_checks += 1u32
+            }
+        }
+        .Guard { kind, src, .. } => {
+            let sav = av_lookup_block(f, b_env, val_av, src)
+            let proved = match kind { .IsInt32 => av_fits_i32(sav), .NonNaN => !sav.nan, .NonNegZero => !sav.nz, _ => false }
+            if proved {
+                f.values[oid.to_u64()].dead = true
+                f.values[oid.to_u64()].proof = match kind { .NonNaN => .AvNonNaN, .NonNegZero => .AvNonNegZero, _ => .AvI32Range }
+                ctx.stats.eliminated_av_guards += 1u32
+            }
+        }
+        .LoadTyped { base_offset, idx, kind, len_val, deopt_id, bounds_checked } => {
+            if try_prove_typed_f64_bounds(f, cfg, bid, b_env, b_sym, val_av, ctx.block_to_hdr, idx, kind, len_val, bounds_checked) is .Some((ph, bv)) {
+                f.values[oid.to_u64()].op = .LoadTyped { base_offset, idx, kind, len_val: .Some(bv), deopt_id, bounds_checked: false }
+                f.values[oid.to_u64()].proof = .AvBoundsProved; ctx.stats.eliminated_bounds_checks += 1u32
+                av_record_hoisted_range(mut ctx, ph, base_offset, bv, deopt_id)
+            }
+        }
+        .StoreTyped { base_offset, idx, val, kind, len_val, deopt_id, bounds_checked } => {
+            if try_prove_typed_f64_bounds(f, cfg, bid, b_env, b_sym, val_av, ctx.block_to_hdr, idx, kind, len_val, bounds_checked) is .Some((ph, bv)) {
+                f.values[oid.to_u64()].op = .StoreTyped { base_offset, idx, val, kind, len_val: .Some(bv), deopt_id, bounds_checked: false }
+                f.values[oid.to_u64()].proof = .AvBoundsProved; ctx.stats.eliminated_bounds_checks += 1u32
+                av_record_hoisted_range(mut ctx, ph, base_offset, bv, deopt_id)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn is_pure_hoistable_t2op(op: T2Op) -> bool {
+    match op {
+        .ConstI32 { .. } | .ConstF64 { .. } | .Int32ToF64 { .. } | .AddI32Wrap { .. } | .SubI32Wrap { .. } | .MulI32Wrap { .. }
+        | .AddF64 { .. } | .SubF64 { .. } | .MulF64 { .. } | .BitAnd { .. } | .BitOr { .. } | .BitXor { .. } | .Shl { .. }
+        | .Shr { .. } | .Ushr { .. } | .BitNot { .. } | .NegF64 { .. } | .NotF64 { .. } | .AbsF64 { .. } | .FloorF64 { .. }
+        | .CeilF64 { .. } | .TruncF64 { .. } | .SqrtF64 { .. } | .MinI32 { .. } | .MaxI32 { .. } | .MinF64 { .. }
+        | .MaxF64 { .. } | .Clz32 { .. } | .F64ToI32Wrap { .. } => true
+        _ => false
+    }
+}
+
+priv fn hoist_loop_invariants(mut f: T2Fn, cfg: T2Graph) -> u32 {
+    let hoisted = 0u32
+    for hdr in cfg.loop_bodies.keys_view() {
+        let .Some(body) = cfg.loop_bodies.get_view(hdr) else { continue }
+        let .Some(ph) = find_loop_preheader(cfg, hdr, body) else { continue }
+        let hdr_u = hdr.to_u64()
+        let (keep_ops, moved_ops, moved_set): (Vec<u32>, Vec<u32>, Set<u32>) = ([], [], Set.new())
+        let orig_ops = f.blocks[hdr_u].ops.clone()
+        for oid in orig_ops {
+            let v = f.values[oid.to_u64()].clone()
+            if v.dead || !is_pure_hoistable_t2op(v.op) { keep_ops.push(oid); continue }
+            let ops_inv = for op_id in t2_op_operands(v.op) {
+                let r_op = t2_resolve_copy(f, op_id)
+                if !moved_set.contains(r_op) && !is_value_loop_invariant(f, cfg, r_op, ph, body) { break false }
+            } else { true }
+            if ops_inv { moved_ops.push(oid); moved_set.insert(oid); hoisted += 1u32 } else { keep_ops.push(oid) }
+        }
+        if !moved_ops.is_empty() {
+            f.blocks[hdr_u].ops = keep_ops
+            for m in moved_ops { f.blocks[ph.to_u64()].ops.push(m) }
+        }
+    }
+    hoisted
+}
+
+/// Apply all sound `AV`-proved rewrites to `f` (`P04 §2.2`), recording `ProofTag`s.
+pub fn apply_av_rewrites(mut f: T2Fn, av: AvResult) -> AvOptStats {
+    let cfg = compute_t2_graph(f.blocks, f.entry)
+    let block_to_hdr: Map<u32, u32> = Map.new()
+    for hdr in cfg.loop_bodies.keys_view() {
+        if cfg.loop_bodies.get_view(hdr) is .Some(body) {
+            for b in body.items_view() { if !block_to_hdr.contains(b) { block_to_hdr.insert(b, hdr) } }
+        }
+    }
+    let ctx = AvRewriteCtx { block_to_hdr, hoisted_ranges: Set.new(), pending_guards: [], stats: AvOptStats { eliminated_ovf_checks: 0u32, eliminated_bounds_checks: 0u32, eliminated_av_guards: 0u32, folded_branches: 0u32, proved_safe_int53: 0u32, fixpoint_iterations: av.iterations } }
+    for bi in 0u64..f.blocks.len() {
+        if !cfg.reachable[bi] { continue }
+        let (bid, b_env, b_ops) = (f.blocks[bi].id, av.block_av[bi].clone(), f.blocks[bi].ops.clone())
+        let b_sym = av.block_sym_lt[bi]
+        for oid in b_ops {
+            av_rewrite_single_op(mut f, cfg, bid, oid, b_env, b_sym, av.val_av, mut ctx)
+            if !f.values[oid.to_u64()].dead {
+                let post_op = f.values[oid.to_u64()].op.clone()
+                let step_av = if post_op is .Param { .. } { b_env.get_cloned(oid) ?? av_top() } else { eval_t2_op_av(post_op, b_env, av.val_av) }
+                b_env.insert(oid, step_av)
+                if post_op is .Guard { src, .. } { b_env.insert(t2_resolve_copy(f, src), step_av) }
+            }
+        }
+        if f.blocks[bi].term is .Branch { cond, then_bb, else_bb } && av_fixed_truthy(av_lookup_block(f, b_env, av.val_av, cond)) is .Some(always_true) {
+            f.blocks[bi].term = .Jump { target: if always_true { then_bb } else { else_bb } }
+            ctx.stats.folded_branches += 1u32
+        }
+    }
+    for (ph, base_offset, bound_v, deopt_id) in ctx.pending_guards {
+        let _ = t2_push(mut f, ph.to_u64(), .Undef, .Guard { kind: .TypedF64Range { base_offset, len_val: bound_v }, src: bound_v, deopt_id, proof: .AvBoundsProved }, 0u32, .None)
+    }
+    ctx.stats.hoisted_invariants = hoist_loop_invariants(mut f, cfg)
+    ctx.stats
+}

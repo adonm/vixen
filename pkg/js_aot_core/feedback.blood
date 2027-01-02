@@ -1,0 +1,414 @@
+namespace js_aot_core
+
+// ============================================================================
+// Wave 5D: Immutable Tier-0 IC Feedback Snapshot & Canonical-Header OSR Discovery
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum RegTypeFeedback {
+    Unknown, Int32, Float64, Bool, Null, Undef, Str
+    Object { shape: u64, slot_count: u32, plain_dense: bool }
+    TypedF64 { buf_id: u32, len: u32 }
+}
+
+@derive(Eq, Show)
+pub struct IcSiteFeedback {
+    pub ic_idx: u32, pub kind: u8, pub count: u8, pub epoch: u32
+    pub shape0: u32, pub slot0: u32, pub target0: u32, pub proto0: u32
+    pub shape1: u32, pub slot1: u32, pub target1: u32, pub proto1: u32
+    pub shape2: u32, pub slot2: u32, pub target2: u32, pub proto2: u32
+    pub shape3: u32, pub slot3: u32, pub target3: u32, pub proto3: u32
+}
+
+@derive(Eq, Show)
+pub struct EnvVarFeedback { pub name_idx: u16, pub name: str, pub ty: RegTypeFeedback }
+
+@derive(Eq, Show)
+pub struct IcFeedbackSnapshot {
+    pub proto_epoch: u32
+    pub ic_sites: Vec<IcSiteFeedback>
+    pub param_types: Vec<RegTypeFeedback>
+    pub reg_types: Vec<RegTypeFeedback>
+    pub env_vars: Vec<EnvVarFeedback>
+    pub env_fn_targets: Vec<(u16, u64)>
+    pub math_binding_raw: Option<u64>
+    pub verified_math_methods: Vec<str>
+    pub this_shape: Option<u64>
+    pub feedback_hash: u64
+}
+
+@derive(Eq, Show)
+pub struct OsrLoopHeader {
+    pub header_pc: u64
+    pub backedge_pc: u64
+    pub exit_pc: u64
+    pub backedges: Vec<u64>
+    pub side_exits: Vec<u64>
+    pub nesting_depth: u32
+    pub enclosing_header: Option<u64>
+    pub is_innermost: bool
+    pub is_guarded_header: bool
+}
+
+@derive(Eq)
+pub struct ChunkCompileSnapshot {
+    pub cid: u64
+    pub chunk_name: str
+    pub ops: Vec<web_js.RegOp>
+    pub op_tags: Vec<u8>
+    pub op_data: Vec<web_js.RegOpData>
+    pub consts_raw: Vec<u64>
+    pub names: Vec<str>
+    pub num_locals: u16
+    pub num_params: u16
+    pub num_regs: u16
+    pub this_slot: Option<u16>
+    pub is_fast_frame: bool
+    pub is_strict: bool
+    pub feedback: IcFeedbackSnapshot
+    pub osr_loop: Option<OsrLoopHeader>
+    pub source_hash: u64
+    pub snapshot_hash: u64
+}
+
+// ----------------------------------------------------------------------------
+// Deterministic Canonical Encoding & Snapshot Hashing
+// ----------------------------------------------------------------------------
+
+priv fn encode_reg_type_feedback(mut buf: std.bytes.Bytes, ty: RegTypeFeedback) {
+    match ty {
+        .Unknown => buf.push_byte(0u8)
+        .Int32 => buf.push_byte(1u8)
+        .Float64 => buf.push_byte(2u8)
+        .Bool => buf.push_byte(3u8)
+        .Null => buf.push_byte(4u8)
+        .Undef => buf.push_byte(5u8)
+        .Str => buf.push_byte(6u8)
+        .Object { shape, slot_count, plain_dense } => { buf.push_byte(7u8); buf.push_u64_le(shape); buf.push_u32_le(slot_count); buf.push_byte(if plain_dense { 1u8 } else { 0u8 }) }
+        .TypedF64 { buf_id, len } => enc_u32s(mut buf, 8u8, [buf_id, len])
+    }
+}
+
+priv fn push_u64_vec(mut buf: std.bytes.Bytes, xs: [u64]) {
+    buf.push_u32_le(xs.len.to_u32()); for x in xs { buf.push_u64_le(x) }
+}
+
+priv fn push_opt_u64(mut buf: std.bytes.Bytes, v: Option<u64>) {
+    match v { .Some(x) => { buf.push_byte(1u8); buf.push_u64_le(x) }, .None => buf.push_byte(0u8) }
+}
+
+priv fn push_u32_slice(mut buf: std.bytes.Bytes, xs: [u32]) { for x in xs { buf.push_u32_le(x) } }
+
+priv fn encode_ic_site(mut buf: std.bytes.Bytes, ic: IcSiteFeedback) {
+    buf.push_u32_le(ic.ic_idx); buf.push_byte(ic.kind); buf.push_byte(ic.count)
+    push_u32_slice(mut buf, [ic.shape0, ic.slot0, ic.target0, ic.proto0, ic.epoch])
+    if ic.count > 1u8 { push_u32_slice(mut buf, [ic.shape1, ic.slot1, ic.target1, ic.proto1]) }
+    if ic.count > 2u8 { push_u32_slice(mut buf, [ic.shape2, ic.slot2, ic.target2, ic.proto2]) }
+    if ic.count > 3u8 { push_u32_slice(mut buf, [ic.shape3, ic.slot3, ic.target3, ic.proto3]) }
+}
+
+/// Deterministic canonical byte encoding of `IcFeedbackSnapshot`.
+pub fn encode_feedback_snapshot(fb: IcFeedbackSnapshot) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    buf.push_u32_le(fb.proto_epoch)
+    buf.push_u32_le(fb.ic_sites.len().to_u32()); for ic in fb.ic_sites { encode_ic_site(mut buf, ic) }
+    buf.push_u32_le(fb.param_types.len().to_u32()); for pt in fb.param_types { encode_reg_type_feedback(mut buf, pt) }
+    buf.push_u32_le(fb.reg_types.len().to_u32()); for rt in fb.reg_types { encode_reg_type_feedback(mut buf, rt) }
+    buf.push_u32_le(fb.env_vars.len().to_u32())
+    for ev in fb.env_vars { buf.push_u16_le(ev.name_idx); push_str_lp(mut buf, ev.name); encode_reg_type_feedback(mut buf, ev.ty) }
+    buf.push_u32_le(fb.env_fn_targets.len().to_u32())
+    for (ni, tcid) in fb.env_fn_targets { buf.push_u16_le(ni); buf.push_u64_le(tcid) }
+    push_opt_u64(mut buf, fb.math_binding_raw)
+    buf.push_u32_le(fb.verified_math_methods.len().to_u32()); for mn in fb.verified_math_methods { push_str_lp(mut buf, mn) }
+    push_opt_u64(mut buf, fb.this_shape)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Compute a deterministic 64-bit hash of `IcFeedbackSnapshot`.
+pub fn compute_feedback_hash(fb: IcFeedbackSnapshot) -> u64 { std.hash.fnv1a(encode_feedback_snapshot(fb)) }
+
+/// Deterministic canonical byte encoding of `ChunkCompileSnapshot` for content-addressed caching.
+pub fn encode_compile_snapshot(snap: ChunkCompileSnapshot) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    buf.push_u64_le(snap.cid); push_str_lp(mut buf, snap.chunk_name)
+    buf.push_u16_le(snap.num_locals); buf.push_u16_le(snap.num_params); buf.push_u16_le(snap.num_regs)
+    match snap.this_slot { .Some(ts) => { buf.push_byte(1u8); buf.push_u16_le(ts) }, .None => buf.push_byte(0u8) }
+    buf.push_byte(if snap.is_fast_frame { 1u8 } else { 0u8 }); buf.push_byte(if snap.is_strict { 1u8 } else { 0u8 })
+    buf.push_u64_le(snap.source_hash); buf.push_u32_le(snap.ops.len().to_u32())
+    for i in 0u64..snap.op_tags.len() {
+        buf.push_byte(snap.op_tags[i])
+        if i < snap.op_data.len() {
+            let d = snap.op_data[i]
+            buf.push_u16_le(d.a); buf.push_u16_le(d.b); buf.push_u16_le(d.c); buf.push_u16_le(d.d)
+            buf.push_u32_le(d.imm0.cast_unsigned()); buf.push_u32_le(d.imm1.cast_unsigned())
+        }
+    }
+    push_u64_vec(mut buf, snap.consts_raw)
+    buf.push_u32_le(snap.names.len().to_u32()); for nm in snap.names { push_str_lp(mut buf, nm) }
+    let fb_bytes = encode_feedback_snapshot(snap.feedback)
+    buf.push_u32_le(fb_bytes.len().to_u32()); buf.push_bytes(fb_bytes)
+    match snap.osr_loop {
+        .Some(hdr) => {
+            buf.push_byte(1u8); buf.push_u64_le(hdr.header_pc); buf.push_u64_le(hdr.backedge_pc); buf.push_u64_le(hdr.exit_pc)
+            push_u64_vec(mut buf, hdr.backedges); push_u64_vec(mut buf, hdr.side_exits); buf.push_u32_le(hdr.nesting_depth)
+            push_opt_u64(mut buf, hdr.enclosing_header)
+            buf.push_byte(if hdr.is_innermost { 1u8 } else { 0u8 }); buf.push_byte(if hdr.is_guarded_header { 1u8 } else { 0u8 })
+        }
+        .None => buf.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Compute a deterministic 64-bit content hash of `ChunkCompileSnapshot`.
+pub fn compute_snapshot_hash(snap: ChunkCompileSnapshot) -> u64 { std.hash.fnv1a(encode_compile_snapshot(snap)) }
+
+// ----------------------------------------------------------------------------
+// Canonical-Header OSR Loop Discovery (Multi-Backedge, Multi-Exit, Guarded, Nested)
+// ----------------------------------------------------------------------------
+
+priv fn osr_loop_is_guarded_header(rc: web_js.RegChunk, hdr: u64, be: u64) -> bool {
+    if hdr >= rc.ops.len() { return false }
+    let op = rc.ops[hdr]
+    if op is .GuardLoopHoist(_, _) | .GuardVarMut(_, _, _) { return true }
+    if hdr > 0u64 && rc.ops[hdr - 1u64] is .GuardLoopHoist(_, _) | .GuardVarMut(_, _, _) { return true }
+    if reg_op_branch_target(op, true, true) is .Some(t) && (t < hdr || t > be) { return true }
+    false
+}
+
+priv fn collect_loop_side_exits(rc: web_js.RegChunk, hdr: u64, be: u64) -> Vec<u64> {
+    let (exits, seen): (Vec<u64>, Set<u64>) = ([], Set.new())
+    for pc in hdr..(be + 1u64) {
+        if reg_op_branch_target(rc.ops[pc], true, true) is .Some(t) && (t < hdr || t > be) && !seen.contains(t) {
+            seen.insert(t); exits.push(t)
+        }
+    }
+    exits
+}
+
+/// Discover all canonical OSR loop headers in `rc`.
+pub fn discover_canonical_osr_loops(rc: web_js.RegChunk) -> Vec<OsrLoopHeader> {
+    let (hdr_order, hdr_to_bes): (Vec<u64>, Map<u64, Vec<u64>>) = ([], Map.new())
+    for pc in 0u64..rc.ops.len() {
+        if backedge_header_at(rc, pc) is .Some(hdr) {
+            if hdr_to_bes.get_cloned(hdr) is .Some(bes) { bes.push(pc); hdr_to_bes.insert(hdr, bes) }
+            else { hdr_order.push(hdr); hdr_to_bes.insert(hdr, [pc]) }
+        }
+    }
+    hdr_order.sort()
+    let raw_loops: Vec<OsrLoopHeader> = []
+    for hdr in hdr_order {
+        let .Some(bes) = hdr_to_bes.get_cloned(hdr) else { continue }
+        if bes.is_empty() { continue }
+        let max_be = bes[bes.len() - 1u64]
+        raw_loops.push(OsrLoopHeader { header_pc: hdr, backedge_pc: max_be, exit_pc: max_be + 1u64, backedges: bes, side_exits: collect_loop_side_exits(rc, hdr, max_be), nesting_depth: 0u32, enclosing_header: .None, is_innermost: true, is_guarded_header: osr_loop_is_guarded_header(rc, hdr, max_be) })
+    }
+    let n = raw_loops.len()
+    let has_child: Vec<bool> = Vec.filled(n, false)
+    for i in 0u64..n {
+        let (ih, ib) = (raw_loops[i].header_pc, raw_loops[i].backedge_pc)
+        let (depth, best_parent, best_span): (u32, Option<u64>, u64) = (0u32, .None, std.u64.MAX)
+        for j in 0u64..n {
+            if i == j { continue }
+            let (jh, jb) = (raw_loops[j].header_pc, raw_loops[j].backedge_pc)
+            if jh <= ih && jb >= ib && (jh < ih || jb > ib) {
+                depth += 1u32; has_child[j] = true
+                if jb - jh < best_span { best_span = jb - jh; best_parent = .Some(jh) }
+            }
+        }
+        raw_loops[i].nesting_depth = depth; raw_loops[i].enclosing_header = best_parent
+    }
+    for i in 0u64..n { raw_loops[i].is_innermost = !has_child[i] }
+    raw_loops
+}
+
+/// Look up the canonical `OsrLoopHeader` matching `(header_pc, backedge_pc)` in `rc`.
+pub fn select_osr_loop_header(rc: web_js.RegChunk, header_pc: u64, backedge_pc: u64) -> Option<OsrLoopHeader> {
+    for lp in discover_canonical_osr_loops(rc) {
+        if lp.header_pc == header_pc && lp.backedge_pc >= backedge_pc { return .Some(lp.clone()) }
+    }
+    if backedge_pc < rc.ops.len() && header_pc <= backedge_pc {
+        return .Some(OsrLoopHeader { header_pc, backedge_pc, exit_pc: backedge_pc + 1u64, backedges: [backedge_pc], side_exits: collect_loop_side_exits(rc, header_pc, backedge_pc), nesting_depth: 0u32, enclosing_header: .None, is_innermost: true, is_guarded_header: osr_loop_is_guarded_header(rc, header_pc, backedge_pc) })
+    }
+    .None
+}
+
+// ----------------------------------------------------------------------------
+// Fast Mutator-Thread Snapshot Capture (Decouples Live VM State -> Portable)
+// ----------------------------------------------------------------------------
+
+priv fn classify_nan_val_feedback(vm: web_js.Vm, nv: web_js.NanVal) -> RegTypeFeedback {
+    if nv.is_smi() { return .Int32 }
+    if nv.is_f64() { return .Float64 }
+    if nv.is_bool() { return .Bool }
+    if nv.is_null() { return .Null }
+    if nv.is_undef() { return .Undef }
+    if nv.is_str() { return .Str }
+    if nv.is_obj() {
+        let oid = nv.as_obj(); let plain_dense = vm.object_is_plain_dense(oid)
+        let shape = if plain_dense { vm.object_shape_raw(oid).to_u64() } else { 0u64 }
+        let slot_count = if plain_dense { vm.object_slot_count(oid).to_u32() } else { 0u32 }
+        return .Object { shape, slot_count, plain_dense }
+    }
+    if nv.is_uint8_array() && vm.typed_array_meta(nv.as_uint8_array()) is .Some(meta) && meta.kind == .Float64 && meta.length > 0u64 && meta.length <= 1_048_576u64 {
+        return .TypedF64 { buf_id: meta.buffer.raw, len: meta.length.to_u32() }
+    }
+    .Unknown
+}
+
+priv fn capture_ic_sites(rc: web_js.RegChunk) -> Vec<IcSiteFeedback> {
+    let sites: Vec<IcSiteFeedback> = Vec.with_capacity(rc.ics.len())
+    for i in 0u64..rc.ics.len() {
+        let ic = rc.ics[i]
+        sites.push(IcSiteFeedback { ic_idx: i.to_u32(), kind: ic.kind, count: ic.count, epoch: ic.epoch, shape0: ic.shape0, slot0: ic.slot0, target0: ic.target0, proto0: ic.proto0, shape1: ic.shape1, slot1: ic.slot1, target1: ic.target1, proto1: ic.proto1, shape2: ic.shape2, slot2: ic.slot2, target2: ic.target2, proto2: ic.proto2, shape3: ic.shape3, slot3: ic.slot3, target3: ic.target3, proto3: ic.proto3 })
+    }
+    sites
+}
+
+priv fn capture_math_and_env_feedback(vm: web_js.Vm, rc: web_js.RegChunk, ch: web_js.Chunk, env: web_js.EnvId, start_pc: u64, end_pc_excl: u64, capture_vars: bool) -> (Vec<EnvVarFeedback>, Vec<(u16, u64)>, Option<u64>, Vec<str>) {
+    let (env_vars, env_fn_targets): (Vec<EnvVarFeedback>, Vec<(u16, u64)>) = ([], [])
+    let (seen_vars, seen_fns, math_cands): (Set<u16>, Set<u16>, Set<str>) = (Set.new(), Set.new(), Set.new())
+    let uses_math = false
+    for pc in start_pc..end_pc_excl {
+        match rc.ops[pc] {
+            .GetVarR(_, ni, _) | .SetVarR(ni, _, _, _) if ni.to_u64() < ch.names.len() => {
+                let nm = ch.names[ni.to_u64()]
+                if nm == "Math" { uses_math = true }
+                else if capture_vars && !seen_vars.contains(ni) {
+                    let _ = seen_vars.insert(ni)
+                    let ty: RegTypeFeedback = match vm.read_env_var_nan(env, nm) { .Some(nv) => classify_nan_val_feedback(vm, nv), .None => .Unknown }
+                    env_vars.push(EnvVarFeedback { name_idx: ni, name: nm.clone(), ty })
+                }
+            }
+            .CallVarR(_, ni, _, _, _) | .CallVar1SubRI(_, ni, _, _, _) if !seen_fns.contains(ni) && ni.to_u64() < ch.names.len() => {
+                let _ = seen_fns.insert(ni)
+                if vm.read_env_var_nan(env, ch.names[ni.to_u64()]) is .Some(nv) && vm.resolve_fn_chunk(nv.to_value()) is .Some((tcid, _)) {
+                    env_fn_targets.push((ni, tcid.to_u64()))
+                }
+            }
+            .GetPropR(_, _, ni, _) | .CallMethodR(_, _, ni, _, _, _) if ni.to_u64() < ch.names.len() => {
+                let mn = ch.names[ni.to_u64()]
+                if is_supported_t2_math_method(mn, 1u8) || is_supported_t2_math_method(mn, 2u8) { let _ = math_cands.insert(mn.clone()) }
+            }
+            _ => {}
+        }
+    }
+    let math_binding_raw: Option<u64> = if uses_math { verify_unshadowed_global_binding(vm, env, "Math") } else { .None }
+    let verified_math: Vec<str> = []
+    if math_binding_raw.is_some() {
+        for mn in math_cands.items_view() { if verify_builtin_proto_method(vm, "Math", mn) is .Some(_) { verified_math.push(mn.clone()) } }
+        verified_math.sort()
+    }
+    (env_vars, env_fn_targets, math_binding_raw, verified_math)
+}
+
+priv fn build_compile_snapshot(vm: web_js.Vm, cid: u64, env: web_js.EnvId, move param_types: Vec<RegTypeFeedback>, move reg_types: Vec<RegTypeFeedback>, this_shape: Option<u64>, move osr_loop: Option<OsrLoopHeader>, start_pc: u64, end_pc_excl: u64, capture_vars: bool) -> ChunkCompileSnapshot {
+    let rc = vm.reg_chunks[cid]
+    let ch = vm.chunks[cid]
+    let (env_vars, env_fn_targets, math_binding_raw, verified_math_methods) = capture_math_and_env_feedback(vm, rc, ch, env, start_pc, end_pc_excl, capture_vars)
+    let fb = IcFeedbackSnapshot { proto_epoch: vm.heap.proto_epoch, ic_sites: capture_ic_sites(rc), param_types, reg_types, env_vars, env_fn_targets, math_binding_raw, verified_math_methods, this_shape, feedback_hash: 0u64 }
+    fb.feedback_hash = compute_feedback_hash(fb)
+    let consts_raw: Vec<u64> = Vec.with_capacity(rc.consts.len())
+    for c in rc.consts { consts_raw.push(c.raw) }
+    let (src_h, _) = hash_reg_chunk_code(rc, start_pc, end_pc_excl)
+    let snap = ChunkCompileSnapshot { cid, chunk_name: ch.name.clone(), ops: rc.ops.clone(), op_tags: rc.op_tags.clone(), op_data: rc.op_data.clone(), consts_raw, names: ch.names.clone(), num_locals: rc.num_locals, num_params: rc.num_params, num_regs: rc.num_regs, this_slot: rc.this_slot, is_fast_frame: rc.is_fast_frame, is_strict: rc.is_strict, feedback: fb, osr_loop, source_hash: src_h, snapshot_hash: 0u64 }
+    snap.snapshot_hash = compute_snapshot_hash(snap)
+    snap
+}
+
+/// Capture an immutable, `Portable` compilation snapshot for a hot JS function call.
+pub fn capture_fn_compile_snapshot(vm: web_js.Vm, cid: u64, callee_env: web_js.EnvId, arg_samples: [web_js.NanVal]) -> Option<ChunkCompileSnapshot> {
+    if cid >= vm.reg_chunks.len() || cid >= vm.chunks.len() || vm.reg_chunks[cid].ops.is_empty() { return .None }
+    let param_types: Vec<RegTypeFeedback> = Vec.with_capacity(arg_samples.len)
+    for av in arg_samples { param_types.push(classify_nan_val_feedback(vm, av)) }
+    let no_osr: Option<OsrLoopHeader> = .None
+    .Some(build_compile_snapshot(vm, cid, callee_env, move param_types, [], .None, move no_osr, 0u64, vm.reg_chunks[cid].ops.len(), false))
+}
+
+/// Capture an immutable, `Portable` compilation snapshot for a monomorphic class/prototype method.
+pub fn capture_method_compile_snapshot(vm: web_js.Vm, cid: u64, callee_env: web_js.EnvId, recv_shape_hint: u64) -> Option<ChunkCompileSnapshot> {
+    if cid >= vm.reg_chunks.len() || cid >= vm.chunks.len() || vm.reg_chunks[cid].ops.is_empty() { return .None }
+    let no_osr: Option<OsrLoopHeader> = .None
+    .Some(build_compile_snapshot(vm, cid, callee_env, [], [], .Some(recv_shape_hint), move no_osr, 0u64, vm.reg_chunks[cid].ops.len(), false))
+}
+
+/// Capture an immutable, `Portable` compilation snapshot for a hot canonical OSR loop.
+pub fn capture_osr_compile_snapshot(vm: web_js.Vm, sess: web_js.RegSession, cid: u64, header_pc: u64, backedge_pc: u64, exit_pc: u64) -> Option<ChunkCompileSnapshot> {
+    if cid >= vm.reg_chunks.len() || cid >= vm.chunks.len() { return .None }
+    let rc = vm.reg_chunks[cid]
+    let n_ops = rc.ops.len()
+    if n_ops == 0u64 || backedge_pc >= n_ops || header_pc > backedge_pc || exit_pc > n_ops { return .None }
+    let reg_types: Vec<RegTypeFeedback> = Vec.with_capacity(rc.num_regs.to_u64())
+    for r in 0u64..rc.num_regs.to_u64() { reg_types.push(classify_nan_val_feedback(vm, sess.reg_or_undef(r))) }
+    let hdr = select_osr_loop_header(rc, header_pc, backedge_pc) ?? OsrLoopHeader { header_pc, backedge_pc, exit_pc, backedges: [backedge_pc], side_exits: collect_loop_side_exits(rc, header_pc, backedge_pc), nesting_depth: 0u32, enclosing_header: .None, is_innermost: true, is_guarded_header: osr_loop_is_guarded_header(rc, header_pc, backedge_pc) }
+    let osr_opt: Option<OsrLoopHeader> = .Some(move hdr)
+    .Some(build_compile_snapshot(vm, cid, sess.cur_env(), [], move reg_types, .None, move osr_opt, header_pc, backedge_pc + 1u64, true))
+}
+
+// ----------------------------------------------------------------------------
+// Pure Snapshot -> RegChunk Reconstruction & Pure Snapshot Lowering Entry Points
+// ----------------------------------------------------------------------------
+
+priv fn snapshot_to_reg_chunk(snap: ChunkCompileSnapshot) -> web_js.RegChunk {
+    let consts: Vec<web_js.NanVal> = Vec.with_capacity(snap.consts_raw.len())
+    for raw in snap.consts_raw { consts.push(web_js.NanVal { raw }) }
+    let ics: Vec<web_js.IcEntry> = Vec.with_capacity(snap.feedback.ic_sites.len())
+    for s in snap.feedback.ic_sites {
+        ics.push(web_js.IcEntry { kind: s.kind, count: s.count, shape0: s.shape0, slot0: s.slot0, target0: s.target0, proto0: s.proto0, epoch: s.epoch, shape1: s.shape1, slot1: s.slot1, target1: s.target1, proto1: s.proto1, shape2: s.shape2, slot2: s.slot2, target2: s.target2, proto2: s.proto2, shape3: s.shape3, slot3: s.slot3, target3: s.target3, proto3: s.proto3 })
+    }
+    web_js.RegChunk { ops: snap.ops.clone(), op_tags: snap.op_tags.clone(), op_data: snap.op_data.clone(), consts, num_locals: snap.num_locals, num_params: snap.num_params, num_regs: snap.num_regs, this_slot: snap.this_slot, is_fast_frame: snap.is_fast_frame, is_strict: snap.is_strict, ics, num_names: snap.names.len().to_u16() }
+}
+
+priv fn snapshot_has_verified_math(fb: IcFeedbackSnapshot, method_name: str) -> bool {
+    if fb.math_binding_raw.is_none() { return false }
+    for mn in fb.verified_math_methods { if mn == method_name { return true } }
+    false
+}
+
+priv fn snapshot_env_fn_target(fb: IcFeedbackSnapshot, name_idx: u16) -> Option<u64> {
+    for (ni, tcid) in fb.env_fn_targets { if ni == name_idx { return .Some(tcid) } }
+    .None
+}
+
+priv fn snapshot_env_var_feedback(fb: IcFeedbackSnapshot, name_idx: u16) -> Option<EnvVarFeedback> {
+    for ev in fb.env_vars { if ev.name_idx == name_idx { return .Some(ev.clone()) } }
+    .None
+}
+
+priv fn build_snapshot_math_guards(fb: IcFeedbackSnapshot, uses_math: bool, math_methods_used: Set<str>) -> Option<(Vec<(str, str)>, Vec<(str, u64)>)> {
+    let (bm, gb): (Vec<(str, str)>, Vec<(str, u64)>) = ([], [])
+    if uses_math {
+        let .Some(m_raw) = fb.math_binding_raw else { return .None }
+        gb.push(("Math", m_raw))
+        for mn in math_methods_used.items_view() { bm.push(("Math", mn.clone())) }
+    }
+    .Some((bm, gb))
+}
+
+@derive(Copy, Eq, Show)
+pub enum SnapshotMathCallOutcome { Verified, NotVerified }
+
+priv fn check_snapshot_ssa_math_call(fb: IcFeedbackSnapshot, names: [str], op: web_js.RegOp, mut math_regs: Set<u32>, mut math_method_regs: Map<u32, str>, mut math_methods_used: Set<str>) -> SnapshotMathCallOutcome {
+    let (du, ru, argc, mn_opt): (u32, u32, u8, Option<str>) = match op {
+        .CallMethodR(dst, recv_r, ni, _, argc, _) => (dst.to_u32(), recv_r.to_u32(), argc, if ni.to_u64() < names.len { .Some(names[ni.to_u64()].clone()) } else { .None })
+        .CallBoundR(dst, recv_r, callee_r, _, argc) => (dst.to_u32(), recv_r.to_u32(), argc, math_method_regs.get_cloned(callee_r.to_u32()))
+        _ => return .NotVerified
+    }
+    let ru_is_math = math_regs.contains(ru)
+    let _ = math_regs.remove(du); let _ = math_method_regs.remove(du)
+    if !ru_is_math { return .NotVerified }
+    let .Some(mn) = mn_opt else { return .NotVerified }
+    if !is_supported_t2_math_method(mn, argc) || !snapshot_has_verified_math(fb, mn) { return .NotVerified }
+    math_methods_used.insert(mn); .Verified
+}
+
+/// Pure, off-thread-safe Tier-2 function lowering strictly from an immutable `ChunkCompileSnapshot`.
+pub fn lower_from_feedback_snapshot(snap: ChunkCompileSnapshot) -> Option<LiveFnPlan> {
+    let allow_this = snap.feedback.this_shape.is_some()
+    if lower_leaf_fn_from_snapshot(snap, allow_this, snap.feedback.this_shape ?? 0u64) is .Some(plan) { return .Some(plan) }
+    if allow_this { .None } else { lower_general_ssa_fn_from_snapshot(snap) }
+}
+
+/// Pure, off-thread-safe canonical-header OSR loop lowering strictly from an immutable `ChunkCompileSnapshot`.
+pub fn lower_osr_from_snapshot(snap: ChunkCompileSnapshot) -> Option<LiveLoopPlan> {
+    lower_general_ssa_loop_from_snapshot(snap)
+}

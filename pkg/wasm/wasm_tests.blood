@@ -1,0 +1,1379 @@
+namespace wasm
+
+// Shared minimal pure-Blood binary Wasm encoder (`WasmBuilder`) for tests & benches.
+
+priv fn push_uleb(mut out: Vec<u8>, val: u32) {
+    let v = val
+    while true {
+        let b = (v & 0x7F).to_u8()
+        v = v >> 7
+        if v != 0 { out.push(b | 0x80) } else { out.push(b); break }
+    }
+}
+
+priv fn push_sleb32(mut out: Vec<u8>, val: i32) {
+    let v = val
+    while true {
+        let b = (v & 0x7F).to_u8()
+        v = v >> 7
+        if (v == 0 && (b & 0x40) == 0) || (v == -1 && (b & 0x40) != 0) { out.push(b); break }
+        out.push(b | 0x80)
+    }
+}
+
+priv fn push_sleb64(mut out: Vec<u8>, val: i64) {
+    let v = val
+    while true {
+        let b = (v & 0x7F).to_u8()
+        v = v >> 7
+        if (v == 0 && (b & 0x40) == 0) || (v == -1 && (b & 0x40) != 0) { out.push(b); break }
+        out.push(b | 0x80)
+    }
+}
+
+priv fn push_bytes(mut out: Vec<u8>, bs: [u8]) {
+    for b in bs { out.push(b) }
+}
+
+priv fn push_name(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    push_uleb(mut out, bs.len().to_u32())
+    push_bytes(mut out, bs)
+}
+
+priv fn push_section(mut out: Vec<u8>, id: u8, payload: [u8]) {
+    out.push(id)
+    push_uleb(mut out, payload.len().to_u32())
+    push_bytes(mut out, payload)
+}
+
+priv fn push_limits(mut out: Vec<u8>, min: u32, max: Option<u32>) {
+    match max {
+        .None => { out.push(0x00); push_uleb(mut out, min) },
+        .Some(m) => { out.push(0x01); push_uleb(mut out, min); push_uleb(mut out, m) },
+    }
+}
+
+priv fn push_vec_section(mut out: Vec<u8>, id: u8, entries: [Vec<u8>]) {
+    if entries.is_empty() { return }
+    let p: Vec<u8> = []
+    push_uleb(mut p, entries.len().to_u32())
+    for e in entries { push_bytes(mut p, e.view_of()) }
+    push_section(mut out, id, p.view_of())
+}
+
+priv fn valtype_byte(t: ValType) -> u8 {
+    match t {
+        .I32 => 0x7F, .I64 => 0x7E, .F32 => 0x7D, .F64 => 0x7C,
+        .V128 => 0x7B, .FuncRef => 0x70, .ExternRef => 0x6F,
+    }
+}
+
+priv fn push_i32_const(mut body: Vec<u8>, v: i32) { body.push(0x41); push_sleb32(mut body, v) }
+priv fn push_i64_const(mut body: Vec<u8>, v: i64) { body.push(0x42); push_sleb64(mut body, v) }
+priv fn push_f32_const(mut body: Vec<u8>, v: f32) { body.push(0x43); body.push_u32_le(v.to_bits()) }
+priv fn push_f64_const(mut body: Vec<u8>, v: f64) { body.push(0x44); body.push_u64_le(v.to_bits()) }
+priv fn push_fd_op(mut body: Vec<u8>, sub: u32) { body.push(0xFD); push_uleb(mut body, sub) }
+
+priv fn push_memarg(mut body: Vec<u8>, align: u32, mem_idx: u32, offset: u32) {
+    if mem_idx == 0 {
+        push_uleb(mut body, align)
+    } else {
+        push_uleb(mut body, align | 0x40)
+        push_uleb(mut body, mem_idx)
+    }
+    push_uleb(mut body, offset)
+}
+
+priv fn push_memarg_explicit(mut body: Vec<u8>, align: u32, mem_idx: u32, offset: u32) {
+    push_uleb(mut body, align | 0x40)
+    push_uleb(mut body, mem_idx)
+    push_uleb(mut body, offset)
+}
+
+priv fn assert_validate_err(bytes: [u8]) { assert (try compile(bytes)) is .Err(.Validate(_)) }
+priv fn assert_decode_err(bytes: [u8]) { assert (try compile(bytes)) is .Err(.Decode(_)) }
+
+priv struct WasmBuilder {
+    priv types: Vec<Vec<u8>>
+    priv imports: Vec<Vec<u8>>
+    priv imported_funcs: u32
+    priv funcs: Vec<Vec<u8>>
+    priv tables: Vec<Vec<u8>>
+    priv memories: Vec<Vec<u8>>
+    priv globals: Vec<Vec<u8>>
+    priv exports: Vec<Vec<u8>>
+    priv start: Option<u32>
+    priv elems: Vec<Vec<u8>>
+    priv codes: Vec<Vec<u8>>
+    priv datas: Vec<Vec<u8>>
+    priv emit_data_count: bool
+}
+
+priv fn wb_new() -> WasmBuilder {
+    WasmBuilder {
+        types: [], imports: [], imported_funcs: 0, funcs: [], tables: [], memories: [],
+        globals: [], exports: [], start: .None, elems: [], codes: [], datas: [], emit_data_count: false,
+    }
+}
+
+priv fn wb_add_type(mut b: WasmBuilder, params: [ValType], results: [ValType]) -> u32 {
+    let idx = b.types.len().to_u32()
+    let e: Vec<u8> = [0x60]
+    push_uleb(mut e, params.len().to_u32())
+    for pt in params { e.push(valtype_byte(pt)) }
+    push_uleb(mut e, results.len().to_u32())
+    for rt in results { e.push(valtype_byte(rt)) }
+    b.types.push(move e)
+    idx
+}
+
+priv fn wb_add_import_func(mut b: WasmBuilder, module: str, name: str, type_idx: u32) -> u32 {
+    let idx = b.imported_funcs
+    b.imported_funcs += 1
+    let e: Vec<u8> = []
+    push_name(mut e, module); push_name(mut e, name); e.push(0x00); push_uleb(mut e, type_idx)
+    b.imports.push(move e)
+    idx
+}
+
+priv fn wb_add_import_table(mut b: WasmBuilder, module: str, name: str, elem_ty: ValType, min: u32, max: Option<u32>) {
+    let e: Vec<u8> = []
+    push_name(mut e, module); push_name(mut e, name); e.push(0x01); e.push(valtype_byte(elem_ty))
+    push_limits(mut e, min, max)
+    b.imports.push(move e)
+}
+
+priv fn wb_add_import_memory(mut b: WasmBuilder, module: str, name: str, min: u32, max: Option<u32>) {
+    let e: Vec<u8> = []
+    push_name(mut e, module); push_name(mut e, name); e.push(0x02); push_limits(mut e, min, max)
+    b.imports.push(move e)
+}
+
+priv fn wb_add_import_global(mut b: WasmBuilder, module: str, name: str, ty: ValType, mutable: bool) {
+    let e: Vec<u8> = []
+    push_name(mut e, module); push_name(mut e, name); e.push(0x03); e.push(valtype_byte(ty))
+    e.push(if mutable { 1 } else { 0 })
+    b.imports.push(move e)
+}
+
+priv fn wb_add_func(mut b: WasmBuilder, type_idx: u32, locals: [(u32, ValType)], body: [u8]) -> u32 {
+    let fidx = b.imported_funcs + b.funcs.len().to_u32()
+    let ft: Vec<u8> = []
+    push_uleb(mut ft, type_idx)
+    b.funcs.push(move ft)
+    let code: Vec<u8> = []
+    push_uleb(mut code, locals.len().to_u32())
+    for l in locals { push_uleb(mut code, l.0); code.push(valtype_byte(l.1)) }
+    push_bytes(mut code, body)
+    code.push(0x0B)
+    let entry: Vec<u8> = []
+    push_uleb(mut entry, code.len().to_u32())
+    push_bytes(mut entry, code.view_of())
+    b.codes.push(move entry)
+    fidx
+}
+
+priv fn wb_add_exp_func(mut b: WasmBuilder, name: str, type_idx: u32, locals: [(u32, ValType)], body: [u8]) -> u32 {
+    let f = wb_add_func(mut b, type_idx, locals, body)
+    wb_add_export(mut b, name, 0x00, f)
+    f
+}
+
+priv fn wb_add_memory(mut b: WasmBuilder, min: u32, max: Option<u32>) {
+    let e: Vec<u8> = []
+    push_limits(mut e, min, max)
+    b.memories.push(move e)
+}
+
+priv fn wb_add_table(mut b: WasmBuilder, elem_ty: ValType, min: u32, max: Option<u32>) {
+    let e: Vec<u8> = [valtype_byte(elem_ty)]
+    push_limits(mut e, min, max)
+    b.tables.push(move e)
+}
+
+priv fn wb_add_global_raw(mut b: WasmBuilder, ty: ValType, mutable: bool, init_expr: [u8]) {
+    let e: Vec<u8> = [valtype_byte(ty), if mutable { 1 } else { 0 }]
+    push_bytes(mut e, init_expr); e.push(0x0B)
+    b.globals.push(move e)
+}
+
+priv fn wb_add_global_i32(mut b: WasmBuilder, mutable: bool, init: i32) {
+    let expr: Vec<u8> = []
+    push_i32_const(mut expr, init)
+    wb_add_global_raw(mut b, .I32, mutable, expr.view_of())
+}
+
+priv fn wb_add_export(mut b: WasmBuilder, name: str, kind: u8, idx: u32) {
+    let e: Vec<u8> = []
+    push_name(mut e, name); e.push(kind); push_uleb(mut e, idx)
+    b.exports.push(move e)
+}
+
+priv fn wb_add_elem_raw(mut b: WasmBuilder, raw: [u8]) {
+    let e: Vec<u8> = []
+    push_bytes(mut e, raw)
+    b.elems.push(move e)
+}
+
+priv fn wb_add_active_elem_raw(mut b: WasmBuilder, offset_expr: [u8], func_indices: [u32]) {
+    let e: Vec<u8> = [0x00]
+    push_bytes(mut e, offset_expr); e.push(0x0B)
+    push_uleb(mut e, func_indices.len().to_u32())
+    for fi in func_indices { push_uleb(mut e, fi) }
+    b.elems.push(move e)
+}
+
+priv fn wb_add_active_elem(mut b: WasmBuilder, offset: i32, func_indices: [u32]) {
+    let expr: Vec<u8> = []
+    push_i32_const(mut expr, offset)
+    wb_add_active_elem_raw(mut b, expr.view_of(), func_indices)
+}
+
+priv fn wb_add_elem_funcidx_segment(mut b: WasmBuilder, flags: u32, table_idx: Option<u32>, offset: Option<i32>, func_indices: [u32]) {
+    let e: Vec<u8> = []
+    push_uleb(mut e, flags)
+    if table_idx is .Some(ti) { push_uleb(mut e, ti) }
+    if offset is .Some(off) { push_i32_const(mut e, off); e.push(0x0B) }
+    if flags == 1 || flags == 2 || flags == 3 { e.push(0x00) }
+    push_uleb(mut e, func_indices.len().to_u32())
+    for fi in func_indices { push_uleb(mut e, fi) }
+    b.elems.push(move e)
+}
+
+priv fn wb_add_elem_expr_segment(mut b: WasmBuilder, flags: u32, table_idx: Option<u32>, offset: Option<i32>, ref_type: Option<ValType>, exprs: [Vec<u8>]) {
+    let e: Vec<u8> = []
+    push_uleb(mut e, flags)
+    if table_idx is .Some(ti) { push_uleb(mut e, ti) }
+    if offset is .Some(off) { push_i32_const(mut e, off); e.push(0x0B) }
+    if ref_type is .Some(rt) { e.push(valtype_byte(rt)) }
+    push_uleb(mut e, exprs.len().to_u32())
+    for ex in exprs { push_bytes(mut e, ex.view_of()); e.push(0x0B) }
+    b.elems.push(move e)
+}
+
+priv fn wb_add_active_data_mem(mut b: WasmBuilder, mem_idx: u32, explicit: bool, offset_expr: [u8], payload: [u8]) {
+    let e: Vec<u8> = []
+    if explicit || mem_idx != 0 { e.push(0x02); push_uleb(mut e, mem_idx) } else { e.push(0x00) }
+    push_bytes(mut e, offset_expr); e.push(0x0B)
+    push_uleb(mut e, payload.len().to_u32())
+    push_bytes(mut e, payload)
+    b.datas.push(move e)
+}
+
+priv fn wb_add_active_data(mut b: WasmBuilder, offset: i32, payload: [u8]) {
+    let expr: Vec<u8> = []
+    push_i32_const(mut expr, offset)
+    wb_add_active_data_mem(mut b, 0, false, expr.view_of(), payload)
+}
+
+priv fn wb_add_passive_data(mut b: WasmBuilder, payload: [u8]) {
+    let e: Vec<u8> = [0x01]
+    push_uleb(mut e, payload.len().to_u32())
+    push_bytes(mut e, payload)
+    b.datas.push(move e)
+}
+
+priv fn wb_finish(b: WasmBuilder) -> Vec<u8> {
+    let out: Vec<u8> = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]
+    push_vec_section(mut out, 1, b.types.view_of())
+    push_vec_section(mut out, 2, b.imports.view_of())
+    push_vec_section(mut out, 3, b.funcs.view_of())
+    push_vec_section(mut out, 4, b.tables.view_of())
+    push_vec_section(mut out, 5, b.memories.view_of())
+    push_vec_section(mut out, 6, b.globals.view_of())
+    push_vec_section(mut out, 7, b.exports.view_of())
+    if b.start is .Some(s) {
+        let p: Vec<u8> = []
+        push_uleb(mut p, s)
+        push_section(mut out, 8, p.view_of())
+    }
+    push_vec_section(mut out, 9, b.elems.view_of())
+    if b.emit_data_count && !b.datas.is_empty() {
+        let p: Vec<u8> = []
+        push_uleb(mut p, b.datas.len().to_u32())
+        push_section(mut out, 12, p.view_of())
+    }
+    push_vec_section(mut out, 10, b.codes.view_of())
+    push_vec_section(mut out, 11, b.datas.view_of())
+    out
+}
+
+priv fn instantiate_fresh(bytes: [u8]) -> (Store, Instance) fails { Error } {
+    let store = Store.new()
+    let inst = instantiate(mut store, move compile(bytes)?, [])?
+    (move store, move inst)
+}
+
+// Reusable Wasm binary builders for tests & benchmarks.
+
+priv fn build_fib_wasm() -> Vec<u8> {
+    let b = wb_new()
+    let t = wb_add_type(mut b, [.I32], [.I32])
+    let _ = wb_add_exp_func(mut b, "fib", t, [], [
+        0x20, 0, 0x41, 2, 0x48, 0x04, 0x7F, 0x20, 0, 0x05,
+        0x20, 0, 0x41, 1, 0x6B, 0x10, 0, 0x20, 0, 0x41, 2, 0x6B, 0x10, 0, 0x6A, 0x0B,
+    ])
+    wb_finish(b)
+}
+
+priv fn build_import_math_wasm() -> Vec<u8> {
+    let b = wb_new()
+    let t_un = wb_add_type(mut b, [.I32], [.I32])
+    let t_bin = wb_add_type(mut b, [.I32, .I32], [.I32])
+    let _ = wb_add_import_func(mut b, "env", "bias", t_un)
+    let _ = wb_add_import_func(mut b, "env", "add", t_bin)
+    let _ = wb_add_exp_func(mut b, "calc", t_bin, [], [0x20, 0, 0x10, 0, 0x20, 1, 0x10, 1])
+    wb_finish(b)
+}
+
+priv fn build_sum_i64_wasm() -> Vec<u8> {
+    let b = wb_new()
+    let t = wb_add_type(mut b, [.I64], [.I64])
+    let _ = wb_add_exp_func(mut b, "sum", t, [(2, .I64)], [
+        0x42, 1, 0x21, 1, 0x42, 0, 0x21, 2, 0x02, 0x40, 0x03, 0x40,
+        0x20, 1, 0x20, 0, 0x55, 0x0D, 1,
+        0x20, 2, 0x20, 1, 0x7C, 0x21, 2,
+        0x20, 1, 0x42, 1, 0x7C, 0x21, 1, 0x0C, 0, 0x0B, 0x0B, 0x20, 2,
+    ])
+    wb_finish(b)
+}
+
+priv fn build_simd_f64x2_dot_wasm(min_pages: u32, max_pages: u32) -> Vec<u8> {
+    let b = wb_new()
+    wb_add_memory(mut b, min_pages, .Some(max_pages))
+    let t = wb_add_type(mut b, [.I32, .I32, .I32], [.F64])
+    let body: Vec<u8> = []
+    push_f64_const(mut body, 0.0); push_fd_op(mut body, 20)
+    push_bytes(mut body, [0x21, 4, 0x41, 0, 0x21, 3, 0x02, 0x40, 0x03, 0x40, 0x20, 3, 0x20, 2, 0x4E, 0x0D, 1, 0x20, 4, 0x20, 0])
+    push_fd_op(mut body, 0); push_bytes(mut body, [3, 0, 0x20, 1])
+    push_fd_op(mut body, 0); push_bytes(mut body, [3, 0])
+    push_fd_op(mut body, 242); push_fd_op(mut body, 240)
+    push_bytes(mut body, [
+        0x21, 4, 0x20, 0, 0x41, 16, 0x6A, 0x21, 0, 0x20, 1, 0x41, 16, 0x6A, 0x21, 1,
+        0x20, 3, 0x41, 1, 0x6A, 0x21, 3, 0x0C, 0, 0x0B, 0x0B, 0x20, 4,
+    ])
+    push_fd_op(mut body, 33); push_bytes(mut body, [0, 0x20, 4])
+    push_fd_op(mut body, 33); push_bytes(mut body, [1, 0xA0])
+    let _ = wb_add_exp_func(mut b, "dot", t, [(1, .I32), (1, .V128)], body.view_of())
+    wb_add_export(mut b, "mem", 0x02, 0)
+    wb_finish(b)
+}
+
+priv fn build_br_table_fsm_wasm() -> Vec<u8> {
+    let b = wb_new()
+    let t_run = wb_add_type(mut b, [.I32, .I32], [.I32])
+    let t_sw = wb_add_type(mut b, [.I32], [.I32])
+    let body: Vec<u8> = [
+        0x41, 17, 0x21, 2, 0x41, 0, 0x21, 3, 0x02, 0x40, 0x03, 0x40,
+        0x20, 3, 0x20, 0, 0x4E, 0x0D, 1,
+        0x02, 0x40, 0x02, 0x40, 0x02, 0x40, 0x02, 0x40, 0x02, 0x40,
+        0x20, 1, 0x0E, 3, 0, 1, 2, 3, 0x0B,
+        0x20, 2, 0x41, 7, 0x6A, 0x21, 2, 0x41, 1, 0x21, 1, 0x0C, 3, 0x0B,
+        0x20, 2, 0x41, 0xDA, 0x00, 0x73, 0x21, 2, 0x41, 2, 0x21, 1, 0x0C, 2, 0x0B,
+        0x20, 2, 0x41, 3, 0x6C, 0x41, 1, 0x6A, 0x21, 2, 0x41, 3, 0x21, 1, 0x0C, 1, 0x0B,
+        0x20, 2, 0x41, 11, 0x6B, 0x21, 2, 0x41, 0, 0x21, 1, 0x0B,
+        0x20, 3, 0x41, 1, 0x6A, 0x21, 3, 0x0C, 0, 0x0B, 0x0B, 0x20, 2,
+    ]
+    let sw_body: Vec<u8> = [
+        0x02, 0x7F, 0x02, 0x40, 0x02, 0x40, 0x02, 0x40, 0x02, 0x40,
+        0x20, 0, 0x0E, 3, 0, 1, 2, 3, 0x0B,
+        0x41, 10, 0x0C, 3, 0x0B, 0x41, 20, 0x0C, 2, 0x0B, 0x41, 30, 0x0C, 1, 0x0B, 0x41, 0xE3, 0x00, 0x0B,
+    ]
+    let _ = wb_add_exp_func(mut b, "run_fsm", t_run, [(2, .I32)], body.view_of())
+    let _ = wb_add_exp_func(mut b, "switch_once", t_sw, [], sw_body.view_of())
+    wb_finish(b)
+}
+
+priv fn build_mem_sort_checksum_wasm() -> Vec<u8> {
+    let b = wb_new()
+    wb_add_memory(mut b, 1, .Some(2))
+    wb_add_table(mut b, .FuncRef, 4, .Some(8))
+    wb_add_global_i32(mut b, true, 10)
+    wb_add_active_data(mut b, 0, [0x78, 0x56, 0x34, 0x12])
+    let t_bin = wb_add_type(mut b, [.I32, .I32], [.I32])
+    let t_un = wb_add_type(mut b, [.I32], [.I32])
+    let t_sort = wb_add_type(mut b, [.I32, .I32], [])
+    let t_void_i32 = wb_add_type(mut b, [], [.I32])
+    let t_disp = wb_add_type(mut b, [.I32, .I32, .I32], [.I32])
+    let t_mv = wb_add_type(mut b, [.I32, .I64], [.I64, .I32])
+
+    let f_add = wb_add_func(mut b, t_bin, [], [0x20, 0, 0x20, 1, 0x6A])
+    let f_mul = wb_add_func(mut b, t_bin, [], [0x20, 0, 0x20, 1, 0x6C])
+    let f_inc = wb_add_func(mut b, t_un, [], [0x20, 0, 0x41, 1, 0x6A])
+    let _ = wb_add_exp_func(mut b, "bubble_sort", t_sort, [(6, .I32)], [
+        0x41, 0, 0x21, 2, 0x02, 0x40, 0x03, 0x40, 0x20, 2, 0x20, 1, 0x4E, 0x0D, 1,
+        0x20, 1, 0x41, 1, 0x6B, 0x20, 2, 0x6B, 0x21, 4, 0x41, 0, 0x21, 3,
+        0x02, 0x40, 0x03, 0x40, 0x20, 3, 0x20, 4, 0x4E, 0x0D, 1,
+        0x20, 0, 0x20, 3, 0x41, 2, 0x74, 0x6A, 0x21, 7,
+        0x20, 7, 0x28, 2, 0, 0x21, 5, 0x20, 7, 0x28, 2, 4, 0x21, 6,
+        0x20, 5, 0x20, 6, 0x4A, 0x04, 0x40,
+        0x20, 7, 0x20, 6, 0x36, 2, 0, 0x20, 7, 0x20, 5, 0x36, 2, 4, 0x0B,
+        0x20, 3, 0x41, 1, 0x6A, 0x21, 3, 0x0C, 0, 0x0B, 0x0B,
+        0x20, 2, 0x41, 1, 0x6A, 0x21, 2, 0x0C, 0, 0x0B, 0x0B,
+    ])
+    let csum: Vec<u8> = []
+    push_i32_const(mut csum, 0x12345)
+    push_bytes(mut csum, [
+        0x21, 3, 0x41, 0, 0x21, 2, 0x02, 0x40, 0x03, 0x40, 0x20, 2, 0x20, 1, 0x4E, 0x0D, 1,
+        0x20, 3, 0x41, 31, 0x6C, 0x20, 0, 0x20, 2, 0x41, 2, 0x74, 0x6A, 0x28, 2, 0, 0x6A,
+        0x20, 2, 0x41, 17, 0x6C, 0x73, 0x21, 3,
+        0x20, 2, 0x41, 1, 0x6A, 0x21, 2, 0x0C, 0, 0x0B, 0x0B, 0x20, 3,
+    ])
+    let _ = wb_add_exp_func(mut b, "checksum", t_bin, [(2, .I32)], csum.view_of())
+    let _ = wb_add_exp_func(mut b, "load32", t_un, [], [0x20, 0, 0x28, 2, 0])
+    let _ = wb_add_exp_func(mut b, "oob_wrap", t_void_i32, [], [0x41, 0x7F, 0x28, 2, 4])
+    let mops: Vec<u8> = [0x41, 1, 0x40, 0, 0x1A]
+    push_i32_const(mut mops, 64); push_i32_const(mut mops, 0x5A); push_i32_const(mut mops, 16)
+    push_bytes(mut mops, [0xFC, 11, 0])
+    push_i32_const(mut mops, 80); push_bytes(mut mops, [0x41, 0, 0x41, 4, 0xFC, 10, 0, 0, 0x3F, 0])
+    let _ = wb_add_exp_func(mut b, "mem_ops", t_void_i32, [], mops.view_of())
+    let _ = wb_add_exp_func(mut b, "dispatch", t_disp, [], [0x20, 0, 0x20, 1, 0x20, 2, 0x11, 0, 0])
+    let _ = wb_add_exp_func(mut b, "swap_mv", t_mv, [], [0x20, 1, 0x42, 1, 0x7C, 0x20, 0, 0x41, 2, 0x6C])
+    let _ = wb_add_exp_func(mut b, "bump_global", t_un, [], [0x23, 0, 0x20, 0, 0x6A, 0x24, 0, 0x23, 0])
+    let _ = wb_add_exp_func(mut b, "div_s", t_bin, [], [0x20, 0, 0x20, 1, 0x6D])
+    wb_add_active_elem(mut b, 0, [f_add, f_mul, f_inc])
+    wb_add_export(mut b, "mem", 0x02, 0)
+    wb_finish(b)
+}
+
+priv fn build_numeric_simd_parity_wasm() -> Vec<u8> {
+    let b = wb_new()
+    wb_add_memory(mut b, 1, .Some(2))
+    let t_i32 = wb_add_type(mut b, [.I32], [.I32])
+    let t_i32_bin = wb_add_type(mut b, [.I32, .I32], [.I32])
+    let t_f64 = wb_add_type(mut b, [.F64], [.F64])
+    let t_f64_i32 = wb_add_type(mut b, [.F64], [.I32])
+    let t_v2_v = wb_add_type(mut b, [.V128, .V128], [.V128])
+    let t_v_i32 = wb_add_type(mut b, [.V128], [.I32])
+
+    let _ = wb_add_exp_func(mut b, "bitops", t_i32, [], [0x20, 0, 0x67, 0x20, 0, 0x68, 0x6A, 0x20, 0, 0x69, 0x6A, 0x20, 0, 0xC0, 0x6A])
+    let _ = wb_add_exp_func(mut b, "rot", t_i32_bin, [], [0x20, 0, 0x20, 1, 0x77, 0x20, 0, 0x20, 1, 0x78, 0x73])
+    let _ = wb_add_exp_func(mut b, "nearest", t_f64, [], [0x20, 0, 0x9E])
+    let _ = wb_add_exp_func(mut b, "trunc_s", t_f64_i32, [], [0x20, 0, 0xAA])
+    let body_sat: Vec<u8> = [0x20, 0, 0x20, 1]; push_fd_op(mut body_sat, 112)
+    let _ = wb_add_exp_func(mut b, "sat_add_u", t_v2_v, [], body_sat.view_of())
+    let body_dot16: Vec<u8> = [0x20, 0, 0x20, 1]; push_fd_op(mut body_dot16, 186)
+    let _ = wb_add_exp_func(mut b, "dot16", t_v2_v, [], body_dot16.view_of())
+    let body_bm: Vec<u8> = [0x20, 0]; push_fd_op(mut body_bm, 164)
+    let _ = wb_add_exp_func(mut b, "bm", t_v_i32, [], body_bm.view_of())
+    let body_shuf: Vec<u8> = [0x20, 0, 0x20, 1]; push_fd_op(mut body_shuf, 13)
+    for k in 0..8 { body_shuf.push(k.to_u8()) }
+    for k in 0..8 { body_shuf.push((16 + k).to_u8()) }
+    let _ = wb_add_exp_func(mut b, "shuf", t_v2_v, [], body_shuf.view_of())
+    let body_f32: Vec<u8> = [0x20, 0, 0x20, 1]; push_fd_op(mut body_f32, 230)
+    push_bytes(mut body_f32, [0x20, 0]); push_fd_op(mut body_f32, 228)
+    let _ = wb_add_exp_func(mut b, "f32v", t_v2_v, [], body_f32.view_of())
+    wb_add_export(mut b, "mem", 0x02, 0)
+    wb_finish(b)
+}
+
+// 1. Decode & Validation conformance tests
+
+test "rejects bad magic and version and truncated binaries" {
+    let cases: [Vec<u8>; 4] = [
+        [0x00, 0x62, 0x61, 0x64, 0x01, 0x00, 0x00, 0x00],
+        [0x00, 0x61, 0x73, 0x6D, 0x02, 0x00, 0x00, 0x00],
+        [0x00, 0x61, 0x73],
+        [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x01, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00],
+    ]
+    for c in cases { assert_decode_err(c.view_of()) }
+}
+
+test "rejects stack underflow and type mismatch" {
+    let bodies: [Vec<u8>; 3] = [[], [0x42, 0x01], [0x41, 0x01, 0x42, 0x02, 0x6A]]
+    for body in bodies {
+        let b = wb_new()
+        let t = wb_add_type(mut b, [], [.I32])
+        let _ = wb_add_func(mut b, t, [], body.view_of())
+        assert_validate_err(wb_finish(b))
+    }
+}
+
+test "rejects invalid branch depth, memory alignment, memory index, memory max, immutable global write" {
+    let b1 = wb_new(); let t1 = wb_add_type(mut b1, [], []); let _ = wb_add_func(mut b1, t1, [], [0x0C, 0x05])
+    assert_validate_err(wb_finish(b1))
+
+    let b2 = wb_new(); wb_add_memory(mut b2, 1, .None); let t2 = wb_add_type(mut b2, [.I32], [.I32])
+    let _ = wb_add_func(mut b2, t2, [], [0x20, 0, 0x28, 3, 0])
+    assert_validate_err(wb_finish(b2))
+
+    let b3 = wb_new(); let t3 = wb_add_type(mut b3, [.I32], [.I32])
+    let _ = wb_add_func(mut b3, t3, [], [0x20, 0, 0x28, 2, 0])
+    assert_validate_err(wb_finish(b3))
+
+    let b4 = wb_new(); wb_add_memory(mut b4, 1, .Some(65537))
+    assert_validate_err(wb_finish(b4))
+
+    let b5 = wb_new(); wb_add_global_i32(mut b5, false, 42); let t5 = wb_add_type(mut b5, [], [])
+    let _ = wb_add_func(mut b5, t5, [], [0x41, 7, 0x24, 0])
+    assert_validate_err(wb_finish(b5))
+
+    let b6 = wb_new(); let t6 = wb_add_type(mut b6, [.V128, .V128], [.V128])
+    let body6: Vec<u8> = [0x20, 0, 0x20, 1, 0xFD, 0x0D]
+    for _ in 0..15 { body6.push(0) }
+    body6.push(32)
+    let _ = wb_add_func(mut b6, t6, [], body6.view_of())
+    assert_validate_err(wb_finish(b6))
+}
+
+test "accepts polymorphic unreachable stack patterns" {
+    let b = wb_new()
+    let t = wb_add_type(mut b, [.I32], [.I32])
+    let _ = wb_add_exp_func(mut b, "run", t, [], [0x20, 0, 0x04, 0x40, 0x00, 0x7C, 0x1A, 0x0B, 0x41, 0xE3, 0x00])
+    let (store, inst) = instantiate_fresh(wb_finish(b))?
+    assert inst.call(mut store, "run", [.I32(0)])? == [.I32(99)]
+    assert (try inst.call(mut store, "run", [.I32(1)])) is .Err(.Trap(_))
+}
+
+// 2. Execution parity tests
+
+test "recursive fib(16) == 987" {
+    let (store, inst) = instantiate_fresh(build_fib_wasm())?
+    let fib_cases: [(i32, i32); 4] = [(0, 0), (1, 1), (10, 55), (16, 987)]
+    for (n, want) in fib_cases {
+        assert inst.call(mut store, "fib", [.I32(n)])? == [.I32(want)]
+    }
+}
+
+test "iterative sum(2_000) == 2_001_000" {
+    let (store, inst) = instantiate_fresh(build_sum_i64_wasm())?
+    assert inst.call(mut store, "sum", [.I64(2_000)])? == [.I64(2_001_000)]
+}
+
+test "br_table switch dispatch including default" {
+    let (store, inst) = instantiate_fresh(build_br_table_fsm_wasm())?
+    let sw_cases: [(i32, i32); 6] = [(0, 10), (1, 20), (2, 30), (3, 99), (42, 99), (-1, 99)]
+    for (inp, want) in sw_cases {
+        assert inst.call(mut store, "switch_once", [.I32(inp)])? == [.I32(want)]
+    }
+}
+
+test "call_indirect function table dispatch and traps" {
+    let b = wb_new()
+    let t_bin = wb_add_type(mut b, [.I32, .I32], [.I32])
+    let t_un = wb_add_type(mut b, [.I32], [.I32])
+    let t_disp = wb_add_type(mut b, [.I32, .I32, .I32], [.I32])
+    let f_add = wb_add_func(mut b, t_bin, [], [0x20, 0, 0x20, 1, 0x6A])
+    let f_mul = wb_add_func(mut b, t_bin, [], [0x20, 0, 0x20, 1, 0x6C])
+    let f_neg = wb_add_func(mut b, t_un, [], [0x41, 0, 0x20, 0, 0x6B])
+    let _ = wb_add_exp_func(mut b, "dispatch", t_disp, [], [0x20, 0, 0x20, 1, 0x20, 2, 0x11, t_bin.to_u8(), 0])
+    wb_add_table(mut b, .FuncRef, 4, .Some(4))
+    wb_add_active_elem(mut b, 0, [f_add, f_mul, f_neg])
+    let (store, inst) = instantiate_fresh(wb_finish(b))?
+    assert inst.call(mut store, "dispatch", [.I32(6), .I32(7), .I32(0)])? == [.I32(13)]
+    assert inst.call(mut store, "dispatch", [.I32(6), .I32(7), .I32(1)])? == [.I32(42)]
+    for bad in [2i32, 3, 4] { assert (try inst.call(mut store, "dispatch", [.I32(6), .I32(7), .I32(bad)])) is .Err(.Trap(_)) }
+}
+
+test "linear memory loads, stores, grow, copy, fill, data segments, and OOB trap" {
+    let b = wb_new()
+    wb_add_memory(mut b, 1, .Some(2)); b.emit_data_count = true
+    wb_add_active_data(mut b, 16, [0x78, 0x56, 0x34, 0x12])
+    wb_add_passive_data(mut b, [0xAA, 0xBB, 0xCC, 0xDD])
+    let t_i = wb_add_type(mut b, [.I32], [.I32])
+    let t_vi = wb_add_type(mut b, [], [.I32])
+    let t_v = wb_add_type(mut b, [], [])
+    let _ = wb_add_exp_func(mut b, "load32", t_i, [], [0x20, 0, 0x28, 2, 0])
+    let _ = wb_add_exp_func(mut b, "load8s", t_i, [], [0x20, 0, 0x2C, 0, 0])
+    let _ = wb_add_exp_func(mut b, "grow", t_i, [], [0x20, 0, 0x40, 0])
+    let _ = wb_add_exp_func(mut b, "size", t_vi, [], [0x3F, 0])
+    let bulk: Vec<u8> = []
+    push_i32_const(mut bulk, 32); push_i32_const(mut bulk, 0x5A); push_i32_const(mut bulk, 24)
+    push_bytes(mut bulk, [0xFC, 11, 0])
+    push_i32_const(mut bulk, 40); push_i32_const(mut bulk, 16); push_i32_const(mut bulk, 4)
+    push_bytes(mut bulk, [0xFC, 10, 0, 0])
+    push_i32_const(mut bulk, 64); push_bytes(mut bulk, [0x41, 0, 0x41, 4, 0xFC, 8, 1, 0, 0xFC, 9, 1])
+    let _ = wb_add_exp_func(mut b, "bulk", t_v, [], bulk.view_of())
+    let _ = wb_add_exp_func(mut b, "oob_wrap", t_vi, [], [0x41, 0x7F, 0x28, 2, 4])
+    wb_add_export(mut b, "mem", 0x02, 0)
+
+    let (store, inst) = instantiate_fresh(wb_finish(b))?
+    assert inst.call(mut store, "load32", [.I32(16)])? == [.I32(0x1234_5678)]
+    assert inst.call(mut store, "size", [])? == [.I32(1)]
+    assert inst.call(mut store, "grow", [.I32(1)])? == [.I32(1)]
+    assert inst.call(mut store, "size", [])? == [.I32(2)]
+    assert inst.call(mut store, "grow", [.I32(1)])? == [.I32(-1)]
+    let _ = inst.call(mut store, "bulk", [])?
+    assert inst.call(mut store, "load32", [.I32(40)])? == [.I32(0x1234_5678)]
+    assert inst.call(mut store, "load8s", [.I32(32)])? == [.I32(0x5A)]
+    assert inst.call(mut store, "load8s", [.I32(64)])? == [.I32(-86)]
+    assert (try inst.call(mut store, "load32", [.I32(131070)])) is .Err(.Trap(_))
+    assert (try inst.call(mut store, "oob_wrap", [])) is .Err(.Trap(_))
+}
+
+test "numeric i32/i64/f32/f64 IEEE-754 edge cases and traps" {
+    let b = wb_new()
+    let t_i2 = wb_add_type(mut b, [.I32, .I32], [.I32])
+    let t_f2 = wb_add_type(mut b, [.F64, .F64], [.F64])
+    let t_f1 = wb_add_type(mut b, [.F64], [.F64])
+    let t_fi = wb_add_type(mut b, [.F64], [.I32])
+    let t_l1 = wb_add_type(mut b, [.I64], [.I64])
+    let _ = wb_add_exp_func(mut b, "divs", t_i2, [], [0x20, 0, 0x20, 1, 0x6D])
+    let _ = wb_add_exp_func(mut b, "rems", t_i2, [], [0x20, 0, 0x20, 1, 0x6F])
+    let _ = wb_add_exp_func(mut b, "fmin", t_f2, [], [0x20, 0, 0x20, 1, 0xA4])
+    let _ = wb_add_exp_func(mut b, "fmax", t_f2, [], [0x20, 0, 0x20, 1, 0xA5])
+    let _ = wb_add_exp_func(mut b, "near", t_f1, [], [0x20, 0, 0x9E])
+    let _ = wb_add_exp_func(mut b, "csgn", t_f2, [], [0x20, 0, 0x20, 1, 0xA6])
+    let _ = wb_add_exp_func(mut b, "trnc", t_fi, [], [0x20, 0, 0xAA])
+    let _ = wb_add_exp_func(mut b, "tsat", t_fi, [], [0x20, 0, 0xFC, 0x02])
+    let _ = wb_add_exp_func(mut b, "ext8", t_l1, [], [0x20, 0, 0xC2])
+
+    let (store, inst) = instantiate_fresh(wb_finish(b))?
+    assert (try inst.call(mut store, "divs", [.I32(10), .I32(0)])) is .Err(.Trap(_))
+    assert (try inst.call(mut store, "divs", [.I32(std.i32.MIN), .I32(-1)])) is .Err(.Trap(_))
+    assert inst.call(mut store, "rems", [.I32(std.i32.MIN), .I32(-1)])? == [.I32(0)]
+
+    let neg_zero = std.f64.from_bits(0x8000_0000_0000_0000)
+    let .F64(min_z) = inst.call(mut store, "fmin", [.F64(0.0), .F64(neg_zero)])?[0] else { assert false; return }
+    assert min_z.to_bits() == neg_zero.to_bits()
+    let .F64(max_z) = inst.call(mut store, "fmax", [.F64(neg_zero), .F64(0.0)])?[0] else { assert false; return }
+    assert max_z.to_bits() == 0
+    let .F64(mn) = inst.call(mut store, "fmin", [.F64(1.5), .F64(std.f64.NAN)])?[0] else { assert false; return }
+    assert mn.is_nan()
+
+    let near_cases: [(f64, f64); 3] = [(0.5, 0.0), (1.5, 2.0), (2.5, 2.0)]
+    for (x, want) in near_cases {
+        assert inst.call(mut store, "near", [.F64(x)])? == [.F64(want)]
+    }
+    let .F64(nh) = inst.call(mut store, "near", [.F64(-0.5)])?[0] else { assert false; return }
+    assert nh.to_bits() == neg_zero.to_bits()
+    assert inst.call(mut store, "csgn", [.F64(3.25), .F64(-1.0)])? == [.F64(-3.25)]
+    assert (try inst.call(mut store, "trnc", [.F64(std.f64.NAN)])) is .Err(.Trap(_))
+    assert (try inst.call(mut store, "trnc", [.F64(1e20)])) is .Err(.Trap(_))
+    assert inst.call(mut store, "tsat", [.F64(std.f64.NAN)])? == [.I32(0)]
+    assert inst.call(mut store, "tsat", [.F64(1e20)])? == [.I32(std.i32.MAX)]
+    assert inst.call(mut store, "tsat", [.F64(-1e20)])? == [.I32(std.i32.MIN)]
+    assert inst.call(mut store, "ext8", [.I64(0xFF)])? == [.I64(-1)]
+}
+
+priv fn host_log_add(mut store: Store, args: [Val]) -> Result<Vec<Val>, Error> {
+    let .I32(x) = args[0] else { return .Err(.Host("bad arg")) }
+    store.host_log.push(x.to_i64())
+    .Ok([.I32(x + 100)])
+}
+
+test "host imports, start function, and stateful host dispatch" {
+    let b = wb_new()
+    let t_host = wb_add_type(mut b, [.I32], [.I32])
+    let t_void = wb_add_type(mut b, [], [])
+    let _ = wb_add_import_func(mut b, "env", "log_add", t_host)
+    let _ = wb_add_import_func(mut b, "env", "mul_state", t_host)
+    wb_add_global_i32(mut b, true, 0)
+    let f_start = wb_add_func(mut b, t_void, [], [0x41, 7, 0x10, 0, 0x24, 0])
+    let _ = wb_add_exp_func(mut b, "run", t_host, [], [0x23, 0, 0x20, 0, 0x10, 1, 0x6A])
+    b.start = .Some(f_start)
+
+    let store = Store.new()
+    let imports: Vec<HostImport> = [
+        HostImport.func("env", "log_add", [.I32], [.I32], host_log_add),
+        HostImport.host_dispatch("env", "mul_state", [.I32], [.I32], 42),
+    ]
+    let factor: i32 = 3
+    let inst = instantiate_with_host(mut store, move compile(wb_finish(b))?, move imports) { _, hid, args =>
+        if hid == 42 {
+            let .I32(x) = args[0] else { return .Err(.Host("bad arg")) }
+            .Ok([.I32(x * factor)])
+        } else { .Err(.Host("unknown id")) }
+    }?
+    assert store.host_log == [7]
+    let res = inst.call_with_host(mut store, "run", [.I32(5)]) { _, hid, args =>
+        if hid == 42 {
+            let .I32(x) = args[0] else { return .Err(.Host("bad arg")) }
+            .Ok([.I32(x * factor)])
+        } else { .Err(.Host("unknown id")) }
+    }?
+    assert res == [.I32(122)]
+}
+
+test "multi-value function returns and multi-value blocks" {
+    let b = wb_new()
+    let t_swap = wb_add_type(mut b, [.I32, .I64], [.I64, .I32])
+    let t_blk = wb_add_type(mut b, [], [.I32, .I64])
+    let _ = wb_add_exp_func(mut b, "swap", t_swap, [], [
+        0x02, t_blk.to_u8(), 0x20, 0, 0x41, 1, 0x6A, 0x20, 1, 0x42, 2, 0x7C,
+        0x0C, 0, 0x0B, 0x21, 1, 0x21, 0, 0x20, 1, 0x20, 0,
+    ])
+    let (store, inst) = instantiate_fresh(wb_finish(b))?
+    assert inst.call(mut store, "swap", [.I32(10), .I64(20)])? == [.I64(22), .I32(11)]
+}
+
+test "recursion depth limit and fuel limit trap cleanly" {
+    let b = wb_new()
+    let t = wb_add_type(mut b, [], [])
+    let _ = wb_add_exp_func(mut b, "boom", t, [], [0x10, 0])
+    let store = Store.with_limits(32, 0)
+    let inst = instantiate(mut store, move compile(wb_finish(b))?, [])?
+    assert (try inst.call(mut store, "boom", [])) == .Err(.Trap("call stack exhausted"))
+
+    let store2 = Store.with_limits(1024, 500)
+    let inst2 = instantiate(mut store2, move compile(build_sum_i64_wasm())?, [])?
+    assert (try inst2.call(mut store2, "sum", [.I64(100_000)])) == .Err(.Trap("out of fuel"))
+}
+
+// 3. Wasm SIMD128 (0xFD) conformance tests
+
+test "SIMD128 f64x2 dot product and v128 memory load/store" {
+    let (store, inst) = instantiate_fresh(build_simd_f64x2_dot_wasm(4, 8))?
+    let .Some(maddr) = inst.memory_addr("mem") else { assert false; return }
+    let av: [f64; 4] = [1.5, 2.5, 3.5, 4.5]
+    let bv: [f64; 4] = [2.0, 4.0, 6.0, 8.0]
+    for i in 0..4 {
+        store.memories[maddr.to_u64()].data.put_u64_le(i * 8, av[i].to_bits())
+        store.memories[maddr.to_u64()].data.put_u64_le(64 + i * 8, bv[i].to_bits())
+    }
+    assert inst.call(mut store, "dot", [.I32(0), .I32(64), .I32(2)])? == [.F64(70.0)]
+}
+
+test "SIMD128 i32x4 vector sum, f32x4 math, i8x16 swizzle, v128 bitselect, lane ops" {
+    let b = wb_new()
+    wb_add_memory(mut b, 1, .None)
+    let t_v2_i32 = wb_add_type(mut b, [.V128, .V128], [.I32])
+    let t_v2_v = wb_add_type(mut b, [.V128, .V128], [.V128])
+    let t_v3_v = wb_add_type(mut b, [.V128, .V128, .V128], [.V128])
+
+    let body_i32: Vec<u8> = [0x20, 0, 0x20, 1]; push_fd_op(mut body_i32, 174)
+    push_bytes(mut body_i32, [0x41, 2]); push_fd_op(mut body_i32, 17); push_fd_op(mut body_i32, 181)
+    push_bytes(mut body_i32, [0x21, 0])
+    for lane in 0u8..4u8 {
+        push_bytes(mut body_i32, [0x20, 0]); push_fd_op(mut body_i32, 27); body_i32.push(lane)
+        if lane > 0 { body_i32.push(0x6A) }
+    }
+    let _ = wb_add_exp_func(mut b, "i32sum", t_v2_i32, [], body_i32.view_of())
+
+    let body_swiz: Vec<u8> = [0x41, 0, 0x20, 0, 0x20, 1]; push_fd_op(mut body_swiz, 14)
+    push_fd_op(mut body_swiz, 11); push_bytes(mut body_swiz, [4, 0, 0x41, 0])
+    push_fd_op(mut body_swiz, 0); push_bytes(mut body_swiz, [4, 0])
+    let _ = wb_add_exp_func(mut b, "swiz", t_v2_v, [], body_swiz.view_of())
+
+    let body_bsel: Vec<u8> = [0x20, 0, 0x20, 1, 0x20, 2]; push_fd_op(mut body_bsel, 82)
+    let _ = wb_add_exp_func(mut b, "bsel", t_v3_v, [], body_bsel.view_of())
+
+    let body_f32: Vec<u8> = [0x20, 0, 0x20, 1]; push_fd_op(mut body_f32, 228)
+    push_f32_const(mut body_f32, 10.0f32); push_fd_op(mut body_f32, 32); body_f32.push(0)
+    let _ = wb_add_exp_func(mut b, "f32ops", t_v2_v, [], body_f32.view_of())
+
+    let (store, inst) = instantiate_fresh(wb_finish(b))?
+    assert inst.call(mut store, "i32sum", [.V128(V128.from_i32x4(1, 2, 3, 4)), .V128(V128.from_i32x4(10, 20, 30, 40))])? == [.I32(220)]
+
+    let tbl = V128.from_bytes([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160])
+    let idx = V128.from_bytes([3, 2, 1, 0, 16, 255, 15, 7, 0, 0, 0, 0, 0, 0, 0, 0])
+    let .V128(sw_v) = inst.call(mut store, "swiz", [.V128(tbl), .V128(idx)])?[0] else { assert false; return }
+    let exp_sw: [u8; 8] = [40, 30, 20, 10, 0, 0, 160, 80]
+    for i in 0..8 { assert sw_v.u8_lane(i.to_u32()) == exp_sw[i] }
+
+    let ba = V128.from_u64x2(0xFFFF_0000_FFFF_0000, 0xAAAA_AAAA_AAAA_AAAA)
+    let bb = V128.from_u64x2(0x0000_FFFF_0000_FFFF, 0x5555_5555_5555_5555)
+    let bm = V128.from_u64x2(0xFF00_FF00_FF00_FF00, 0xFFFF_FFFF_0000_0000)
+    assert inst.call(mut store, "bsel", [.V128(ba), .V128(bb), .V128(bm)])? == [.V128(V128.from_u64x2(0xFF00_00FF_FF00_00FF, 0xAAAA_AAAA_5555_5555))]
+    assert inst.call(mut store, "f32ops", [.V128(V128.from_f32x4(1.0f32, 2.0f32, 3.0f32, 4.0f32)), .V128(V128.from_f32x4(0.5f32, 0.5f32, 0.5f32, 0.5f32))])? == [.V128(V128.from_f32x4(10.0f32, 2.5f32, 3.5f32, 4.5f32))]
+}
+
+test "custom section decoding and out-of-order section rejection" {
+    let raw = build_fib_wasm()
+    let payload: Vec<u8> = []
+    push_name(mut payload, "name"); push_bytes(mut payload, [1, 2, 3])
+    push_section(mut raw, 0, payload.view_of())
+    let m = compile(raw)?
+    assert m.customs.len() == 1 && m.customs[0].name == "name" && m.customs[0].data == [1, 2, 3]
+
+    let bad = build_fib_wasm()
+    push_section(mut bad, 1, [0x01, 0x60, 0x00, 0x00])
+    assert_decode_err(bad.view_of())
+}
+
+test "imported memory, overlapping memory.copy, and table bulk operations" {
+    let store = Store.new()
+    let maddr = store.add_memory(move Memory.new(1, .Some(4))?)
+    for i in 0..16 { store.memories[maddr.to_u64()].data[i] = (i + 1).to_u8() }
+
+    let b = wb_new()
+    wb_add_import_memory(mut b, "env", "mem", 1, .Some(4))
+    wb_add_table(mut b, .FuncRef, 2, .Some(6))
+    let t_void = wb_add_type(mut b, [], [])
+    let t_i32 = wb_add_type(mut b, [], [.I32])
+    let f_id = wb_add_exp_func(mut b, "id", t_i32, [], [0x41, 77 & 0x3F])
+    let _ = wb_add_exp_func(mut b, "copy", t_void, [], [0x41, 4, 0x41, 0, 0x41, 8, 0xFC, 10, 0, 0])
+    let _ = wb_add_exp_func(mut b, "tgrow", t_i32, [], [0xD2, f_id.to_u8(), 0x41, 2, 0xFC, 15, 0, 0x1A, 0xFC, 16, 0])
+
+    let inst = instantiate(mut store, move compile(wb_finish(b))?, [HostImport.memory("env", "mem", maddr)])?
+    let _ = inst.call(mut store, "copy", [])?
+    for i in 0..8 { assert store.memories[maddr.to_u64()].data[4 + i] == (i + 1).to_u8() }
+    assert inst.call(mut store, "tgrow", [])? == [.I32(4)]
+}
+
+test "i64 bitwise/rotate/extend and f32 reinterpret/promote/demote" {
+    let b = wb_new()
+    let t_i64 = wb_add_type(mut b, [.I64], [.I64])
+    let t_f32_i32 = wb_add_type(mut b, [.F32], [.I32])
+    let t_f32_f64 = wb_add_type(mut b, [.F32], [.F64])
+    let _ = wb_add_exp_func(mut b, "bits", t_i64, [], [0x20, 0, 0x79, 0x20, 0, 0x7A, 0x7C, 0x20, 0, 0x7B, 0x7C])
+    let _ = wb_add_exp_func(mut b, "rotl", t_i64, [], [0x20, 0, 0x42, 4, 0x89])
+    let _ = wb_add_exp_func(mut b, "reint", t_f32_i32, [], [0x20, 0, 0xBC])
+    let _ = wb_add_exp_func(mut b, "prom", t_f32_f64, [], [0x20, 0, 0xBB])
+    let (store, inst) = instantiate_fresh(wb_finish(b))?
+    assert inst.call(mut store, "bits", [.I64(0xF0)])? == [.I64(64)]
+    assert inst.call(mut store, "rotl", [.I64(0x1234_5678_9ABC_DEF0)])? == [.I64(0x2345_6789_ABCD_EF01)]
+    assert inst.call(mut store, "reint", [.F32(1.0f32)])? == [.I32(0x3F80_0000)]
+    assert inst.call(mut store, "prom", [.F32(1.5f32)])? == [.F64(1.5)]
+}
+
+test "SIMD128 shuffle, sat_add, dot_i16x8_s, load_splat, load/store_lane, bitmask/all_true" {
+    let b = wb_new()
+    wb_add_memory(mut b, 1, .None)
+    let t_v2_v = wb_add_type(mut b, [.V128, .V128], [.V128])
+    let t_v_i32 = wb_add_type(mut b, [.V128], [.I32])
+    let t_i32_v = wb_add_type(mut b, [.I32], [.V128])
+
+    let body_sat: Vec<u8> = [0x20, 0, 0x20, 1]; push_fd_op(mut body_sat, 112)
+    let body_dot16: Vec<u8> = [0x20, 0, 0x20, 1]; push_fd_op(mut body_dot16, 186)
+    let body_bm: Vec<u8> = [0x20, 0]; push_fd_op(mut body_bm, 164)
+    let body_splat: Vec<u8> = [0x20, 0]; push_fd_op(mut body_splat, 9); push_bytes(mut body_splat, [2, 0])
+    let body_shuf: Vec<u8> = [0x20, 0, 0x20, 1]; push_fd_op(mut body_shuf, 13)
+    for k in 0..8 { body_shuf.push(k.to_u8()) }
+    for k in 0..8 { body_shuf.push((16 + k).to_u8()) }
+
+    let _ = wb_add_exp_func(mut b, "sat", t_v2_v, [], body_sat.view_of())
+    let _ = wb_add_exp_func(mut b, "dot16", t_v2_v, [], body_dot16.view_of())
+    let _ = wb_add_exp_func(mut b, "bm", t_v_i32, [], body_bm.view_of())
+    let _ = wb_add_exp_func(mut b, "splat", t_i32_v, [], body_splat.view_of())
+    let _ = wb_add_exp_func(mut b, "shuf", t_v2_v, [], body_shuf.view_of())
+    wb_add_export(mut b, "mem", 0x02, 0)
+
+    let (store, inst) = instantiate_fresh(wb_finish(b))?
+    let s1 = V128.from_bytes([200, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    let s2 = V128.from_bytes([100, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    let .V128(sv) = inst.call(mut store, "sat", [.V128(s1), .V128(s2)])?[0] else { assert false; return }
+    assert sv.u8_lane(0) == 255 && sv.u8_lane(1) == 30
+
+    let d1 = V128.from_simd_i16x8(std.simd.i16x8.from_array([1, 2, 5, 6, -3, 4, 10, 20]))
+    let d2 = V128.from_simd_i16x8(std.simd.i16x8.from_array([3, 4, 7, 8, 2, 5, -1, 2]))
+    assert inst.call(mut store, "dot16", [.V128(d1), .V128(d2)])? == [.V128(V128.from_i32x4(11, 83, 14, 30))]
+    assert inst.call(mut store, "bm", [.V128(V128.from_i32x4(-1, 5, -100, 0))])? == [.I32(5)]
+
+    let .Some(maddr) = inst.memory_addr("mem") else { assert false; return }
+    store.memories[maddr.to_u64()].data.put_u32_le(0, 0xDEAD_BEEF)
+    assert inst.call(mut store, "splat", [.I32(0)])? == [.V128(V128.from_u32x4(0xDEAD_BEEF, 0xDEAD_BEEF, 0xDEAD_BEEF, 0xDEAD_BEEF))]
+    assert inst.call(mut store, "shuf", [.V128(V128.from_u64x2(0x0102_0304_0506_0708, 0)), .V128(V128.from_u64x2(0x1112_1314_1516_1718, 0))])? == [.V128(V128.from_u64x2(0x0102_0304_0506_0708, 0x1112_1314_1516_1718))]
+}
+
+// 4. Benchmarks (`blood bench pkg/wasm --samples 5`)
+
+pub fn bench_wasm_fib25(mut b: std.perf.Bencher) -> u64 {
+    let .Ok((store, inst)) = try instantiate_fresh(build_fib_wasm()) else { return 0 }
+    let acc: u64 = 0
+    while b.step() {
+        let .Ok(res) = try inst.call(mut store, "fib", [.I32(25)]) else { return 0 }
+        if res[0] is .I32(v) { acc = acc.wrapping_add(v.cast_unsigned().to_u64()) }
+    }
+    acc
+}
+
+pub fn bench_wasm_sum_100k(mut b: std.perf.Bencher) -> u64 {
+    let .Ok((store, inst)) = try instantiate_fresh(build_sum_i64_wasm()) else { return 0 }
+    let acc: u64 = 0
+    while b.step() {
+        let .Ok(res) = try inst.call(mut store, "sum", [.I64(100_000)]) else { return 0 }
+        if res[0] is .I64(v) { acc = acc.wrapping_add(v.cast_unsigned()) }
+    }
+    acc
+}
+
+pub fn bench_wasm_simd_dot_10k(mut b: std.perf.Bencher) -> u64 {
+    let .Ok((store, inst)) = try instantiate_fresh(build_simd_f64x2_dot_wasm(4, 8)) else { return 0 }
+    let .Some(maddr) = inst.memory_addr("mem") else { return 0 }
+    for i in 0u64..10_000u64 {
+        let x = (i % 97).to_f64() * 0.25
+        let y = ((i + 13) % 89).to_f64() * 0.5
+        store.memories[maddr.to_u64()].data.put_u64_le(i * 8, x.to_bits())
+        store.memories[maddr.to_u64()].data.put_u64_le(80_000 + i * 8, y.to_bits())
+    }
+    let acc: u64 = 0
+    while b.step() {
+        let .Ok(res) = try inst.call(mut store, "dot", [.I32(0), .I32(80_000), .I32(5_000)]) else { return 0 }
+        if res[0] is .F64(v) { acc = acc.wrapping_add(v.to_bits()) }
+    }
+    acc
+}
+
+// 5. JS Host-Bridge + Wasm -> Pure Safe Blood -> LLVM -O3 Proof
+
+priv fn wasm_test_host_add(mut _store: Store, args: [Val]) -> Result<Vec<Val>, Error> {
+    let .I32(a) = args[0] else { return .Err(.Host("expected i32")) }
+    let .I32(b) = args[1] else { return .Err(.Host("expected i32")) }
+    .Ok([.I32(a + b)])
+}
+
+test "WebAssembly JS host bridge API (validate, ModuleInfo, JsMemory, JsTable, JsGlobal, instantiate)" {
+    let fib_bytes = build_fib_wasm()
+    assert (try parse_module(fib_bytes)).is_ok() && !(try parse_module([0x00, 0x62, 0x61, 0x64, 0x01, 0x00, 0x00, 0x00])).is_ok()
+    let jm = JsModule.compile(fib_bytes)?
+    assert jm.exports().len() == 1 && jm.exports()[0].name == "fib" && jm.exports()[0].kind_str == "function"
+    assert jm.imports().is_empty() && jm.info.func_count == 1 && !jm.info.has_start
+
+    let store = Store.new()
+    let inst1 = instantiate_with_imports(mut store, jm, move JsImports.new())?
+    let inst2 = instantiate_with_imports(mut store, jm, move JsImports.new())?
+    assert inst1.call(mut store, "fib", [.I32(10)])? == [.I32(55)]
+    assert inst2.call(mut store, "fib", [.I32(12)])? == [.I32(144)]
+
+    let mem = JsMemory.new(mut store, JsMemoryDescriptor { initial: 1, maximum: .Some(2) })?
+    assert mem.page_count(store)? == 1 && mem.byte_length(store)? == 65536
+    mem.write_bytes(mut store, 16, [0xDE, 0xAD, 0xBE, 0xEF])?
+    assert mem.read_bytes(store, 16, 4)? == [0xDE, 0xAD, 0xBE, 0xEF]
+    let buf = mem.buffer_bytes(store)?
+    assert buf.len() == 65536 && buf[16] == 0xDE && buf[19] == 0xEF
+    assert mem.grow(mut store, 1)? == 1 && mem.page_count(store)? == 2
+    assert (try mem.grow(mut store, 1)) is .Err(.Trap(_))
+
+    let tbl = JsTable.new(mut store, JsTableDescriptor { element: .FuncRef, initial: 2, maximum: .Some(4) })?
+    assert tbl.length(store)? == 2 && tbl.get(store, 0)? == .FuncRef(.None)
+    tbl.set(mut store, 1, .FuncRef(.Some(7)))?
+    assert tbl.get(store, 1)? == .FuncRef(.Some(7))
+    assert tbl.grow(mut store, 2, .FuncRef(.None))? == 2 && tbl.length(store)? == 4
+    assert (try tbl.grow(mut store, 1, .FuncRef(.None))) is .Err(.Trap(_))
+    assert (try tbl.get(store, 99)) is .Err(.Trap(_))
+    assert (try tbl.set(mut store, 0, .I32(5))) is .Err(.Trap(_))
+
+    let gm = JsGlobal.new(mut store, JsGlobalDescriptor { value: .I32, mutable: true }, .I32(10))?
+    assert gm.get(store)? == .I32(10)
+    gm.set(mut store, .I32(42))?
+    assert gm.get(store)? == .I32(42)
+    let gi = JsGlobal.new(mut store, JsGlobalDescriptor { value: .I32, mutable: false }, .I32(7))?
+    assert (try gi.set(mut store, .I32(8))) is .Err(.Trap(_))
+
+    let b = wb_new()
+    let t_bin = wb_add_type(mut b, [.I32, .I32], [.I32])
+    let _ = wb_add_import_func(mut b, "env", "add", t_bin)
+    wb_add_import_memory(mut b, "env", "mem", 1, .Some(4))
+    let _ = wb_add_exp_func(mut b, "run", t_bin, [], [0x20, 0, 0x20, 1, 0x10, 0])
+    let mod_imp_bytes = wb_finish(b)
+    let info = inspect_bytes(mod_imp_bytes)?
+    assert info.imports.len() == 2 && info.imports[0].name == "add" && info.imports[1].name == "mem"
+
+    let imps = JsImports.new()
+    imps.add_func("env", "add", [.I32, .I32], [.I32], wasm_test_host_add)
+    imps.add_memory("env", "mem", mem)
+    let (_, inst_imp) = instantiate_bytes_with_imports(mut store, mod_imp_bytes, move imps)?
+    assert inst_imp.call(mut store, "run", [.I32(19), .I32(23)])? == [.I32(42)]
+    assert js_number_to_val(.I32, 42.9)? == .I32(42) && js_number_to_val(.F64, 3.5)? == .F64(3.5)
+    assert val_to_js_number(.I32(-7))? == -7.0
+    assert (try js_number_to_val(.I64, 1.0)) is .Err(.Host(_))
+}
+
+test "Wasm -> Pure Safe Blood emitter invariants (caps:[], zero unsafe, std.simd, structured CFG)" {
+    let cases: [(str, Vec<u8>); 5] = [
+        ("wasm_fib", build_fib_wasm()),
+        ("wasm_sum", build_sum_i64_wasm()),
+        ("wasm_dot", build_simd_f64x2_dot_wasm(32, 64)),
+        ("wasm_fsm", build_br_table_fsm_wasm()),
+        ("wasm_mem", build_mem_sort_checksum_wasm()),
+    ]
+    let all_em: Vec<EmittedModule> = []
+    for (name, bytes) in cases {
+        let em = emit_blood_from_bytes(bytes.view_of(), EmitConfig { package_name: name.clone(), namespace_name: name.clone() })?
+        assert em.manifest.contains("caps: []") && em.manifest.contains("deps: []")
+        assert !em.manifest.contains("ffi") && !em.manifest.contains("unsafe")
+        assert !em.source.contains("unsafe") && !em.source.contains("extern")
+        assert em.source.contains("pub struct WasmAotInstance") && em.source.contains("pub fn WasmAotInstance.call_export")
+        all_em.push(move em)
+    }
+    assert all_em[0].structured_funcs >= 1 && all_em[1].structured_funcs >= 1 && all_em[2].structured_funcs >= 1
+    assert all_em[2].simd_op_count >= 5
+    assert all_em[2].source.contains("std.simd.f64x2.load") && all_em[2].source.contains("std.simd.f64x2.mul") && all_em[2].source.contains("std.simd.f64x2.add")
+    assert (try emit_blood_from_bytes([0x00, 0x62, 0x61, 0x64, 0x01, 0x00, 0x00, 0x00], EmitConfig {})) is .Err(.Decode(_))
+}
+
+priv fn host_bias(mut _store: Store, args: [Val]) -> Result<Vec<Val>, Error> {
+    let .I32(x) = args[0] else { return .Err(.Host("bad arg")) }
+    .Ok([.I32(x + 3i32)])
+}
+
+test "Wasm AOT imported host functions emit parameter-bound trampolines (caps:[], zero unsafe)" {
+    let bytes = build_import_math_wasm()
+    assert compile(bytes)?.imported_func_count == 2u32
+    let em = emit_blood_from_bytes(bytes, EmitConfig { package_name: "wasm_imp", namespace_name: "wasm_imp" })?
+    assert em.manifest.contains("caps: []") && !em.source.contains("unsafe")
+    for needle in [
+        "wasm_import_0", "wasm_import_1", "new_with_host",
+        "priv fn wasm_import_0(host: fn(u32, [WasmVal]) -> Result<Vec<WasmVal>, WasmTrap>",
+        "priv fn wasm_import_1(host: fn(u32, [WasmVal]) -> Result<Vec<WasmVal>, WasmTrap>, p0: i32, p1: i32)",
+        "priv fn wasm_construct_WasmAotInstance(",
+    ] { assert em.source.contains(needle) }
+
+    let store = Store.new()
+    let imports: Vec<HostImport> = [
+        HostImport.func("env", "bias", [.I32], [.I32], host_bias),
+        HostImport.func("env", "add", [.I32, .I32], [.I32], wasm_test_host_add),
+    ]
+    let inst = instantiate_with_host(mut store, move compile(bytes)?, move imports) { _, _, _ => .Err(.Host("unused")) }?
+    assert inst.call(mut store, "calc", [.I32(10), .I32(5)])? == [.I32(18)]
+}
+
+// Native verification helpers (`test_caps: [.Fs, .Process, .Env, .Stdio]`)
+
+priv fn aot_exit_code(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code,
+        .Signal { number } => 128u8 + (if number > 127u8 { 127u8 } else { number }),
+        .Unknown => 1u8,
+    }
+}
+
+priv fn aot_has_stat(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.stat(path)).ok() ?? return false
+    st.kind == kind
+}
+
+priv fn aot_build_env(store_dir: str) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Fs } {
+    let env_map: Map<str, str> = Map.new()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BLOOD_DB" { env_map.insert(pair.0.clone(), pair.1.clone()) }
+    }
+    let home = env_map.lookup("HOME") ?? ""
+    let path_val = env_map.lookup("PATH") ?? ""
+    let extras: Vec<str> = [
+        "/home/linuxbrew/.linuxbrew/opt/llvm/bin", "/home/linuxbrew/.linuxbrew/opt/lld/bin",
+        "/usr/local/bin", "/usr/bin", "/bin",
+    ]
+    if !home.is_empty() { extras.push(std.path.join(home, ".local/bin")); extras.push(std.path.join(home, ".blood/bin")) }
+    for d in extras {
+        if !d.is_empty() && aot_has_stat(d, .Dir) && !path_val.split(":").contains(d) {
+            path_val = if path_val.is_empty() { d.clone() } else { "$path_val:$d" }
+        }
+    }
+    env_map.insert("PATH", path_val.clone())
+    env_map.insert("BLOOD_DB", store_dir.clone())
+    let out: Vec<str> = []
+    for k in env_map.keys_view() { if env_map.get_view(k) is .Some(v) { out.push("$k=$v") } }
+    (move out, path_val)
+}
+
+priv fn aot_run_cmd(program: str, args: Vec<str>, cwd: str, store_dir: str) -> std.sys.Output needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let (env_vars, path_val) = aot_build_env(store_dir)
+    let resolved = program.clone()
+    if !program.contains("/") {
+        for dir in path_val.split(":") {
+            let cand = std.path.join(dir, program)
+            if !dir.is_empty() && aot_has_stat(cand, .File) { resolved = move cand; break }
+        }
+    }
+    std.sys.Process.run_status(std.sys.Command {
+        program: resolved, args: args.clone(), cwd: cwd.clone(), env: .Some(move env_vars),
+        stdout: .Capture, stderr: .Capture, timeout_ns: 0u64,
+    })?
+}
+
+priv fn aot_write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw: [u8] = text
+    std.sys.Fs.write_atomic(path, raw)?
+}
+
+priv fn aot_write_pkg(ws_dir: str, em: EmittedModule) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pdir = std.path.join(ws_dir, "pkg/${em.package_name}")
+    std.sys.Fs.make_dir_all(pdir)?
+    aot_write_file(std.path.join(pdir, "package.blood"), em.manifest)?
+    aot_write_file(std.path.join(pdir, "module.blood"), em.source)?
+}
+
+priv fn aot_log(msg: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$msg\n") }
+
+priv fn aot_assert_ok(label: str, out: std.sys.Output) needs { std.sys.Stdio } {
+    if aot_exit_code(out.status) != 0u8 {
+        aot_log("$label failed (code ${aot_exit_code(out.status)}):\n${out.stdout}\n${out.stderr}")
+        assert false
+    }
+}
+
+priv fn aot_parse_kv(lines: [str], key: str) -> Option<str> {
+    let prefix = "$key="
+    for line in lines {
+        if line.starts_with(prefix) { let v: view str = line[prefix.len()..line.len()]; return .Some(v.to_owned()) }
+    }
+    .None
+}
+
+priv fn aot_fmt_ms(ns: u64) -> str {
+    let h = (ns + 5_000u64) / 10_000u64
+    let frac = h % 100u64
+    "${h / 100u64}.${if frac < 10u64 { "0$frac" } else { "$frac" }} ms"
+}
+
+priv fn aot_fmt_speedup(interp_ns: u64, aot_ns: u64) -> str {
+    let d = if aot_ns == 0u64 { 1u64 } else { aot_ns }
+    let t = (interp_ns * 10u64 + d / 2u64) / d
+    "${t / 10u64}.${t % 10u64}x"
+}
+
+@tag("slow-aot")
+test "Wasm -> Pure Safe Blood -> LLVM -O3 live check, 0-lint, bit-exact parity & speedup proof" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+    let td = std.r#test.TempDir.with_prefix("wasm-aot-verify")?
+    let temp_dir = std.r#test.TempDir.path(td)
+    let run_dir = "$temp_dir/workspace"
+    let db_dir = "$temp_dir/blood-db"
+    defer std.r#test.TempDir.close_quiet(move td)
+    std.sys.Fs.make_dir_all(run_dir)?; std.sys.Fs.make_dir_all(db_dir)?
+
+    let fib_wasm = build_fib_wasm()
+    let sum_wasm = build_sum_i64_wasm()
+    let dot_wasm = build_simd_f64x2_dot_wasm(32, 64)
+    let fsm_wasm = build_br_table_fsm_wasm()
+    let mem_wasm = build_mem_sort_checksum_wasm()
+    let ops_wasm = build_numeric_simd_parity_wasm()
+
+    aot_write_file(std.path.join(run_dir, "workspace.blood"), "Workspace {\n    members: [\"pkg/*\"]\n}\n")?
+    let mods: [(str, [u8]); 6] = [
+        ("wasm_fib", fib_wasm.view_of()), ("wasm_sum", sum_wasm.view_of()),
+        ("wasm_simd_dot", dot_wasm.view_of()), ("wasm_fsm", fsm_wasm.view_of()),
+        ("wasm_mem", mem_wasm.view_of()), ("wasm_ops", ops_wasm.view_of()),
+    ]
+    for (name, bytes) in mods {
+        aot_write_pkg(run_dir, emit_blood_from_bytes(bytes, EmitConfig { package_name: name.clone(), namespace_name: name.clone() })?)?
+    }
+
+    let runner_dir = std.path.join(run_dir, "pkg/runner")
+    std.sys.Fs.make_dir_all(runner_dir)?
+    let runner_manifest = """
+Package {
+    name: "runner"
+    version: "0.1.0"
+    entry: "runner.main"
+    caps: [.Stdio, .Env]
+    deps: [Dep { name: "wasm_fib" }, Dep { name: "wasm_sum" }, Dep { name: "wasm_simd_dot" }, Dep { name: "wasm_fsm" }, Dep { name: "wasm_mem" }, Dep { name: "wasm_ops" }]
+}
+"""
+    let runner_src = """
+namespace runner
+priv fn out_line(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$$s\n") }
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv } {
+        let args = std.os.args()
+        let fib_n: i32 = if args.len() > 0u64 { (try std.num.parse_i64(args[0])).ok() ?? 35i64 } else { 35i64 }.to_i32()
+        let sum_n: i64 = if args.len() > 1u64 { (try std.num.parse_i64(args[1])).ok() ?? 10_000_000i64 } else { 10_000_000i64 }
+        let dot_pairs: i32 = if args.len() > 2u64 { (try std.num.parse_i64(args[2])).ok() ?? 50_000i64 } else { 50_000i64 }.to_i32()
+        let fsm_steps: i32 = if args.len() > 3u64 { (try std.num.parse_i64(args[3])).ok() ?? 500_000i64 } else { 500_000i64 }.to_i32()
+
+        let i_fib = wasm_fib.WasmAotInstance.new()
+        let t_fib0 = std.perf.now_ns()
+        let .Ok(fib_res) = try i_fib.fib(fib_n) else { return 2u8 }
+        let t_fib_ns = std.perf.now_ns() - t_fib0
+        let .Ok(fib_disp) = i_fib.call_export("fib", [.I32(10i32)]) else { return 3u8 }
+        if fib_disp != [.I32(55i32)] { return 4u8 }
+        out_line("fib_res=$$fib_res"); out_line("fib_ns=$$t_fib_ns")
+
+        let i_sum = wasm_sum.WasmAotInstance.new()
+        let t_sum0 = std.perf.now_ns()
+        let sum_res = i_sum.sum(sum_n)
+        let t_sum_ns = std.perf.now_ns() - t_sum0
+        out_line("sum_res=$$sum_res"); out_line("sum_ns=$$t_sum_ns")
+
+        let i_dot = wasm_simd_dot.WasmAotInstance.new()
+        let n_elems = dot_pairs.to_u64() * 2u64
+        let base_b = n_elems * 8u64
+        for idx in 0u64..n_elems {
+            i_dot.mem.put_u64_le(idx * 8u64, ((idx % 97u64).to_f64() * 0.25).to_bits())
+            i_dot.mem.put_u64_le(base_b + idx * 8u64, (((idx + 13u64) % 89u64).to_f64() * 0.5).to_bits())
+        }
+        let t_dot0 = std.perf.now_ns()
+        let .Ok(dot_res) = try i_dot.dot(0i32, base_b.to_i32(), dot_pairs) else { return 8u8 }
+        let t_dot_ns = std.perf.now_ns() - t_dot0
+        out_line("dot_bits=$${dot_res.to_bits()}"); out_line("dot_ns=$$t_dot_ns")
+
+        let i_fsm = wasm_fsm.WasmAotInstance.new()
+        let .Ok(sw0) = try i_fsm.switch_once(0i32) else { return 10u8 }
+        let .Ok(sw1) = try i_fsm.switch_once(1i32) else { return 11u8 }
+        let .Ok(sw2) = try i_fsm.switch_once(2i32) else { return 12u8 }
+        let .Ok(swd) = try i_fsm.switch_once(77i32) else { return 13u8 }
+        if sw0 != 10i32 || sw1 != 20i32 || sw2 != 30i32 || swd != 99i32 { return 14u8 }
+        let t_fsm0 = std.perf.now_ns()
+        let .Ok(fsm_res) = try i_fsm.run_fsm(fsm_steps, 0i32) else { return 15u8 }
+        let t_fsm_ns = std.perf.now_ns() - t_fsm0
+        out_line("fsm_res=$$fsm_res"); out_line("fsm_ns=$$t_fsm_ns")
+
+        let .Ok(i_mem) = try wasm_mem.WasmAotInstance.new() else { return 16u8 }
+        let .Ok(init_w) = try i_mem.load32(0i32) else { return 17u8 }
+        if init_w != 0x1234_5678i32 { return 18u8 }
+        for k in 0u64..256u64 {
+            let v: i32 = ((255u64 - k) * 37u64 % 256u64).to_i32() - 128i32
+            i_mem.mem.put_u32_le(1024u64 + k * 4u64, v.cast_unsigned())
+        }
+        let t_sort0 = std.perf.now_ns()
+        let .Ok(_) = try i_mem.bubble_sort(1024i32, 256i32) else { return 19u8 }
+        let .Ok(csum_res) = try i_mem.checksum(1024i32, 256i32) else { return 20u8 }
+        let t_sort_ns = std.perf.now_ns() - t_sort0
+        out_line("csum_res=$$csum_res"); out_line("sort_ns=$$t_sort_ns")
+
+        let .Ok(new_pages) = try i_mem.mem_ops() else { return 21u8 }
+        if new_pages != 2i32 { return 22u8 }
+        let .Ok(copied_w) = try i_mem.load32(80i32) else { return 23u8 }
+        if copied_w != 0x1234_5678i32 { return 24u8 }
+        if !((try i_mem.load32(131070i32)) is .Err(.OutOfBoundsMemory)) { return 25u8 }
+        if !((try i_mem.oob_wrap()) is .Err(.OutOfBoundsMemory)) { return 26u8 }
+        let .Ok(ci0) = try i_mem.dispatch(6i32, 7i32, 0i32) else { return 27u8 }
+        let .Ok(ci1) = try i_mem.dispatch(6i32, 7i32, 1i32) else { return 28u8 }
+        if ci0 != 13i32 || ci1 != 42i32 { return 29u8 }
+        if !((try i_mem.dispatch(6i32, 7i32, 2i32)) is .Err(.IndirectCallTypeMismatch)) { return 30u8 }
+        if !((try i_mem.dispatch(6i32, 7i32, 3i32)) is .Err(.UninitializedElement)) { return 31u8 }
+        if !((try i_mem.dispatch(6i32, 7i32, 4i32)) is .Err(.UndefinedElement)) { return 32u8 }
+        let mv = i_mem.swap_mv(21i32, 99i64)
+        if mv.0 != 100i64 || mv.1 != 42i32 { return 34u8 }
+        if i_mem.bump_global(5i32) != 15i32 || i_mem.bump_global(-3i32) != 12i32 { return 37u8 }
+        if !((try i_mem.div_s(10i32, 0i32)) is .Err(.IntegerDivideByZero)) { return 38u8 }
+        if !((try i_mem.div_s(std.i32.MIN, -1i32)) is .Err(.IntegerOverflow)) { return 39u8 }
+
+        let i_ops = wasm_ops.WasmAotInstance.new()
+        let b_res = i_ops.bitops(0x0000_00F0i32)
+        let r_res = i_ops.rot(0x1234_5678i32, 5i32)
+        if i_ops.nearest(2.5) != 2.0 { return 40u8 }
+        if !((try i_ops.trunc_s(0.0 / 0.0)) is .Err(.InvalidConversionToInteger)) { return 41u8 }
+        if !((try i_ops.trunc_s(1e20)) is .Err(.IntegerOverflow)) { return 42u8 }
+        if (i_ops.sat_add_u(wasm_ops.WasmV128 { lo: 200u64, hi: 0u64 }, wasm_ops.WasmV128 { lo: 100u64, hi: 0u64 }).lo & 0xFFu64) != 255u64 { return 43u8 }
+        if i_ops.bm(wasm_ops.WasmV128 { lo: 0x0000_0005_FFFF_FFFFu64, hi: 0x0000_0000_FFFF_FF9Cu64 }) != 5i32 { return 44u8 }
+        let sh_res = i_ops.shuf(wasm_ops.WasmV128 { lo: 0x0102_0304_0506_0708u64, hi: 0u64 }, wasm_ops.WasmV128 { lo: 0x1112_1314_1516_1718u64, hi: 0u64 })
+        if sh_res.lo != 0x0102_0304_0506_0708u64 || sh_res.hi != 0x1112_1314_1516_1718u64 { return 45u8 }
+        out_line("ops_bit=$$b_res"); out_line("ops_rot=$$r_res"); out_line("traps=ok")
+        0u8
+    }
+}
+"""
+    aot_write_file(std.path.join(runner_dir, "package.blood"), runner_manifest)?
+    aot_write_file(std.path.join(runner_dir, "main.blood"), runner_src)?
+
+    let pkgs = ["pkg/wasm_fib", "pkg/wasm_sum", "pkg/wasm_simd_dot", "pkg/wasm_fsm", "pkg/wasm_mem", "pkg/wasm_ops"]
+    let check_args: Vec<str> = ["check"]; for p in pkgs { check_args.push(p.clone()) }
+    aot_assert_ok("blood check", aot_run_cmd("blood", check_args, run_dir, db_dir)?)
+    let lint_args: Vec<str> = ["lint"]; for p in pkgs { lint_args.push(p.clone()) }
+    let lint_out = aot_run_cmd("blood", lint_args, run_dir, db_dir)?
+    aot_assert_ok("blood lint", lint_out)
+    assert lint_out.stdout.contains("0 lint findings")
+
+    let bin_path = std.path.join(run_dir, "wasm_aot_runner")
+    aot_assert_ok("blood build", aot_run_cmd("blood", ["build", "pkg/runner", "--release", "--opt", "3", "--lto", "off", "-o", bin_path.clone()], run_dir, db_dir)?)
+    let run_out = aot_run_cmd(bin_path, ["35", "10000000", "50000", "500000"], run_dir, db_dir)?
+    aot_assert_ok("native AOT runner", run_out)
+
+    let lines = run_out.stdout.lines()
+    assert aot_parse_kv(lines, "traps") == .Some("ok")
+    let aot_fib_res = std.num.parse_i64(aot_parse_kv(lines, "fib_res") ?? "0")?
+    let aot_fib_ns = std.num.parse_u64(aot_parse_kv(lines, "fib_ns") ?? "1")?
+    let aot_sum_res = std.num.parse_i64(aot_parse_kv(lines, "sum_res") ?? "0")?
+    let aot_sum_ns = std.num.parse_u64(aot_parse_kv(lines, "sum_ns") ?? "1")?
+    let aot_dot_bits = std.num.parse_u64(aot_parse_kv(lines, "dot_bits") ?? "0")?
+    let aot_dot_ns = std.num.parse_u64(aot_parse_kv(lines, "dot_ns") ?? "1")?
+    let aot_fsm_res = std.num.parse_i64(aot_parse_kv(lines, "fsm_res") ?? "0")?
+    let aot_fsm_ns = std.num.parse_u64(aot_parse_kv(lines, "fsm_ns") ?? "1")?
+    let aot_csum_res = std.num.parse_i64(aot_parse_kv(lines, "csum_res") ?? "0")?
+    let aot_sort_ns = std.num.parse_u64(aot_parse_kv(lines, "sort_ns") ?? "1")?
+
+    let store = Store.new()
+    let inst_fib = instantiate(mut store, move compile(fib_wasm)?, [])?
+    let ti_fib0 = std.perf.now_ns()
+    assert inst_fib.call(mut store, "fib", [.I32(28)])? == [.I32(317811)]
+    let ti_fib28_ns = std.perf.now_ns() - ti_fib0
+    assert aot_fib_res == 9_227_465i64
+    let run_fib28 = aot_run_cmd(bin_path, ["28", "1000000", "50000", "500000"], run_dir, db_dir)?
+    assert aot_exit_code(run_fib28.status) == 0u8
+    let lines28 = run_fib28.stdout.lines()
+    assert std.num.parse_i64(aot_parse_kv(lines28, "fib_res") ?? "0")? == 317811i64
+    let aot_fib28_ns = std.num.parse_u64(aot_parse_kv(lines28, "fib_ns") ?? "1")?
+    let aot_sum1m_ns = std.num.parse_u64(aot_parse_kv(lines28, "sum_ns") ?? "1")?
+
+    let inst_sum = instantiate(mut store, move compile(sum_wasm)?, [])?
+    let ti_sum0 = std.perf.now_ns()
+    assert inst_sum.call(mut store, "sum", [.I64(1_000_000)])? == [.I64(500_000_500_000)]
+    let ti_sum1m_ns = std.perf.now_ns() - ti_sum0
+    assert aot_sum_res == 50_000_005_000_000i64
+
+    let inst_dot = instantiate(mut store, move compile(dot_wasm)?, [])?
+    let .Some(maddr_dot) = inst_dot.memory_addr("mem") else { assert false; return }
+    for idx in 0u64..100_000u64 {
+        store.memories[maddr_dot.to_u64()].data.put_u64_le(idx * 8u64, ((idx % 97u64).to_f64() * 0.25).to_bits())
+        store.memories[maddr_dot.to_u64()].data.put_u64_le(800_000u64 + idx * 8u64, (((idx + 13u64) % 89u64).to_f64() * 0.5).to_bits())
+    }
+    let ti_dot0 = std.perf.now_ns()
+    let .F64(interp_dot_f) = inst_dot.call(mut store, "dot", [.I32(0), .I32(800_000), .I32(50_000)])?[0] else { assert false; return }
+    let ti_dot_ns = std.perf.now_ns() - ti_dot0
+    assert interp_dot_f.to_bits() == aot_dot_bits
+
+    let inst_fsm = instantiate(mut store, move compile(fsm_wasm)?, [])?
+    let ti_fsm0 = std.perf.now_ns()
+    let .I32(interp_fsm_v) = inst_fsm.call(mut store, "run_fsm", [.I32(500_000), .I32(0)])?[0] else { assert false; return }
+    let ti_fsm_ns = std.perf.now_ns() - ti_fsm0
+    assert interp_fsm_v.to_i64() == aot_fsm_res
+
+    let inst_mem = instantiate(mut store, move compile(mem_wasm)?, [])?
+    let .Some(maddr_mem) = inst_mem.memory_addr("mem") else { assert false; return }
+    for k in 0u64..256u64 {
+        let v: i32 = ((255u64 - k) * 37u64 % 256u64).to_i32() - 128i32
+        store.memories[maddr_mem.to_u64()].data.put_u32_le(1024u64 + k * 4u64, v.cast_unsigned())
+    }
+    let ti_sort0 = std.perf.now_ns()
+    let _ = inst_mem.call(mut store, "bubble_sort", [.I32(1024), .I32(256)])?
+    let .I32(interp_csum_v) = inst_mem.call(mut store, "checksum", [.I32(1024), .I32(256)])?[0] else { assert false; return }
+    let ti_sort_ns = std.perf.now_ns() - ti_sort0
+    assert interp_csum_v.to_i64() == aot_csum_res
+    assert (try inst_mem.call(mut store, "load32", [.I32(131070)])) is .Err(.Trap(_))
+    assert (try inst_mem.call(mut store, "oob_wrap", [])) is .Err(.Trap(_))
+
+    let inst_ops = instantiate(mut store, move compile(ops_wasm)?, [])?
+    assert inst_ops.call(mut store, "bitops", [.I32(0x0000_00F0)])? == [.I32(std.num.parse_i64(aot_parse_kv(lines, "ops_bit") ?? "0")?.to_i32())]
+    assert inst_ops.call(mut store, "rot", [.I32(0x1234_5678), .I32(5)])? == [.I32(std.num.parse_i64(aot_parse_kv(lines, "ops_rot") ?? "0")?.to_i32())]
+
+    aot_log("fib(28): interp=${aot_fmt_ms(ti_fib28_ns)} | aot=${aot_fmt_ms(aot_fib28_ns)} | ${aot_fmt_speedup(ti_fib28_ns, aot_fib28_ns)} (fib35=$aot_fib_res ${aot_fmt_ms(aot_fib_ns)})")
+    aot_log("sum(1M): interp=${aot_fmt_ms(ti_sum1m_ns)} | aot=${aot_fmt_ms(aot_sum1m_ns)} | ${aot_fmt_speedup(ti_sum1m_ns, aot_sum1m_ns)} (sum10M=$aot_sum_res ${aot_fmt_ms(aot_sum_ns)})")
+    aot_log("dot100k: interp=${aot_fmt_ms(ti_dot_ns)} | aot=${aot_fmt_ms(aot_dot_ns)} | ${aot_fmt_speedup(ti_dot_ns, aot_dot_ns)}")
+    aot_log("fsm500k: interp=${aot_fmt_ms(ti_fsm_ns)} | aot=${aot_fmt_ms(aot_fsm_ns)} | ${aot_fmt_speedup(ti_fsm_ns, aot_fsm_ns)}")
+    aot_log("sort256: interp=${aot_fmt_ms(ti_sort_ns)} | aot=${aot_fmt_ms(aot_sort_ns)} | ${aot_fmt_speedup(ti_sort_ns, aot_sort_ns)}")
+    assert ti_fib28_ns > aot_fib28_ns * 10u64 && ti_dot_ns > aot_dot_ns * 10u64
+    assert ti_fsm_ns > aot_fsm_ns * 10u64 && ti_sort_ns > aot_sort_ns * 10u64
+    }
+}
+
+@tag("slow-aot")
+test "Wasm AOT imported host functions live check, 0-lint & runtime parity" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+    let td = std.r#test.TempDir.with_prefix("wasm-aot-import")?
+    let temp_dir = std.r#test.TempDir.path(td)
+    let run_dir = "$temp_dir/workspace"
+    let db_dir = "$temp_dir/blood-db"
+    defer std.r#test.TempDir.close_quiet(move td)
+    std.sys.Fs.make_dir_all(run_dir)?; std.sys.Fs.make_dir_all(db_dir)?
+
+    let em = emit_blood_from_bytes(build_import_math_wasm(), EmitConfig { package_name: "wasm_imp", namespace_name: "wasm_imp" })?
+    aot_write_file(std.path.join(run_dir, "workspace.blood"), "Workspace {\n    members: [\"pkg/*\"]\n}\n")?
+    aot_write_pkg(run_dir, em)?
+
+    let runner_dir = std.path.join(run_dir, "pkg/runner")
+    std.sys.Fs.make_dir_all(runner_dir)?
+    aot_write_file(std.path.join(runner_dir, "package.blood"), "Package {\n    name: \"runner\"\n    version: \"0.1.0\"\n    entry: \"runner.main\"\n    caps: []\n    deps: [Dep { name: \"wasm_imp\" }]\n}\n")?
+    aot_write_file(std.path.join(runner_dir, "main.blood"), """
+namespace runner
+priv fn host_dispatch(idx: u32, args: [wasm_imp.WasmVal]) -> Result<Vec<wasm_imp.WasmVal>, wasm_imp.WasmTrap> {
+    if idx == 0u32 {
+        let .I32(x) = args[0] else { return .Err(.HostError) }
+        .Ok([.I32(x + 3i32)])
+    } else if idx == 1u32 {
+        let .I32(a) = args[0] else { return .Err(.HostError) }
+        let .I32(b) = args[1] else { return .Err(.HostError) }
+        .Ok([.I32(a + b)])
+    } else { .Err(.MissingHostImport) }
+}
+pub fn main() -> u8 {
+    let inst = wasm_imp.WasmAotInstance.new_with_host(host_dispatch)
+    let .Ok(r1) = try inst.calc(10i32, 5i32, host_dispatch) else { return 11u8 }
+    if r1 != 18i32 { return 12u8 }
+    let .Ok(r2) = inst.call_export("calc", [.I32(20i32), .I32(7i32)], host_dispatch) else { return 13u8 }
+    if r2 != [.I32(30i32)] { return 14u8 }
+    0u8
+}
+""")?
+    aot_assert_ok("wasm_imp check", aot_run_cmd("blood", ["check", "--all-errors", "pkg/wasm_imp"], run_dir, db_dir)?)
+    let lint_out = aot_run_cmd("blood", ["lint", "pkg/wasm_imp"], run_dir, db_dir)?
+    aot_assert_ok("wasm_imp lint", lint_out)
+    assert lint_out.stdout.contains("0 lint findings")
+    let bin_path = std.path.join(run_dir, "wasm_imp_runner")
+    aot_assert_ok("wasm_imp build", aot_run_cmd("blood", ["build", "pkg/runner", "--dev", "-o", bin_path.clone()], run_dir, db_dir)?)
+    aot_assert_ok("wasm_imp run", aot_run_cmd(bin_path, [], run_dir, db_dir)?)
+    }
+}

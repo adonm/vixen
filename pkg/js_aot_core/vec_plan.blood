@@ -1,0 +1,454 @@
+namespace js_aot_core
+
+// ============================================================================
+// General `std.simd.{f64x4, i32x4}` SSA Loop & SLP Vectorizer (`P04 §2.4`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum VecLaneKind { F64, I32 }
+
+@derive(Copy, Eq, Show)
+pub enum VecReduceKind { SumF64, WrapSumI32 }
+
+@derive(Copy, Eq, Show)
+pub enum VecExprNode {
+    SplatF64Const { bits: u64 }
+    SplatF64Reg { reg: u32 }
+    SplatI32Const { val: i32 }
+    SplatI32Reg { reg: u32 }
+    LoadF64 { base_offset: u32 }
+    LoadI32Boxed { base_offset: u32 }
+    AddF64 { lhs: u32, rhs: u32 }
+    SubF64 { lhs: u32, rhs: u32 }
+    MulF64 { lhs: u32, rhs: u32 }
+    DivF64 { lhs: u32, rhs: u32 }
+    WrapAddI32 { lhs: u32, rhs: u32 }
+    WrapSubI32 { lhs: u32, rhs: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct VecStore { pub dst_base: u32, pub val_node: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct VecReduce { pub acc_reg: u32, pub kind: VecReduceKind, pub val_node: u32, pub exact_int_proved: bool }
+
+@derive(Copy, Eq, Show)
+pub struct VecAliasPair { pub base_a: u32, pub base_b: u32 }
+
+@derive(Eq, Show)
+pub struct VecPlan {
+    pub id: u32
+    pub loop_header: u32
+    pub body_block: u32
+    pub exit_block: u32
+    pub iv_reg: u32
+    pub bound_reg: u32
+    pub vf: u8
+    pub lane_kind: VecLaneKind
+    pub nodes: Vec<VecExprNode>
+    pub stores: Vec<VecStore>
+    pub reductions: Vec<VecReduce>
+    pub alias_checks: Vec<VecAliasPair>
+    pub deopt_pc: u32
+    pub allow_fma: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct VecOptStats { pub vectorized_loops: u32, pub slp_groups: u32 }
+
+priv fn map_val_reg(val_regs: [u32], id: u32) -> Option<u32> {
+    if id.to_u64() < val_regs.len { .Some(val_regs[id.to_u64()]) } else { .None }
+}
+
+/// Rebind SSA `ValueId`s stored in `plan` into their assigned RegIR register indices.
+/// Returns `.None` instead of silently falling back to identity when any value id is out of bounds.
+pub fn bind_vec_plan_regs(plan: VecPlan, val_regs: [u32]) -> Option<VecPlan> {
+    let iv = map_val_reg(val_regs, plan.iv_reg)?
+    let bound = map_val_reg(val_regs, plan.bound_reg)?
+    let node_count = plan.nodes.len()
+    let nodes: Vec<VecExprNode> = Vec.with_capacity(node_count)
+    for n in plan.nodes {
+        nodes.push(match n {
+            .SplatF64Reg { reg } => .SplatF64Reg { reg: map_val_reg(val_regs, reg)? }
+            .SplatI32Reg { reg } => .SplatI32Reg { reg: map_val_reg(val_regs, reg)? }
+            .AddF64 { lhs, rhs } => if lhs.to_u64() >= node_count || rhs.to_u64() >= node_count { return .None } else { n }
+            .SubF64 { lhs, rhs } => if lhs.to_u64() >= node_count || rhs.to_u64() >= node_count { return .None } else { n }
+            .MulF64 { lhs, rhs } => if lhs.to_u64() >= node_count || rhs.to_u64() >= node_count { return .None } else { n }
+            .DivF64 { lhs, rhs } => if lhs.to_u64() >= node_count || rhs.to_u64() >= node_count { return .None } else { n }
+            .WrapAddI32 { lhs, rhs } => if lhs.to_u64() >= node_count || rhs.to_u64() >= node_count { return .None } else { n }
+            .WrapSubI32 { lhs, rhs } => if lhs.to_u64() >= node_count || rhs.to_u64() >= node_count { return .None } else { n }
+            other => other
+        })
+    }
+    for st in plan.stores { if st.val_node.to_u64() >= node_count { return .None } }
+    let reductions: Vec<VecReduce> = Vec.with_capacity(plan.reductions.len())
+    for r in plan.reductions {
+        if r.val_node.to_u64() >= node_count { return .None }
+        reductions.push(VecReduce { acc_reg: map_val_reg(val_regs, r.acc_reg)?, kind: r.kind, val_node: r.val_node, exact_int_proved: r.exact_int_proved })
+    }
+    .Some(VecPlan { id: plan.id, loop_header: plan.loop_header, body_block: plan.body_block, exit_block: plan.exit_block, iv_reg: iv, bound_reg: bound, vf: plan.vf, lane_kind: plan.lane_kind, nodes, stores: plan.stores.clone(), reductions, alias_checks: plan.alias_checks.clone(), deopt_pc: plan.deopt_pc, allow_fma: plan.allow_fma })
+}
+
+/// Canonical byte encoding of `VecPlan` for BLAKE3 content-addressed caching.
+pub fn encode_vec_plan(mut buf: std.bytes.Bytes, plan: VecPlan) {
+    for x in [plan.id, plan.loop_header, plan.body_block, plan.exit_block, plan.iv_reg, plan.bound_reg] { buf.push_u32_le(x) }
+    buf.push_byte(plan.vf); buf.push_byte(if plan.lane_kind == .F64 { 0u8 } else { 1u8 })
+    enc_u32s(mut buf, if plan.allow_fma { 1u8 } else { 0u8 }, [plan.deopt_pc, plan.nodes.len().to_u32()])
+    for n in plan.nodes {
+        match n {
+            .SplatF64Const { bits } => { buf.push_byte(1u8); buf.push_u64_le(bits) }
+            .SplatF64Reg { reg } => enc_u32s(mut buf, 2u8, [reg])
+            .SplatI32Const { val } => enc_u32s(mut buf, 3u8, [val.cast_unsigned()])
+            .SplatI32Reg { reg } => enc_u32s(mut buf, 4u8, [reg])
+            .LoadF64 { base_offset } => enc_u32s(mut buf, 5u8, [base_offset])
+            .LoadI32Boxed { base_offset } => enc_u32s(mut buf, 6u8, [base_offset])
+            .AddF64 { lhs, rhs } => enc_u32s(mut buf, 7u8, [lhs, rhs])
+            .SubF64 { lhs, rhs } => enc_u32s(mut buf, 8u8, [lhs, rhs])
+            .MulF64 { lhs, rhs } => enc_u32s(mut buf, 9u8, [lhs, rhs])
+            .DivF64 { lhs, rhs } => enc_u32s(mut buf, 10u8, [lhs, rhs])
+            .WrapAddI32 { lhs, rhs } => enc_u32s(mut buf, 11u8, [lhs, rhs])
+            .WrapSubI32 { lhs, rhs } => enc_u32s(mut buf, 12u8, [lhs, rhs])
+        }
+    }
+    buf.push_u32_le(plan.stores.len().to_u32())
+    for st in plan.stores { buf.push_u32_le(st.dst_base); buf.push_u32_le(st.val_node) }
+    buf.push_u32_le(plan.reductions.len().to_u32())
+    for r in plan.reductions {
+        buf.push_u32_le(r.acc_reg)
+        enc_u32s(mut buf, if r.kind == .SumF64 { 0u8 } else { 1u8 }, [r.val_node])
+        buf.push_byte(if r.exact_int_proved { 1u8 } else { 0u8 })
+    }
+    buf.push_u32_le(plan.alias_checks.len().to_u32())
+    for ap in plan.alias_checks { buf.push_u32_le(ap.base_a); buf.push_u32_le(ap.base_b) }
+}
+
+// ============================================================================
+// General SSA Loop Vectorizer + SLP 4-Wide Packer
+// ============================================================================
+
+priv fn is_const_i32_val(f: T2Fn, vid: u32, expected: i32) -> bool {
+    let r = t2_resolve_copy(f, vid)
+    r.to_u64() < f.values.len() && f.values[r.to_u64()].op is .ConstI32 { val } && val == expected
+}
+
+priv fn is_unit_increment(f: T2Fn, next_id: u32, iv_id: u32) -> bool {
+    let r = t2_resolve_copy(f, next_id)
+    if r.to_u64() >= f.values.len() { return false }
+    match f.values[r.to_u64()].op {
+        .AddI32Wrap { lhs, rhs } | .AddI32Ovf { lhs, rhs, .. } => (t2_resolve_copy(f, lhs) == iv_id && is_const_i32_val(f, rhs, 1i32)) || (t2_resolve_copy(f, rhs) == iv_id && is_const_i32_val(f, lhs, 1i32))
+        _ => false
+    }
+}
+
+priv fn is_defined_in_block(b: T2Block, vid: u32) -> bool {
+    for p in b.phis { if p == vid { return true } }
+    for o in b.ops { if o == vid { return true } }
+    false
+}
+
+priv fn deopt_pc_for_val(f: T2Fn, v: T2Value) -> u32 {
+    if t2_op_deopt_id(v.op) is .Some(did) && did.to_u64() < f.deopt_table.len() { return f.deopt_table[did.to_u64()].pc }
+    v.pc
+}
+
+priv fn ensure_vec_node(f: T2Fn, hb: T2Block, bb: T2Block, mut nodes: Vec<VecExprNode>, mut val_to_node: Map<u32, u32>, vid: u32, want_kind: VecLaneKind) -> Option<u32> {
+    let r = t2_resolve_copy(f, vid)
+    if val_to_node.get_cloned(r) is .Some(ni) { return .Some(ni) }
+    if is_defined_in_block(bb, r) || is_defined_in_block(hb, r) { return .None }
+    let idx = nodes.len().to_u32()
+    match f.values[r.to_u64()].op {
+        .ConstF64 { bits } => { if want_kind != .F64 { return .None }; nodes.push(.SplatF64Const { bits }) }
+        .ConstI32 { val } => { if want_kind != .I32 { return .None }; nodes.push(.SplatI32Const { val }) }
+        _ => if want_kind == .F64 {
+            if f.values[r.to_u64()].repr != .F64 { return .None }; nodes.push(.SplatF64Reg { reg: r })
+        } else {
+            if f.values[r.to_u64()].repr != .I32 { return .None }; nodes.push(.SplatI32Reg { reg: r })
+        }
+    }
+    val_to_node.insert(r, idx); .Some(idx)
+}
+
+@derive(Copy, Eq, Show)
+priv struct CountedLoopHeader { body_id: u32, exit_id: u32, iv_id: u32, iv_next_id: u32, bound_id: u32, cond_id: u32 }
+
+priv struct VecDagBuilder {
+    nodes: Vec<VecExprNode>, val_to_node: Map<u32, u32>, stores: Vec<VecStore>, reductions: Vec<VecReduce>
+    read_bases: Vec<u32>, write_bases: Vec<u32>, lane_kind_opt: Option<VecLaneKind>, deopt_pc: u32, elem_load_base: Map<u32, u32>
+}
+
+priv fn match_iv_phi_inputs(f: T2Fn, iv_id: u32, body_id: u32) -> Option<u32> {
+    let .Phi { inputs } = f.values[iv_id.to_u64()].op else { return .None }
+    if inputs.len() != 2u64 { return .None }
+    let (iv_next_opt, iv_init_ok): (Option<u32>, bool) = (.None, false)
+    let entry_blk = f.blocks[f.entry.to_u64()]
+    for (pb, inv) in inputs {
+        if pb == body_id {
+            if is_unit_increment(f, inv, iv_id) { iv_next_opt = .Some(t2_resolve_copy(f, inv)) }
+        } else if is_const_i32_val(f, inv, 0i32) || (!f.osr_sites.is_empty() && pb == f.entry && is_defined_in_block(entry_blk, t2_resolve_copy(f, inv))) {
+            iv_init_ok = true
+        }
+    }
+    if iv_init_ok { iv_next_opt } else { .None }
+}
+
+priv fn match_counted_loop_header(f: T2Fn, hdr_id: u32) -> Option<CountedLoopHeader> {
+    let hb = f.blocks[hdr_id.to_u64()]
+    let .Branch { cond, then_bb: body_id, else_bb: exit_id } = hb.term else { return .None }
+    let rcond = t2_resolve_copy(f, cond)
+    if exit_id == hdr_id { return .None }
+    let .LtI32 { lhs: lhs_raw, rhs: bound_raw } = f.values[rcond.to_u64()].op else { return .None }
+    let (lhs_id, bound_id) = (t2_resolve_copy(f, lhs_raw), t2_resolve_copy(f, bound_raw))
+    if body_id == hdr_id {
+        if is_defined_in_block(hb, bound_id) { return .None }
+        for pid in hb.phis {
+            if !f.values[pid.to_u64()].dead && match_iv_phi_inputs(f, pid, hdr_id) == .Some(lhs_id) {
+                return .Some(CountedLoopHeader { body_id: hdr_id, exit_id, iv_id: pid, iv_next_id: lhs_id, bound_id, cond_id: rcond })
+            }
+        }
+        return .None
+    }
+    if body_id.to_u64() >= f.blocks.len() { return .None }
+    let bb = f.blocks[body_id.to_u64()]
+    if bb.term != (.Jump { target: hdr_id }) || !bb.phis.is_empty() || is_defined_in_block(bb, bound_id) || is_defined_in_block(hb, bound_id) { return .None }
+    let .Some(iv_next_id) = match_iv_phi_inputs(f, lhs_id, body_id) else { return .None }
+    .Some(CountedLoopHeader { body_id, exit_id, iv_id: lhs_id, iv_next_id, bound_id, cond_id: rcond })
+}
+
+priv fn collect_reduction_phis(f: T2Fn, hb: T2Block, iv_id: u32, body_id: u32) -> Option<(Map<u32, u32>, Map<u32, u32>)> {
+    let (p2n, n2p): (Map<u32, u32>, Map<u32, u32>) = (Map.new(), Map.new())
+    for pid in hb.phis {
+        if pid == iv_id || f.values[pid.to_u64()].dead { continue }
+        let .Phi { inputs } = f.values[pid.to_u64()].op else { return .None }
+        if inputs.len() != 2u64 { return .None }
+        let next_v: Option<u32> = .None
+        for (pb, inv) in inputs { if pb == body_id { next_v = .Some(t2_resolve_copy(f, inv)) } }
+        let .Some(nv) = next_v else { return .None }
+        p2n.insert(pid, nv); n2p.insert(nv, pid)
+    }
+    .Some((p2n, n2p))
+}
+
+priv fn vec_dag_require_lane(mut b: VecDagBuilder, want: VecLaneKind) -> bool {
+    if b.lane_kind_opt is .Some(lk) && lk != want { return false }
+    b.lane_kind_opt = .Some(want); true
+}
+
+priv fn vec_dag_push_node(mut b: VecDagBuilder, oid: u32, node: VecExprNode) {
+    let ni = b.nodes.len().to_u32(); b.nodes.push(node); b.val_to_node.insert(oid, ni)
+}
+
+priv fn vec_dag_push_binop(f: T2Fn, hb: T2Block, bb: T2Block, mut b: VecDagBuilder, oid: u32, lhs: u32, rhs: u32, lane: VecLaneKind, kind_tag: u8) -> bool {
+    if !vec_dag_require_lane(mut b, lane) { return false }
+    let .Some(ln) = ensure_vec_node(f, hb, bb, mut b.nodes, mut b.val_to_node, lhs, lane) else { return false }
+    let .Some(rn) = ensure_vec_node(f, hb, bb, mut b.nodes, mut b.val_to_node, rhs, lane) else { return false }
+    let node: VecExprNode = match kind_tag {
+        0u8 => .AddF64 { lhs: ln, rhs: rn }
+        1u8 => .SubF64 { lhs: ln, rhs: rn }
+        2u8 => .MulF64 { lhs: ln, rhs: rn }
+        3u8 => .DivF64 { lhs: ln, rhs: rn }
+        4u8 => .WrapAddI32 { lhs: ln, rhs: rn }
+        _ => .WrapSubI32 { lhs: ln, rhs: rn }
+    }
+    vec_dag_push_node(mut b, oid, node); true
+}
+
+priv fn vec_dag_handle_add(f: T2Fn, av: AvResult, hb: T2Block, bb: T2Block, red_n2p: Map<u32, u32>, mut b: VecDagBuilder, oid: u32, lhs: u32, rhs: u32, is_f64: bool) -> bool {
+    let lane: VecLaneKind = if is_f64 { .F64 } else { .I32 }
+    if !vec_dag_require_lane(mut b, lane) { return false }
+    let (rl, rr) = (t2_resolve_copy(f, lhs), t2_resolve_copy(f, rhs))
+    let .Some(acc_phi) = red_n2p.get_cloned(oid) else { return vec_dag_push_binop(f, hb, bb, mut b, oid, rl, rr, lane, if is_f64 { 0u8 } else { 4u8 }) }
+    let term_id = if rl == acc_phi { rr } else if rr == acc_phi { rl } else { return false }
+    if is_f64 {
+        let term_av = if term_id.to_u64() < av.val_av.len() { av.val_av[term_id.to_u64()] } else { av_top() }
+        let acc_av = if oid.to_u64() < av.val_av.len() { av.val_av[oid.to_u64()] } else { av_top() }
+        if !av_fits_safe_int53(term_av) || !av_fits_safe_int53(acc_av) { return false }
+    }
+    let .Some(tn) = ensure_vec_node(f, hb, bb, mut b.nodes, mut b.val_to_node, term_id, lane) else { return false }
+    b.reductions.push(VecReduce { acc_reg: acc_phi, kind: if is_f64 { .SumF64 } else { .WrapSumI32 }, val_node: tn, exact_int_proved: true })
+    true
+}
+
+priv fn vec_dag_handle_store(f: T2Fn, hb: T2Block, bb: T2Block, iv_id: u32, mut b: VecDagBuilder, v: T2Value, base_offset: u32, idx: u32, val: u32, lane: VecLaneKind) -> bool {
+    if t2_resolve_copy(f, idx) != iv_id || !vec_dag_require_lane(mut b, lane) { return false }
+    if b.deopt_pc == 0u32 { b.deopt_pc = deopt_pc_for_val(f, v) }
+    let .Some(vn) = ensure_vec_node(f, hb, bb, mut b.nodes, mut b.val_to_node, val, lane) else { return false }
+    b.stores.push(VecStore { dst_base: base_offset, val_node: vn }); b.write_bases.push(base_offset); true
+}
+
+priv fn vec_dag_lower_op(f: T2Fn, av: AvResult, hb: T2Block, bb: T2Block, iv_id: u32, red_n2p: Map<u32, u32>, mut b: VecDagBuilder, oid: u32) -> bool {
+    let v = f.values[oid.to_u64()]
+    match v.op {
+        .ConstI32 { val } => { if val != 1i32 { vec_dag_push_node(mut b, oid, .SplatI32Const { val }) }; true }
+        .ConstF64 { bits } => { vec_dag_push_node(mut b, oid, .SplatF64Const { bits }); true }
+        .LoadTyped { base_offset, idx, kind, .. } => {
+            if kind != .F64 || t2_resolve_copy(f, idx) != iv_id || !vec_dag_require_lane(mut b, .F64) { return false }
+            if b.deopt_pc == 0u32 { b.deopt_pc = deopt_pc_for_val(f, v) }
+            vec_dag_push_node(mut b, oid, .LoadF64 { base_offset }); b.read_bases.push(base_offset); true
+        }
+        .LoadElem { idx, base_offset, .. } => {
+            if t2_resolve_copy(f, idx) != iv_id { return false }
+            if b.deopt_pc == 0u32 { b.deopt_pc = deopt_pc_for_val(f, v) }
+            b.elem_load_base.insert(oid, base_offset); true
+        }
+        .Unbox { src, to, .. } => {
+            let .Some(bo) = b.elem_load_base.get_cloned(t2_resolve_copy(f, src)) else { return false }
+            if to != .I32 || !vec_dag_require_lane(mut b, .I32) { return false }
+            vec_dag_push_node(mut b, oid, .LoadI32Boxed { base_offset: bo }); b.read_bases.push(bo); true
+        }
+        .AddF64 { lhs, rhs } => vec_dag_handle_add(f, av, hb, bb, red_n2p, mut b, oid, lhs, rhs, true)
+        .SubF64 { lhs, rhs } => vec_dag_push_binop(f, hb, bb, mut b, oid, lhs, rhs, .F64, 1u8)
+        .MulF64 { lhs, rhs } => vec_dag_push_binop(f, hb, bb, mut b, oid, lhs, rhs, .F64, 2u8)
+        .DivF64 { lhs, rhs } => vec_dag_push_binop(f, hb, bb, mut b, oid, lhs, rhs, .F64, 3u8)
+        .AddI32Wrap { lhs, rhs } => vec_dag_handle_add(f, av, hb, bb, red_n2p, mut b, oid, lhs, rhs, false)
+        .SubI32Wrap { lhs, rhs } => vec_dag_push_binop(f, hb, bb, mut b, oid, lhs, rhs, .I32, 5u8)
+        .StoreTyped { base_offset, idx, val, kind, .. } => kind == .F64 && vec_dag_handle_store(f, hb, bb, iv_id, mut b, v, base_offset, idx, val, .F64)
+        .Box { src } => if b.val_to_node.get_cloned(t2_resolve_copy(f, src)) is .Some(ni) { b.val_to_node.insert(oid, ni); true } else { false }
+        .StoreElem { idx, val, base_offset, .. } => vec_dag_handle_store(f, hb, bb, iv_id, mut b, v, base_offset, idx, val, .I32)
+        _ => false
+    }
+}
+
+priv fn push_alias_pair(a: u32, b: u32, mut seen: Set<u64>, mut out: Vec<VecAliasPair>) {
+    if a == b { return }
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) }
+    let key = (lo.to_u64() << 32u64) | hi.to_u64()
+    if !seen.contains(key) { seen.insert(key); out.push(VecAliasPair { base_a: lo, base_b: hi }) }
+}
+
+priv fn vec_val_escapes_clean(f: T2Fn, vid: u32, body_ops: Set<u32>, allowed: Map<u32, u32>) -> bool {
+    let r = t2_resolve_copy(f, vid); !body_ops.contains(r) || allowed.contains(r)
+}
+
+priv fn vec_vals_list_escapes_clean(f: T2Fn, ids: [u32], body_ops: Set<u32>, allowed: Map<u32, u32>) -> bool {
+    for id in ids {
+        let v = f.values[id.to_u64()]
+        if v.dead { continue }
+        for opnd in t2_op_operands(v.op) { if !vec_val_escapes_clean(f, opnd, body_ops, allowed) { return false } }
+    }
+    true
+}
+
+priv fn vec_body_escapes_clean(f: T2Fn, hdr_id: u32, hb: T2Block, allowed: Map<u32, u32>) -> bool {
+    let body_ops: Set<u32> = Set.new()
+    for oid in hb.ops { let _ = body_ops.insert(oid) }
+    for b in f.blocks {
+        if b.id == hdr_id { continue }
+        if !vec_vals_list_escapes_clean(f, b.phis, body_ops, allowed) || !vec_vals_list_escapes_clean(f, b.ops, body_ops, allowed) { return false }
+        let ok = match b.term { .Branch { cond, .. } => vec_val_escapes_clean(f, cond, body_ops, allowed), .Return { val, .. } => vec_val_escapes_clean(f, val, body_ops, allowed), _ => true }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn try_build_vec_plan_for_loop(f: T2Fn, av: AvResult, hdr_id: u32, next_plan_id: u32) -> Option<(VecPlan, Map<u32, u32>)> {
+    let .Some(hdr) = match_counted_loop_header(f, hdr_id) else { return .None }
+    let hb = f.blocks[hdr_id.to_u64()]
+    let bb = f.blocks[hdr.body_id.to_u64()]
+    let .Some((red_p2n, red_n2p)) = collect_reduction_phis(f, hb, hdr.iv_id, hdr.body_id) else { return .None }
+    let dag = VecDagBuilder { nodes: [], val_to_node: Map.new(), stores: [], reductions: [], read_bases: [], write_bases: [], lane_kind_opt: .None, deopt_pc: 0u32, elem_load_base: Map.new() }
+    let single_block = hdr.body_id == hdr_id
+    for oid in bb.ops {
+        if f.values[oid.to_u64()].dead || oid == hdr.iv_next_id || (single_block && oid == hdr.cond_id) { continue }
+        if !vec_dag_lower_op(f, av, hb, bb, hdr.iv_id, red_n2p, mut dag, oid) { return .None }
+    }
+    let .Some(lane_kind) = dag.lane_kind_opt else { return .None }
+    if (dag.stores.is_empty() && dag.reductions.is_empty()) || red_p2n.len() != dag.reductions.len() { return .None }
+    let exit_remaps: Map<u32, u32> = Map.new()
+    if single_block {
+        exit_remaps.insert(hdr.iv_next_id, hdr.iv_id)
+        for next_v in red_n2p.keys_view() { if red_n2p.get_cloned(next_v) is .Some(phi_v) { exit_remaps.insert(next_v, phi_v) } }
+        if !vec_body_escapes_clean(f, hdr_id, hb, exit_remaps) { return .None }
+    }
+    let (alias_checks, seen_pairs): (Vec<VecAliasPair>, Set<u64>) = ([], Set.new())
+    for wb in dag.write_bases {
+        for rb in dag.read_bases { push_alias_pair(wb, rb, mut seen_pairs, mut alias_checks) }
+        for wb2 in dag.write_bases { push_alias_pair(wb, wb2, mut seen_pairs, mut alias_checks) }
+    }
+    .Some((VecPlan { id: next_plan_id, loop_header: hdr_id, body_block: hdr.body_id, exit_block: hdr.exit_id, iv_reg: hdr.iv_id, bound_reg: hdr.bound_id, vf: 4u8, lane_kind, nodes: dag.nodes, stores: dag.stores, reductions: dag.reductions, alias_checks, deopt_pc: dag.deopt_pc, allow_fma: false }, exit_remaps))
+}
+
+priv fn f64_binop_kind(op: T2Op) -> Option<(u8, u32, u32)> {
+    match op { .AddF64 { lhs, rhs } => .Some((0u8, lhs, rhs)), .SubF64 { lhs, rhs } => .Some((1u8, lhs, rhs)), .MulF64 { lhs, rhs } => .Some((2u8, lhs, rhs)), .DivF64 { lhs, rhs } => .Some((3u8, lhs, rhs)), _ => .None }
+}
+
+priv fn slp_base_and_offset(f: T2Fn, base_offset: u32, idx_val: u32) -> Option<(u32, i32, Option<u32>)> {
+    let r = t2_resolve_copy(f, idx_val)
+    if r.to_u64() >= f.values.len() { return .None }
+    match f.values[r.to_u64()].op {
+        .ConstI32 { val } => .Some((base_offset, val, .None))
+        .AddI32Wrap { lhs, rhs } | .AddI32Ovf { lhs, rhs, .. } => {
+            if f.values[t2_resolve_copy(f, rhs).to_u64()].op is .ConstI32 { val } { .Some((base_offset, val, .Some(t2_resolve_copy(f, lhs)))) }
+            else if f.values[t2_resolve_copy(f, lhs).to_u64()].op is .ConstI32 { val } { .Some((base_offset, val, .Some(t2_resolve_copy(f, rhs)))) }
+            else { .None }
+        }
+        _ => .Some((base_offset, 0i32, .Some(r)))
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct SlpLaneInfo { dst_base: u32, lhs_base: u32, rhs_base: u32, op_kind: u8, offset: i32, dyn_idx: Option<u32>, deopt_id: u32, sid: u32, rsval: u32, rl: u32, rr: u32 }
+
+priv fn extract_slp_lane(f: T2Fn, sid: u32) -> Option<SlpLaneInfo> {
+    let .StoreTyped { base_offset: sb, idx: sidx, val: sval, deopt_id, .. } = f.values[sid.to_u64()].op else { return .None }
+    let .Some((dst_base, offset, dyn_idx)) = slp_base_and_offset(f, sb, sidx) else { return .None }
+    let rsval = t2_resolve_copy(f, sval)
+    let .Some((op_kind, l_id, r_id)) = f64_binop_kind(f.values[rsval.to_u64()].op) else { return .None }
+    let (rl, rr) = (t2_resolve_copy(f, l_id), t2_resolve_copy(f, r_id))
+    let .LoadTyped { base_offset: lb, idx: lidx, kind: .F64, .. } = f.values[rl.to_u64()].op else { return .None }
+    let .LoadTyped { base_offset: rb, idx: ridx, kind: .F64, .. } = f.values[rr.to_u64()].op else { return .None }
+    let .Some((lhs_base, loff, ldyn)) = slp_base_and_offset(f, lb, lidx) else { return .None }
+    let .Some((rhs_base, roff, rdyn)) = slp_base_and_offset(f, rb, ridx) else { return .None }
+    if ldyn != dyn_idx || rdyn != dyn_idx || loff != offset || roff != offset { return .None }
+    .Some(SlpLaneInfo { dst_base, lhs_base, rhs_base, op_kind, offset, dyn_idx, deopt_id, sid, rsval, rl, rr })
+}
+
+priv fn match_slp_group(f: T2Fn, store_ids: [u32], si: u64) -> Option<(SlpLaneInfo, Vec<u32>)> {
+    let .Some(lane0) = extract_slp_lane(f, store_ids[si]) else { return .None }
+    if lane0.offset < 0i32 { return .None }
+    let kill_vals: Vec<u32> = [lane0.sid, lane0.rsval, lane0.rl, lane0.rr]
+    for lane in 1u64..4u64 {
+        let .Some(cur) = extract_slp_lane(f, store_ids[si + lane]) else { return .None }
+        if cur.dst_base != lane0.dst_base || cur.lhs_base != lane0.lhs_base || cur.rhs_base != lane0.rhs_base || cur.op_kind != lane0.op_kind || cur.dyn_idx != lane0.dyn_idx || cur.offset != lane0.offset + lane.to_i32() { return .None }
+        kill_vals.push(cur.sid); kill_vals.push(cur.rsval); kill_vals.push(cur.rl); kill_vals.push(cur.rr)
+    }
+    .Some((lane0, kill_vals))
+}
+
+priv fn detect_slp_f64x4(mut f: T2Fn) -> u32 {
+    let packed = 0u32
+    for bi in 0u64..f.blocks.len() {
+        let ops = f.blocks[bi].ops
+        if ops.len() < 4u64 { continue }
+        let store_ids: Vec<u32> = []
+        for oid in ops { let v = f.values[oid.to_u64()]; if !v.dead && v.op is .StoreTyped { kind: .F64, .. } { store_ids.push(oid) } }
+        let si = 0u64
+        while si + 4u64 <= store_ids.len() {
+            if match_slp_group(f, store_ids, si) is .Some((l0, kill_vals)) {
+                let idx_v = match l0.dyn_idx {
+                    .Some(iv) => if l0.offset == 0i32 { iv } else {
+                        let c = t2_push(mut f, bi, .I32, .ConstI32 { val: l0.offset }, 0u32, .None)
+                        t2_push(mut f, bi, .I32, .AddI32Wrap { lhs: iv, rhs: c }, 0u32, .None)
+                    }
+                    .None => t2_push(mut f, bi, .I32, .ConstI32 { val: l0.offset }, 0u32, .None)
+                }
+                for kv in kill_vals { f.values[kv.to_u64()].dead = true }
+                let _ = t2_push(mut f, bi, .Undef, .SlpF64x4 { op_kind: l0.op_kind, dst_base: l0.dst_base, lhs_base: l0.lhs_base, rhs_base: l0.rhs_base, idx: idx_v, deopt_id: l0.deopt_id }, 0u32, .None)
+                packed += 1u32; si += 4u64
+            } else { si += 1u64 }
+        }
+    }
+    packed
+}
+
+/// Run general `std.simd.{f64x4, i32x4}` loop vectorization + 4-wide SLP packing on `f`.
+pub fn plan_vectorize_t2fn(mut f: T2Fn, av: AvResult) -> VecOptStats {
+    let cfg = compute_t2_graph(f.blocks, f.entry)
+    let vectorized_loops = 0u32
+    for hdr_id in cfg.loop_headers.items_view() {
+        if try_build_vec_plan_for_loop(f, av, hdr_id, f.vec_plans.len().to_u32()) is .Some((plan, exit_remaps)) {
+            if !exit_remaps.is_empty() { t2_remap_uses_in_blocks(mut f, .Some(hdr_id), exit_remaps) }
+            f.vec_plans.push(plan); vectorized_loops += 1u32
+        }
+    }
+    VecOptStats { vectorized_loops, slp_groups: detect_slp_f64x4(mut f) }
+}

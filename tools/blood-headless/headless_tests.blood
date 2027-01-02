@@ -1,0 +1,101 @@
+namespace blood_headless
+
+priv fn sample_chain_html() -> str {
+    """
+    <!doctype html><html><head><title>Headless CLI Test</title><style>body { margin: 8px; } #btn { display: inline-block; width: 120px; height: 32px; padding: 4px; }</style></head>
+    <body><h1>Agent Workspace</h1><p>Ready for <a href="https://blood.dev/">Blood</a>.</p><input id="in" type="text" value=""><button id="btn" type="button">Submit</button><p id="status">idle</p>
+    <script>var clicks = 0; document.getElementById("btn").addEventListener("click", function() { clicks = clicks + 1; var v = document.getElementById("in").getAttribute("value") || ""; document.getElementById("status").textContent = "clicks=" + clicks + ";val=" + v; });</script></body></html>
+    """
+}
+
+test "cli parses mcp, cdp, bidi, driver, help, version, and run chains" {
+    let ok_cases: Vec<(Vec<str>, CliCommand)> = [
+        ([], .Help), (["--help"], .Help), (["--version"], .Version),
+        (["mcp"], .Mcp), (["cdp"], .Cdp), (["bidi"], .Bidi),
+        (["driver"], .Driver { host: "127.0.0.1", port: 4444u16, user_data_dir: .None }),
+        (["driver", "--host", "localhost", "--port", "9222"], .Driver { host: "localhost", port: 9222u16, user_data_dir: .None }),
+        (["driver", "--host", "127.0.0.1", "--port", "0", "--user-data-dir", "/tmp/bw-drv"], .Driver { host: "127.0.0.1", port: 0u16, user_data_dir: .Some("/tmp/bw-drv") }),
+        (["run", "page.html", "then", "click", "#btn", "then", "fill", "#in", "hello", "then", "eval", "1+1", "then", "box", "#btn", "then", "markdown", "then", "a11y", "then", "json"],
+         .Run { steps: [.Open("page.html"), .Click("#btn"), .Fill { selector: "#in", text: "hello" }, .Eval("1+1"), .Box("#btn"), .Markdown, .A11y, .Json] }),
+    ]
+    for c in move ok_cases { assert parse_cli_args(c.0) == .Ok(c.1) }
+    let err_cases: Vec<Vec<str>> = [
+        ["unknown-cmd"], ["driver", "--port", "99999"], ["driver", "--port", "not-a-num"], ["driver", "--badflag"],
+        ["run"], ["run", "page.html", "click", "#btn"], ["run", "page.html", "then"], ["run", "page.html", "then", "click"],
+    ]
+    for args in err_cases { assert parse_cli_args(args).is_err() }
+}
+
+test "chained run executes open -> fill -> click -> eval -> box -> markdown -> a11y -> json" {
+    provide { std.sys.SystemFs } {
+        let .Ok(steps) = parse_run_args([
+            sample_chain_html(), "then", "fill", "#in", "blood-agent", "then", "click", "#btn",
+            "then", "eval", "document.getElementById('status').textContent", "then", "box", "#btn",
+            "then", "markdown", "then", "a11y", "then", "json",
+        ]) else { assert false; return }
+        let res = execute_chain(steps)
+        assert res.ok && res.error.is_none() && res.outputs.len() == 5u64
+        assert res.outputs[0].contains("clicks=1;val=blood-agent")
+        assert res.outputs[1].contains("\"selector\":\"#btn\"") && res.outputs[1].contains("\"width\":")
+        assert res.outputs[2].contains("# Agent Workspace") && res.outputs[2].contains("[Blood](https://blood.dev/)") && res.outputs[2].contains("clicks=1;val=blood-agent")
+        assert res.outputs[3].contains("\"@e1\"") && res.outputs[3].contains("\"role\":\"button\"")
+        assert res.outputs[4].contains("\"title\":\"Headless CLI Test\"")
+    }
+}
+
+test "chained run supports @eN refs, viewport, html, reload, and tick" {
+    provide { std.sys.SystemFs } {
+        let res = execute_chain([
+            .Open(sample_chain_html()), .Viewport { width: 1024.0f32, height: 768.0f32 }, .Tick(16u64),
+            .Box("@e1"), .Html(.Some("#status")), .Reload, .Eval("document.getElementById('status').textContent"),
+        ])
+        assert res.ok && res.outputs.len() == 3u64
+        assert res.outputs[0].contains("\"@e1\"") && res.outputs[1].contains("idle") && res.outputs[2].contains("idle")
+    }
+}
+
+test "chained run fails with non-ok outcome on missing selector or JS exception" {
+    provide { std.sys.SystemFs } {
+        let cases: Vec<Vec<ChainStep>> = [
+            [.Open(sample_chain_html()), .Click("#does-not-exist")],
+            [.Open(sample_chain_html()), .Eval("throw new Error('boom')")],
+            [.Open("/nonexistent/path/definitely-missing-12345.html")],
+        ]
+        for steps in cases {
+            let res = execute_chain(steps)
+            assert !res.ok && res.error.is_some()
+        }
+    }
+}
+
+test "stdio transport serves mcp, cdp, and bidi newline-delimited JSON-RPC" {
+    let cases: Vec<(str, str, str, str)> = [
+        ("mcp", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"headless-tests\",\"version\":\"0.1.0\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n", "\"protocolVersion\":\"2025-11-25\"", "browser_open_html"),
+        ("cdp", "{\"id\":1,\"method\":\"Target.createTarget\",\"params\":{\"url\":\"about:blank\"}}\n{\"id\":2,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"10 + 32\"}}\n", "targetId", "42"),
+        ("bidi", "{\"id\":1,\"method\":\"session.status\"}\n{\"id\":2,\"method\":\"browsingContext.create\",\"params\":{\"type\":\"tab\"}}\n", "\"type\":\"success\"", "\"context\""),
+    ]
+    for c in cases {
+        provide { std.os.Libc, std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live } {
+            std.sys.Stdio.Capture.feed_text(c.1)
+            assert dispatch([c.0.clone()]) == 0u8
+            let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert out.contains(c.2) && out.contains(c.3)
+        }
+    }
+}
+
+test "cli parses Chromium and Bloodwright managed-launch flags directly into Driver mode" {
+    let ok_cases: Vec<(Vec<str>, vixen_driver.ServeConfig)> = [
+        (["--headless=new", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", "--user-data-dir=/tmp/bw-profile-1", "--no-sandbox", "--no-first-run", "--no-default-browser-check", "--no-startup-window", "--disable-dev-shm-usage", "--disable-gpu", "--disable-background-networking", "--enable-features=NetworkService,NetworkServiceInProcess", "about:blank"],
+         vixen_driver.ServeConfig { host: "127.0.0.1", port: 0u16, user_data_dir: .Some("/tmp/bw-profile-1"), initial_url: .Some("about:blank"), no_startup_window: true, headless: .Some("new"), pipe: false }),
+        (["--headless", "--remote-debugging-port", "9222", "--remote-debugging-address", "localhost", "--user-data-dir", "/tmp/bw-profile-2"],
+         vixen_driver.ServeConfig { host: "localhost", port: 9222u16, user_data_dir: .Some("/tmp/bw-profile-2"), initial_url: .None, no_startup_window: false, headless: .Some("new"), pipe: false }),
+        (["--headless=old", "--remote-debugging-port=9333"],
+         vixen_driver.ServeConfig { host: "127.0.0.1", port: 9333u16, user_data_dir: .None, initial_url: .None, no_startup_window: false, headless: .Some("old"), pipe: false }),
+    ]
+    for c in move ok_cases { assert parse_cli_args(c.0) == .Ok(.Launch(c.1)) }
+    let err_cases: Vec<Vec<str>> = [
+        ["--remote-debugging-port=99999"], ["--remote-debugging-port="], ["--remote-debugging-port"], ["--user-data-dir="], ["--unknown-chromium-flag"],
+    ]
+    for args in err_cases { assert parse_cli_args(args).is_err() }
+}

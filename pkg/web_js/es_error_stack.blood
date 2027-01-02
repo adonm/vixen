@@ -1,0 +1,497 @@
+namespace web_js
+
+priv const CS_FLAG_TOPLEVEL: u32 = 1u32
+priv const CS_FLAG_EVAL: u32 = 2u32
+priv const CS_FLAG_NATIVE: u32 = 4u32
+priv const CS_FLAG_CONSTRUCTOR: u32 = 8u32
+priv const CS_FLAG_ASYNC: u32 = 16u32
+
+priv const CS_METHODS: [(str, u32); 15] = [
+    ("getThis", 0u32), ("getTypeName", 1u32), ("getFunction", 2u32), ("getFunctionName", 3u32), ("getMethodName", 4u32),
+    ("getFileName", 5u32), ("getLineNumber", 6u32), ("getColumnNumber", 7u32), ("getEvalOrigin", 8u32),
+    ("isToplevel", 9u32), ("isEval", 10u32), ("isNative", 11u32), ("isConstructor", 12u32), ("isAsync", 13u32), ("toString", 14u32),
+]
+
+priv fn es_set_hidden(mut heap: Heap, oid: ObjId, key: str, val: Value) {
+    heap.set_prop(oid, key, val)
+    heap.set_prop_meta(oid, key, PropMeta { writable: true, enumerable: false, configurable: true })
+}
+
+priv fn init_call_site_proto(mut heap: Heap, object_proto: ObjId) -> ObjId {
+    let proto = heap.alloc_object_with_proto(.Some(object_proto))
+    for entry in CS_METHODS { let mname = entry.0; let tag = entry.1
+        let fn_id = heap.alloc_bound_native_fn(NAT_CALLSITE_METHOD, mname, .Some(.Number(tag.to_f64())))
+        let fidx = fn_id.raw.to_u64()
+        heap.functions[fidx].is_constructor = false
+        heap.functions[fidx].arity = .Some(0u32)
+        let fprops = heap.ensure_fn_props(fn_id)
+        heap.set_prop(fprops, "length", .Number(0.0))
+        heap.set_prop_meta(fprops, "length", PropMeta { writable: false, enumerable: false, configurable: true })
+        es_set_hidden(mut heap, proto, mname, .Function(fn_id))
+    }
+    proto
+}
+
+priv fn take_next_frame_meta(mut vm: Vm, cid: u64, start_env: EnvId, is_reg: bool) -> ActiveTraceFrame {
+    let is_top = cid < vm.chunks.len() && vm.chunks[cid].is_toplevel
+    if vm.next_frame_meta.valid {
+        let m = vm.next_frame_meta
+        vm.next_frame_meta = NextFrameMeta {}
+        return ActiveTraceFrame {
+            cid: cid.to_u32(), pc: 0u32, is_reg, is_native: false,
+            is_constructor: m.is_constructor, is_toplevel: is_top, func: m.func, receiver: m.receiver,
+        }
+    }
+    let recv: Value = if cid < vm.chunks.len() && vm.chunks[cid].is_strict {
+        vm.heap.env_get(start_env, "this") ?? .Undefined
+    } else {
+        vm.heap.env_get(start_env, "this") ?? .Object(vm.current_realm_global ?? vm.global_obj)
+    }
+    ActiveTraceFrame {
+        cid: cid.to_u32(), pc: 0u32, is_reg, is_native: false,
+        is_constructor: false, is_toplevel: is_top, func: .None, receiver: recv,
+    }
+}
+
+priv fn sweep_dead_error_traces(mut vm: Vm) {
+    for i in 0..vm.error_traces.len() {
+        if !vm.error_traces[i].alive { continue }
+        let owner = vm.error_traces[i].owner
+        let oidx = owner.raw.to_u64()
+        let keep = oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive
+            && match vm.heap.get_own_prop(owner, "\0stack_trace") { .Some(.Number(tid_f)) => tid_f == i.to_f64(), _ => false }
+        if !keep {
+            vm.error_traces[i].alive = false
+            vm.error_traces[i].frames = []
+            vm.error_trace_free.push(i.to_u32())
+        }
+    }
+}
+
+priv fn active_error_ctor_for_realm(vm: Vm, realm_global: Option<ObjId>) -> FnId {
+    if realm_global is .Some(rg) && vm.heap.get_own_prop(rg, "Error") is .Some(.Function(rfid)) { return rfid }
+    vm.error_ctor
+}
+
+priv fn read_stack_trace_limit(vm: Vm, realm_global: Option<ObjId>) -> u64 {
+    let fidx = active_error_ctor_for_realm(vm, realm_global).raw.to_u64()
+    if fidx >= vm.heap.functions.len() || !vm.heap.functions[fidx].alive { return 10u64 }
+    let .Some(cprops) = vm.heap.functions[fidx].props else { return 10u64 }
+    match vm.heap.get_prop(cprops, "stackTraceLimit") {
+        .Number(n) => {
+            if std.f64.is_nan(n) || n <= 0.0 { 0u64 }
+            else if std.f64.is_infinite(n) { MAX_CALL_DEPTH.to_u64() }
+            else {
+                let fl = std.f64.floor(n)
+                if fl >= MAX_CALL_DEPTH.to_f64() { MAX_CALL_DEPTH.to_u64() } else { fl.to_u64() }
+            }
+        }
+        _ => 0u64
+    }
+}
+
+priv fn is_global_receiver_oid(vm: Vm, oid: ObjId) -> bool {
+    oid == vm.global_obj || (vm.current_realm_global is .Some(rg) && oid == rg) || vm.realm_globals.lookup(oid.raw).is_some()
+}
+
+priv fn infer_receiver_type_name(vm: Vm, recv: Value, is_toplevel: bool) -> str {
+    if is_toplevel { return "" }
+    match recv {
+        .Undefined | .Null | .Uninitialized => ""
+        .Object(oid) => {
+            if is_global_receiver_oid(vm, oid) { return "" }
+            if vm.heap.get_prop(oid, "constructor") is .Function(cfid) {
+                let cidx = cfid.raw.to_u64()
+                if cidx < vm.heap.functions.len() && vm.heap.functions[cidx].alive {
+                    let cname = vm.heap.functions[cidx].name.clone()
+                    if !cname.is_empty() && !cname.starts_with("<") { return cname }
+                }
+            }
+            "Object"
+        }
+        .Array(_) => "Array", .Function(_) => "Function", .Map(_) => "Map", .Set(_) => "Set",
+        .RegExp(_) => "RegExp", .Promise(_) => "Promise", .ArrayBuffer(_) => "ArrayBuffer",
+        .Uint8Array(_) => "TypedArray", .WeakMap(_) => "WeakMap", .WeakSet(_) => "WeakSet",
+        .Generator(_) => "Generator", .Number(_) => "Number", .Str(_) => "String",
+        .Bool(_) => "Boolean", .Symbol(_) => "Symbol", .BigInt(_) => "BigInt", _ => ""
+    }
+}
+
+priv fn find_method_name_on_obj(vm: Vm, start_oid: ObjId, target_fid: FnId, hint_name: str) -> str {
+    if !hint_name.is_empty() && !hint_name.starts_with("<") {
+        if vm.heap.get_prop(start_oid, hint_name) is .Function(hfid) && hfid == target_fid { return hint_name.clone() }
+    }
+    let cur: Option<ObjId> = .Some(start_oid)
+    let depth: u32 = 0u32
+    while cur is .Some(oid) && depth < 6u32 {
+        let oidx = oid.raw.to_u64()
+        if oidx >= vm.heap.objects.len() || !vm.heap.objects[oidx].alive { break }
+        let keys = vm.heap.object_own_prop_names(oid)
+        let lim = if keys.len() < 64u64 { keys.len() } else { 64u64 }
+        for ki in 0..lim {
+            let k = keys[ki]
+            if !k.starts_with("\0") && vm.heap.get_own_prop(oid, k) is .Some(.Function(pfid)) && pfid == target_fid {
+                return k.clone()
+            }
+        }
+        cur = vm.heap.objects[oidx].proto
+        depth += 1u32
+    }
+    ""
+}
+
+priv fn infer_method_name(vm: Vm, tf: ActiveTraceFrame, func_name: str) -> str {
+    if tf.is_toplevel || tf.is_constructor { return "" }
+    let .Some(fid) = tf.func else { return "" }
+    let start: Option<ObjId> = match tf.receiver {
+        .Object(oid) => if is_global_receiver_oid(vm, oid) { .None } else { .Some(oid) }
+        .Array(_) => .Some(vm.array_proto), .Map(_) => .Some(vm.map_proto), .Set(_) => .Some(vm.set_proto),
+        .RegExp(_) => .Some(vm.regexp_proto), .Promise(_) => .Some(vm.promise_proto), .Str(_) => .Some(vm.string_proto),
+        .Number(_) => .Some(vm.number_proto), .Bool(_) => .Some(vm.boolean_proto),
+        .Function(rfid) => {
+            let ridx = rfid.raw.to_u64()
+            if ridx < vm.heap.functions.len() && vm.heap.functions[ridx].alive { vm.heap.functions[ridx].props } else { .None }
+        }
+        _ => .None
+    }
+    if start is .Some(oid) { find_method_name_on_obj(vm, oid, fid, func_name) } else { "" }
+}
+
+priv fn resolve_trace_frame_line_col(vm: Vm, tf: ActiveTraceFrame) -> (u32, u32) {
+    if tf.is_native { return (0u32, 0u32) }
+    let cid = tf.cid.to_u64()
+    if cid >= vm.chunks.len() { return (0u32, 0u32) }
+    let stack_pc: u64 = if tf.is_reg {
+        if cid < vm.reg_chunks.len() {
+            let rpc = tf.pc.to_u64()
+            let src_pcs = vm.reg_chunks[cid].src_pcs
+            if rpc < src_pcs.len() { src_pcs[rpc].to_u64() }
+            else if !src_pcs.is_empty() { src_pcs[src_pcs.len() - 1u64].to_u64() }
+            else { 0u64 }
+        } else { 0u64 }
+    } else { tf.pc.to_u64() }
+    let op_locs = vm.chunks[cid].op_locs
+    if stack_pc < op_locs.len() && op_locs[stack_pc] != 0u64 { return unpack_src_loc(op_locs[stack_pc]) }
+    let search = if stack_pc < op_locs.len() { stack_pc } else { op_locs.len() }
+    while search > 0u64 {
+        search -= 1u64
+        if op_locs[search] != 0u64 { return unpack_src_loc(op_locs[search]) }
+    }
+    for loc in op_locs { if loc != 0u64 { return unpack_src_loc(loc) } }
+    (0u32, 0u32)
+}
+
+priv fn materialize_trace_frame(vm: Vm, tf: ActiveTraceFrame) -> CapturedFrame {
+    let func_name = ""
+    if tf.func is .Some(fid) {
+        let fidx = fid.raw.to_u64()
+        if fidx < vm.heap.functions.len() && vm.heap.functions[fidx].alive { func_name = vm.heap.functions[fidx].name.clone() }
+    }
+    let file_name = ""
+    let eval_origin = ""
+    let is_eval = false
+    let is_async = false
+    let is_toplevel = tf.is_toplevel
+    if !tf.is_native && tf.cid.to_u64() < vm.chunks.len() {
+        let cid = tf.cid.to_u64()
+        if func_name.is_empty() {
+            let cname = vm.chunks[cid].name.clone()
+            if cname != "<script>" && cname != "<module>" && cname != "<anonymous>" { func_name = cname }
+        }
+        file_name = vm.chunks[cid].source_name.clone()
+        eval_origin = vm.chunks[cid].eval_origin.clone()
+        is_eval = vm.chunks[cid].is_eval
+        is_async = vm.chunks[cid].is_async
+        if vm.chunks[cid].is_toplevel { is_toplevel = true }
+    }
+    if func_name == "<anonymous>" || func_name == "<script>" || func_name == "<module>" { func_name = "" }
+    let (line, col) = resolve_trace_frame_line_col(vm, tf)
+    let type_name = infer_receiver_type_name(vm, tf.receiver, is_toplevel)
+    let method_name = infer_method_name(vm, tf, func_name)
+    CapturedFrame {
+        func_name, method_name, type_name, file_name, eval_origin, line, col,
+        is_native: tf.is_native, is_constructor: tf.is_constructor, is_toplevel, is_eval, is_async,
+        func: tf.func, receiver: tf.receiver,
+    }
+}
+
+priv fn es_fmt_loc_lc(base: str, line: u32, col: u32) -> str {
+    if line > 0u32 && col > 0u32 { "$base:$line:$col" }
+    else if line > 0u32 { "$base:$line" }
+    else { base }
+}
+
+priv fn format_frame_location(fr: CapturedFrame) -> str {
+    if fr.is_native { return "native" }
+    if fr.is_eval {
+        let tail = es_fmt_loc_lc("<anonymous>", fr.line, fr.col)
+        return if !fr.eval_origin.is_empty() { "${fr.eval_origin}, $tail" } else { tail }
+    }
+    let fname = if !fr.file_name.is_empty() { fr.file_name.clone() } else { "<anonymous>" }
+    es_fmt_loc_lc(fname, fr.line, fr.col)
+}
+
+priv fn format_captured_frame(fr: CapturedFrame) -> str {
+    let loc = format_frame_location(fr)
+    let async_prefix = if fr.is_async { "async " } else { "" }
+    if fr.is_constructor {
+        let cname = if !fr.func_name.is_empty() { fr.func_name.clone() } else { "<anonymous>" }
+        return "${async_prefix}new $cname ($loc)"
+    }
+    if fr.is_toplevel && fr.func_name.is_empty() {
+        return if fr.is_eval { "${async_prefix}eval ($loc)" } else { "${async_prefix}$loc" }
+    }
+    let display = if !fr.type_name.is_empty() && !fr.method_name.is_empty() && !fr.is_toplevel {
+        if fr.func_name.is_empty() || fr.func_name == fr.method_name { "${fr.type_name}.${fr.method_name}" }
+        else { "${fr.type_name}.${fr.func_name} [as ${fr.method_name}]" }
+    } else if !fr.type_name.is_empty() && !fr.func_name.is_empty() && !fr.is_toplevel {
+        "${fr.type_name}.${fr.func_name}"
+    } else if !fr.func_name.is_empty() { fr.func_name.clone() }
+    else if fr.is_eval { "eval" }
+    else { "<anonymous>" }
+    "${async_prefix}$display ($loc)"
+}
+
+priv fn format_eval_origin_from_top_frame(vm: Vm) -> str {
+    if vm.trace_frames.is_empty() { return "eval" }
+    let cf = materialize_trace_frame(vm, vm.trace_frames[vm.trace_frames.len() - 1u64])
+    let caller = if !cf.func_name.is_empty() { cf.func_name.clone() } else if cf.is_eval { "eval" } else { "<anonymous>" }
+    "eval at $caller (${format_frame_location(cf)})"
+}
+
+priv fn frame_matches_ctor_opt(vm: Vm, tf: ActiveTraceFrame, opt_v: Value) -> bool {
+    let .Function(ofid) = opt_v else { return false }
+    if tf.func is .Some(ffid) && ffid == ofid { return true }
+    if !tf.is_native && tf.func.is_none() {
+        let oidx = ofid.raw.to_u64()
+        return oidx < vm.heap.functions.len() && vm.heap.functions[oidx].alive
+            && !vm.heap.functions[oidx].is_native() && vm.heap.functions[oidx].chunk_id == tf.cid
+    }
+    false
+}
+
+priv fn capture_error_stack_for_oid(mut vm: Vm, oid: ObjId, constructor_opt: Option<Value>) {
+    let limit = read_stack_trace_limit(vm, vm.current_realm_global)
+    let captured: Vec<CapturedFrame> = []
+    let gc_refs: Vec<Value> = []
+    if limit > 0u64 && !vm.trace_frames.is_empty() {
+        let start_hi = vm.trace_frames.len()
+        if constructor_opt is .Some(opt_v) {
+            let found = false
+            let scan = start_hi
+            while scan > 0u64 {
+                scan -= 1u64
+                if frame_matches_ctor_opt(vm, vm.trace_frames[scan], opt_v) { start_hi = scan; found = true; break }
+            }
+            if !found { start_hi = 0u64 }
+        }
+        let idx = start_hi
+        while idx > 0u64 && captured.len() < limit {
+            idx -= 1u64
+            let cf = materialize_trace_frame(vm, vm.trace_frames[idx])
+            if cf.func is .Some(ffid) { gc_refs.push(.Function(ffid)) }
+            if !(cf.receiver is .Undefined) && !(cf.receiver is .Null) && !(cf.receiver is .Bool(_)) && !(cf.receiver is .Number(_)) {
+                gc_refs.push(cf.receiver)
+            }
+            captured.push(move cf)
+        }
+    }
+    let tid: u32 = if vm.error_trace_free.try_pop() is .Some(free_id) {
+        vm.error_traces[free_id.to_u64()] = CapturedTrace { alive: true, owner: oid, frames: move captured }
+        free_id
+    } else {
+        let next_id = vm.error_traces.len().to_u32()
+        vm.error_traces.push(CapturedTrace { alive: true, owner: oid, frames: move captured })
+        next_id
+    }
+    es_set_hidden(mut vm.heap, oid, "\0stack_trace", .Number(tid.to_f64()))
+    if !gc_refs.is_empty() {
+        let raid = vm.heap.alloc_array_with(move gc_refs)
+        es_set_hidden(mut vm.heap, oid, "\0stack_refs", .Array(raid))
+    } else { let _ = vm.heap.delete_prop(oid, "\0stack_refs") }
+}
+
+priv fn ensure_error_stack_captured(mut vm: Vm, val: Value) {
+    if val is .Object(oid) {
+        let oidx = oid.raw.to_u64()
+        if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive
+            && vm.heap.has_prop(oid, "\0is_error") && vm.heap.get_own_prop(oid, "\0stack_trace").is_none()
+        {
+            capture_error_stack_for_oid(mut vm, oid, .None)
+        }
+    }
+}
+
+priv fn lookup_error_trace_id(vm: Vm, oid: ObjId) -> Option<u32> {
+    if vm.heap.get_own_prop(oid, "\0stack_trace") is .Some(.Number(n)) && !std.f64.is_nan(n) && n >= 0.0 {
+        let tid = n.to_u32()
+        if tid.to_u64() < vm.error_traces.len() && vm.error_traces[tid.to_u64()].alive { return .Some(tid) }
+    }
+    .None
+}
+
+priv fn make_call_site_obj(mut vm: Vm, fr: CapturedFrame) -> Value {
+    let oid = vm.heap.alloc_object_with_proto(.Some(vm.call_site_proto))
+    vm.heap.set_prop(oid, "\0cs_this", fr.receiver)
+    vm.heap.set_prop(oid, "\0cs_fn", match fr.func { .Some(fid) => .Function(fid), .None => .Undefined })
+    if !fr.type_name.is_empty() { vm.heap.set_prop(oid, "\0cs_type", .Str(vm.heap.alloc_str(fr.type_name))) }
+    if !fr.func_name.is_empty() { vm.heap.set_prop(oid, "\0cs_fn_name", .Str(vm.heap.alloc_str(fr.func_name))) }
+    if !fr.method_name.is_empty() { vm.heap.set_prop(oid, "\0cs_method", .Str(vm.heap.alloc_str(fr.method_name))) }
+    if !fr.file_name.is_empty() && !fr.is_native && !fr.is_eval { vm.heap.set_prop(oid, "\0cs_file", .Str(vm.heap.alloc_str(fr.file_name))) }
+    if fr.is_eval && !fr.eval_origin.is_empty() { vm.heap.set_prop(oid, "\0cs_eval_origin", .Str(vm.heap.alloc_str(fr.eval_origin))) }
+    vm.heap.set_prop(oid, "\0cs_line", .Number(fr.line.to_f64()))
+    vm.heap.set_prop(oid, "\0cs_col", .Number(fr.col.to_f64()))
+    let flags: u32 = (if fr.is_toplevel { CS_FLAG_TOPLEVEL } else { 0u32 })
+        | (if fr.is_eval { CS_FLAG_EVAL } else { 0u32 })
+        | (if fr.is_native { CS_FLAG_NATIVE } else { 0u32 })
+        | (if fr.is_constructor { CS_FLAG_CONSTRUCTOR } else { 0u32 })
+        | (if fr.is_async { CS_FLAG_ASYNC } else { 0u32 })
+    vm.heap.set_prop(oid, "\0cs_flags", .Number(flags.to_f64()))
+    vm.heap.set_prop(oid, "\0cs_str", .Str(vm.heap.alloc_str(format_captured_frame(fr))))
+    .Object(oid)
+}
+
+priv fn make_call_site_array(mut vm: Vm, oid: ObjId) -> ArrId {
+    let items: Vec<Value> = []
+    if lookup_error_trace_id(vm, oid) is .Some(tid) {
+        let idx = tid.to_u64()
+        for fi in 0..vm.error_traces[idx].frames.len() {
+            let src = vm.error_traces[idx].frames[fi]
+            let fr = CapturedFrame {
+                func_name: src.func_name.clone(), method_name: src.method_name.clone(),
+                type_name: src.type_name.clone(), file_name: src.file_name.clone(), eval_origin: src.eval_origin.clone(),
+                line: src.line, col: src.col, is_native: src.is_native, is_constructor: src.is_constructor,
+                is_toplevel: src.is_toplevel, is_eval: src.is_eval, is_async: src.is_async,
+                func: src.func, receiver: src.receiver,
+            }
+            items.push(make_call_site_obj(mut vm, fr))
+        }
+    }
+    vm.heap.alloc_array_with(move items)
+}
+
+priv fn exec_call_site_method(mut vm: Vm, fid: FnId, receiver: Value) -> Value fails { ExecError } {
+    let .Object(oid) = receiver else {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "CallSite method called on incompatible receiver"))
+    }
+    let .Some(.Number(fl_n)) = vm.heap.get_own_prop(oid, "\0cs_flags") else {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "CallSite method called on incompatible receiver"))
+    }
+    let tag: u32 = match vm.heap.functions[fid.raw.to_u64()].bound_data { .Some(.Number(n)) => n.to_u32(), _ => 255u32 }
+    let flags = fl_n.to_u32()
+    match tag {
+        0u32 => vm.heap.get_own_prop(oid, "\0cs_this") ?? .Undefined
+        1u32 => vm.heap.get_own_prop(oid, "\0cs_type") ?? .Null
+        2u32 => vm.heap.get_own_prop(oid, "\0cs_fn") ?? .Undefined
+        3u32 => vm.heap.get_own_prop(oid, "\0cs_fn_name") ?? .Null
+        4u32 => vm.heap.get_own_prop(oid, "\0cs_method") ?? .Null
+        5u32 => vm.heap.get_own_prop(oid, "\0cs_file") ?? .Undefined
+        6u32 => if vm.heap.get_own_prop(oid, "\0cs_line") is .Some(.Number(n)) && n > 0.0 { .Number(n) } else { .Null }
+        7u32 => if vm.heap.get_own_prop(oid, "\0cs_col") is .Some(.Number(n)) && n > 0.0 { .Number(n) } else { .Null }
+        8u32 => vm.heap.get_own_prop(oid, "\0cs_eval_origin") ?? .Undefined
+        9u32 => .Bool((flags & CS_FLAG_TOPLEVEL) != 0u32)
+        10u32 => .Bool((flags & CS_FLAG_EVAL) != 0u32)
+        11u32 => .Bool((flags & CS_FLAG_NATIVE) != 0u32)
+        12u32 => .Bool((flags & CS_FLAG_CONSTRUCTOR) != 0u32)
+        13u32 => .Bool((flags & CS_FLAG_ASYNC) != 0u32)
+        14u32 => vm.heap.get_own_prop(oid, "\0cs_str") ?? .Str(vm.heap.alloc_str(""))
+        _ => .Undefined
+    }
+}
+
+priv fn es_join_header(nm: str, msg: str) -> str {
+    if nm.is_empty() { msg } else if msg.is_empty() { nm } else { "$nm: $msg" }
+}
+
+priv fn es_append_frames(vm: Vm, oid: ObjId, head: str) -> str {
+    let out = head.clone()
+    if lookup_error_trace_id(vm, oid) is .Some(tid) {
+        let idx = tid.to_u64()
+        for fi in 0..vm.error_traces[idx].frames.len() {
+            out.push("\n    at ")
+            out.push(format_captured_frame(vm.error_traces[idx].frames[fi]))
+        }
+    }
+    out
+}
+
+priv fn format_error_header_vm(mut vm: Vm, receiver: Value) -> str needs { HostBridge } fails { ExecError } {
+    let name_v = get_member(mut vm, receiver, "name")?
+    let name_s = if name_v is .Undefined { "Error" } else { to_string_vm(mut vm, name_v)? }
+    let msg_v = get_member(mut vm, receiver, "message")?
+    let msg_s = if msg_v is .Undefined { "" } else { to_string_vm(mut vm, msg_v)? }
+    es_join_header(name_s, msg_s)
+}
+
+priv fn resolve_lazy_error_stack(mut vm: Vm, receiver: Value, oid: ObjId, realm_global: Option<ObjId>) -> Value needs { HostBridge } fails { ExecError } {
+    if !vm.preparing_stack && vm.heap.get_own_prop(oid, "\0stack_val") is .Some(sv) { return sv }
+    let eff_rg = if realm_global.is_some() { realm_global } else { vm.current_realm_global }
+    let err_ctor = active_error_ctor_for_realm(vm, eff_rg)
+    let cprops = vm.heap.ensure_fn_props(err_ctor)
+    let prep_fn = vm.heap.get_prop(cprops, "prepareStackTrace")
+    if !vm.preparing_stack && is_callable_value(vm, prep_fn) {
+        vm.preparing_stack = true
+        defer { vm.preparing_stack = false }
+        let cs_arr = make_call_site_array(mut vm, oid)
+        let prepared = invoke_value(mut vm, prep_fn, .Function(err_ctor), [receiver, .Array(cs_arr)])?
+        es_set_hidden(mut vm.heap, oid, "\0stack_val", prepared)
+        return prepared
+    }
+    let out = es_append_frames(vm, oid, format_error_header_vm(mut vm, receiver)?)
+    let sv = Value.Str(vm.heap.alloc_str(out))
+    if !vm.preparing_stack { es_set_hidden(mut vm.heap, oid, "\0stack_val", sv) }
+    sv
+}
+
+priv fn captured_stack_target_oid(mut vm: Vm, receiver: Value, fid: FnId) -> Option<ObjId> {
+    let roid_opt: Option<ObjId> = match receiver {
+        .Object(roid) => .Some(roid)
+        .Function(rfid) => .Some(vm.heap.ensure_fn_props(rfid))
+        _ => .None
+    }
+    if roid_opt is .Some(roid) {
+        if vm.heap.get_own_prop(roid, "\0stack_trace").is_some() || vm.heap.get_own_prop(roid, "\0stack_val").is_some() {
+            return .Some(roid)
+        }
+    }
+    if vm.heap.functions[fid.raw.to_u64()].bound_data is .Some(.Object(boid)) { return .Some(boid) }
+    .None
+}
+
+priv fn exec_error_capture_stack_trace(mut vm: Vm, fid: FnId, args: Vec<Value>) -> Value fails { ExecError } {
+    let r_global = fn_realm_global(vm, fid)
+    if args.is_empty() || !is_js_object_like(args[0]) {
+        fail ExecError.JsThrow(new_realm_js_error(mut vm, r_global, "TypeError", "Error.captureStackTrace target must be an object"))
+    }
+    let target_oid: ObjId = match args[0] {
+        .Object(oid) => oid
+        .Function(tfid) => vm.heap.ensure_fn_props(tfid)
+        _ => fail ExecError.JsThrow(new_realm_js_error(mut vm, r_global, "TypeError", "Error.captureStackTrace target must be an object"))
+    }
+    if vm.heap.has_prop(target_oid, "stack") && vm.heap.get_prop_meta(target_oid, "stack") is .Some(m) && !m.configurable {
+        return .Undefined
+    }
+    let opt_fn: Option<Value> = if args.len() > 1 && is_callable_value(vm, args[1]) { .Some(args[1]) } else { .None }
+    let _ = vm.heap.delete_prop(target_oid, "\0stack_val")
+    capture_error_stack_for_oid(mut vm, target_oid, opt_fn)
+    let getter = vm.heap.alloc_bound_native_fn(NAT_CAPTURED_STACK_GET, "get stack", .Some(.Object(target_oid)))
+    let setter = vm.heap.alloc_bound_native_fn(NAT_CAPTURED_STACK_SET, "set stack", .Some(.Object(target_oid)))
+    vm.heap.functions[getter.raw.to_u64()].is_constructor = false; vm.heap.functions[getter.raw.to_u64()].arity = .Some(0u32)
+    vm.heap.functions[setter.raw.to_u64()].is_constructor = false; vm.heap.functions[setter.raw.to_u64()].arity = .Some(1u32)
+    heap_define_accessor(mut vm.heap, target_oid, "stack", .Getter, .Function(getter), false)
+    heap_define_accessor(mut vm.heap, target_oid, "stack", .Setter, .Function(setter), false)
+    .Undefined
+}
+
+/// Pure, side-effect-free host formatter for an Error object's stack trace.
+pub fn format_error_stack_host(vm: Vm, oid: ObjId) -> str {
+    let oidx = oid.raw.to_u64()
+    if oidx >= vm.heap.objects.len() || !vm.heap.objects[oidx].alive { return "" }
+    if vm.heap.get_own_prop(oid, "stack") is .Some(sv) && sv is .Str(_) { return sv.to_display(vm.heap) }
+    if vm.heap.get_own_prop(oid, "\0stack_val") is .Some(sv) && sv is .Str(_) { return sv.to_display(vm.heap) }
+    let nm_v = vm.heap.get_prop(oid, "name")
+    let msg_v = vm.heap.get_prop(oid, "message")
+    let nm = if nm_v is .Undefined { "Error" } else { nm_v.to_display(vm.heap) }
+    let msg = if msg_v is .Undefined { "" } else { msg_v.to_display(vm.heap) }
+    es_append_frames(vm, oid, es_join_header(nm, msg))
+}

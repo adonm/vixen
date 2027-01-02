@@ -1,0 +1,1334 @@
+namespace js_blood_aot
+
+// ============================================================================
+// Test Helpers & Reference IR Specs
+// ============================================================================
+
+priv fn make_temp_cache_dir(tag: str) -> std.r#test.TempDir needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.r#test.TempDir.with_prefix(tag)?
+}
+
+priv fn cleanup_cache_dir(move td: std.r#test.TempDir) needs { std.sys.Fs } {
+    std.r#test.TempDir.close_quiet(move td)
+}
+
+priv fn log_line(msg: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("$msg\n")? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("js-blood-aot test: stdout error: ${kind.message()}")
+    }
+}
+
+priv fn fail_msg(msg: str) needs { std.sys.Stdio } { log_line("FAIL: $msg"); assert false }
+
+priv fn ns_to_us_str(ns: u64) -> str {
+    let t = (ns + 50u64) / 100u64
+    "${t / 10u64}.${t % 10u64} us"
+}
+
+priv fn ns_to_ms_str(ns: u64) -> str {
+    let h = (ns + 5_000u64) / 10_000u64
+    let f = h % 100u64
+    "${h / 100u64}.${if f < 10u64 { "0$f" } else { "$f" }} ms"
+}
+
+priv fn elapsed_ns(t0: u64, t1: u64) -> u64 { if t1 >= t0 { t1 - t0 } else { 0u64 } }
+
+priv fn median_u64(mut xs: Vec<u64>) -> u64 {
+    if xs.is_empty() { return 0u64 }
+    xs.sort()
+    xs[xs.len() / 2u64]
+}
+
+priv fn format_speedup_str(other_ns: u64, tier2_ns: u64) -> str {
+    if other_ns == 0u64 || tier2_ns == 0u64 { return "n/a" }
+    let h = (other_ns * 100u64 + tier2_ns / 2u64) / tier2_ns
+    let f = h % 100u64
+    "${h / 100u64}.${if f < 10u64 { "0$f" } else { "$f" }}x"
+}
+
+priv fn mk_blk(id: u32, ops: Vec<js_aot_core.Op>, term: js_aot_core.Term) -> js_aot_core.Block {
+    js_aot_core.Block { id, ops: ops.clone(), term }
+}
+
+priv fn mk_spec(
+    name: str, reg_count: u32, arg_count: u32,
+    ic_guards: Vec<js_aot_core.IcGuard>, source_hash: u64, ic_profile_hash: u64,
+    blocks: Vec<js_aot_core.Block>,
+) -> js_aot_core.FnSpec {
+    js_aot_core.FnSpec { name: name.clone(), reg_count, arg_count, ic_guards: ic_guards.clone(), source_hash, ic_profile_hash, blocks: blocks.clone() }
+}
+
+priv fn g_i32(reg: u32, deopt_pc: u32) -> js_aot_core.IcGuard { js_aot_core.IcGuard { kind: .Int32, reg, deopt_pc } }
+priv fn mk_cfg(cache_dir: str, opt_tier: OptTier, verify_check_and_lint: bool, use_persistent_db: bool) -> CacheConfig {
+    CacheConfig { cache_dir: cache_dir.clone(), opt_tier, verify_check_and_lint, use_persistent_db, blood_bin: "blood" }
+}
+priv fn regs_pad(head: Vec<u64>, total: u64, fill: u64) -> Vec<u64> {
+    let r = head.clone()
+    while r.len() < total { r.push(fill) }
+    r
+}
+priv fn make_f64_pair(n: u32, a: f64, b: f64) -> Vec<f64> {
+    let buf = Vec.with_capacity<f64>((n * 2u32).to_u64())
+    for _ in 0u32..n { buf.push(a) }
+    for _ in 0u32..n { buf.push(b) }
+    buf
+}
+
+priv fn eval_t0(src: str) -> Option<str> {
+    let vm = web_js.Vm.new()
+    let .Ok(v) = try vm.eval_standalone(src) else { return .None }
+    .Some(vm.display(v))
+}
+
+priv fn check_parity(
+    mut eng: Tier2Engine, label: str, src: str,
+    require_hit: bool, require_zero_deopt: bool, require_deopt: bool,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, js_aot_dl.Tier2Loader } {
+    let .Some(s0) = eval_t0(src) else { fail_msg("Tier-0 eval failed for $label"); return .None }
+    let h0 = eng.tier2_hits
+    let d0 = eng.deopt_count
+    let vm2 = web_js.Vm.new()
+    let v2 = eng.eval_js(mut vm2, src) catch { e => { fail_msg("Tier-2 eval_js failed for $label: $e"); return .None } }
+    let s2 = vm2.display(v2)
+    let dh = eng.tier2_hits - h0
+    let dd = eng.deopt_count - d0
+    if !label.is_empty() {
+        log_line("$label: Tier-0=$s0 | Tier-0+Tier-2=$s2 | tier2_hits=+$dh | compiles=${eng.tier2_compiles} | deopts=$dd")
+    }
+    assert s0 == s2
+    if require_hit { assert dh > 0u64 }
+    if require_zero_deopt { assert dd == 0u64 }
+    if require_deopt { assert dd > 0u64 }
+    .Some(s0)
+}
+
+priv fn spec_fib() -> js_aot_core.FnSpec {
+    mk_spec("fib", 6u32, 1u32, [g_i32(0u32, 0u32)], 0xF1B0_0035u64, 0x1C01_0001u64, [
+        mk_blk(0u32, [.UnboxInt32 { dst: 0u32, src: 0u32, deopt_pc: 0u32 }, .ConstI32 { dst: 1u32, val: 1i32 }, .LeI32 { dst: 2u32, lhs: 0u32, rhs: 1u32 }],
+            .Branch { cond_reg: 2u32, cond_is_i32: true, then_bb: 1u32, else_bb: 2u32 }),
+        mk_blk(1u32, [], .Return { reg: 0u32, kind: .Int32 }),
+        mk_blk(2u32, [
+            .ConstI32 { dst: 1u32, val: 1i32 }, .SubI32Ovf { dst: 3u32, lhs: 0u32, rhs: 1u32, deopt_pc: 10u32 },
+            .CallSelf { dst: 4u32, arg_regs: [3u32], i32_fast: true, deopt_pc: 11u32 },
+            .ConstI32 { dst: 1u32, val: 2i32 }, .SubI32Ovf { dst: 3u32, lhs: 0u32, rhs: 1u32, deopt_pc: 12u32 },
+            .CallSelf { dst: 5u32, arg_regs: [3u32], i32_fast: true, deopt_pc: 13u32 },
+            .AddI32Ovf { dst: 0u32, lhs: 4u32, rhs: 5u32, deopt_pc: 14u32 },
+        ], .Return { reg: 0u32, kind: .Int32 }),
+    ])
+}
+
+priv fn spec_sum_f64() -> js_aot_core.FnSpec {
+    mk_spec("sum_f64", 6u32, 1u32, [g_i32(0u32, 0u32)], 0x5011_0001u64, 0x1C02_0001u64, [
+        mk_blk(0u32, [.UnboxInt32 { dst: 1u32, src: 0u32, deopt_pc: 1u32 }, .ConstI32 { dst: 0u32, val: 0i32 }, .ConstI32 { dst: 3u32, val: 1i32 }, js_aot_core.op_const_f64(2u32, 0.0)], .Jump { target: 1u32 }),
+        mk_blk(1u32, [.LtI32 { dst: 4u32, lhs: 0u32, rhs: 1u32 }], .Branch { cond_reg: 4u32, cond_is_i32: true, then_bb: 2u32, else_bb: 3u32 }),
+        mk_blk(2u32, [.Int32ToF64 { dst: 5u32, src: 0u32 }, .AddF64 { dst: 2u32, lhs: 2u32, rhs: 5u32 }, .AddI32Ovf { dst: 0u32, lhs: 0u32, rhs: 3u32, deopt_pc: 20u32 }], .Jump { target: 1u32 }),
+        mk_blk(3u32, [], .Return { reg: 2u32, kind: .Float64 }),
+    ])
+}
+
+priv fn spec_sum_i32_ovf() -> js_aot_core.FnSpec {
+    mk_spec("sum_i32_ovf", 5u32, 1u32, [g_i32(0u32, 0u32)], 0x5011_0002u64, 0x1C02_0002u64, [
+        mk_blk(0u32, [.UnboxInt32 { dst: 1u32, src: 0u32, deopt_pc: 1u32 }, .ConstI32 { dst: 0u32, val: 0i32 }, .ConstI32 { dst: 2u32, val: 0i32 }, .ConstI32 { dst: 3u32, val: 1i32 }], .Jump { target: 1u32 }),
+        mk_blk(1u32, [.LtI32 { dst: 4u32, lhs: 0u32, rhs: 1u32 }], .Branch { cond_reg: 4u32, cond_is_i32: true, then_bb: 2u32, else_bb: 3u32 }),
+        mk_blk(2u32, [.AddI32Ovf { dst: 2u32, lhs: 2u32, rhs: 0u32, deopt_pc: 42u32 }, .AddI32Ovf { dst: 0u32, lhs: 0u32, rhs: 3u32, deopt_pc: 43u32 }], .Jump { target: 1u32 }),
+        mk_blk(3u32, [], .Return { reg: 2u32, kind: .Int32 }),
+    ])
+}
+
+priv fn spec_guard_preserve() -> js_aot_core.FnSpec {
+    mk_spec("guard_preserve", 4u32, 2u32, [], 0x60A9_0001u64, 0x1C03_0001u64, [
+        mk_blk(0u32, [
+            .GuardInt32 { reg: 0u32, deopt_pc: 70u32 }, .UnboxInt32 { dst: 0u32, src: 0u32, deopt_pc: 71u32 },
+            .ConstI32 { dst: 3u32, val: 10i32 }, .AddI32Ovf { dst: 0u32, lhs: 0u32, rhs: 3u32, deopt_pc: 72u32 },
+            .BoxInt32 { dst: 0u32, src: 0u32 }, .GuardInt32 { reg: 1u32, deopt_pc: 77u32 },
+            .UnboxInt32 { dst: 1u32, src: 1u32, deopt_pc: 78u32 }, .AddI32Ovf { dst: 3u32, lhs: 0u32, rhs: 1u32, deopt_pc: 79u32 },
+        ], .Return { reg: 3u32, kind: .Int32 }),
+    ])
+}
+
+priv fn spec_mask_deopt_preserve() -> js_aot_core.FnSpec {
+    mk_spec("mask_deopt_preserve", 6u32, 2u32, [], 0x60A9_0002u64, 0x1C03_0002u64, [
+        mk_blk(0u32, [
+            .GuardInt32 { reg: 0u32, deopt_pc: 70u32 }, .UnboxInt32 { dst: 0u32, src: 0u32, deopt_pc: 71u32 },
+            .ConstI32 { dst: 4u32, val: 10i32 }, .AddI32Ovf { dst: 0u32, lhs: 0u32, rhs: 4u32, deopt_pc: 72u32 },
+            .BoxInt32 { dst: 0u32, src: 0u32 }, .GuardInt32 { reg: 1u32, deopt_pc: 77u32 },
+        ], .Return { reg: 0u32, kind: .Tagged }),
+    ])
+}
+
+priv fn spec_shape_slot_loop(expected_shape: u64) -> js_aot_core.FnSpec {
+    mk_spec("shape_slot_loop", 7u32, 2u32, [
+        js_aot_core.IcGuard { kind: .Shape { expected_shape }, reg: 0u32, deopt_pc: 88u32 }, g_i32(1u32, 89u32),
+    ], 0x54A9_0001u64, 0x1C04_0001u64, [
+        mk_blk(0u32, [.GuardShape { obj_reg: 0u32, expected_shape, deopt_pc: 88u32 }, .UnboxInt32 { dst: 1u32, src: 1u32, deopt_pc: 89u32 }, .ConstI32 { dst: 2u32, val: 0i32 }, .ConstI32 { dst: 3u32, val: 1i32 }], .Jump { target: 1u32 }),
+        mk_blk(1u32, [.LtI32 { dst: 4u32, lhs: 2u32, rhs: 1u32 }], .Branch { cond_reg: 4u32, cond_is_i32: true, then_bb: 2u32, else_bb: 3u32 }),
+        mk_blk(2u32, [
+            .LoadSlot { dst: 5u32, obj_reg: 0u32, slot_offset: 0u32, deopt_pc: 90u32 }, .UnboxInt32 { dst: 5u32, src: 5u32, deopt_pc: 91u32 },
+            .AddI32Ovf { dst: 5u32, lhs: 5u32, rhs: 3u32, deopt_pc: 92u32 }, .BoxInt32 { dst: 6u32, src: 5u32 },
+            .StoreSlot { obj_reg: 0u32, slot_offset: 0u32, src: 6u32, deopt_pc: 93u32 }, .AddI32Ovf { dst: 2u32, lhs: 2u32, rhs: 3u32, deopt_pc: 94u32 },
+        ], .Jump { target: 1u32 }),
+        mk_blk(3u32, [.LoadSlot { dst: 5u32, obj_reg: 0u32, slot_offset: 0u32, deopt_pc: 95u32 }], .Return { reg: 5u32, kind: .Tagged }),
+    ])
+}
+
+priv fn spec_f64_dot_inner(name: str, base_b: u32, init_acc: f64, sub_one: bool, sh: u64, ih: u64) -> js_aot_core.FnSpec {
+    let init_ops: Vec<js_aot_core.Op> = [
+        .UnboxInt32 { dst: 1u32, src: 0u32, deopt_pc: 1u32 }, .ConstI32 { dst: 0u32, val: 0i32 },
+        .ConstI32 { dst: 2u32, val: 1i32 }, js_aot_core.op_const_f64(3u32, init_acc),
+    ]
+    if sub_one { init_ops.push(js_aot_core.op_const_f64(8u32, 1.0)) }
+    let exit_ops: Vec<js_aot_core.Op> = if sub_one { [.SubF64 { dst: 3u32, lhs: 3u32, rhs: 8u32 }] } else { [] }
+    mk_spec(name, if sub_one { 9u32 } else { 8u32 }, 1u32, [g_i32(0u32, 0u32)], sh, ih, [
+        mk_blk(0u32, init_ops, .Jump { target: 1u32 }),
+        mk_blk(1u32, [.LtI32 { dst: 4u32, lhs: 0u32, rhs: 1u32 }], .Branch { cond_reg: 4u32, cond_is_i32: true, then_bb: 2u32, else_bb: 3u32 }),
+        mk_blk(2u32, [
+            .LoadTypedF64 { dst: 5u32, idx_reg: 0u32, base_offset: 0u32, deopt_pc: 100u32 },
+            .LoadTypedF64 { dst: 6u32, idx_reg: 0u32, base_offset: base_b, deopt_pc: 101u32 },
+            .MulF64 { dst: 7u32, lhs: 5u32, rhs: 6u32 }, .AddF64 { dst: 3u32, lhs: 3u32, rhs: 7u32 },
+            .AddI32Ovf { dst: 0u32, lhs: 0u32, rhs: 2u32, deopt_pc: 102u32 },
+        ], .Jump { target: 1u32 }),
+        mk_blk(3u32, exit_ops, .Return { reg: 3u32, kind: .Float64 }),
+    ])
+}
+priv fn spec_f64_dot(base_b: u32) -> js_aot_core.FnSpec { spec_f64_dot_inner("f64_dot", base_b, 0.0, false, 0xD07F_0001u64, 0x1C05_0001u64) }
+priv fn spec_f64_dot_scalar_ctrl(base_b: u32) -> js_aot_core.FnSpec { spec_f64_dot_inner("f64_dot_scalar_ctrl", base_b, 1.0, true, 0x5CA1_0001u64, 0x1C21_0001u64) }
+
+priv fn spec_f64_saxpy(base_y: u32) -> js_aot_core.FnSpec {
+    mk_spec("f64_saxpy", 8u32, 2u32, [g_i32(0u32, 0u32), js_aot_core.IcGuard { kind: .Float64, reg: 1u32, deopt_pc: 1u32 }], 0x5A00_0001u64, 0x1C06_0001u64, [
+        mk_blk(0u32, [.UnboxInt32 { dst: 1u32, src: 0u32, deopt_pc: 0u32 }, .UnboxFloat64 { dst: 3u32, src: 1u32, deopt_pc: 1u32 }, .ConstI32 { dst: 0u32, val: 0i32 }, .ConstI32 { dst: 2u32, val: 1i32 }], .Jump { target: 1u32 }),
+        mk_blk(1u32, [.LtI32 { dst: 4u32, lhs: 0u32, rhs: 1u32 }], .Branch { cond_reg: 4u32, cond_is_i32: true, then_bb: 2u32, else_bb: 3u32 }),
+        mk_blk(2u32, [
+            .LoadTypedF64 { dst: 5u32, idx_reg: 0u32, base_offset: 0u32, deopt_pc: 110u32 },
+            .LoadTypedF64 { dst: 6u32, idx_reg: 0u32, base_offset: base_y, deopt_pc: 111u32 },
+            .MulF64 { dst: 7u32, lhs: 3u32, rhs: 5u32 }, .AddF64 { dst: 7u32, lhs: 7u32, rhs: 6u32 },
+            .StoreTypedF64 { idx_reg: 0u32, base_offset: base_y, src: 7u32, deopt_pc: 112u32 },
+            .AddI32Ovf { dst: 0u32, lhs: 0u32, rhs: 2u32, deopt_pc: 113u32 },
+        ], .Jump { target: 1u32 }),
+        mk_blk(3u32, [], .Return { reg: 0u32, kind: .Int32 }),
+    ])
+}
+
+priv fn spec_irreducible_cfg() -> js_aot_core.FnSpec {
+    mk_spec("irreducible_demo", 5u32, 2u32, [g_i32(0u32, 0u32), g_i32(1u32, 1u32)], 0x199E_0001u64, 0x1C07_0001u64, [
+        mk_blk(0u32, [.UnboxInt32 { dst: 0u32, src: 0u32, deopt_pc: 0u32 }, .UnboxInt32 { dst: 1u32, src: 1u32, deopt_pc: 1u32 }, .ConstI32 { dst: 2u32, val: 0i32 }, .ConstI32 { dst: 3u32, val: 1i32 }],
+            .Branch { cond_reg: 0u32, cond_is_i32: true, then_bb: 1u32, else_bb: 2u32 }),
+        mk_blk(1u32, [.AddI32Ovf { dst: 2u32, lhs: 2u32, rhs: 3u32, deopt_pc: 10u32 }, .SubI32Ovf { dst: 1u32, lhs: 1u32, rhs: 3u32, deopt_pc: 11u32 }, .LtI32 { dst: 4u32, lhs: 3u32, rhs: 1u32 }],
+            .Branch { cond_reg: 4u32, cond_is_i32: true, then_bb: 2u32, else_bb: 3u32 }),
+        mk_blk(2u32, [.AddI32Ovf { dst: 2u32, lhs: 2u32, rhs: 3u32, deopt_pc: 12u32 }, .AddI32Ovf { dst: 2u32, lhs: 2u32, rhs: 3u32, deopt_pc: 13u32 }, .SubI32Ovf { dst: 1u32, lhs: 1u32, rhs: 3u32, deopt_pc: 14u32 }, .LtI32 { dst: 4u32, lhs: 3u32, rhs: 1u32 }],
+            .Branch { cond_reg: 4u32, cond_is_i32: true, then_bb: 1u32, else_bb: 3u32 }),
+        mk_blk(3u32, [], .Return { reg: 2u32, kind: .Int32 }),
+    ])
+}
+
+priv fn spec_host_and_bitwise() -> js_aot_core.FnSpec {
+    mk_spec("host_and_bitwise", 6u32, 2u32, [], 0x4057_0001u64, 0x1C08_0001u64, [
+        mk_blk(0u32, [
+            .CallHostDirect { dst: 2u32, native_id: 1001u32, member_name: "Node.nodeType", receiver_reg: 0u32, arg_regs: [], brand_min: 10u32, brand_max: 25u32, inline_slot: .Some(0u32), deopt_pc: 120u32 },
+            .UnboxInt32 { dst: 2u32, src: 2u32, deopt_pc: 121u32 }, .UnboxInt32 { dst: 1u32, src: 1u32, deopt_pc: 122u32 },
+            .ConstI32 { dst: 3u32, val: 2i32 }, .Shl { dst: 4u32, lhs: 2u32, rhs: 3u32 },
+            .BitXor { dst: 4u32, lhs: 4u32, rhs: 1u32 }, .BitOr { dst: 4u32, lhs: 4u32, rhs: 3u32 },
+            .ConstI32 { dst: 5u32, val: 0xFFi32 }, .BitAnd { dst: 4u32, lhs: 4u32, rhs: 5u32 }, .Shr { dst: 4u32, lhs: 4u32, rhs: 3u32 },
+        ], .Return { reg: 4u32, kind: .Int32 }),
+    ])
+}
+
+priv fn spec_vec_i32_sum(base_offset: u32) -> js_aot_core.FnSpec {
+    mk_spec("vec_i32_sum", 3u32, 1u32, [g_i32(0u32, 0u32)], 0x511D_0001u64, 0x1C20_0001u64, [
+        mk_blk(0u32, [.UnboxInt32 { dst: 0u32, src: 0u32, deopt_pc: 0u32 }, .VecI32Sum { dst: 1u32, len_reg: 0u32, base_offset, deopt_pc: 55u32 }], .Return { reg: 1u32, kind: .Int32 }),
+    ])
+}
+
+priv fn make_unique_add_spec(tag: u64, delta: i32) -> js_aot_core.FnSpec {
+    mk_spec("fast_add_$tag", 3u32, 1u32, [g_i32(0u32, 0u32)], 0xFA57_0000u64 + tag, 0x1C30_0000u64 + tag, [
+        mk_blk(0u32, [.UnboxInt32 { dst: 0u32, src: 0u32, deopt_pc: 0u32 }, .ConstI32 { dst: 1u32, val: delta }, .AddI32Wrap { dst: 2u32, lhs: 0u32, rhs: 1u32 }], .Return { reg: 2u32, kind: .Int32 }),
+    ])
+}
+
+priv fn interp_sum_f64(n: i32) -> f64 {
+    let regs: Vec<u64> = [js_aot_core.box_int32(0i32), js_aot_core.box_int32(n), js_aot_core.box_float64(0.0), js_aot_core.box_int32(1i32)]
+    let pc = 0u32
+    loop {
+        match pc {
+            0u32 => { pc = if js_aot_core.unbox_int32(regs[0]) < js_aot_core.unbox_int32(regs[1]) { 1u32 } else { 3u32 } }
+            1u32 => { regs[2] = js_aot_core.box_float64(js_aot_core.unbox_float64(regs[2]) + js_aot_core.unbox_int32(regs[0]).to_f64()); pc = 2u32 }
+            2u32 => { regs[0] = js_aot_core.box_int32(js_aot_core.unbox_int32(regs[0]) + js_aot_core.unbox_int32(regs[3])); pc = 0u32 }
+            _ => return js_aot_core.unbox_float64(regs[2])
+        }
+    }
+}
+
+priv fn interp_fib_boxed(v: u64) -> u64 {
+    let n = js_aot_core.unbox_int32(v)
+    if n <= 1i32 { return js_aot_core.box_int32(n) }
+    js_aot_core.box_int32(js_aot_core.unbox_int32(interp_fib_boxed(js_aot_core.box_int32(n - 1i32))) + js_aot_core.unbox_int32(interp_fib_boxed(js_aot_core.box_int32(n - 2i32))))
+}
+
+priv fn make_prop_mono_slots(count: u32) -> Vec<u64> {
+    let slots = Vec.with_capacity<u64>((count * 6u32).to_u64())
+    for i in 0u32..count { slots.push(js_aot_core.box_object(count.to_u64() + i.to_u64() * 5u64)) }
+    for i in 0u32..count {
+        let v = i.to_i32()
+        slots.push(js_aot_core.SHAPE_MONO_PT)
+        for d in 0i32..4i32 { slots.push(js_aot_core.box_int32(v + d)) }
+    }
+    slots
+}
+
+priv fn make_prop_poly_slots(count: u32) -> Vec<u64> {
+    let slots = Vec.filled<u64>(count.to_u64(), 0u64)
+    for i in 0u32..count {
+        slots[i.to_u64()] = js_aot_core.box_object(slots.len())
+        let v = i.to_i32()
+        let bx = js_aot_core.box_int32(v)
+        let by = js_aot_core.box_int32(v + 1i32)
+        match i & 3u32 {
+            0u32 => { slots.push(js_aot_core.SHAPE_POLY_0); slots.push(bx); slots.push(by); slots.push(js_aot_core.box_int32(7i32)) }
+            1u32 => { slots.push(js_aot_core.SHAPE_POLY_1); slots.push(by); slots.push(bx); slots.push(js_aot_core.box_int32(11i32)) }
+            2u32 => { slots.push(js_aot_core.SHAPE_POLY_2); slots.push(js_aot_core.box_int32(9i32)); slots.push(bx); slots.push(by); slots.push(js_aot_core.box_int32(13i32)) }
+            _ => { slots.push(js_aot_core.SHAPE_POLY_3); slots.push(js_aot_core.box_int32(1i32)); slots.push(js_aot_core.box_int32(2i32)); slots.push(bx); slots.push(by); slots.push(js_aot_core.box_int32(17i32)) }
+        }
+    }
+    slots
+}
+
+priv fn file_exists(p: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(p)).ok() is .Some(st) { st.kind == .File } else { false }
+}
+
+priv fn find_js_engine_bin(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            let cands: Vec<str> = if name == "bun" {
+                [std.path.join(home, ".local/share/mise/installs/bun/1.4.4/bin/bun")]
+            } else if name == "node" {
+                [std.path.join(home, ".local/share/mise/installs/node/latest/bin/node"), std.path.join(home, ".local/share/mise/shims/node")]
+            } else { [] }
+            for c in cands { if file_exists(c) { return .Some(c.clone()) } }
+        }
+    }
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if !dir.is_empty() {
+            let cand = std.path.join(dir, name)
+            if file_exists(cand) { return .Some(cand) }
+        }
+    }
+    .None
+}
+
+priv fn parse_dec_i64(s: str, allow_neg: bool) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let raw: [u8] = t
+    let neg = allow_neg && raw[0] == '-'
+    let start = if neg { 1u64 } else { 0u64 }
+    if start >= raw.len { return .None }
+    let acc = 0i64
+    for i in start..raw.len {
+        if raw[i] < '0' || raw[i] > '9' { return .None }
+        acc = acc * 10i64 + (raw[i] - '0').to_i64()
+    }
+    .Some(if neg { 0i64 - acc } else { acc })
+}
+
+priv fn run_ext_engine(name: str, script: str) -> (Map<str, i64>, Map<str, u64>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if find_js_engine_bin(name) is .Some(b) { run_external_js_bench(b, script) } else { (Map.new(), Map.new()) }
+}
+
+priv fn run_external_js_bench(engine_bin: str, script: str) -> (Map<str, i64>, Map<str, u64>) needs { std.sys.Process } {
+    let vals: Map<str, i64> = Map.new()
+    let times: Map<str, u64> = Map.new()
+    let cmd = std.sys.Command { program: engine_bin.clone(), args: ["-e", script.clone()], cwd: "/tmp", env: .None, stdout: .Capture, stderr: .Capture, timeout_ns: 60_000_000_000u64 }
+    if (try std.sys.Process.run_status(cmd)).ok() is .Some(out) {
+        if out.status == (.Code { code: 0u8 }) {
+            for line in out.stdout.lines() {
+                let parts = line.split("|")
+                if parts.len() == 3u64 {
+                    let k = parts[0].trim()
+                    if parse_dec_i64(parts[1], true) is .Some(v) { vals.insert(k.clone(), v) }
+                    if parse_dec_i64(parts[2], false) is .Some(ns) { times.insert(k, ns.to_u64()) }
+                }
+            }
+        }
+    }
+    (vals, times)
+}
+
+// ============================================================================
+// Unit Tests: Content Keys, Static AOT, Native cdylib Execution & Deopt
+// ============================================================================
+
+test "content_key_hex and module_content_key_hex are deterministic and distinct by OptTier" {
+    let spec = spec_fib()
+    let k_dev = content_key_hex(spec, .Dev)
+    let k_fast = content_key_hex(spec, .Fast)
+    let k_peak = content_key_hex(spec, .Peak)
+    assert k_dev == content_key_hex(spec, .Dev) && k_peak == content_key_hex(spec, .Peak) && k_peak.len() == 64u64
+    assert k_dev != k_fast && k_dev != k_peak && k_fast != k_peak
+    let mspec = js_aot_core.ModuleSpec { name: "det_mod", fns: [spec], entry_fn: 0u32 }
+    let mk_peak = module_content_key_hex(mspec, .Peak)
+    assert mk_peak == module_content_key_hex(mspec, .Peak) && mk_peak.len() == 64u64 && module_content_key_hex(mspec, .Dev) != mk_peak
+}
+
+@tag("slow-aot")
+test "static AOT mode emits caps: [] zero-unsafe zero-FFI Blood and passes check + lint" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let td = make_temp_cache_dir("aot-static")?
+        let scratch = std.r#test.TempDir.path(td)
+        defer cleanup_cache_dir(move td)
+        let aot_sum = js_aot_core.emit_aot_module(spec_sum_f64(), "aot_sum_mod") catch { e => { fail_msg("emit_aot_module: $e"); return } }
+        assert aot_sum.blood_source.contains("pub fn js_fn_sum_f64(") && aot_sum.blood_source.contains("while i0 < i1")
+        assert !aot_sum.blood_source.contains("unsafe") && !aot_sum.blood_source.contains("@export")
+        assert aot_sum.opt_stats.used_structured_cfg && aot_sum.opt_stats.structured_loops == 1u32
+        verify_aot_module(aot_sum, scratch, "blood") catch { e => fail_msg("AOT sum_f64: $e") }
+
+        let aot_fib = js_aot_core.emit_aot_module(spec_fib(), "aot_fib_mod") catch { e => { fail_msg("emit_aot_module fib: $e"); return } }
+        assert aot_fib.blood_source.contains("pub fn js_fn_fib(") && aot_fib.blood_source.contains("priv fn js_self(") && !aot_fib.blood_source.contains("unsafe")
+        verify_aot_module(aot_fib, scratch, "blood") catch { e => fail_msg("AOT fib: $e") }
+    }
+}
+
+@tag("slow-aot")
+test "Tier-2 cdylib fib(35) recursive integer kernel: check+lint 0 findings, exact 9227465, benchmark" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        let td = make_temp_cache_dir("fib35")?
+        defer cleanup_cache_dir(move td)
+        let art = compile_or_load_cached(spec_fib(), mk_cfg(std.r#test.TempDir.path(td), .Peak, true, true)) catch { e => { fail_msg("compile fib: $e"); return } }
+        assert !art.cache_hit && art.check_passed && art.lint_passed && art.emitted_manifest.contains("caps: []") && !art.emitted_source.contains("unsafe") && art.opt_stats.used_structured_cfg
+        let m = js_aot_dl.load_module(art.so_path) catch { e => { fail_msg("load fib: $e"); return } }
+        defer js_aot_dl.close_module(move m)
+        let regs = regs_pad([js_aot_core.box_int32(35i32)], 6u64, 0u64)
+        let slots: Vec<u64> = []
+        let f64_buf: Vec<f64> = []
+        let t0 = std.perf.now_ns()
+        let out = js_aot_dl.call_module(m, mut regs, mut slots, mut f64_buf)
+        let t2_ns = elapsed_ns(t0, std.perf.now_ns())
+        assert out == .Returned { value: js_aot_core.box_int32(9227465i32) }
+        let i0 = std.perf.now_ns()
+        assert interp_fib_boxed(js_aot_core.box_int32(30i32)) == js_aot_core.box_int32(832040i32)
+        log_line("[BENCH fib(35)] Tier-2 LLVM-O3: ${ns_to_ms_str(t2_ns)} (exact=9227465) | cold compile+check+lint: ${ns_to_ms_str(art.compile_ns)} | dlopen: ${ns_to_us_str(m.load_ns)} | ref boxed fib(30): ${ns_to_ms_str(elapsed_ns(i0, std.perf.now_ns()))}")
+    }
+}
+
+@tag("slow-aot")
+test "Tier-2 cdylib sum(0..10_000_000) tight arithmetic loop + i32 overflow guard deopt" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        let td = make_temp_cache_dir("sum10m")?
+        defer cleanup_cache_dir(move td)
+        let cfg = mk_cfg(std.r#test.TempDir.path(td), .Peak, true, true)
+        let art_f64 = compile_or_load_cached(spec_sum_f64(), cfg) catch { e => { fail_msg("compile sum_f64: $e"); return } }
+        assert art_f64.check_passed && art_f64.lint_passed && art_f64.emitted_manifest.contains("caps: []") && art_f64.emitted_source.contains("while i0 < i1") && art_f64.opt_stats.structured_loops == 1u32
+        let art_i32 = compile_or_load_cached(spec_sum_i32_ovf(), cfg) catch { e => { fail_msg("compile sum_i32_ovf: $e"); return } }
+        assert art_i32.check_passed && art_i32.lint_passed
+        let m_f64 = js_aot_dl.load_module(art_f64.so_path) catch { e => { fail_msg("load sum_f64: $e"); return } }
+        defer js_aot_dl.close_module(move m_f64)
+        let regs = regs_pad([js_aot_core.box_int32(10_000_000i32)], 6u64, 0u64)
+        let slots: Vec<u64> = []
+        let f64_buf: Vec<f64> = []
+        let t0 = std.perf.now_ns()
+        let out = js_aot_dl.call_module(m_f64, mut regs, mut slots, mut f64_buf)
+        let t2_ns = elapsed_ns(t0, std.perf.now_ns())
+        assert out == .Returned { value: js_aot_core.box_float64(49999995000000.0) }
+        let r0 = std.perf.now_ns()
+        assert interp_sum_f64(10_000_000i32) == 49999995000000.0
+        let interp_ns = elapsed_ns(r0, std.perf.now_ns())
+        log_line("[BENCH sum(0..10M)] Tier-2 LLVM-O3: ${ns_to_ms_str(t2_ns)} vs Tier-0 interp: ${ns_to_ms_str(interp_ns)} (${if t2_ns > 0u64 { interp_ns / t2_ns } else { 0u64 }}x faster)")
+
+        let m_i32 = js_aot_dl.load_module(art_i32.so_path) catch { e => { fail_msg("load sum_i32_ovf: $e"); return } }
+        defer js_aot_dl.close_module(move m_i32)
+        let regs_ok = regs_pad([js_aot_core.box_int32(65536i32)], 5u64, 0u64)
+        assert js_aot_dl.call_module(m_i32, mut regs_ok, mut slots, mut f64_buf) == .Returned { value: js_aot_core.box_int32(2147450880i32) }
+        let regs_ovf = regs_pad([js_aot_core.box_int32(65537i32)], 5u64, 0u64)
+        assert js_aot_dl.call_module(m_i32, mut regs_ovf, mut slots, mut f64_buf) == .Deopt { pc: 42u32 }
+        assert regs_ovf[0] == js_aot_core.box_int32(65536i32) && regs_ovf[2] == js_aot_core.box_int32(2147450880i32)
+    }
+}
+
+@tag("slow-aot")
+test "Tier-2 cdylib GuardInt32 hit vs miss returns exact DEOPT_AT(pc) with preserved registers" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        let td = make_temp_cache_dir("guard-deopt")?
+        defer cleanup_cache_dir(move td)
+        let art = compile_or_load_cached(spec_guard_preserve(), mk_cfg(std.r#test.TempDir.path(td), .Fast, true, true)) catch { e => { fail_msg("compile guard: $e"); return } }
+        assert art.check_passed && art.lint_passed && art.emitted_manifest.contains("caps: []")
+        let m = js_aot_dl.load_module(art.so_path) catch { e => { fail_msg("load guard: $e"); return } }
+        defer js_aot_dl.close_module(move m)
+        let slots: Vec<u64> = []
+        let f64_buf: Vec<f64> = []
+        let regs_hit: Vec<u64> = [js_aot_core.box_int32(21i32), js_aot_core.box_int32(11i32), js_aot_core.box_int32(999i32), 0u64]
+        assert js_aot_dl.call_module(m, mut regs_hit, mut slots, mut f64_buf) == .Returned { value: js_aot_core.box_int32(42i32) }
+        let regs_miss: Vec<u64> = [js_aot_core.box_int32(21i32), js_aot_core.box_float64(3.5), js_aot_core.box_int32(999i32), 0u64]
+        assert js_aot_dl.call_module(m, mut regs_miss, mut slots, mut f64_buf) == .Deopt { pc: 77u32 }
+        assert regs_miss[0] == js_aot_core.box_int32(31i32) && regs_miss[1] == js_aot_core.box_float64(3.5) && regs_miss[2] == js_aot_core.box_int32(999i32)
+    }
+}
+
+@tag("slow-aot")
+test "Tier-2 cdylib monomorphic shape-guarded LoadSlot/StoreSlot loop + shape mismatch deopt" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        let td = make_temp_cache_dir("shape-slot")?
+        defer cleanup_cache_dir(move td)
+        let expected_shape = 0x54A9_E001u64
+        let art = compile_or_load_cached(spec_shape_slot_loop(expected_shape), mk_cfg(std.r#test.TempDir.path(td), .Peak, true, true)) catch { e => { fail_msg("compile shape: $e"); return } }
+        assert art.check_passed && art.lint_passed && art.opt_stats.eliminated_guards >= 1u32 && art.opt_stats.structured_loops == 1u32
+        let m = js_aot_dl.load_module(art.so_path) catch { e => { fail_msg("load shape: $e"); return } }
+        defer js_aot_dl.close_module(move m)
+        let slots: Vec<u64> = [expected_shape, js_aot_core.box_int32(7i32)]
+        let regs = regs_pad([js_aot_core.box_object(0u64), js_aot_core.box_int32(1_000_000i32)], 7u64, 0u64)
+        let f64_buf: Vec<f64> = []
+        let t0 = std.perf.now_ns()
+        let out_hit = js_aot_dl.call_module(m, mut regs, mut slots, mut f64_buf)
+        let loop_ns = elapsed_ns(t0, std.perf.now_ns())
+        assert out_hit == .Returned { value: js_aot_core.box_int32(1_000_007i32) } && slots[1] == js_aot_core.box_int32(1_000_007i32)
+        slots[0] = 0xBAD5_4A9Eu64
+        assert js_aot_dl.call_module(m, mut regs, mut slots, mut f64_buf) == .Deopt { pc: 88u32 } && slots[1] == js_aot_core.box_int32(1_000_007i32)
+        log_line("[BENCH shape-slot 1M] Tier-2 LLVM-O3: ${ns_to_ms_str(loop_ns)}")
+    }
+}
+
+@tag("slow-aot")
+test "Tier-2 cdylib Float64Array 100k dot-product & SAXPY kernels (LLVM auto-vectorization)" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        let td = make_temp_cache_dir("f64-vec")?
+        defer cleanup_cache_dir(move td)
+        let n = 100_000u32
+        let cfg = mk_cfg(std.r#test.TempDir.path(td), .Peak, true, true)
+        let art_dot = compile_or_load_cached(spec_f64_dot(n), cfg) catch { e => { fail_msg("compile dot: $e"); return } }
+        let art_saxpy = compile_or_load_cached(spec_f64_saxpy(n), cfg) catch { e => { fail_msg("compile saxpy: $e"); return } }
+        assert art_dot.check_passed && art_dot.lint_passed && art_dot.opt_stats.structured_loops == 1u32
+        assert art_saxpy.check_passed && art_saxpy.lint_passed && art_saxpy.opt_stats.structured_loops == 1u32
+        let m_dot = js_aot_dl.load_module(art_dot.so_path) catch { e => { fail_msg("load dot: $e"); return } }
+        defer js_aot_dl.close_module(move m_dot)
+        let m_saxpy = js_aot_dl.load_module(art_saxpy.so_path) catch { e => { fail_msg("load saxpy: $e"); return } }
+        defer js_aot_dl.close_module(move m_saxpy)
+
+        let f64_buf = make_f64_pair(n, 1.5, 2.0)
+        let slots: Vec<u64> = []
+        let regs_dot = regs_pad([js_aot_core.box_int32(n.to_i32())], 8u64, 0u64)
+        let d0 = std.perf.now_ns()
+        assert js_aot_dl.call_module(m_dot, mut regs_dot, mut slots, mut f64_buf) == .Returned { value: js_aot_core.box_float64(300_000.0) }
+        let dot_ns = elapsed_ns(d0, std.perf.now_ns())
+        let regs_saxpy = regs_pad([js_aot_core.box_int32(n.to_i32()), js_aot_core.box_float64(4.0)], 8u64, 0u64)
+        let s0 = std.perf.now_ns()
+        assert js_aot_dl.call_module(m_saxpy, mut regs_saxpy, mut slots, mut f64_buf) == .Returned { value: js_aot_core.box_int32(n.to_i32()) }
+        let saxpy_ns = elapsed_ns(s0, std.perf.now_ns())
+        assert f64_buf[n.to_u64()] == 8.0 && f64_buf[(n * 2u32 - 1u32).to_u64()] == 8.0
+        assert js_aot_dl.call_module(m_dot, mut regs_dot, mut slots, mut f64_buf) == .Returned { value: js_aot_core.box_float64(1_200_000.0) }
+        log_line("[BENCH Float64Array 100k] dot-product: ${ns_to_us_str(dot_ns)} | saxpy: ${ns_to_us_str(saxpy_ns)}")
+    }
+}
+
+@tag("slow-aot")
+test "Tier-2 disk cache hit proof (< 2ms warm dlopen) + irreducible CFG + CallHostDirect + bitwise" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        let td = make_temp_cache_dir("cache-and-misc")?
+        defer cleanup_cache_dir(move td)
+        let cfg = mk_cfg(std.r#test.TempDir.path(td), .Peak, true, true)
+        let cold = compile_or_load_cached(spec_sum_f64(), cfg) catch { e => { fail_msg("cold: $e"); return } }
+        let warm = compile_or_load_cached(spec_sum_f64(), cfg) catch { e => { fail_msg("warm: $e"); return } }
+        assert !cold.cache_hit && warm.cache_hit && warm.key == cold.key && warm.so_path == cold.so_path
+        let art_irr = compile_or_load_cached(spec_irreducible_cfg(), cfg) catch { e => { fail_msg("irr: $e"); return } }
+        assert art_irr.check_passed && art_irr.lint_passed && !art_irr.opt_stats.used_structured_cfg && art_irr.emitted_source.contains("match bb")
+        let art_host = compile_or_load_cached(spec_host_and_bitwise(), cfg) catch { e => { fail_msg("host: $e"); return } }
+        assert art_host.check_passed && art_host.lint_passed && art_host.emitted_source.contains("@overflow(wrap)")
+
+        let m_warm = js_aot_dl.load_module(warm.so_path) catch { e => { fail_msg("dlopen warm: $e"); return } }
+        defer js_aot_dl.close_module(move m_warm)
+        if m_warm.load_ns >= 2_000_000u64 { fail_msg("warm dlopen took ${ns_to_us_str(m_warm.load_ns)} (>= 2ms)") }
+        let slots: Vec<u64> = []
+        let f64_buf: Vec<f64> = []
+        let regs = regs_pad([js_aot_core.box_int32(1000i32)], 6u64, 0u64)
+        assert js_aot_dl.call_module(m_warm, mut regs, mut slots, mut f64_buf) == .Returned { value: js_aot_core.box_float64(499500.0) }
+        log_line("[BENCH Disk Cache] cold: ${ns_to_ms_str(cold.compile_ns)} | warm: ${ns_to_us_str(warm.compile_ns)} | dlopen: ${ns_to_us_str(m_warm.load_ns)}")
+
+        let m_irr = js_aot_dl.load_module(art_irr.so_path) catch { e => { fail_msg("load irr: $e"); return } }
+        defer js_aot_dl.close_module(move m_irr)
+        let regs_irr = regs_pad([js_aot_core.box_int32(1i32), js_aot_core.box_int32(4i32)], 5u64, 0u64)
+        assert js_aot_dl.call_module(m_irr, mut regs_irr, mut slots, mut f64_buf) == .Returned { value: js_aot_core.box_int32(4i32) }
+
+        let m_host = js_aot_dl.load_module(art_host.so_path) catch { e => { fail_msg("load host: $e"); return } }
+        defer js_aot_dl.close_module(move m_host)
+        let host_slots: Vec<u64> = [15u64, js_aot_core.box_int32(9i32)]
+        let host_regs = regs_pad([js_aot_core.box_object(0u64), js_aot_core.box_int32(5i32)], 6u64, 0u64)
+        assert js_aot_dl.call_module(m_host, mut host_regs, mut host_slots, mut f64_buf) == .Returned { value: js_aot_core.box_int32(8i32) }
+        host_slots[0] = 99u64
+        assert js_aot_dl.call_module(m_host, mut host_regs, mut host_slots, mut f64_buf) == .Deopt { pc: 120u32 }
+    }
+}
+
+// ============================================================================
+// Sprint 19T2-Fast: Fast Compile, Multi-Fn Batching, Explicit SIMD, H2H Bench
+// ============================================================================
+
+@tag("slow-aot")
+test "Sprint 19T2-Fast: pre-warmed persistent DB slashes cold compile (Dev/Fast/Peak) + < 0.2ms warm hit" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        let td = make_temp_cache_dir("fast-compile")?
+        let dir = std.r#test.TempDir.path(td)
+        defer cleanup_cache_dir(move td)
+        let art_iso = compile_or_load_cached(make_unique_add_spec(1u64, 11i32), mk_cfg(dir, .Peak, false, false)) catch { e => { fail_msg("iso: $e"); return } }
+        let cfg_dev = mk_cfg(dir, .Dev, false, true)
+        let prewarm_ns = prewarm_tier2_cache(cfg_dev) catch { e => { fail_msg("prewarm dev: $e"); return } }
+        let art_dev = compile_or_load_cached(make_unique_add_spec(2u64, 22i32), cfg_dev) catch { e => { fail_msg("dev: $e"); return } }
+        let cfg_fast = mk_cfg(dir, .Fast, false, true)
+        let _ = prewarm_tier2_cache(cfg_fast) catch { e => { fail_msg("prewarm fast: $e"); return } }
+        let art_fast = compile_or_load_cached(make_unique_add_spec(3u64, 33i32), cfg_fast) catch { e => { fail_msg("fast: $e"); return } }
+        let cfg_peak = mk_cfg(dir, .Peak, false, true)
+        let art_peak = compile_or_load_cached(make_unique_add_spec(4u64, 44i32), cfg_peak) catch { e => { fail_msg("peak: $e"); return } }
+        let art_warm = compile_or_load_cached(make_unique_add_spec(4u64, 44i32), cfg_peak) catch { e => { fail_msg("warm: $e"); return } }
+        assert !art_iso.cache_hit && !art_dev.cache_hit && !art_fast.cache_hit && !art_peak.cache_hit
+        assert art_warm.cache_hit && art_warm.key == art_peak.key && art_warm.compile_ns < 200_000u64
+
+        let m = js_aot_dl.load_module(art_warm.so_path) catch { e => { fail_msg("load: $e"); return } }
+        defer js_aot_dl.close_module(move m)
+        let regs: Vec<u64> = [js_aot_core.box_int32(100i32), 0u64, 0u64]
+        let slots: Vec<u64> = []
+        let f64_buf: Vec<f64> = []
+        assert js_aot_dl.call_module(m, mut regs, mut slots, mut f64_buf) == .Returned { value: js_aot_core.box_int32(144i32) }
+        log_line("[BENCH Compile Latency] iso: ${ns_to_ms_str(art_iso.compile_ns)} | prewarm: ${ns_to_ms_str(prewarm_ns)} | Dev: ${ns_to_ms_str(art_dev.compile_ns)} | Fast: ${ns_to_ms_str(art_fast.compile_ns)} | Peak: ${ns_to_ms_str(art_peak.compile_ns)} | warm: ${ns_to_us_str(art_warm.compile_ns)} | dlopen: ${ns_to_us_str(m.load_ns)}")
+    }
+}
+
+@tag("slow-aot")
+test "Sprint 19T2-Fast: multi-function ModuleSpec batching + CallFn LLVM-O3 inlining + static AOT" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        assert (try js_aot_core.verify_module(js_aot_core.ModuleSpec { name: "empty", entry_fn: 0u32, fns: [] })) is .Err(.EmptyModule)
+        let bad_call_fn = mk_spec("lone_call_fn", 2u32, 1u32, [], 0u64, 0u64, [
+            mk_blk(0u32, [.CallFn { dst: 1u32, fn_idx: 0u32, arg_regs: [0u32], i32_fast: false, deopt_pc: 0u32 }], .Return { reg: 1u32, kind: .Tagged }),
+        ])
+        assert (try js_aot_core.verify_fn(bad_call_fn)) is .Err(.CallFnOutsideModule { .. })
+
+        let td = make_temp_cache_dir("mod-batch")?
+        let dir = std.r#test.TempDir.path(td)
+        defer cleanup_cache_dir(move td)
+        let cfg = mk_cfg(dir, .Peak, true, true)
+        let empty_f64: Vec<f64> = []
+        let empty_slots: Vec<u64> = []
+
+        let mono_mod = js_aot_core.lower_js_kernel(.PropIcMono) catch { e => { fail_msg("lower mono: $e"); return } }
+        let art_mono = compile_or_load_module_cached(mono_mod, cfg) catch { e => { fail_msg("compile mono: $e"); return } }
+        assert art_mono.check_passed && art_mono.lint_passed && art_mono.emitted_manifest.contains("caps: []") && !art_mono.emitted_source.contains("unsafe") && art_mono.emitted_source.contains("js_mfn_1")
+        let m_mono = js_aot_dl.load_module(art_mono.so_path) catch { e => { fail_msg("load mono: $e"); return } }
+        defer js_aot_dl.close_module(move m_mono)
+        let mono_slots = make_prop_mono_slots(64u32)
+        let mono_regs = regs_pad([js_aot_core.box_int32(500i32), js_aot_core.box_int32(64i32)], 11u64, 0u64)
+        assert js_aot_dl.call_module(m_mono, mut mono_regs, mut mono_slots, mut empty_f64) == .Returned { value: js_aot_core.box_int32(539152000i32) }
+        let step_slots = make_prop_mono_slots(1u32)
+        let step_regs = regs_pad([js_aot_core.box_object(1u64), js_aot_core.box_int32(1i32)], 8u64, 0u64)
+        assert js_aot_dl.call_module_fn(m_mono, 1u32, mut step_regs, mut step_slots, mut empty_f64) == .Returned { value: js_aot_core.box_int32(6i32) }
+
+        let poly_mod = js_aot_core.lower_js_kernel(.PropIcPoly) catch { e => { fail_msg("lower poly: $e"); return } }
+        let art_poly = compile_or_load_module_cached(poly_mod, cfg) catch { e => { fail_msg("compile poly: $e"); return } }
+        assert art_poly.check_passed && art_poly.lint_passed
+        let m_poly = js_aot_dl.load_module(art_poly.so_path) catch { e => { fail_msg("load poly: $e"); return } }
+        defer js_aot_dl.close_module(move m_poly)
+        let poly_slots = make_prop_poly_slots(64u32)
+        let poly_regs = regs_pad([js_aot_core.box_int32(500i32), js_aot_core.box_int32(64i32)], 8u64, 0u64)
+        assert js_aot_dl.call_module(m_poly, mut poly_regs, mut poly_slots, mut empty_f64) == .Returned { value: js_aot_core.box_int32(8608000i32) }
+        let bad_slots: Vec<u64> = [0xDEAD_54A9u64, js_aot_core.box_int32(1i32), js_aot_core.box_int32(2i32), js_aot_core.box_int32(3i32)]
+        let bad_regs = regs_pad([js_aot_core.box_object(0u64)], 8u64, 0u64)
+        assert js_aot_dl.call_module_fn(m_poly, 1u32, mut bad_regs, mut bad_slots, mut empty_f64) == .Deopt { pc: 40u32 }
+
+        let ta_mod = js_aot_core.lower_typedarray_module(16u32) catch { e => { fail_msg("lower ta: $e"); return } }
+        let art_ta = compile_or_load_module_cached(ta_mod, cfg) catch { e => { fail_msg("compile ta: $e"); return } }
+        assert art_ta.check_passed && art_ta.lint_passed && art_ta.emitted_source.contains("std.simd.f64x4")
+        let m_ta = js_aot_dl.load_module(art_ta.so_path) catch { e => { fail_msg("load ta: $e"); return } }
+        defer js_aot_dl.close_module(move m_ta)
+        let f64_buf = make_f64_pair(16u32, 1.5, 2.0)
+        let ta_regs: Vec<u64> = [js_aot_core.box_int32(16i32), js_aot_core.box_float64(4.0), 0u64, 0u64]
+        assert js_aot_dl.call_module_fn(m_ta, 0u32, mut ta_regs, mut empty_slots, mut f64_buf) == .Returned { value: js_aot_core.box_float64(48.0) }
+        assert js_aot_dl.call_module_fn(m_ta, 1u32, mut ta_regs, mut empty_slots, mut f64_buf) == .Returned { value: js_aot_core.box_int32(16i32) } && f64_buf[16] == 8.0
+        let da_regs: Vec<u64> = [js_aot_core.box_int32(16i32), js_aot_core.box_float64(0.5), 0u64, 0u64]
+        assert js_aot_dl.call_module_fn(m_ta, 2u32, mut da_regs, mut empty_slots, mut f64_buf) == .Returned { value: js_aot_core.box_float64(192.0) } && f64_buf[0] == 2.0
+
+        let aot_mono = js_aot_core.emit_module_aot(mono_mod, "aot_prop_mono") catch { e => { fail_msg("emit_module_aot: $e"); return } }
+        assert !aot_mono.blood_source.contains("@export") && !aot_mono.blood_source.contains("unsafe")
+        verify_aot_module(aot_mono, dir, "blood") catch { e => { fail_msg("verify_aot_module: $e"); return } }
+    }
+}
+
+@tag("slow-aot")
+test "Sprint 19T2-Fast: explicit std.simd f64x4 & i32x4 vectorization, speedup & deopt" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        let n = 100_000u32
+        assert js_aot_core.optimize_fn(spec_f64_dot(n)).stats.vectorized_loops == 1u32
+        assert js_aot_core.optimize_fn(spec_f64_saxpy(n)).stats.vectorized_loops == 1u32
+
+        let td = make_temp_cache_dir("simd-proof")?
+        defer cleanup_cache_dir(move td)
+        let cfg = mk_cfg(std.r#test.TempDir.path(td), .Peak, true, true)
+        let art_simd = compile_or_load_cached(spec_f64_dot(n), cfg) catch { e => { fail_msg("simd dot: $e"); return } }
+        let art_scal = compile_or_load_cached(spec_f64_dot_scalar_ctrl(n), cfg) catch { e => { fail_msg("scalar dot: $e"); return } }
+        let art_i32 = compile_or_load_cached(spec_vec_i32_sum(0u32), cfg) catch { e => { fail_msg("vec i32: $e"); return } }
+        assert art_simd.check_passed && art_simd.lint_passed && art_simd.opt_stats.vectorized_loops == 1u32 && art_simd.emitted_source.contains("std.simd.f64x4")
+        assert art_scal.check_passed && art_scal.lint_passed && art_scal.opt_stats.vectorized_loops == 0u32 && !art_scal.emitted_source.contains("std.simd.f64x4")
+        assert art_i32.check_passed && art_i32.lint_passed && art_i32.emitted_source.contains("std.simd.i32x4")
+
+        let m_simd = js_aot_dl.load_module(art_simd.so_path) catch { e => { fail_msg("load simd: $e"); return } }
+        defer js_aot_dl.close_module(move m_simd)
+        let m_scal = js_aot_dl.load_module(art_scal.so_path) catch { e => { fail_msg("load scal: $e"); return } }
+        defer js_aot_dl.close_module(move m_scal)
+        let m_i32 = js_aot_dl.load_module(art_i32.so_path) catch { e => { fail_msg("load i32: $e"); return } }
+        defer js_aot_dl.close_module(move m_i32)
+
+        let f64_buf = make_f64_pair(n, 1.5, 2.0)
+        let slots: Vec<u64> = []
+        let regs_s = regs_pad([js_aot_core.box_int32(n.to_i32())], 8u64, 0u64)
+        let regs_c = regs_pad([js_aot_core.box_int32(n.to_i32())], 9u64, 0u64)
+        for _ in 0u32..5u32 {
+            let _ = js_aot_dl.call_module(m_simd, mut regs_s, mut slots, mut f64_buf)
+            let _ = js_aot_dl.call_module(m_scal, mut regs_c, mut slots, mut f64_buf)
+        }
+        let simd_s: Vec<u64> = []
+        let scal_s: Vec<u64> = []
+        for _ in 0u32..21u32 {
+            let t0 = std.perf.now_ns()
+            assert js_aot_dl.call_module(m_simd, mut regs_s, mut slots, mut f64_buf) == .Returned { value: js_aot_core.box_float64(300_000.0) }
+            simd_s.push(elapsed_ns(t0, std.perf.now_ns()))
+            let c0 = std.perf.now_ns()
+            assert js_aot_dl.call_module(m_scal, mut regs_c, mut slots, mut f64_buf) == .Returned { value: js_aot_core.box_float64(300_000.0) }
+            scal_s.push(elapsed_ns(c0, std.perf.now_ns()))
+        }
+        let simd_med = median_u64(mut simd_s)
+        let scal_med = median_u64(mut scal_s)
+
+        let i32_slots = Vec.with_capacity<u64>(10_000u64)
+        for i in 0u32..10_000u32 { i32_slots.push(js_aot_core.box_int32((i & 15u32).to_i32())) }
+        let i32_regs: Vec<u64> = [0u64, 0u64, 0u64]
+        let empty_f64: Vec<f64> = []
+        for (cnt, exp) in [(0i32, 0i32), (3i32, 3i32), (7i32, 21i32), (10_000i32, 75_000i32)] {
+            i32_regs[0] = js_aot_core.box_int32(cnt)
+            assert js_aot_dl.call_module(m_i32, mut i32_regs, mut i32_slots, mut empty_f64) == .Returned { value: js_aot_core.box_int32(exp) }
+        }
+        i32_slots[5] = js_aot_core.box_float64(3.5)
+        i32_regs[0] = js_aot_core.box_int32(10i32)
+        assert js_aot_dl.call_module(m_i32, mut i32_regs, mut i32_slots, mut empty_f64) == .Deopt { pc: 55u32 }
+        log_line("[BENCH SIMD f64x4] scalar: ${ns_to_us_str(scal_med)} vs f64x4: ${ns_to_us_str(simd_med)} (${format_speedup_str(scal_med, simd_med)})")
+    }
+}
+
+priv fn bench_mod_call(
+    m: js_aot_dl.LoadedModule, fn_idx: Option<u32>, warm: u32, iters: u32, is_f64: bool,
+    regs_in: Vec<u64>, slots_in: Vec<u64>, f64_in: Vec<f64>,
+) -> (u64, i64) needs { js_aot_dl.Tier2Loader } {
+    let regs = regs_in.clone()
+    let slots = slots_in.clone()
+    let f64_buf = f64_in.clone()
+    for _ in 0u32..warm {
+        let _ = match fn_idx {
+            .Some(fi) => js_aot_dl.call_module_fn(m, fi, mut regs, mut slots, mut f64_buf)
+            .None => js_aot_dl.call_module(m, mut regs, mut slots, mut f64_buf)
+        }
+    }
+    let samples: Vec<u64> = []
+    let last_val = 0i64
+    for _ in 0u32..iters {
+        let t0 = std.perf.now_ns()
+        let r = match fn_idx {
+            .Some(fi) => js_aot_dl.call_module_fn(m, fi, mut regs, mut slots, mut f64_buf)
+            .None => js_aot_dl.call_module(m, mut regs, mut slots, mut f64_buf)
+        }
+        samples.push(elapsed_ns(t0, std.perf.now_ns()))
+        if r is .Returned { value } {
+            last_val = if is_f64 { js_aot_core.unbox_float64(value).to_i64() } else { js_aot_core.unbox_int32(value).to_i64() }
+        }
+    }
+    (median_u64(mut samples), last_val)
+}
+
+@tag("slow-aot")
+test "Sprint 19T2-Fast: Head-to-Head Peak Speed Proof vs Node v26.15.0 & Bun 1.4.4" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        let td = make_temp_cache_dir("h2h-bench")?
+        defer cleanup_cache_dir(move td)
+        let cfg = mk_cfg(std.r#test.TempDir.path(td), .Peak, false, true)
+        let _ = prewarm_tier2_cache(cfg) catch { e => { fail_msg("prewarm: $e"); return } }
+
+        let art_fib = compile_or_load_module_cached(js_aot_core.lower_js_kernel(.FibRec) catch { e => { fail_msg("fib: $e"); return } }, cfg) catch { e => { fail_msg("b fib: $e"); return } }
+        let art_arith = compile_or_load_module_cached(js_aot_core.lower_js_kernel(.LoopArith) catch { e => { fail_msg("arith: $e"); return } }, cfg) catch { e => { fail_msg("b arith: $e"); return } }
+        let art_mono = compile_or_load_module_cached(js_aot_core.lower_js_kernel(.PropIcMono) catch { e => { fail_msg("mono: $e"); return } }, cfg) catch { e => { fail_msg("b mono: $e"); return } }
+        let art_poly = compile_or_load_module_cached(js_aot_core.lower_js_kernel(.PropIcPoly) catch { e => { fail_msg("poly: $e"); return } }, cfg) catch { e => { fail_msg("b poly: $e"); return } }
+        let art_ta = compile_or_load_module_cached(js_aot_core.lower_js_kernel(.TypedArrayMath) catch { e => { fail_msg("ta: $e"); return } }, cfg) catch { e => { fail_msg("b ta: $e"); return } }
+
+        let m_fib = js_aot_dl.load_module(art_fib.so_path) catch { e => { fail_msg("ld fib: $e"); return } }
+        defer js_aot_dl.close_module(move m_fib)
+        let m_arith = js_aot_dl.load_module(art_arith.so_path) catch { e => { fail_msg("ld arith: $e"); return } }
+        defer js_aot_dl.close_module(move m_arith)
+        let m_mono = js_aot_dl.load_module(art_mono.so_path) catch { e => { fail_msg("ld mono: $e"); return } }
+        defer js_aot_dl.close_module(move m_mono)
+        let m_poly = js_aot_dl.load_module(art_poly.so_path) catch { e => { fail_msg("ld poly: $e"); return } }
+        defer js_aot_dl.close_module(move m_poly)
+        let m_ta = js_aot_dl.load_module(art_ta.so_path) catch { e => { fail_msg("ld ta: $e"); return } }
+        defer js_aot_dl.close_module(move m_ta)
+
+        let es: Vec<u64> = []
+        let ef: Vec<f64> = []
+        let (t2_fib, fib_val) = bench_mod_call(m_fib, .None, 1u32, 3u32, false, regs_pad([js_aot_core.box_int32(35i32)], 6u64, 0u64), es, ef)
+        assert fib_val == 9_227_465i64
+        let (t2_arith, arith_val) = bench_mod_call(m_arith, .None, 5u32, 25u32, false, regs_pad([js_aot_core.box_int32(100_000i32)], 13u64, 0u64), es, ef)
+        assert arith_val == -1_211_026_419i64
+
+        let mono_regs = regs_pad([js_aot_core.box_int32(500i32), js_aot_core.box_int32(64i32)], 11u64, 0u64)
+        let mono_val = 0i64
+        let mono_s: Vec<u64> = []
+        for it in 0u32..30u32 {
+            let ms = make_prop_mono_slots(64u32)
+            let t0 = std.perf.now_ns()
+            let r = js_aot_dl.call_module(m_mono, mut mono_regs, mut ms, mut ef)
+            let dt = elapsed_ns(t0, std.perf.now_ns())
+            if r is .Returned { value } { mono_val = js_aot_core.unbox_int32(value).to_i64() }
+            if it >= 5u32 { mono_s.push(dt) }
+        }
+        assert mono_val == 539_152_000i64
+        let t2_mono = median_u64(mut mono_s)
+
+        let (t2_poly, poly_val) = bench_mod_call(m_poly, .None, 5u32, 25u32, false, regs_pad([js_aot_core.box_int32(500i32), js_aot_core.box_int32(64i32)], 8u64, 0u64), make_prop_poly_slots(64u32), ef)
+        assert poly_val == 8_608_000i64
+
+        let n_ta = 100_000u32
+        let f64_buf = make_f64_pair(n_ta, 1.5, 2.0)
+        let ta_regs: Vec<u64> = [js_aot_core.box_int32(n_ta.to_i32()), js_aot_core.box_float64(4.0), 0u64, 0u64]
+        let (t2_dot, dot_val) = bench_mod_call(m_ta, .Some(0u32), 10u32, 31u32, true, ta_regs, es, f64_buf)
+        assert dot_val == 300_000i64
+        let (t2_saxpy, saxpy_val) = bench_mod_call(m_ta, .Some(1u32), 10u32, 31u32, false, ta_regs, es, f64_buf)
+        assert saxpy_val == n_ta.to_i64()
+
+        let js_script = """
+function bench(name,fn,w,n){let r;for(let i=0;i<w;i++)r=fn();const t=[];for(let i=0;i<n;i++){const a=process.hrtime.bigint();r=fn();t.push(Number(process.hrtime.bigint()-a));}t.sort((a,b)=>a-b);console.log(name+"|"+Math.trunc(r)+"|"+t[t.length>>1]);}
+function fib(n){return n<2?n:fib(n-1)+fib(n-2);}
+bench("fib35",()=>fib(35),1,3);
+bench("loop-arith",()=>{let a=1,b=3,acc=0;for(let i=0;i<100000;i++){a=(a*1664525+1013904223)|0;b=(b^(a>>>7))+(i&31);acc=(acc+(a^b))|0;}return acc;},10,25);
+function step(o,k){o.a=o.a+o.b-k;o.c=o.c+o.d+k;return o.a+o.c;}
+bench("prop-ic-mono",()=>{const o=[];for(let i=0;i<64;i++)o.push({a:i,b:i+1,c:i+2,d:i+3});let s=0;for(let r=0;r<500;r++)for(let i=0;i<64;i++)s=(s+step(o[i],r&7))|0;return s;},10,25);
+function evalShape(o){return o.x*3+o.y*5+o.w;}
+bench("prop-ic-poly",()=>{const it=[];for(let i=0;i<64;i++){const m=i&3;it.push(m===0?{x:i,y:i+1,w:7}:m===1?{y:i+1,x:i,w:11}:m===2?{z:9,x:i,y:i+1,w:13}:{a:1,b:2,x:i,y:i+1,w:17});}let s=0;for(let r=0;r<500;r++)for(let i=0;i<64;i++)s=(s+evalShape(it[i]))|0;return s;},10,25);
+const N=100000,x=new Float64Array(N),y=new Float64Array(N);x.fill(1.5);y.fill(2.0);
+bench("f64-dot-100k",()=>{let s=0;for(let i=0;i<N;i++)s+=x[i]*y[i];return s;},15,31);
+bench("f64-saxpy-100k",()=>{for(let i=0;i<N;i++)y[i]=4*x[i]+y[i];return N;},15,31);
+"""
+        let (node_vals, node_times) = run_ext_engine("node", js_script)
+        let (bun_vals, bun_times) = run_ext_engine("bun", js_script)
+        let rows: Vec<(str, u64, i64, bool)> = [
+            ("fib35", t2_fib, fib_val, true), ("loop-arith", t2_arith, arith_val, false),
+            ("prop-ic-mono", t2_mono, mono_val, false), ("prop-ic-poly", t2_poly, poly_val, false),
+            ("f64-dot-100k", t2_dot, dot_val, false), ("f64-saxpy-100k", t2_saxpy, saxpy_val, false),
+        ]
+        for (k, t2, expected, use_ms) in rows {
+            if k != "f64-saxpy-100k" {
+                if node_vals.get_cloned(k) is .Some(v) { assert v == expected }
+                if bun_vals.get_cloned(k) is .Some(v) { assert v == expected }
+            }
+            let nt = node_times.get_cloned(k) ?? 0u64
+            let bt = bun_times.get_cloned(k) ?? 0u64
+            let f_t2 = if use_ms { ns_to_ms_str(t2) } else { ns_to_us_str(t2) }
+            let f_nt = if use_ms { ns_to_ms_str(nt) } else { ns_to_us_str(nt) }
+            let f_bt = if use_ms { ns_to_ms_str(bt) } else { ns_to_us_str(bt) }
+            log_line("[H2H Peak Speed] $k: Tier-2=$f_t2 | Node=$f_nt (${format_speedup_str(nt, t2)}) | Bun=$f_bt (${format_speedup_str(bt, t2)}) | val=$expected")
+        }
+    }
+}
+
+// ============================================================================
+// Wave 3B / Wave 4M: Real-JS Corpus, Parity, Deopt & Benchmark Table
+// ============================================================================
+
+priv fn real_js_corpus_8() -> Vec<(str, str, str)> {
+    [
+        ("fib-rec", "function fib(n){if(n<2)return n;return fib(n-1)+fib(n-2);} const out=fib(24);", "out"),
+        ("loop-arith", "let a=1,b=3,acc=0;for(let i=0;i<100000;i++){a=(a*1664525+1013904223)|0;b=(b^(a>>>7))+(i&31);acc=(acc+(a^b))|0;}", "acc"),
+        ("prop-ic-mono", "function makePt(i){return {a:i,b:i+1,c:i+2,d:i+3};} function step(o,k){o.a=o.a+o.b-k;o.c=o.c+o.d+k;return o.a+o.c;} const objs=[];for(let i=0;i<64;i++)objs.push(makePt(i));let sum=0;for(let r=0;r<500;r++){for(let i=0;i<64;i++){sum=(sum+step(objs[i],r&7))|0;}}", "sum"),
+        ("prop-ic-poly", "function evalShape(o){return o.x*3+o.y*5+o.w;} const items=[];for(let i=0;i<64;i++){const m=i&3;if(m===0)items.push({x:i,y:i+1,w:7});else if(m===1)items.push({y:i+1,x:i,w:11});else if(m===2)items.push({z:9,x:i,y:i+1,w:13});else items.push({a:1,b:2,x:i,y:i+1,w:17});}let sum=0;for(let r=0;r<500;r++){for(let i=0;i<64;i++){sum=(sum+evalShape(items[i]))|0;}}", "sum"),
+        ("typedarray-math", "const n=512;const fa=new Float64Array(n),fb=new Float64Array(n),u8=new Uint8Array(n);for(let i=0;i<n;i++){fa[i]=(i+1)*0.25;fb[i]=(n-i)*0.5;u8[i]=(i*7)&255;}let acc=0;for(let r=0;r<50;r++){let dot=0;for(let i=0;i<n;i++){const v=fa[i]*fb[i];fa[i]=fa[i]+0.0625;dot+=v;u8[i]=(u8[i]+(i&15))&255;}acc=(acc+Math.floor(dot)+u8[r&511])|0;}", "acc"),
+        ("proto-method-hot", "class Vec2{constructor(x,y){this.x=x;this.y=y;}add(dx,dy){this.x+=dx;this.y+=dy;return this;}dot(o){return this.x*o.x+this.y*o.y;}} const a=new Vec2(1,2),b=new Vec2(3,4);let total=0;for(let i=0;i<15000;i++){a.add(1,-1);b.add(-1,1);total=(total+a.dot(b))|0;}", "total"),
+        ("array-push-sum", "let total=0;for(let r=0;r<50;r++){const arr=[];for(let i=0;i<1000;i++){arr.push((i*3+r)&1023);}let s=0;for(let i=0;i<arr.length;i++){arr[i]=arr[i]+1;s+=arr[i];}total=(total+s)|0;}", "total"),
+        ("matrix-dot-simd", "const n=32,a=new Float64Array(n*n),b=new Float64Array(n*n),c=new Float64Array(n*n);for(let i=0;i<n*n;i++){a[i]=((i&15)+1)*0.25;b[i]=(((i*3)&15)+1)*0.5;}for(let i=0;i<n;i++){for(let j=0;j<n;j++){let sum=0;for(let k=0;k<n;k++){sum+=a[i*n+k]*b[k*n+j];}c[i*n+j]=sum;}}let out=0;for(let i=0;i<n*n;i++){out=(out+Math.floor(c[i]))|0;}", "out"),
+    ]
+}
+
+priv fn real_js_corpus_wave4m() -> Vec<(str, str, str)> {
+    [
+        ("map-set-heavy", "const m=new Map(),s=new Set();let acc=0;for(let i=0;i<8000;i++){const k=\"k\"+(i&255);m.set(k,i*3);s.add(k);if(s.has(k)){acc=(acc+m.get(k))|0;}if((i&7)===0){const dk=\"k\"+((i-4)&255);m.delete(dk);s.delete(dk);}}acc=(acc+m.size*17+s.size*31)|0;", "acc"),
+        ("rw-matrix-simd", "const N=64,NN=4096,A=new Float64Array(NN),B=new Float64Array(NN),C=new Float64Array(NN),fa=new Float64Array(1024),fb=new Float64Array(1024);for(let i=0;i<NN;i++){A[i]=((i*7)&15)*0.25-1.5;B[i]=((i*11)&15)*0.125-0.75;}for(let i=0;i<1024;i++){fa[i]=((i+1)&31)*0.25;fb[i]=((1024-i)&31)*0.5;}for(let ij=0;ij<NN;ij++){const rowOff=(ij>>6)<<6,col=ij&63;let sum=0;for(let k=0;k<N;k++){sum=sum+A[rowOff+k]*B[(k<<6)+col];}C[ij]=sum;}let acc=0;for(let i=0;i<NN;i++){acc=(acc+Math.floor(C[i]))|0;}for(let r=0;r<60;r++){let dot=0;for(let i=0;i<1024;i++){const v=fa[i]*fb[i];fa[i]=fa[i]+0.0625;dot+=v;}acc=(acc+Math.floor(dot))|0;}", "acc"),
+        ("charcode-scan", """
+function scanJS(payload){const n=payload.length;let i=0,tokens=0,hash=2166136261|0;while(i<n){const c=payload.charCodeAt(i);if(c===32||c===9||c===10||c===13){i++;continue;}if(c===47&&i+1<n&&payload.charCodeAt(i+1)===47){i+=2;while(i<n&&payload.charCodeAt(i)!==10)i++;tokens++;hash=Math.imul(hash^101,16777619)|0;continue;}if((c>=65&&c<=90)||(c>=97&&c<=122)||c===95||c===36){const start=i;i++;while(i<n){const ch=payload.charCodeAt(i);if((ch>=65&&ch<=90)||(ch>=97&&ch<=122)||(ch>=48&&ch<=57)||ch===95||ch===36)i++;else break;}tokens++;hash=Math.imul(hash^(300+(i-start)),16777619)|0;continue;}if(c>=48&&c<=57){const start=i;i++;while(i<n){const ch=payload.charCodeAt(i);if((ch>=48&&ch<=57)||ch===46)i++;else break;}tokens++;hash=Math.imul(hash^(400+(i-start)),16777619)|0;continue;}i++;tokens++;hash=Math.imul(hash^(600+c*3),16777619)|0;}return (hash^(tokens*31))|0;}
+const snippet='export function computeOrder(items, taxRate) {\\n  let subtotal = 0;\\n  // accumulate line totals with discount tiers\\n  for (let i = 0; i < items.length; i++) {\\n    const row = items[i];\\n    if (row.qty >= 10 && row.price !== 0) { subtotal += row.qty * row.price * 0.9; }\\n  }\\n  return { total: subtotal * (1 + taxRate) };\\n}\\n';
+let payload="";for(let r=0;r<50;r++)payload+=snippet;
+""", "scanJS(payload)"),
+        ("string-concat-rope", "let acc=0;for(let r=0;r<120;r++){let s=\"seed\";for(let i=0;i<200;i++){s=s+\"-\"+(i&31);}const sub=s.slice(10,140);acc=(acc+s.length+sub.length+sub.charCodeAt(5))|0;}", "acc"),
+    ]
+}
+
+priv fn run_corpus_parity(tag: str, label: str, corpus: Vec<(str, str, str)>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, js_aot_dl.Tier2Loader } fails { std.sys.IoError } {
+    let td = make_temp_cache_dir(tag)?
+    defer cleanup_cache_dir(move td)
+    let eng = Tier2Engine.new(std.r#test.TempDir.path(td), .Peak)
+    eng.config.verify_check_and_lint = true
+    defer Tier2Engine.close(move eng)
+    let _ = eng.prewarm() catch { e => { fail_msg("prewarm: $e"); return } }
+    for (name, body, ret) in corpus {
+        let _ = check_parity(mut eng, "[$label PARITY] $name", "$body\n$ret;", true, true, false)
+    }
+}
+
+priv fn run_real_js_bench_table(tag: str, label: str, corpus: Vec<(str, str, str)>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, js_aot_dl.Tier2Loader } fails { std.sys.IoError } {
+    let td = make_temp_cache_dir(tag)?
+    defer cleanup_cache_dir(move td)
+    let eng = Tier2Engine.new(std.r#test.TempDir.path(td), .Peak)
+    defer Tier2Engine.close(move eng)
+    let _ = eng.prewarm() catch { e => { fail_msg("prewarm: $e"); return } }
+
+    let node_js = "function bench(n,f,w,k){let l=0;for(let i=0;i<w;i++)l=f();const s=[];for(let i=0;i<k;i++){const a=process.hrtime.bigint();l=f();s.push(Number(process.hrtime.bigint()-a));}s.sort((a,b)=>a-b);console.log(n+'|'+Math.trunc(l)+'|'+s[s.length>>1]);}\n"
+    for (name, body, ret) in corpus {
+        node_js.push("bench(\"$name\", () => {\n$body\nreturn $ret;\n}, 5, 15);\n")
+    }
+    let (node_vals, node_times) = run_ext_engine("node", node_js)
+    let (bun_vals, bun_times) = run_ext_engine("bun", node_js)
+
+    log_line("[$label REAL-JS BENCH] Workload | Tier-0 | Tier-0+Tier-2 | Speedup | Hits | Node | Bun | Checksum")
+    for (name, body, ret) in corpus {
+        let src = "$body\n$ret;"
+        let .Some(expected) = eval_t0(src) else { fail_msg("Tier-0 warmup $name"); return }
+        let t0_s: Vec<u64> = []
+        for _ in 0u32..5u32 {
+            let vm_run = web_js.Vm.new()
+            let .Ok(cid0) = try vm_run.compile_script_for_tier2(src) else { fail_msg("compile0 $name"); return }
+            let s0 = std.perf.now_ns()
+            let .Some(sess0) = vm_run.start_reg_session(cid0, [], vm_run.global_lex_env_id(), vm_run.global_env_id(), 0u32, 0u32) else { fail_msg("sess0 $name"); return }
+            let ev0_res = try vm_run.step_reg_session(mut sess0)
+            vm_run.finish_reg_session(move sess0)
+            let dt = elapsed_ns(s0, std.perf.now_ns())
+            let ev0 = match move ev0_res { .Ok(ev) => ev, .Err(e) => { fail_msg("step0 $name: $e"); return } }
+            if ev0 is .Done(dv) { assert vm_run.display(dv) == expected } else { assert false }
+            t0_s.push(dt)
+        }
+        let vm_w = web_js.Vm.new()
+        let .Ok(v2w) = try eng.eval_js(mut vm_w, src) else { fail_msg("t2 warm $name"); return }
+        assert vm_w.display(v2w) == expected
+        let t2_s: Vec<u64> = []
+        let h0 = eng.tier2_hits
+        for _ in 0u32..5u32 {
+            let vm2 = web_js.Vm.new()
+            let .Ok(cid2) = try vm2.compile_script_for_tier2(src) else { fail_msg("compile2 $name"); return }
+            let a0 = std.perf.now_ns()
+            let .Ok(v2) = try eng.eval_chunk(mut vm2, cid2) else { fail_msg("eval_chunk $name"); return }
+            t2_s.push(elapsed_ns(a0, std.perf.now_ns()))
+            assert vm2.display(v2) == expected
+        }
+        let hits = (eng.tier2_hits - h0) / 5u64
+        assert hits > 0u64
+        if node_vals.get_cloned(name) is .Some(nv) { assert "$nv" == expected }
+        if bun_vals.get_cloned(name) is .Some(bv) { assert "$bv" == expected }
+        let t0m = median_u64(mut t0_s)
+        let t2m = median_u64(mut t2_s)
+        log_line("[$label REAL-JS BENCH] $name | ${ns_to_ms_str(t0m)} | ${ns_to_ms_str(t2m)} | ${format_speedup_str(t0m, t2m)} | +$hits | ${ns_to_ms_str(node_times.get_cloned(name) ?? 0u64)} | ${ns_to_ms_str(bun_times.get_cloned(name) ?? 0u64)} | $expected")
+    }
+}
+
+@tag("slow-aot")
+test "Wave 3B: End-to-End Real-JS Lockstep Parity (Tier-0 vs Live Tier-0+Tier-2 on 8 corpus workloads)" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        run_corpus_parity("w3b-parity", "W3B", real_js_corpus_8())?
+    }
+}
+
+@tag("slow-aot")
+test "Wave 3B: Mid-Loop Live Deopt (Shape A->B miss + SMI->f64 overflow + Proto mutation) via resume_reg_frame_at_pc" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        let td = make_temp_cache_dir("w3b-deopt")?
+        defer cleanup_cache_dir(move td)
+        let eng = Tier2Engine.with_thresholds(std.r#test.TempDir.path(td), .Peak, 10u32, 20u32)
+        defer Tier2Engine.close(move eng)
+        let _ = eng.prewarm() catch { e => { fail_msg("prewarm: $e"); return } }
+
+        let _ = check_parity(mut eng, "[W3B DEOPT Shape A->B]",
+            "function readPair(o){return o.a*3+o.b*5;} const shapeA={a:10,b:20},shapeB={extra:99,a:10,b:20};let total=0;for(let i=0;i<40;i++){total=total+readPair(i<25?shapeA:shapeB);} total;",
+            true, false, true)
+        let ovf = check_parity(mut eng, "[W3B DEOPT SMI->f64]",
+            "let acc=2147483600;for(let i=0;i<200;i++){acc=acc+1;} acc;",
+            false, false, true)
+        assert ovf == .Some("2147483800")
+        let _ = check_parity(mut eng, "[W3B DEOPT ProtoMut]",
+            "function altDot(o){return this.x+o.x;} class Vec2{constructor(x,y){this.x=x;this.y=y;}add(dx,dy){this.x+=dx;this.y+=dy;return this;}dot(o){return this.x*o.x+this.y*o.y;}} const a=new Vec2(1,2),b=new Vec2(3,4);let total=0;for(let i=0;i<200;i++){if(i===100)Vec2.prototype.dot=altDot;a.add(1,-1);b.add(-1,1);total=(total+a.dot(b))|0;} total;",
+            false, false, true)
+    }
+}
+
+@tag("slow-aot")
+test "Wave 3B / Wave 4M: Real-JS Lockstep Parity (map-set-heavy, rw-matrix-simd, charcode-scan, string-concat-rope)" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        run_corpus_parity("w4m-parity", "W4M", real_js_corpus_wave4m())?
+    }
+}
+
+@tag("slow-aot")
+test "Wave 3B / Wave 4M: Mid-Loop Live Deopt (Map.prototype.get + Non-ASCII UTF-16 GuardAscii)" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        let td = make_temp_cache_dir("w4m-deopt")?
+        defer cleanup_cache_dir(move td)
+        let eng = Tier2Engine.with_thresholds(std.r#test.TempDir.path(td), .Peak, 10u32, 20u32)
+        defer Tier2Engine.close(move eng)
+        let _ = eng.prewarm() catch { e => { fail_msg("prewarm: $e"); return } }
+
+        let _ = check_parity(mut eng, "[W3B DEOPT MapProto]",
+            "function altGet(k){return 42;} const m=new Map();let acc=0;for(let i=0;i<200;i++){if(i===100)Map.prototype.get=altGet;const k=\"k\"+(i&15);m.set(k,i*3);acc=(acc+m.get(k))|0;} (acc+m.size*17)|0;",
+            false, false, true)
+        let _ = check_parity(mut eng, "[W3B DEOPT UTF16Ascii]",
+            "function scanHash(s){let h=0;const n=s.length;for(let i=0;i<n;i++){h=(h+s.charCodeAt(i)*(i+1))|0;}return h;} const a=\"abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789\",u=\"caf\\u00e9-\\u03b1\\u03b2\\u03b3-hello-world-utf16-scanner-test-0123456789\";let out=0;for(let r=0;r<10;r++){out=(out+scanHash(r<6?a:u))|0;} out;",
+            true, false, true)
+    }
+}
+
+@tag("slow-aot")
+test "Wave 3B: End-to-End Real-JS Benchmark Table (Tier-0 vs Live Tier-0+Tier-2 vs Node & Bun on 8 workloads)" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        run_real_js_bench_table("w3b-bench", "W3B", real_js_corpus_8())?
+    }
+}
+
+@tag("slow-aot")
+test "Wave 3B / Wave 4M: Real-JS Benchmark Table (Tier-0 vs Live Tier-0+Tier-2 vs Node & Bun on 4 Wave 4M workloads)" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        run_real_js_bench_table("w4m-bench", "W4M", real_js_corpus_wave4m())?
+    }
+}
+
+// ============================================================================
+// P04 & Wave 2/3 Targeted Tests: AV, PEA, General SIMD/SLP, Live SSA Parity
+// ============================================================================
+
+priv fn mk_t2_fn(name: str, arg_count: u32, orig_reg_count: u32, n_blocks: u32, source_hash: u64) -> js_aot_core.T2Fn {
+    let blocks: Vec<js_aot_core.T2Block> = []
+    for i in 0u32..n_blocks {
+        blocks.push(js_aot_core.T2Block { id: i, phis: [], ops: [], term: .Deopt { deopt_id: 0u32 }, frame_state_deopt_id: .None })
+    }
+    js_aot_core.T2Fn { name: name.clone(), arg_count, orig_reg_count, values: [], blocks, entry: 0u32, deopt_table: [], osr_sites: [], vec_plans: [], source_hash, feedback_hash: 0u64 }
+}
+
+@tag("slow-aot")
+test "P04 AV range analysis: bounded loop overflow elim compiles & runs via cdylib" {
+    let spec = mk_spec("p04_av_bounded_loop", 6u32, 0u32, [], 0x0401_0001u64, 0x0401_0002u64, [
+        mk_blk(0u32, [.ConstI32 { dst: 0u32, val: 0i32 }, .ConstI32 { dst: 1u32, val: 100000i32 }, .ConstI32 { dst: 2u32, val: 0i32 }, .ConstI32 { dst: 3u32, val: 1i32 }, .ConstI32 { dst: 5u32, val: 31i32 }], .Jump { target: 1u32 }),
+        mk_blk(1u32, [.LtI32 { dst: 4u32, lhs: 0u32, rhs: 1u32 }], .Branch { cond_reg: 4u32, cond_is_i32: true, then_bb: 2u32, else_bb: 3u32 }),
+        mk_blk(2u32, [.BitAnd { dst: 4u32, lhs: 0u32, rhs: 5u32 }, .AddI32Wrap { dst: 2u32, lhs: 2u32, rhs: 4u32 }, .AddI32Ovf { dst: 0u32, lhs: 0u32, rhs: 3u32, deopt_pc: 10u32 }], .Jump { target: 1u32 }),
+        mk_blk(3u32, [], .Return { reg: 2u32, kind: .Int32 }),
+    ])
+    let .Some(t2) = js_aot_core.lift_fn_spec_to_t2fn(spec) else { assert false; return }
+    assert (try js_aot_core.verify_t2fn(t2)).is_ok()
+    assert js_aot_core.apply_av_rewrites(mut t2, js_aot_core.analyze_av(t2)).eliminated_ovf_checks >= 1u32
+    assert (try js_aot_core.verify_t2fn(t2)).is_ok()
+
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        let td = make_temp_cache_dir("p04_av_ovf")?
+        defer cleanup_cache_dir(move td)
+        let art = compile_or_load_cached(spec, CacheConfig { cache_dir: std.r#test.TempDir.path(td), opt_tier: .Dev, verify_check_and_lint: true }) catch { e => { fail_msg("p04_av_ovf: $e"); return } }
+        assert art.check_passed && art.lint_passed && art.opt_stats.eliminated_ovf_checks >= 1u32
+        let .Ok(m) = try js_aot_dl.load_module(art.so_path) else { assert false; return }
+        defer js_aot_dl.close_module(move m)
+        let regs = Vec.filled<u64>(32u64, js_aot_core.VAL_UNDEFINED)
+        let slots: Vec<u64> = []
+        let f64s: Vec<f64> = []
+        assert js_aot_dl.call_module(m, mut regs, mut slots, mut f64s) == (.Returned { value: js_aot_core.box_int32(1_550_000i32) })
+    }
+}
+
+@tag("slow-aot")
+test "P04 AV bounds-check elimination: symbolic IV-vs-length hoists GuardTypedF64Range & deopts cleanly OOB" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        let spec = mk_spec("p04_av_bce", 9u32, 1u32, [g_i32(0u32, 0u32)], 0x0402_0001u64, 0x0402_0002u64, [
+            mk_blk(0u32, [.UnboxInt32 { dst: 1u32, src: 0u32, deopt_pc: 1u32 }, .ConstI32 { dst: 0u32, val: 0i32 }, .ConstI32 { dst: 2u32, val: 1i32 }, js_aot_core.op_const_f64(3u32, 2.5)], .Jump { target: 1u32 }),
+            mk_blk(1u32, [.LtI32 { dst: 4u32, lhs: 0u32, rhs: 1u32 }], .Branch { cond_reg: 4u32, cond_is_i32: true, then_bb: 2u32, else_bb: 5u32 }),
+            mk_blk(2u32, [.BitAnd { dst: 5u32, lhs: 0u32, rhs: 2u32 }], .Branch { cond_reg: 5u32, cond_is_i32: true, then_bb: 3u32, else_bb: 4u32 }),
+            mk_blk(3u32, [.LoadTypedF64 { dst: 6u32, idx_reg: 0u32, base_offset: 0u32, deopt_pc: 20u32 }, .AddF64 { dst: 7u32, lhs: 6u32, rhs: 3u32 }, .StoreTypedF64 { idx_reg: 0u32, base_offset: 16u32, src: 7u32, deopt_pc: 21u32 }], .Jump { target: 4u32 }),
+            mk_blk(4u32, [.AddI32Ovf { dst: 0u32, lhs: 0u32, rhs: 2u32, deopt_pc: 22u32 }], .Jump { target: 1u32 }),
+            mk_blk(5u32, [], .Return { reg: 0u32, kind: .Int32 }),
+        ])
+        assert js_aot_core.optimize_fn(spec).stats.eliminated_bounds_checks >= 2u32
+        let td = make_temp_cache_dir("p04_av_bce")?
+        defer cleanup_cache_dir(move td)
+        let art = compile_or_load_cached(spec, CacheConfig { cache_dir: std.r#test.TempDir.path(td), opt_tier: .Dev, verify_check_and_lint: true }) catch { e => { fail_msg("p04_av_bce: $e"); return } }
+        assert art.check_passed && art.lint_passed && art.opt_stats.eliminated_bounds_checks >= 2u32
+        let .Ok(m) = try js_aot_dl.load_module(art.so_path) else { assert false; return }
+        defer js_aot_dl.close_module(move m)
+        let regs = regs_pad([js_aot_core.box_int32(8i32)], 32u64, js_aot_core.VAL_UNDEFINED)
+        let slots: Vec<u64> = []
+        let f64s: Vec<f64> = []
+        for i in 0u64..32u64 { f64s.push(if i < 8u64 { i.to_f64() } else { 0.0 }) }
+        assert js_aot_dl.call_module(m, mut regs, mut slots, mut f64s) == (.Returned { value: js_aot_core.box_int32(8i32) })
+        assert f64s[16] == 0.0 && f64s[17] == 3.5 && f64s[19] == 5.5 && f64s[23] == 9.5
+        let f64s_oob = Vec.filled<f64>(32u64, 0.0)
+        regs[0] = js_aot_core.box_int32(20i32)
+        assert js_aot_dl.call_module(m, mut regs, mut slots, mut f64s_oob) is .Deopt { .. } && f64s_oob[17] == 0.0
+    }
+}
+
+@tag("slow-aot")
+test "P04 PEA scalar replacement: virtualizes loop-local temp objects, partial escape & deopt virtual recipes" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        let shape_pt = 0x5E01_0001u64
+        let f = mk_t2_fn("p04_pea_loop", 1u32, 8u32, 4u32, 0x0403_0001u64)
+        f.blocks[0].term = .Jump { target: 1u32 }
+        f.blocks[2].term = .Jump { target: 1u32 }
+        let d0 = js_aot_core.t2_add_deopt(mut f, 0u32, .Eager, [], false)
+        let p_arg = js_aot_core.t2_add_val(mut f, .Tagged, .Param { idx: 0u32, reg_hint: 0u32 }, 0u32, .Some(0u32))
+        let v_n = js_aot_core.t2_add_val(mut f, .I32, .Unbox { src: p_arg, to: .I32, deopt_id: d0 }, 1u32, .Some(1u32))
+        let c0 = js_aot_core.t2_add_val(mut f, .I32, .ConstI32 { val: 0i32 }, 2u32, .None)
+        let c1 = js_aot_core.t2_add_val(mut f, .I32, .ConstI32 { val: 1i32 }, 3u32, .None)
+        f.blocks[0].ops = [p_arg, v_n, c0, c1]
+        let phi_i = js_aot_core.t2_add_val(mut f, .I32, .Phi { inputs: [] }, 4u32, .None)
+        let phi_s = js_aot_core.t2_add_val(mut f, .I32, .Phi { inputs: [] }, 4u32, .None)
+        let cmp = js_aot_core.t2_add_val(mut f, .I32, .LtI32 { lhs: phi_i, rhs: v_n }, 5u32, .None)
+        f.blocks[1].phis = [phi_i, phi_s]
+        f.blocks[1].ops = [cmp]
+        f.blocks[1].term = .Branch { cond: cmp, then_bb: 2u32, else_bb: 3u32 }
+        let db = js_aot_core.t2_add_deopt(mut f, 10u32, .Eager, [], false)
+        let ao = js_aot_core.t2_add_val(mut f, .Obj { shape: shape_pt }, .AllocObj { shape: shape_pt, n_slots: 2u32, deopt_id: db }, 10u32, .None)
+        let ip1 = js_aot_core.t2_add_val(mut f, .I32, .AddI32Wrap { lhs: phi_i, rhs: c1 }, 11u32, .None)
+        let st0 = js_aot_core.t2_add_val(mut f, .Undef, .StoreSlot { obj: ao, shape: shape_pt, slot: 0u32, val: phi_i, deopt_id: db, shape_checked: true }, 12u32, .None)
+        let st1 = js_aot_core.t2_add_val(mut f, .Undef, .StoreSlot { obj: ao, shape: shape_pt, slot: 1u32, val: ip1, deopt_id: db, shape_checked: true }, 13u32, .None)
+        let gsh = js_aot_core.t2_add_val(mut f, .Obj { shape: shape_pt }, .Guard { kind: .Shape { expected_shape: shape_pt }, src: ao, deopt_id: db, proof: .Unproved }, 14u32, .None)
+        let ld0 = js_aot_core.t2_add_val(mut f, .I32, .LoadSlot { obj: ao, shape: shape_pt, slot: 0u32, deopt_id: db, shape_checked: true }, 15u32, .None)
+        let ld1 = js_aot_core.t2_add_val(mut f, .I32, .LoadSlot { obj: ao, shape: shape_pt, slot: 1u32, deopt_id: db, shape_checked: true }, 16u32, .None)
+        let axy = js_aot_core.t2_add_val(mut f, .I32, .AddI32Wrap { lhs: ld0, rhs: ld1 }, 17u32, .None)
+        let ns = js_aot_core.t2_add_val(mut f, .I32, .AddI32Wrap { lhs: phi_s, rhs: axy }, 18u32, .None)
+        f.blocks[2].ops = [ao, ip1, st0, st1, gsh, ld0, ld1, axy, ns]
+        f.values[phi_i.to_u64()].op = .Phi { inputs: [(0u32, c0), (2u32, ip1)] }
+        f.values[phi_s.to_u64()].op = .Phi { inputs: [(0u32, c0), (2u32, ns)] }
+        f.blocks[3].term = .Return { val: phi_s, repr: .I32 }
+
+        let pea = js_aot_core.run_pea(mut f)
+        assert pea.virtualized_allocs == 1u32 && pea.scalarized_loads == 2u32 && pea.scalarized_stores == 2u32 && pea.eliminated_shape_guards == 1u32 && pea.materialized_escapes == 0u32
+        assert (try js_aot_core.verify_t2fn(f)).is_ok()
+        let .Some(spec) = js_aot_core.lower_t2fn_to_fn_spec(f, [g_i32(0u32, 0u32)]) else { assert false; return }
+        let td = make_temp_cache_dir("p04_pea_loop")?
+        defer cleanup_cache_dir(move td)
+        let art = compile_or_load_cached(spec, CacheConfig { cache_dir: std.r#test.TempDir.path(td), opt_tier: .Dev, verify_check_and_lint: true }) catch { e => { fail_msg("pea: $e"); return } }
+        assert art.check_passed && art.lint_passed && !art.emitted_source.contains("alloc_top")
+        let .Ok(m) = try js_aot_dl.load_module(art.so_path) else { assert false; return }
+        defer js_aot_dl.close_module(move m)
+        let regs = regs_pad([js_aot_core.box_int32(100i32)], 32u64, js_aot_core.VAL_UNDEFINED)
+        let slots: Vec<u64> = []
+        let f64s: Vec<f64> = []
+        assert js_aot_dl.call_module(m, mut regs, mut slots, mut f64s) == (.Returned { value: js_aot_core.box_int32(10_000i32) })
+
+        let fp = mk_t2_fn("p04_pea_partial", 1u32, 4u32, 3u32, 0x0403_0002u64)
+        let dp0 = js_aot_core.t2_add_deopt(mut fp, 50u32, .Eager, [], false)
+        let dpg = js_aot_core.t2_add_deopt(mut fp, 55u32, .Eager, [], false)
+        let pa = js_aot_core.t2_add_val(mut fp, .Tagged, .Param { idx: 0u32, reg_hint: 0u32 }, 0u32, .Some(0u32))
+        let vf = js_aot_core.t2_add_val(mut fp, .I32, .Unbox { src: pa, to: .I32, deopt_id: dp0 }, 1u32, .None)
+        let c42 = js_aot_core.t2_add_val(mut fp, .I32, .ConstI32 { val: 42i32 }, 2u32, .None)
+        let b42 = js_aot_core.t2_add_val(mut fp, .Tagged, .Box { src: c42 }, 3u32, .None)
+        let vo = js_aot_core.t2_add_val(mut fp, .Obj { shape: shape_pt }, .AllocObj { shape: shape_pt, n_slots: 2u32, deopt_id: dp0 }, 4u32, .None)
+        let vst = js_aot_core.t2_add_val(mut fp, .Undef, .StoreSlot { obj: vo, shape: shape_pt, slot: 0u32, val: b42, deopt_id: dp0, shape_checked: true }, 5u32, .None)
+        let vgr = js_aot_core.t2_add_val(mut fp, .Tagged, .Guard { kind: .IsInt32, src: pa, deopt_id: dpg, proof: .Unproved }, 6u32, .None)
+        fp.blocks[0].ops = [pa, vf, c42, b42, vo, vst, vgr]
+        fp.blocks[0].term = .Branch { cond: vf, then_bb: 1u32, else_bb: 2u32 }
+        let vld = js_aot_core.t2_add_val(mut fp, .Tagged, .LoadSlot { obj: vo, shape: shape_pt, slot: 0u32, deopt_id: dp0, shape_checked: true }, 7u32, .None)
+        fp.blocks[1].ops = [vld]
+        fp.blocks[1].term = .Return { val: vld, repr: .Tagged }
+        fp.blocks[2].term = .Return { val: vo, repr: .Obj { shape: shape_pt } }
+        let pp = js_aot_core.run_pea(mut fp)
+        assert pp.scalarized_loads == 1u32 && pp.scalarized_stores == 1u32 && pp.materialized_escapes == 1u32 && pp.deopt_virtual_recipes >= 1u32
+        assert fp.deopt_table[dpg.to_u64()].virtuals.len() == 1u64 && fp.deopt_table[dpg.to_u64()].virtuals[0].fields.len() == 1u64
+    }
+}
+
+@tag("slow-aot")
+test "P04 General std.simd.{f64x4, i32x4} loop & SLP vectorizer: 3-array DAG, alias fallback, i32x4 sum, zero FMA" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        let td = make_temp_cache_dir("p04_simd_general")?
+        defer cleanup_cache_dir(move td)
+        let cfg = CacheConfig { cache_dir: std.r#test.TempDir.path(td), opt_tier: .Dev, verify_check_and_lint: true }
+        let regs = Vec.filled<u64>(32u64, js_aot_core.VAL_UNDEFINED)
+        let slots: Vec<u64> = []
+
+        let spec_3arr = mk_spec("p04_vec_3arr", 10u32, 1u32, [g_i32(0u32, 0u32)], 0x0404_0001u64, 0x0404_0002u64, [
+            mk_blk(0u32, [.UnboxInt32 { dst: 1u32, src: 0u32, deopt_pc: 1u32 }, .ConstI32 { dst: 0u32, val: 0i32 }, .ConstI32 { dst: 2u32, val: 1i32 }], .Jump { target: 1u32 }),
+            mk_blk(1u32, [.LtI32 { dst: 3u32, lhs: 0u32, rhs: 1u32 }], .Branch { cond_reg: 3u32, cond_is_i32: true, then_bb: 2u32, else_bb: 3u32 }),
+            mk_blk(2u32, [
+                .LoadTypedF64 { dst: 4u32, idx_reg: 0u32, base_offset: 0u32, deopt_pc: 10u32 },
+                .LoadTypedF64 { dst: 5u32, idx_reg: 0u32, base_offset: 64u32, deopt_pc: 11u32 },
+                .LoadTypedF64 { dst: 6u32, idx_reg: 0u32, base_offset: 128u32, deopt_pc: 12u32 },
+                .MulF64 { dst: 7u32, lhs: 4u32, rhs: 5u32 }, .AddF64 { dst: 8u32, lhs: 7u32, rhs: 6u32 },
+                .StoreTypedF64 { idx_reg: 0u32, base_offset: 192u32, src: 8u32, deopt_pc: 13u32 },
+                .AddI32Ovf { dst: 0u32, lhs: 0u32, rhs: 2u32, deopt_pc: 14u32 },
+            ], .Jump { target: 1u32 }),
+            mk_blk(3u32, [], .Return { reg: 0u32, kind: .Int32 }),
+        ])
+        let art = compile_or_load_cached(spec_3arr, cfg) catch { e => { fail_msg("3arr: $e"); return } }
+        assert art.check_passed && art.lint_passed && art.opt_stats.vectorized_loops >= 1u32
+        assert art.emitted_source.contains("std.simd.f64x4.load_slice") && art.emitted_source.contains("std.simd.f64x4.mul") && art.emitted_source.contains("std.simd.f64x4.add") && art.emitted_source.contains("std.simd.f64x4.store_slice") && !art.emitted_source.contains("std.simd.f64x4.fma") && art.emitted_source.contains("valias_")
+        let .Ok(m) = try js_aot_dl.load_module(art.so_path) else { assert false; return }
+        defer js_aot_dl.close_module(move m)
+        let f64s = Vec.filled<f64>(256u64, 0.0)
+        for i in 0u64..37u64 { f64s[i] = (i.to_f64() + 1.0) * 0.5; f64s[64u64 + i] = (i.to_f64() + 2.0) * 0.25; f64s[128u64 + i] = i.to_f64() * 0.125 }
+        regs[0] = js_aot_core.box_int32(37i32)
+        assert js_aot_dl.call_module(m, mut regs, mut slots, mut f64s) == (.Returned { value: js_aot_core.box_int32(37i32) })
+        for i in 0u64..37u64 {
+            assert std.f64.to_bits(f64s[192u64 + i]) == std.f64.to_bits(((i.to_f64() + 1.0) * 0.5) * ((i.to_f64() + 2.0) * 0.25) + i.to_f64() * 0.125)
+        }
+
+        let spec_i32 = mk_spec("p04_vec_i32x4", 8u32, 1u32, [g_i32(0u32, 0u32)], 0x0404_0003u64, 0x0404_0004u64, [
+            mk_blk(0u32, [.UnboxInt32 { dst: 1u32, src: 0u32, deopt_pc: 1u32 }, .ConstI32 { dst: 0u32, val: 0i32 }, .ConstI32 { dst: 2u32, val: 1i32 }, .ConstI32 { dst: 3u32, val: 0i32 }], .Jump { target: 1u32 }),
+            mk_blk(1u32, [.LtI32 { dst: 4u32, lhs: 0u32, rhs: 1u32 }], .Branch { cond_reg: 4u32, cond_is_i32: true, then_bb: 2u32, else_bb: 3u32 }),
+            mk_blk(2u32, [.LoadSlotIndexed { dst: 5u32, idx_reg: 0u32, base_offset: 0u32, deopt_pc: 20u32 }, .UnboxInt32 { dst: 6u32, src: 5u32, deopt_pc: 21u32 }, .AddI32Wrap { dst: 3u32, lhs: 3u32, rhs: 6u32 }, .AddI32Ovf { dst: 0u32, lhs: 0u32, rhs: 2u32, deopt_pc: 22u32 }], .Jump { target: 1u32 }),
+            mk_blk(3u32, [], .Return { reg: 3u32, kind: .Int32 }),
+        ])
+        let art_i32 = compile_or_load_cached(spec_i32, cfg) catch { e => { fail_msg("i32x4: $e"); return } }
+        assert art_i32.check_passed && art_i32.lint_passed && art_i32.opt_stats.vectorized_loops >= 1u32 && art_i32.emitted_source.contains("std.simd.i32x4.wrapping_add") && art_i32.emitted_source.contains("std.simd.i32x4.reduce_add")
+        let .Ok(m_i32) = try js_aot_dl.load_module(art_i32.so_path) else { assert false; return }
+        defer js_aot_dl.close_module(move m_i32)
+        let islots: Vec<u64> = []
+        let expect_sum = 0i32
+        for i in 0i32..19i32 { let v = i * 7i32 - 3i32; islots.push(js_aot_core.box_int32(v)); expect_sum += v }
+        regs[0] = js_aot_core.box_int32(19i32)
+        assert js_aot_dl.call_module(m_i32, mut regs, mut islots, mut f64s) == (.Returned { value: js_aot_core.box_int32(expect_sum) })
+
+        let slp_ops: Vec<js_aot_core.Op> = [.ConstI32 { dst: 0u32, val: 0i32 }, .ConstI32 { dst: 1u32, val: 1i32 }, .ConstI32 { dst: 2u32, val: 2i32 }, .ConstI32 { dst: 3u32, val: 3i32 }]
+        for lane in 0u32..4u32 {
+            let pc = lane + 1u32
+            slp_ops.push(.LoadTypedF64 { dst: 4u32, idx_reg: lane, base_offset: 0u32, deopt_pc: pc })
+            slp_ops.push(.LoadTypedF64 { dst: 5u32, idx_reg: lane, base_offset: 4u32, deopt_pc: pc })
+            slp_ops.push(.AddF64 { dst: 6u32, lhs: 4u32, rhs: 5u32 })
+            slp_ops.push(.StoreTypedF64 { idx_reg: lane, base_offset: 8u32, src: 6u32, deopt_pc: pc })
+        }
+        let spec_slp = mk_spec("p04_slp_f64x4", 16u32, 0u32, [], 0x0404_0005u64, 0x0404_0006u64, [mk_blk(0u32, slp_ops, .Return { reg: 3u32, kind: .Int32 })])
+        let art_slp = compile_or_load_cached(spec_slp, cfg) catch { e => { fail_msg("slp: $e"); return } }
+        assert art_slp.check_passed && art_slp.lint_passed && art_slp.opt_stats.slp_vectorized_groups == 1u32 && art_slp.emitted_source.contains("std.simd.f64x4.add")
+        let .Ok(m_slp) = try js_aot_dl.load_module(art_slp.so_path) else { assert false; return }
+        defer js_aot_dl.close_module(move m_slp)
+        let slp_f64: Vec<f64> = [1.5, 2.5, 3.5, 4.5, 10.0, 20.0, 30.0, 40.0, 0.0, 0.0, 0.0, 0.0]
+        assert js_aot_dl.call_module(m_slp, mut regs, mut slots, mut slp_f64) == (.Returned { value: js_aot_core.box_int32(3i32) })
+        assert slp_f64[8] == 11.5 && slp_f64[9] == 22.5 && slp_f64[10] == 33.5 && slp_f64[11] == 44.5
+    }
+}
+
+priv fn run_parity_batch(tag: str, call_th: u32, loop_th: u32, cases: Vec<(str, str, bool, bool)>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, js_aot_dl.Tier2Loader } fails { std.sys.IoError } {
+    let td = make_temp_cache_dir(tag)?
+    defer cleanup_cache_dir(move td)
+    let eng = if call_th == 0u32 { Tier2Engine.new(std.r#test.TempDir.path(td), .Dev) } else { Tier2Engine.with_thresholds(std.r#test.TempDir.path(td), .Dev, call_th, loop_th) }
+    defer Tier2Engine.close(move eng)
+    for (label, src, req_hit, zero_deopt) in cases {
+        let _ = check_parity(mut eng, label, src, req_hit, zero_deopt, false)
+    }
+}
+
+@tag("slow-aot")
+test "P04 General CFG-SSA T2IR live JS parity: branching f64 loop & general 3-array TypedArray loop" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        run_parity_batch("p04_live_ssa", 0u32, 0u32, [
+            ("", "let acc=0.5;for(let i=1;i<2000;i++){if((i&1)===0)acc=acc+i/4;else acc=acc-i/8;} acc;", true, false),
+            ("", "const a=new Float64Array(256),b=new Float64Array(256),c=new Float64Array(256);for(let i=0;i<256;i++){a[i]=(i+1)*0.25;b[i]=(256-i)*0.5;}for(let i=0;i<256;i++){c[i]=a[i]*b[i]+0.5;}let s=0;for(let i=0;i<256;i++){s=s+c[i];} s;", true, false),
+        ])?
+    }
+}
+
+@tag("slow-aot")
+test "Wave 2-2: general CFG-SSA whole-function lowering (branches, loops, float/int, prop IC, self-call parity)" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        run_parity_batch("w22_whole_fn", 8u32, 16u32, [
+            ("[W22 WHOLE-FN]", "function branchy(x){if(x<5)return x*2;return x+100;}let s=0;for(let i=0;i<1200;i++)s=(s+branchy(i%10))|0; s;", true, true),
+            ("[W22 WHOLE-FN]", "function loopfn(n){let s=0,i=0;while(i<n){if((i&1)===0)s=(s+i)|0;else s=(s+2*i)|0;i=i+1;}return s;} loopfn(2000);", true, true),
+            ("[W22 WHOLE-FN]", "function propfn(o){return (o.a*3+o.b)|0;}const o={a:4,b:5};let s=0;for(let i=0;i<1200;i++)s=(s+propfn(o))|0; s;", true, true),
+            ("[W22 WHOLE-FN]", "function floatfn(x){return x*1.5+0.25;}let s=0;for(let i=0;i<600;i++)s=s+floatfn(i*0.5); Math.floor(s);", true, true),
+        ])?
+    }
+}
+
+@tag("slow-aot")
+test "Wave 3: General SSA RemRR, comparisons, float cmp, unary ops, and -0/NaN/INT_MIN deopt parity" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        run_parity_batch("w3_ssa_ops", 8u32, 16u32, [
+            ("", "function score(n){let s=0;for(let i=0;i<n;i++){const r=i%13;if(r>=7&&r!==10)s=(s+(+r))|0;else if(r>2)s=(s+r*2)|0;}return s;}let out=0;for(let k=0;k<20;k++)out=(out+score(40+k))|0; out;", true, false),
+            ("", "function pred(a,b){return a>=10&&b!==0&&a>b;}let s=\"\";for(let i=0;i<30;i++){const r=pred(i,i%7);if(r===true)s+=\"T\";else if(r===false)s+=\"F\";else s+=\"X\";} s;", true, false),
+            ("", "function fcmp(a,b){let r=0;if(a<b)r+=1;if(a<=b)r+=2;if(a>b)r+=4;if(a>=b)r+=8;if(a===b)r+=16;if(a!==b)r+=32;if(!a)r+=64;return r;}let acc=0;for(let i=0;i<30;i++){acc+=fcmp(1.2,1.8)+fcmp(1.5,1.5)+fcmp(0.0,1.2)+fcmp(-0.0,0.0);} acc+fcmp(0/0,0/0)+fcmp(0/0,1.5);", true, false),
+            ("", "function remFn(a,b){return a%b;}function negFn(a){return -a;}function mulFn(a,b){return a*b;}let warm=0;for(let i=1;i<=25;i++)warm=(warm+remFn(i*7,5)+negFn(i)+mulFn(i,3))|0; warm+\":\"+Object.is(remFn(-4,2),-0)+\":\"+Number.isNaN(remFn(5,0))+\":\"+Object.is(remFn(-2147483648,-1),-0)+\":\"+Object.is(negFn(0),-0)+\":\"+(negFn(-2147483648)===2147483648)+\":\"+Object.is(mulFn(0,-5),-0);", true, false),
+        ])?
+    }
+}
+
+@tag("slow-aot")
+test "Wave 3: General SSA Math.* builtins and monkey-patch guard parity" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        run_parity_batch("w3_math_ops", 8u32, 16u32, [
+            ("", "function mathKernel(x,y){const h=Math.imul(x^0x9e3779b9,16777619),a=Math.abs(x-y),lo=Math.min(a,50),hi=Math.max(lo,5),c=Math.clz32(h),f=Math.floor(Math.sqrt(hi*2.5))+Math.ceil(y*0.25)+Math.trunc(-3.7);return (h+hi+c+f)|0;}let acc=0;for(let i=0;i<40;i++)acc=(acc+mathKernel(i*3-20,i))|0;function fminmax(a,b){return Math.min(a,b)+Math.max(a,b);}let fwarm=0;for(let i=0;i<20;i++)fwarm+=fminmax(i*0.5,3.25);function fmin2(a,b){return Math.min(a,b);}for(let i=0;i<20;i++)fwarm+=fmin2(i*0.5,2.5); acc+\":\"+Math.floor(fwarm)+\":\"+Object.is(fmin2(-0.0,0.0),-0)+\":\"+Number.isNaN(fmin2(0/0,1.5));", true, false),
+            ("", "function fl(x){return Math.floor(x);}let s=0;for(let i=0;i<20;i++)s+=fl(i+0.75);Math.floor=function(v){return 1000;};s+=fl(1.5); s;", false, false),
+        ])?
+    }
+}
+
+@tag("slow-aot")
+test "Wave 3: charAt scan loop zero-deopt and ASCII string-transform fn (escHtml / escapeHtml)" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        run_parity_batch("w3_str_xform", 8u32, 16u32, [
+            ("", "function countHashes(line){let lvl=0;while(lvl<line.length&&line.charAt(lvl)===\"#\")lvl++;return lvl;}const big=\"######################################## Title\";let total=0;for(let i=0;i<10;i++)total+=countHashes(big); total;", true, true),
+            ("", "function escHtml(s){const str=String(s);let out=\"\";for(let i=0;i<str.length;i++){const c=str.charAt(i);if(c===\"&\")out+=\"&amp;\";else if(c===\"<\")out+=\"&lt;\";else if(c===\">\")out+=\"&gt;\";else if(c==='\"')out+=\"&quot;\";else out+=c;}return out;}let res=\"\";for(let i=0;i<24;i++)res=escHtml('<a href=\"x&y\">hello</a>'); res+\"|\"+escHtml(\"café <3>\")+\"|\"+escHtml(12345);", true, false),
+        ])?
+    }
+}
+
+@tag("slow-aot")
+test "Structured CFG break/continue and labeled outer break/continue Tier-0 == Live Tier-2 parity" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        run_parity_batch("structured_break_cont", 8u32, 16u32, [
+            ("", "function scanWhile(n,skip,stop){let i=0,acc=0;while(i<n){i=i+1;if(i<stop){if(i===skip)continue;acc=(acc+1)|0;}else{if(i===stop+2)break;}acc=(acc+i)|0;}return acc;}let total=0;for(let k=0;k<24;k++)total=(total+scanWhile(20+(k&7),3+(k&3),10+(k&3)))|0; total;", true, false),
+            ("", "let total=0;for(let i=0;i<16;i++){let sub=0;for(let j=0;j<18;j++){if((j%3)===0)continue;if(i>4&&j>=9)break;sub=(sub+i*5+j*3)|0;}total=(total+sub)|0;} total;", true, false),
+            ("", "function labeledLoops(n,m,brkI,brkJ){let acc=0;outer:for(let i=0;i<n;i++){for(let j=0;j<m;j++){if(j===2&&(i&1)===0)continue outer;if(i===brkI&&j===brkJ)break outer;acc=(acc+i*7+j)|0;}acc=(acc+100)|0;}return acc;}let sum=0;for(let k=0;k<24;k++)sum=(sum+labeledLoops(10,8,6,4+(k&1)))|0; sum;", true, false),
+        ])?
+    }
+}
+
+@tag("slow-aot")
+test "Wave 3: T2 written-mask ABI preserves arbitrary untouched regs and reports deopt/StoreSlot writebacks" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        let td = make_temp_cache_dir("t2-mask-abi")?
+        defer cleanup_cache_dir(move td)
+        let cfg = mk_cfg(std.r#test.TempDir.path(td), .Fast, true, true)
+        let art = compile_or_load_cached(spec_mask_deopt_preserve(), cfg) catch { e => { fail_msg("compile mask deopt: $e"); return } }
+        let m = js_aot_dl.load_module(art.so_path) catch { e => { fail_msg("load mask deopt: $e"); return } }
+        defer js_aot_dl.close_module(move m)
+        let sentinel_like = 0xFFFF_0000_0000_0001u64
+        let nan_payload = 0x7FF8_0000_0000_0001u64
+        let neg_zero = 0x8000_0000_0000_0000u64
+        let regs = regs_pad([js_aot_core.box_int32(21i32), sentinel_like, nan_payload], 6u64, js_aot_core.VAL_UNDEFINED)
+        regs[3] = neg_zero
+        let slots: Vec<u64> = []
+        let f64_buf: Vec<f64> = []
+        let masks = js_aot_core.T2ArgSlots.new(6u64, 0u64)
+        let out = js_aot_dl.call_module_masked(m, mut regs, mut slots, mut f64_buf, mut masks.reg_written_mask, mut masks.slot_written_mask)
+        assert out == .Deopt { pc: 77u32 }
+        assert regs[0] == js_aot_core.box_int32(31i32)
+        assert regs[1] == sentinel_like && regs[2] == nan_payload && regs[3] == neg_zero && regs[5] == js_aot_core.VAL_UNDEFINED
+        assert js_aot_core.is_reg_written(masks, 0u64) && js_aot_core.is_reg_written(masks, 4u64)
+        assert !js_aot_core.is_reg_written(masks, 1u64) && !js_aot_core.is_reg_written(masks, 2u64)
+        assert !js_aot_core.is_reg_written(masks, 3u64) && !js_aot_core.is_reg_written(masks, 5u64)
+        let bad_reg_mask: Vec<u64> = []
+        let no_slot_mask: Vec<u64> = []
+        assert js_aot_dl.call_module_masked(m, mut regs, mut slots, mut f64_buf, mut bad_reg_mask, mut no_slot_mask) == .InvalidStatus(1i32)
+
+        let expected_shape = 0x54A9_E009u64
+        let art_s = compile_or_load_cached(spec_shape_slot_loop(expected_shape), cfg) catch { e => { fail_msg("compile shape mask: $e"); return } }
+        let m_s = js_aot_dl.load_module(art_s.so_path) catch { e => { fail_msg("load shape mask: $e"); return } }
+        defer js_aot_dl.close_module(move m_s)
+        let s_slots: Vec<u64> = [expected_shape, js_aot_core.box_int32(7i32)]
+        let s_regs = regs_pad([js_aot_core.box_object(0u64), js_aot_core.box_int32(1_000_000i32)], 7u64, nan_payload)
+        let s_f64: Vec<f64> = []
+        let s_masks = js_aot_core.T2ArgSlots.new(7u64, 2u64)
+        let s_out = js_aot_dl.call_module_masked(m_s, mut s_regs, mut s_slots, mut s_f64, mut s_masks.reg_written_mask, mut s_masks.slot_written_mask)
+        assert s_out == .Returned { value: js_aot_core.box_int32(1_000_007i32) } && s_slots[1] == js_aot_core.box_int32(1_000_007i32)
+        assert js_aot_core.is_slot_written(s_masks, 1u64) && !js_aot_core.is_slot_written(s_masks, 0u64)
+    }
+}
+
+@tag("slow-aot")
+test "Wave 3: mid-loop OSR and deopt preserve untouched NaN-payload, -0, and undefined register bits" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        let td = make_temp_cache_dir("t2-mask-osr")?
+        defer cleanup_cache_dir(move td)
+        let eng = Tier2Engine.with_thresholds(std.r#test.TempDir.path(td), .Peak, 8u32, 16u32)
+        defer Tier2Engine.close(move eng)
+        let _ = eng.prewarm() catch { e => { fail_msg("prewarm masks: $e"); return } }
+        let osr_src = "const mbuf=new ArrayBuffer(8);const mf=new Float64Array(mbuf);const mu=new Uint32Array(mbuf);mu[1]=0x7FF80000;const weird=mf[0];const nz=-0;const und=undefined;let acc=0;for(let i=0;i<200;i++){acc=(acc+i)|0;}mf[0]=weird;(acc===19900)&&(mu[1]===0x7FF80000)&&(1/nz===-Infinity)&&(und===undefined);"
+        let _ = check_parity(mut eng, "[W3B MASKS OSR]", osr_src, true, true, false)
+        let deopt_src = "const dbuf=new ArrayBuffer(8);const df=new Float64Array(dbuf);const du=new Uint32Array(dbuf);du[1]=0x7FF80000;const weird=df[0];const nz=-0;let acc=2147483600;for(let i=0;i<100;i++){acc=acc+1;}df[0]=weird;(acc===2147483700)&&(du[1]===0x7FF80000)&&(1/nz===-Infinity);"
+        let _ = check_parity(mut eng, "[W3B MASKS DEOPT]", deopt_src, false, false, true)
+    }
+}

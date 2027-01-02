@@ -1,0 +1,749 @@
+namespace web_runtime
+
+// Wave 3 Track B3: `pkg/verify` Property, State-Machine, Fuzzing, Snapshot
+// Parity, and `verify.breaks` Mutation Gate for `pkg/web_runtime`.
+// Pure safe Blood (`caps: []`, zero `unsafe`, zero FFI).
+
+priv fn wrv_cached_snapshot() -> Vec<u8> { match build_web_startup_snapshot() { .Ok(b) => move b, .Err(_) => [] } }
+
+priv fn wrv_boot_from_snap(snap: [u8], cfg: web_js.SandboxConfig) -> WebRuntime { WebRuntime.from_cached_snapshot(snap, .Some(cfg)) }
+
+priv fn wrv_safe_cfg() -> web_js.SandboxConfig { web_js.SandboxConfig { max_steps: 2_000_000u64, max_memory_bytes: 33_554_432u64, deadline_ms: 0u64, max_call_depth: 128u32 } }
+
+priv fn wrv_js_quote(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8u64)
+    out.push_byte(34u8)
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch == 34u8 { out.push_str("\\\"") } else if ch == 92u8 { out.push_str("\\\\") } else if ch == 10u8 { out.push_str("\\n") } else if ch == 13u8 {
+            out.push_str("\\r")
+        } else if ch < 32u8 {
+            let hex: [u8] = "0123456789abcdef"
+            out.push_str("\\x")
+            out.push_byte(hex[(ch >> 4u8).to_u64()]); out.push_byte(hex[(ch & 15u8).to_u64()])
+        } else { out.push_byte(ch) }
+    }
+    out.push_byte(34u8)
+    out.to_str() ?? "\"\""
+}
+
+priv fn wrv_verify_node_children(dom: web_html.Arena, idx: u64, n: u64) -> bool {
+    let node = dom.nodes[idx]
+    let expected_parent = web_html.NodeId { raw: idx.to_u32() }
+    let prev: Option<web_html.NodeId> = .None
+    let cur = node.first_child
+    let seen: u64 = 0u64
+    while cur is .Some(cid) {
+        if cid.index() >= n { return false }
+        seen += 1u64
+        if seen > n { return false }
+        let child = dom.nodes[cid.index()]
+        if child.parent != .Some(expected_parent) { return false }
+        if child.prev_sibling != prev { return false }
+        prev = .Some(cid)
+        cur = child.next_sibling
+    }
+    node.last_child == prev
+}
+
+priv fn wrv_verify_dom_invariants(dom: web_html.Arena) -> bool {
+    let n = dom.nodes.len()
+    if n == 0u64 { return false }
+    for i in 0..n { if !wrv_verify_node_children(dom, i, n) { return false } }
+    let shadows = dom.shadow_roots()
+    for sr in shadows {
+        if sr.host.index() >= n || sr.root.index() >= n { return false }
+        if dom.shadow_host(sr.root) != .Some(sr.host) { return false }
+    }
+    true
+}
+
+priv fn wrv_eval_ok(mut rt: WebRuntime, mut dom: web_html.Arena, src: str) -> Option<str> {
+    let res = try rt.eval(src, mut dom)
+    match move res { .Ok(v) => .Some(v.to_display(rt.vm.heap)), .Err(_) => .None }
+}
+
+// 1. DOM + EventTarget + Shadow DOM State-Machine (`verify.simulate_with`)
+
+@derive(Copy, Eq)
+priv struct DomSmState {
+    next_id: u64
+    has_shadow: bool
+}
+
+priv fn wrv_sm_init_dom(mut rt: WebRuntime, mut dom: web_html.Arena) -> bool {
+    let setup = "    window.__log = [];\n    window.__root = document.getElementById('root');\n    window.__host = document.getElementById('host');\n    window.__root.addEventListener('ping', function() { window.__log.push('root-cap'); }, true);\n    window.__root.addEventListener('ping', function() { window.__log.push('root-bub'); }, false);\n    window.__host.addEventListener('ping', function() { window.__log.push('host-bub'); }, false);\n    'ok';"
+    wrv_eval_ok(mut rt, mut dom, setup) == .Some("ok")
+}
+
+priv fn wrv_sm_op_append(mut t: std.Tape, mut rt_reach: verify.ReachTracker, mut rt: WebRuntime, mut dom: web_html.Arena, mut st: DomSmState) -> verify.Check {
+    let tag = if t.pick(2u64) == 0u64 { "div" } else { "span" }
+    let nid = st.next_id
+    st.next_id += 1u64
+    let in_shadow = st.has_shadow && t.pick(2u64) == 1u64
+    let parent_expr = if in_shadow { "window.__sr" } else { "window.__root" }
+    let js = "var el = document.createElement('$tag'); el.setAttribute('data-k', 'n$nid'); el.textContent = 'v$nid'; $parent_expr.appendChild(el); el.getAttribute('data-k');"
+    let got = wrv_eval_ok(mut rt, mut dom, js)
+    if got != .Some("n$nid") { return verify.Check.fail("dom_append", .Custom("append_mismatch"), "createElement/appendChild/getAttribute mismatch") }
+    let _ = rt_reach.sometimes("sm_append_shadow", in_shadow)
+    let _ = rt_reach.sometimes("sm_append_light", !in_shadow)
+    verify.Check.Pass
+}
+
+priv fn wrv_sm_op_remove(mut rt_reach: verify.ReachTracker, mut rt: WebRuntime, mut dom: web_html.Arena) -> verify.Check {
+    let js = "    var r = window.__root;\n    var before = r.children.length;\n    if (before > 0) {\n        var last = r.children[before - 1];\n        r.removeChild(last);\n        String(r.children.length === before - 1);\n    } else {\n        'empty';\n    }"
+    let got = wrv_eval_ok(mut rt, mut dom, js)
+    if got != .Some("true") && got != .Some("empty") { return verify.Check.fail("dom_remove", .Custom("remove_count"), "removeChild did not decrement children.length") }
+    let _ = rt_reach.sometimes("sm_remove", got == .Some("true"))
+    verify.Check.Pass
+}
+
+priv fn wrv_sm_op_attrs(mut t: std.Tape, mut rt_reach: verify.ReachTracker, mut rt: WebRuntime, mut dom: web_html.Arena) -> verify.Check {
+    let val = t.uint_span(1u64, 999u64)
+    let js = "    var h = window.__host;\n    h.setAttribute('data-v', 'x$val');\n    var ok1 = h.getAttribute('data-v') === 'x$val';\n    h.removeAttribute('data-v');\n    var ok2 = !h.hasAttribute('data-v') && h.getAttribute('data-v') === null;\n    String(ok1 && ok2);"
+    if wrv_eval_ok(mut rt, mut dom, js) != .Some("true") { return verify.Check.fail("dom_attr", .Custom("attr_roundtrip"), "setAttribute/removeAttribute invariant failed") }
+    let _ = rt_reach.sometimes("sm_attr_even", (val % 2u64) == 0u64)
+    let _ = rt_reach.sometimes("sm_attr_odd", (val % 2u64) == 1u64)
+    verify.Check.Pass
+}
+
+priv fn wrv_sm_op_inner_html(mut t: std.Tape, mut rt_reach: verify.ReachTracker, mut rt: WebRuntime, mut dom: web_html.Arena) -> verify.Check {
+    let k = t.uint_span(1u64, 3u64)
+    let sb = std.bytes.Bytes.with_capacity(128u64)
+    for i in 0..k {
+        sb.push_str("<p class=\"ih\">item")
+        sb.push_u64(i)
+        sb.push_str("</p>")
+    }
+    let html_lit = wrv_js_quote(sb.to_str() ?? "")
+    let js = "var box = document.getElementById('box'); box.innerHTML = $html_lit; String(box.querySelectorAll('p.ih').length);"
+    if wrv_eval_ok(mut rt, mut dom, js) != .Some("$k") { return verify.Check.fail("dom_inner_html", .Custom("inner_html_count"), "innerHTML child count mismatch") }
+    let _ = rt_reach.sometimes("sm_inner_html_single", k == 1u64)
+    let _ = rt_reach.sometimes("sm_inner_html_multi", k >= 2u64)
+    verify.Check.Pass
+}
+
+priv fn wrv_sm_op_event(mut t: std.Tape, mut rt_reach: verify.ReachTracker, mut rt: WebRuntime, mut dom: web_html.Arena) -> verify.Check {
+    let stop_prop = t.pick(2u64) == 1u64
+    let prev_def = t.pick(2u64) == 1u64
+    let stop_js = if stop_prop { "e.stopPropagation();" } else { "" }
+    let prev_js = if prev_def { "e.preventDefault();" } else { "" }
+    let want_log = if stop_prop { "root-cap,leaf" } else { "root-cap,leaf,root-bub" }
+    let want_ret = if prev_def { "false" } else { "true" }
+    let js = "    window.__log = [];\n    var leaf = document.createElement('b');\n    window.__root.appendChild(leaf);\n    leaf.addEventListener('ping', function(e) {\n        window.__log.push('leaf');\n        $stop_js\n        $prev_js\n    });\n    var ret = leaf.dispatchEvent(new Event('ping', { bubbles: true, cancelable: true }));\n    window.__root.removeChild(leaf);\n    String(ret) + '|' + window.__log.join(',');"
+    let expected = "$want_ret|$want_log"
+    if wrv_eval_ok(mut rt, mut dom, js) != .Some(expected) {
+        return verify.Check.fail("dom_event", .Custom("event_order"), "Event propagation/stopPropagation/preventDefault mismatch")
+    }
+    let _ = rt_reach.sometimes("sm_stop_prop", stop_prop)
+    let _ = rt_reach.sometimes("sm_prev_def", prev_def)
+    verify.Check.Pass
+}
+
+priv fn wrv_sm_op_shadow(mut t: std.Tape, mut rt_reach: verify.ReachTracker, mut rt: WebRuntime, mut dom: web_html.Arena, mut st: DomSmState) -> verify.Check {
+    let created_shadow = false
+    if !st.has_shadow {
+        let init_js = "    window.__sr = window.__host.attachShadow({ mode: 'open' });\n    window.__srBtn = document.createElement('button');\n    window.__sr.appendChild(window.__srBtn);\n    String(window.__host.shadowRoot === window.__sr);"
+        if wrv_eval_ok(mut rt, mut dom, init_js) != .Some("true") { return verify.Check.fail("dom_shadow", .Custom("attach_shadow"), "attachShadow failed") }
+        st.has_shadow = true
+        created_shadow = true
+    }
+    let _ = rt_reach.sometimes("sm_shadow_created", created_shadow)
+    let composed = t.pick(2u64) == 1u64
+    let comp_lit = if composed { "true" } else { "false" }
+    let want = if composed { "host-bub" } else { "" }
+    let js = "    window.__log = [];\n    window.__srBtn.dispatchEvent(new Event('ping', { bubbles: true, composed: $comp_lit }));\n    window.__log.join(',');"
+    if wrv_eval_ok(mut rt, mut dom, js) != .Some(want) {
+        return verify.Check.fail("dom_shadow_event", .Custom("shadow_composed"), "Shadow DOM composed event boundary mismatch")
+    }
+    let _ = rt_reach.sometimes("sm_shadow_composed", composed)
+    let _ = rt_reach.sometimes("sm_shadow_encapsulated", !composed)
+    verify.Check.Pass
+}
+
+priv fn wrv_sm_step(mut t: std.Tape, mut rt_reach: verify.ReachTracker, mut rt: WebRuntime, mut dom: web_html.Arena, mut st: DomSmState) -> verify.Check {
+    let op = t.pick(6u64)
+    let chk = if op == 0u64 {
+        wrv_sm_op_append(mut t, mut rt_reach, mut rt, mut dom, mut st)
+    } else if op == 1u64 { wrv_sm_op_remove(mut rt_reach, mut rt, mut dom) } else if op == 2u64 {
+        wrv_sm_op_attrs(mut t, mut rt_reach, mut rt, mut dom)
+    } else if op == 3u64 { wrv_sm_op_inner_html(mut t, mut rt_reach, mut rt, mut dom) } else if op == 4u64 {
+        wrv_sm_op_event(mut t, mut rt_reach, mut rt, mut dom)
+    } else { wrv_sm_op_shadow(mut t, mut rt_reach, mut rt, mut dom, mut st) }
+    if !(chk is verify.Check.Pass) { return chk }
+    let arena_ok = wrv_verify_dom_invariants(dom)
+    let _ = rt_reach.always("dom_arena_invariants", arena_ok)
+    if !arena_ok { return verify.Check.fail("dom_arena", .Custom("arena_invariant"), "DOM arena parent/sibling/shadow invariants broken") }
+    verify.Check.Pass
+}
+
+test "verify.simulate_with: DOM, EventTarget, and Shadow DOM state-machine preserves arena and event invariants" {
+    let snap = wrv_cached_snapshot()
+    assert snap.len() >= 8u64
+    let cfg = wrv_safe_cfg()
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Always, "dom_arena_invariants")
+    let sites: [str; 12] = [
+        "sm_append_shadow", "sm_append_light", "sm_remove", "sm_attr_even", "sm_attr_odd",
+        "sm_inner_html_single", "sm_inner_html_multi", "sm_stop_prop", "sm_prev_def",
+        "sm_shadow_created", "sm_shadow_composed", "sm_shadow_encapsulated",
+    ]
+    for name in sites { reach.expect(.Sometimes, name) }
+    let proof = verify.simulate_with(
+        "web_runtime_dom_event_shadow_sm",
+        .{ seed: 5101u64, trials: 24u64, max_steps: 12u64, shrink_replays: 16u64 },
+        mut reach,
+    ) { mut t, mut rt_reach =>
+        let dom = web_html.parse_html("<!doctype html><html><body><div id=\"root\"></div><div id=\"host\"></div><div id=\"box\"></div></body></html>")
+        let rt = wrv_boot_from_snap(snap.view_of(), cfg)
+        if !wrv_sm_init_dom(mut rt, mut dom) { return verify.Check.fail("dom_init", .Custom("init_failed"), "failed to init state-machine DOM") }
+        let st = DomSmState { next_id: 0u64, has_shadow: false }
+        let steps = t.uint_span(4u64, 8u64)
+        for _ in 0..steps { let chk = wrv_sm_step(mut t, mut rt_reach, mut rt, mut dom, mut st); if !(chk is verify.Check.Pass) { return chk } }
+        verify.Check.Pass
+    }
+    proof.assert_ok()
+    reach.assert_all()
+}
+
+// 2. Web API Fuzzing: URL, URLSearchParams, Headers, FormData, TextEncoder, JS
+
+priv fn wrv_gen_token(mut t: std.Tape, max_len: u64) -> str {
+    let alphabet: [u8] = "abcdefghijklmnopqrstuvwxyz0123456789-_.~%"
+    let n = t.uint_span(1u64, max_len)
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n { let idx = t.pick(alphabet.len()); out.push_byte(alphabet[idx]) }
+    out.to_str() ?? "a"
+}
+
+priv fn wrv_gen_utf8_sample(mut t: std.Tape) -> str {
+    let parts: Vec<str> = [
+        "hello", "world", "café", "日本語", "🚀", "a%20b", "x=1&y=2", "foo/bar?baz#q", "", " ",
+    ]
+    let count = t.uint_span(1u64, 4u64)
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for _ in 0..count { let p = parts[t.pick(parts.len())]; out.push_str(p) }
+    out.to_str() ?? "hello"
+}
+
+priv fn wrv_gen_adversarial_js(mut t: std.Tape) -> str {
+    let toks: Vec<str> = [
+        "var ", "let ", "const ", "a", "b", "0", "1", "''", "null", "true",
+        "(", ")", "{", "}", "[", "]", ";", "+", "-", "=>", "?.", "new ",
+        "function f(){", "try{", "}catch(e){}", "return ", "throw ", "while(false){}",
+    ]
+    let n = t.uint_span(1u64, 10u64)
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    for _ in 0..n { out.push_str(toks[t.pick(toks.len())]) }
+    out.to_str() ?? ";"
+}
+
+priv fn wrv_check_url_and_params(mut rt: WebRuntime, mut dom: web_html.Arena, k: str, v: str, raw_fuzz: str) -> bool {
+    let kq = wrv_js_quote(k)
+    let vq = wrv_js_quote(v)
+    let fq = wrv_js_quote(raw_fuzz)
+    let js = "    (function() {\n        var u = new URL('https://example.org/base/path');\n        u.searchParams.set($kq, $vq);\n        var u2 = new URL(u.href);\n        if (u2.href !== u.href) return 'url-canon';\n        if (u2.searchParams.get($kq) !== $vq) return 'sp-get';\n        var p = new URLSearchParams();\n        p.append($kq, $vq);\n        var p2 = new URLSearchParams(p.toString());\n        if (p2.get($kq) !== $vq) return 'sp-rt';\n        try { new URL($fq); } catch (e) {}\n        return 'ok';\n    })();"
+    wrv_eval_ok(mut rt, mut dom, js) == .Some("ok")
+}
+
+priv fn wrv_check_headers_and_formdata(mut rt: WebRuntime, mut dom: web_html.Arena, k: str, v: str) -> bool {
+    let kq = wrv_js_quote("x-$k")
+    let kuq = wrv_js_quote("X-$k")
+    let vq = wrv_js_quote(v)
+    let js = "    (function() {\n        var h = new Headers();\n        h.set($kq, $vq);\n        if (!h.has($kuq)) return 'hdr-has';\n        if (h.get($kuq) !== $vq.trim()) return 'hdr-get';\n        h.delete($kuq);\n        if (h.has($kq)) return 'hdr-del';\n        var fd = new FormData();\n        fd.append($kq, $vq);\n        if (!fd.has($kq) || fd.get($kq) !== $vq) return 'fd-rt';\n        fd.delete($kq);\n        if (fd.has($kq)) return 'fd-del';\n        return 'ok';\n    })();"
+    wrv_eval_ok(mut rt, mut dom, js) == .Some("ok")
+}
+
+priv fn wrv_check_text_codec(mut rt: WebRuntime, mut dom: web_html.Arena, sample: str, rand_bytes: Vec<u8>) -> bool {
+    let sq = wrv_js_quote(sample)
+    let arr = std.bytes.Bytes.with_capacity(rand_bytes.len() * 4u64 + 4u64)
+    arr.push_byte(91u8)
+    for i in 0..rand_bytes.len() {
+        if i > 0u64 { arr.push_byte(44u8) }
+        arr.push_u64(rand_bytes[i].to_u64())
+    }
+    arr.push_byte(93u8)
+    let arr_s = arr.to_str() ?? "[]"
+    let js = "    (function() {\n        var enc = new TextEncoder();\n        var dec = new TextDecoder();\n        var bytes = enc.encode($sq);\n        if (dec.decode(bytes) !== $sq) return 'utf8-rt';\n        var fuzzed = dec.decode(new Uint8Array($arr_s));\n        if (typeof fuzzed !== 'string') return 'fuzz-type';\n        return 'ok';\n    })();"
+    wrv_eval_ok(mut rt, mut dom, js) == .Some("ok")
+}
+
+test "verify.property: URL, URLSearchParams, Headers, FormData, TextEncoder/Decoder, and JS fuzzing invariants" {
+    let snap = wrv_cached_snapshot()
+    assert snap.len() >= 8u64
+    let rt = wrv_boot_from_snap(snap.view_of(), wrv_safe_cfg())
+    let dom = web_html.parse_html("<!doctype html><html><body></body></html>")
+    verify.property(name: "web_runtime_webapi_fuzz", seed: 5102u64, trials: 48u64) { mut t =>
+        let key = wrv_gen_token(mut t, 8u64)
+        let hdr_val = wrv_gen_token(mut t, 12u64)
+        let sample = wrv_gen_utf8_sample(mut t)
+        let fuzz_url = wrv_gen_utf8_sample(mut t)
+        if !wrv_check_url_and_params(mut rt, mut dom, key, sample, fuzz_url) { return false }
+        if !wrv_check_headers_and_formdata(mut rt, mut dom, key, hdr_val) { return false }
+        let byte_len = t.uint_span(0u64, 16u64)
+        let raw_bytes: Vec<u8> = Vec.with_capacity(byte_len)
+        for _ in 0..byte_len { raw_bytes.push(t.pick(256u64).to_u8()) }
+        if !wrv_check_text_codec(mut rt, mut dom, sample, raw_bytes) { return false }
+        // Pure-Blood document encoding decoder never panics on arbitrary bytes/labels
+        let decoded = decode_html_document_bytes(raw_bytes)
+        if decoded.1.is_empty() { return false }
+        let _ = resolve_document_encoding_label(key)
+        if canonical_encoding_name("utf-8").is_empty() { return false }
+        // Adversarial JS syntax/runtime soup never panics the host
+        let snippet = wrv_gen_adversarial_js(mut t)
+        let _ = try rt.eval(snippet, mut dom)
+        wrv_verify_dom_invariants(dom)
+    }
+}
+
+// 3. BJSS Snapshot Parity & Tight `SandboxConfig` Runaway-Loop Trapping
+
+priv fn wrv_build_parity_script(mut t: std.Tape) -> str {
+    let a = t.int_span(-50, 50)
+    let b = t.int_span(1, 50)
+    let tag = if t.pick(2u64) == 0u64 { "section" } else { "article" }
+    let label = wrv_gen_token(mut t, 6u64)
+    "    (function() {\n        var el = document.createElement('$tag');\n        el.setAttribute('data-id', '$label');\n        el.textContent = String(($a * 3) + $b);\n        document.body.appendChild(el);\n        var u = new URL('https://vixen.test/' + '$label' + '?n=' + String($b));\n        var te = new TextEncoder().encode(u.pathname);\n        return el.getAttribute('data-id') + ':' + el.textContent + ':' + String(te.length) + ':' + u.searchParams.get('n');\n    })();"
+}
+
+test "verify.property: BJSS snapshot boot matches cold WebRuntime.new() and tight SandboxConfig traps loops" {
+    let snap = wrv_cached_snapshot()
+    assert snap.len() >= 8u64
+    verify.property(name: "web_runtime_snapshot_and_sandbox_parity", seed: 5103u64, trials: 16u64) { mut t =>
+        let script = wrv_build_parity_script(mut t)
+        let html = "<!doctype html><html><body><main id=\"m\"></main></body></html>"
+        let dom_cold = web_html.parse_html(html)
+        let rt_cold = WebRuntime.new()
+        let out_cold = wrv_eval_ok(mut rt_cold, mut dom_cold, script)
+        let dom_snap = web_html.parse_html(html)
+        let rt_snap = wrv_boot_from_snap(snap.view_of(), default_tab_sandbox_config())
+        let out_snap = wrv_eval_ok(mut rt_snap, mut dom_snap, script)
+        if !out_cold.is_some() { return false }
+        if out_cold != out_snap { return false }
+        if dom_cold.to_html() != dom_snap.to_html() { return false }
+        if !rt_snap.sandbox_trap().is_none() { return false }
+        // Tight SandboxConfig traps runaway loops cleanly on every step budget
+        let step_budget = t.uint_span(500u64, 4_000u64)
+        let tight_cfg = web_js.SandboxConfig { max_steps: step_budget, max_memory_bytes: 16_777_216u64, deadline_ms: 0u64, max_call_depth: 128u32 }
+        let rt_trap = wrv_boot_from_snap(snap.view_of(), tight_cfg)
+        let dom_trap = web_html.parse_html(html)
+        let loop_res = try rt_trap.eval("var x = 0; while (true) { x = (x + 1) | 0; }", mut dom_trap)
+        if !loop_res.is_err() { return false }
+        rt_trap.sandbox_trap() is .Some(.StepLimit { .. })
+    }
+}
+
+// Document-encoding properties (seeded wrapper) + pure decode invariants
+
+priv fn wrv_make_bom_utf8(s: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 3u64)
+    out.push_byte(0xEFu8); out.push_byte(0xBBu8); out.push_byte(0xBFu8)
+    out.push_str(s)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "verify.property: document encoding decode invariants and UTF-8 BOM round-trip" (seed: u64) {
+    let reach = verify.ReachTracker.new()
+    let sites: [str; 3] = ["utf8_bom_decoded", "windows1252_fallback", "meta_charset_utf8"]
+    for name in sites { reach.expect(.Sometimes, name) }
+    verify.property(.{ name: "web_runtime_document_encoding", seed: seed, trials: 20u64, shrink_replays: 8u64 }) { mut t =>
+        let sample = wrv_gen_utf8_sample(mut t)
+        let (dec_bom, cs_bom) = decode_html_document_bytes(wrv_make_bom_utf8(sample))
+        if cs_bom != "UTF-8" || dec_bom != sample { return false }
+        let _ = reach.sometimes("utf8_bom_decoded", true)
+
+        let raw = std.bytes.Bytes.with_capacity(4u64)
+        raw.push_byte(0x41u8); raw.push_byte(0x80u8); raw.push_byte(0xFFu8)
+        let (dec_raw, cs_raw) = decode_html_document_bytes(std.bytes.Bytes.into_vec(move raw))
+        if cs_raw != "windows-1252" || dec_raw.len == 0u64 { return false }
+        let _ = reach.sometimes("windows1252_fallback", true)
+
+        let meta = std.bytes.Bytes.with_capacity(sample.len() + 48u64)
+        meta.push_str("<meta charset=\"UTF-8\"><p>")
+        meta.push_str(sample.clone())
+        meta.push_str("</p>")
+        let (dec_meta, cs_meta) = decode_html_document_bytes(std.bytes.Bytes.into_vec(move meta))
+        if cs_meta != "UTF-8" || !dec_meta.contains(sample) { return false }
+        let _ = reach.sometimes("meta_charset_utf8", true)
+
+        let rand_bytes: Vec<u8> = Vec.with_capacity(t.uint_span(0u64, 24u64))
+        for _ in 0..t.uint_span(0u64, 24u64) { rand_bytes.push(t.pick(256u64).to_u8()) }
+        let (dec_rand, cs_rand) = decode_html_document_bytes(rand_bytes)
+        if cs_rand.is_empty() || !dec_rand.is_char_boundary(dec_rand.len()) { return false }
+        if canonical_encoding_name("utf-8") != "UTF-8" { return false }
+        if resolve_document_encoding_label("utf-16le") != .Some("UTF-8") { return false }
+        true
+    }
+    reach.assert_all()
+}
+
+// 4. `verify.breaks` Mutation Gate for `pkg/web_runtime` Invariants
+
+@derive(Copy, Eq)
+priv enum WebRuntimeMutant {
+    Sound
+    BrokenStopPropagation
+    SkippedRemoveAttribute
+    MissingSandboxStepLimit
+    BrokenTextEncoderRoundtrip
+}
+
+priv fn wrv_check_stop_prop_mutant(snap: [u8], mutant: WebRuntimeMutant) -> verify.Proof<()> {
+    verify.check(.{ name: "wrv_mut_stop_prop", seed: 5110u64, trials: 10u64, shrink_replays: 4u64 }) { mut t =>
+        let dom = web_html.parse_html("<!doctype html><html><body><div id=\"p\"><span id=\"c\"></span></div></body></html>")
+        let rt = wrv_boot_from_snap(snap, wrv_safe_cfg())
+        let tag = wrv_gen_token(mut t, 5u64)
+        let stop_stmt = if mutant is .BrokenStopPropagation { "" } else { "e.stopPropagation();" }
+        let js = "    (function() {\n        window.__hits = [];\n        var p = document.getElementById('p');\n        var c = document.getElementById('c');\n        p.addEventListener('evt', function() { window.__hits.push('parent-$tag'); });\n        c.addEventListener('evt', function(e) { window.__hits.push('child-$tag'); $stop_stmt });\n        c.dispatchEvent(new Event('evt', { bubbles: true }));\n        return window.__hits.join(',');\n    })();"
+        wrv_eval_ok(mut rt, mut dom, js) == .Some("child-$tag")
+    }
+}
+
+priv fn wrv_check_remove_attr_mutant(snap: [u8], mutant: WebRuntimeMutant) -> verify.Proof<()> {
+    verify.check(.{ name: "wrv_mut_remove_attr", seed: 5111u64, trials: 10u64, shrink_replays: 4u64 }) { mut t =>
+        let dom = web_html.parse_html("<!doctype html><html><body><div id=\"n\"></div></body></html>")
+        let rt = wrv_boot_from_snap(snap, wrv_safe_cfg())
+        let v = wrv_gen_token(mut t, 6u64)
+        let rem_stmt = if mutant is .SkippedRemoveAttribute { "" } else { "el.removeAttribute('data-k');" }
+        let js = "    var el = document.getElementById('n');\n    el.setAttribute('data-k', '$v');\n    $rem_stmt\n    String(!el.hasAttribute('data-k') && el.getAttribute('data-k') === null);"
+        wrv_eval_ok(mut rt, mut dom, js) == .Some("true")
+    }
+}
+
+priv fn wrv_check_sandbox_limit_mutant(snap: [u8], mutant: WebRuntimeMutant) -> verify.Proof<()> {
+    verify.check(.{ name: "wrv_mut_sandbox_limit", seed: 5112u64, trials: 6u64, shrink_replays: 2u64 }) { mut t =>
+        let iters = t.uint_span(2_500u64, 4_000u64)
+        let limit = if mutant is .MissingSandboxStepLimit { 50_000_000u64 } else { 1_000u64 }
+        let cfg = web_js.SandboxConfig { max_steps: limit, max_memory_bytes: 16_777_216u64, deadline_ms: 0u64, max_call_depth: 128u32 }
+        let rt = wrv_boot_from_snap(snap, cfg)
+        let dom = web_html.parse_html("<!doctype html><html><body></body></html>")
+        let res = try rt.eval("var s = 0; for (var i = 0; i < $iters; i++) { s += i; } s;", mut dom)
+        res.is_err() && (rt.sandbox_trap() is .Some(.StepLimit { .. }))
+    }
+}
+
+priv fn wrv_check_text_codec_mutant(snap: [u8], mutant: WebRuntimeMutant) -> verify.Proof<()> {
+    verify.check(.{ name: "wrv_mut_text_codec", seed: 5113u64, trials: 10u64, shrink_replays: 4u64 }) { mut t =>
+        let dom = web_html.parse_html("<!doctype html><html><body></body></html>")
+        let rt = wrv_boot_from_snap(snap, wrv_safe_cfg())
+        let sample = "v:${wrv_gen_utf8_sample(mut t)}"
+        let sq = wrv_js_quote(sample)
+        let corrupt = if mutant is .BrokenTextEncoderRoundtrip { "bytes[0] = bytes[0] ^ 1;" } else { "" }
+        let js = "    (function() {\n        var bytes = new TextEncoder().encode($sq);\n        $corrupt\n        return String(new TextDecoder().decode(bytes) === $sq);\n    })();"
+        wrv_eval_ok(mut rt, mut dom, js) == .Some("true")
+    }
+}
+
+test "verify.breaks proves web_runtime DOM, Event, Sandbox, and TextEncoder invariants catch injected faults" {
+    let snap = wrv_cached_snapshot()
+    assert snap.len() >= 8u64
+    // Sound baseline must pass all 4 invariants
+    wrv_check_stop_prop_mutant(snap.view_of(), .Sound).assert_ok()
+    wrv_check_remove_attr_mutant(snap.view_of(), .Sound).assert_ok()
+    wrv_check_sandbox_limit_mutant(snap.view_of(), .Sound).assert_ok()
+    wrv_check_text_codec_mutant(snap.view_of(), .Sound).assert_ok()
+    // Each injected fault must be caught by `verify.breaks`
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("wrv_broken_stop_prop", wrv_check_stop_prop_mutant(snap.view_of(), .BrokenStopPropagation), .{}),
+        verify.breaks("wrv_skipped_remove_attr", wrv_check_remove_attr_mutant(snap.view_of(), .SkippedRemoveAttribute), .{}),
+        verify.breaks("wrv_missing_sandbox_limit", wrv_check_sandbox_limit_mutant(snap.view_of(), .MissingSandboxStepLimit), .{}),
+        verify.breaks("wrv_broken_text_encoder", wrv_check_text_codec_mutant(snap.view_of(), .BrokenTextEncoderRoundtrip), .{}),
+    ]
+    verify.assert_all_break(checks)
+}
+
+// --- 5. Binary Blob URL Storage & Typed Boundary Adapter Tests ------------
+
+priv fn wrv_bytes_js(bytes: Vec<u8>) -> str {
+    let sb = "new Uint8Array(["
+    for i in 0..bytes.len() {
+        if i > 0u64 { sb.push(",") }
+        sb.push("${bytes[i]}")
+    }
+    sb.push("])")
+    sb
+}
+
+priv fn wrv_bytes_csv(bytes: Vec<u8>) -> str {
+    let sb = ""
+    for i in 0..bytes.len() {
+        if i > 0u64 { sb.push(",") }
+        sb.push("${bytes[i]}")
+    }
+    sb
+}
+
+priv fn wrv_lossy_csv(bytes: Vec<u8>) -> str {
+    let lossy = std.text.from_utf8_lossy(bytes)
+    wrv_bytes_csv(std.bytes.of_str(lossy))
+}
+
+priv fn wrv_blob_roundtrip_once(
+    mut rt: WebRuntime,
+    mut dom: web_html.Arena,
+    bytes: Vec<u8>,
+    mime: str,
+) -> Option<str> {
+    let js_bytes = wrv_bytes_js(bytes)
+    let mq = wrv_js_quote(mime)
+    let script = "globalThis.__wrv_blob_rt = ''; (async () => { const bytes = $js_bytes; const b = new Blob([bytes], { type: $mq }); const u = URL.createObjectURL(b); const res = await fetch(u); const ab = await res.arrayBuffer(); const out = new Uint8Array(ab); const ct = res.headers.get('Content-Type'); globalThis.__wrv_blob_rt = Array.from(out).join(',') + '|' + (ct === null ? '' : ct); })();"
+    match (try rt.eval(script, mut dom)) {
+        .Ok(_) => {},
+        .Err(_) => return .None,
+    }
+    match (try rt.drain_microtasks(mut dom, true)) {
+        .Ok(_) => {},
+        .Err(_) => return .None,
+    }
+    match (try rt.eval("globalThis.__wrv_blob_rt", mut dom)) {
+        .Ok(v) => .Some(v.to_display(rt.vm.heap)),
+        .Err(_) => .None,
+    }
+}
+
+test "regression: binary Blob URL create/fetch round-trip preserves non-UTF-8 bytes and MIME" {
+    let dom = web_html.parse_html("<!doctype html><html><body></body></html>")
+    let rt = WebRuntime.new()
+    let raw: [u8; 4] = [0x80u8, 0xFFu8, 0x00u8, 0xFEu8]
+    let bytes: Vec<u8> = []
+    for b in raw { bytes.push(b) }
+    let got = wrv_blob_roundtrip_once(mut rt, mut dom, bytes, "application/octet-stream")
+    assert got == .Some("128,255,0,254|application/octet-stream")
+}
+
+test "verify.property: binary BlobStore and Blob URL round-trip non-UTF-8 payloads" {
+    let reach = verify.ReachTracker.new()
+    let sites: [str; 5] = ["blob_store_empty", "blob_store_nonempty", "blob_bytes_high_bit", "blob_url_roundtrip", "blob_url_mime"]
+    for name in sites { reach.expect(.Sometimes, name) }
+    let dom = web_html.parse_html("<!doctype html><html><body></body></html>")
+    let rt = WebRuntime.new()
+    verify.property(.{ name: "web_runtime_blob_binary_roundtrip", seed: 5104u64, trials: 10u64, shrink_replays: 4u64 }) { mut t =>
+        let n = t.uint_span(1u64, 12u64)
+        let bytes: Vec<u8> = Vec.with_capacity(n)
+        let has_high = false
+        for i in 0..n {
+            let b = if i == 0u64 { 0x80u8 | (t.uint_span(0u64, 127u64).to_u8()) } else { t.pick(256u64).to_u8() }
+            if b >= 0x80u8 { has_high = true }
+            bytes.push(b)
+        }
+        let mime = match t.pick(3u64) {
+            0u64 => "",
+            1u64 => "application/octet-stream",
+            _ => "image/png",
+        }
+        let store = BlobStore.empty()
+        let _ = reach.sometimes("blob_store_empty", store.is_empty())
+        let url = "blob:http://localhost/prop-${t.uint_span(1u64, 999999u64)}"
+        store.put(url, bytes.clone(), mime)
+        let entry_opt = store.get(url)
+        let entry = entry_opt ?? BlobEntry {}
+        if entry.bytes != bytes || entry.mime != mime { return false }
+        let _ = reach.sometimes("blob_store_nonempty", !store.is_empty())
+        let _ = reach.sometimes("blob_bytes_high_bit", has_high)
+        store.remove(url)
+        if !store.is_empty() { return false }
+        let got = wrv_blob_roundtrip_once(mut rt, mut dom, bytes, mime)
+        let expected = "${wrv_bytes_csv(bytes)}|$mime"
+        if got != .Some(expected) { t.show("got", got); return false }
+        let _ = reach.sometimes("blob_url_roundtrip", true)
+        let _ = reach.sometimes("blob_url_mime", !mime.is_empty())
+        true
+    }
+    reach.assert_all()
+}
+
+test "regression: typed boundary adapters accept valid Fetch/Crypto/IDB/Canvas inputs and reject malformed ones" {
+    let req = FetchRequest.parse("post", "https://example.org/api?x=1", [("Content-Type", "text/plain"), ("X-Trace", "abc")], [1u8, 2u8, 255u8])?
+    assert req.method() == "POST"
+    assert req.url() == "https://example.org/api?x=1"
+    assert req.header("content-type") == .Some("text/plain")
+    assert req.body_len() == 3u64
+    assert req.body()[2] == 255u8
+    assert (try FetchRequest.parse("GET", "not a url", [], [])).is_err()
+    assert (try FetchRequest.parse("BAD METHOD", "https://example.org/", [], [])).is_err()
+    assert (try FetchRequest.parse("GET", "https://example.org/", [("Bad Header", "x")], [])).is_err()
+    assert (try FetchRequest.parse("GET", "https://example.org/", [("X-Inject", "a\r\nb")], [])).is_err()
+
+    let aes = CryptoAlgorithm.parse("aes-gcm", "", "", .Some(256u64))?
+    assert aes.name() == "AES-GCM"
+    assert aes.length_bits() == .Some(256u64)
+    let hmac = CryptoAlgorithm.parse("HMAC", "sha-256", "", .Some(256u64))?
+    assert hmac.name() == "HMAC"
+    assert hmac.hash_name() == .Some("SHA-256")
+    let ec = CryptoAlgorithm.parse("ecdsa", "", "P-256", .None)?
+    assert ec.curve_name() == .Some("P-256")
+    assert (try CryptoAlgorithm.parse_name("no-such-alg")).is_err()
+    assert (try CryptoAlgorithm.parse("HMAC", "", "", .Some(128u64))).is_err()
+    assert (try CryptoAlgorithm.parse("AES-GCM", "", "", .Some(512u64))).is_err()
+    assert (try CryptoAlgorithm.parse("ECDSA", "", "", .None)).is_err()
+
+    let key = CryptoKeyData.parse("secret", true, aes, ["encrypt", "decrypt"], [1u8, 2u8], [], 256u64)?
+    assert key.kind() == CryptoKeyKind.Secret
+    assert key.extractable()
+    assert key.algorithm().name() == "AES-GCM"
+    assert key.raw().len() == 2u64
+    assert key.usages().len() == 2u64
+    assert (try CryptoKeyData.parse("bogus", true, aes, [], [], [], 0u64)).is_err()
+    assert (try CryptoKeyData.parse("secret", true, aes, ["sign", "sign"], [], [], 0u64)).is_err()
+    assert (try CryptoKeyData.parse("secret", true, aes, ["bogus"], [], [], 0u64)).is_err()
+
+    let k = IdbValidKey.parse(IdbKey.Number(42.0))?
+    assert k.is_number()
+    assert (try IdbValidKey.parse(IdbKey.Number(std.f64.NAN))).is_err()
+    assert (try IdbValidKey.parse(IdbKey.Array([IdbKey.Str("a"), IdbKey.Date(std.f64.NAN)]))).is_err()
+    let range = IdbKeyRange.parse(.Some(IdbKey.Number(10.0)), .Some(IdbKey.Number(20.0)), .Closed, .Open)?
+    let legacy = range.to_legacy()
+    assert !legacy.lower_open && legacy.upper_open
+    assert (try IdbKeyRange.parse(.Some(IdbKey.Number(20.0)), .Some(IdbKey.Number(10.0)), .Closed, .Closed)).is_err()
+    assert (try IdbKeyRange.parse(.Some(IdbKey.Number(10.0)), .Some(IdbKey.Number(10.0)), .Open, .Closed)).is_err()
+
+    let color = CanvasColor.parse("#ff0080")?
+    assert color.red() == 255u8 && color.green() == 0u8 && color.blue() == 128u8 && color.alpha() == 255u8
+    assert (try CanvasColor.parse("not-a-color")).is_err()
+    assert CanvasPaint.solid(color).solid_color() == .Some(color)
+    assert CanvasPaint.gradient().solid_color().is_none()
+    assert (try CanvasPaint.parse("pattern")).is_err()
+    let st = Canvas2DState.parse(0.5, 2.0, 1.0, 0.0, 0.0, 1.0, 10.0, 20.0, "source-over")?
+    assert st.global_alpha() == 0.5
+    assert st.transform().a() == 1.0 && st.transform().e() == 10.0
+    assert st.composite() == "source-over"
+    assert (try Canvas2DState.parse(1.5, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, "source-over")).is_err()
+    assert (try Canvas2DState.parse(1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, "source-over")).is_err()
+    assert (try Canvas2DState.parse(1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, "bogus")).is_err()
+    let typed_cmd = Canvas2DCommand.parse(CanvasCmd.FillRect { x: 1.0, y: 2.0, w: 3.0, h: 4.0, color: "#112233" })?
+    match typed_cmd {
+        .FillRect { x, y, color, .. } => {
+            assert x == 1.0 && y == 2.0
+            assert color.red() == 0x11u8 && color.green() == 0x22u8 && color.blue() == 0x33u8
+        }
+        _ => assert false,
+    }
+    assert (try Canvas2DCommand.parse(CanvasCmd.FillRect { x: std.f64.NAN.to_f32(), y: 0.0, w: 1.0, h: 1.0, color: "#000000" })).is_err()
+    assert (try Canvas2DCommand.parse(CanvasCmd.FillRect { x: 0.0, y: 0.0, w: -1.0, h: 1.0, color: "#000000" })).is_err()
+    assert (try Canvas2DCommand.parse(CanvasCmd.FillRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0, color: "nope" })).is_err()
+}
+
+test "verify.property: Fetch/Crypto/IDB/Canvas typed boundary parsers preserve invariants" {
+    let reach = verify.ReachTracker.new()
+    let sites: [str; 8] = ["fetch_ok", "fetch_reject", "crypto_ok", "crypto_reject", "idb_ok", "idb_reject", "canvas_ok", "canvas_reject"]
+    for name in sites { reach.expect(.Sometimes, name) }
+    verify.property(.{ name: "web_runtime_boundary_adapters", seed: 5105u64, trials: 40u64, shrink_replays: 8u64 }) { mut t =>
+        let token = wrv_gen_token(mut t, 6u64)
+        let n = t.int_span(0, 1000).to_f64()
+        let fetch_ok = match (try FetchRequest.parse("post", "https://example.org/$token", [("X-Token", token.clone())], [])) {
+            .Ok(r) => r.method() == "POST" && r.header("x-token") == .Some(token.clone()),
+            .Err(_) => false,
+        }
+        if !fetch_ok { return false }
+        let _ = reach.sometimes("fetch_ok", true)
+        let fetch_bad = match (try FetchRequest.parse("POST", "https://example.org/$token", [("Bad Header", token.clone())], [])) {
+            .Ok(_) => false,
+            .Err(_) => true,
+        }
+        if !fetch_bad { return false }
+        let _ = reach.sometimes("fetch_reject", true)
+
+        let bits = 128u64 + t.pick(3u64) * 64u64
+        let crypto_ok = match (try CryptoAlgorithm.parse("aes-gcm", "", "", .Some(bits))) {
+            .Ok(alg) => match (try CryptoKeyData.parse("secret", true, alg, ["encrypt"], [], [], bits)) {
+                .Ok(k) => k.kind() == CryptoKeyKind.Secret && k.bit_len() == bits && k.usages().len() == 1u64,
+                .Err(_) => false,
+            },
+            .Err(_) => false,
+        }
+        if !crypto_ok { return false }
+        let _ = reach.sometimes("crypto_ok", true)
+        let crypto_bad = match (try CryptoAlgorithm.parse("aes-gcm", "", "", .Some(bits + 8u64))) {
+            .Ok(_) => false,
+            .Err(_) => true,
+        }
+        if !crypto_bad { return false }
+        let _ = reach.sometimes("crypto_reject", true)
+
+        let lo = n * 2.0
+        let hi = lo + 1.0
+        let idb_ok = match (try IdbKeyRange.parse(.Some(IdbKey.Number(lo)), .Some(IdbKey.Number(hi)), .Closed, .Open)) {
+            .Ok(r) => !r.lower_open() && r.upper_open(),
+            .Err(_) => false,
+        }
+        if !idb_ok { return false }
+        let _ = reach.sometimes("idb_ok", true)
+        let idb_bad = match (try IdbKeyRange.parse(.Some(IdbKey.Number(hi)), .Some(IdbKey.Number(lo)), .Closed, .Closed)) {
+            .Ok(_) => false,
+            .Err(_) => true,
+        }
+        if !idb_bad { return false }
+        let _ = reach.sometimes("idb_reject", true)
+
+        let hexes: [str; 4] = ["#ff0000", "#00ff00", "#0000ff", "#112233"]
+        let want_r: [u8; 4] = [255u8, 0u8, 0u8, 17u8]
+        let want_g: [u8; 4] = [0u8, 255u8, 0u8, 34u8]
+        let idx = t.pick(4u64)
+        let canvas_ok = match (try CanvasColor.parse(hexes[idx])) {
+            .Ok(c) => c.red() == want_r[idx] && c.green() == want_g[idx] && CanvasPaint.solid(c).solid_color() == .Some(c),
+            .Err(_) => false,
+        }
+        if !canvas_ok { return false }
+        let _ = reach.sometimes("canvas_ok", true)
+        let canvas_bad = match (try Canvas2DCommand.parse(CanvasCmd.FillRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0, color: "not-a-color" })) {
+            .Ok(_) => false,
+            .Err(_) => true,
+        }
+        if !canvas_bad { return false }
+        let _ = reach.sometimes("canvas_reject", true)
+        true
+    }
+    reach.assert_all()
+}
+
+@derive(Copy, Eq)
+priv enum BoundaryMutant {
+    Sound
+    CorruptBlobByte
+    AcceptInvalidFetch
+}
+
+priv fn wrv_check_blob_binary_mutant(mutant: BoundaryMutant) -> verify.Proof<()> {
+    let dom = web_html.parse_html("<!doctype html><html><body></body></html>")
+    let rt = WebRuntime.new()
+    verify.check(.{ name: "wrv_mut_blob_binary", seed: 5114u64, trials: 4u64, shrink_replays: 2u64 }) { mut t =>
+        let bytes: Vec<u8> = [0x80u8, 0xFFu8]
+        bytes.push(t.pick(256u64).to_u8())
+        bytes.push(0xFEu8)
+        let mime = "application/octet-stream"
+        let got = wrv_blob_roundtrip_once(mut rt, mut dom, bytes, mime)
+        let expected = if mutant is .CorruptBlobByte {
+            "${wrv_lossy_csv(bytes)}|$mime"
+        } else {
+            "${wrv_bytes_csv(bytes)}|$mime"
+        }
+        got == .Some(expected)
+    }
+}
+
+priv fn wrv_check_boundary_mutant(mutant: BoundaryMutant) -> verify.Proof<()> {
+    verify.check(.{ name: "wrv_mut_boundary_parser", seed: 5115u64, trials: 6u64, shrink_replays: 2u64 }) { mut t =>
+        let token = wrv_gen_token(mut t, 4u64)
+        let rejected = match (try FetchRequest.parse("GET", "https://example.org/$token", [("Bad Header", token.clone())], [])) {
+            .Ok(_) => false,
+            .Err(_) => true,
+        }
+        let rejected_ok = if mutant is .AcceptInvalidFetch { false } else { rejected }
+        let accepted = match (try FetchRequest.parse("get", "https://example.org/$token", [("X-A", token.clone())], [])) {
+            .Ok(r) => r.method() == "GET" && r.header("x-a") == .Some(token.clone()),
+            .Err(_) => false,
+        }
+        accepted && rejected_ok
+    }
+}
+
+test "verify.breaks proves binary Blob URL and typed boundary parser invariants catch injected faults" {
+    wrv_check_blob_binary_mutant(.Sound).assert_ok()
+    wrv_check_boundary_mutant(.Sound).assert_ok()
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("wrv_corrupt_blob_byte", wrv_check_blob_binary_mutant(.CorruptBlobByte), .{}),
+        verify.breaks("wrv_accept_invalid_fetch", wrv_check_boundary_mutant(.AcceptInvalidFetch), .{}),
+    ]
+    verify.assert_all_break(checks)
+}

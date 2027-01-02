@@ -1,0 +1,141 @@
+namespace web_js
+
+priv fn val_to_f64_or_nan(v: Value) -> f64 { match v { .Number(n) => n, _ => std.f64.NAN } }
+
+priv fn assert_mem_bomb(script: str, extra_kb: u64, max_steps: u64) {
+    let vm = Vm.new(); let base = estimate_heap_bytes(vm.heap); assert base > 0u64
+    let lim = base + extra_kb * 1024u64
+    vm.configure_sandbox(SandboxConfig { max_steps, max_memory_bytes: lim })
+    let res = try vm.eval_sandboxed(script)
+    assert res is .Err(.Trap(.MemoryLimit { .. }))
+    if res is .Err(.Trap(.MemoryLimit { estimated_bytes, limit })) {
+        assert limit == lim && estimated_bytes > lim && vm.sandbox_trap() == .Some(.MemoryLimit { estimated_bytes, limit })
+    }
+    assert vm.call_depth == 0u32
+}
+
+test "sandbox StepLimit traps while(true) and tight numeric loops cleanly" {
+    let vm1 = Vm.new_sandboxed(SandboxConfig { max_steps: 2_000u64, max_memory_bytes: 16u64 * 1024u64 * 1024u64 })
+    let r1 = try vm1.eval_sandboxed("while (true) {}")
+    assert r1 is .Err(.Trap(.StepLimit { .. }))
+    if r1 is .Err(.Trap(.StepLimit { executed, limit })) { assert limit == 2_000u64 && executed > 2_000u64 && vm1.sandbox_trap() == .Some(.StepLimit { executed, limit }) }
+    assert vm1.call_depth == 0u32
+    let r2 = try eval_in_sandbox("let s = 0; for (let i = 0; i < 1000000; i++) { s += i; } s;", SandboxConfig { max_steps: 5_000u64 })
+    assert r2 is .Err(.Trap(.StepLimit { .. }))
+    if r2 is .Err(.Trap(.StepLimit { executed, limit })) { assert limit == 5_000u64 && executed > 5_000u64 }
+    let vm_ok = Vm.new_sandboxed(SandboxConfig { max_steps: 50_000u64 })
+    let ok_val = vm_ok.eval_sandboxed("let s = 0; for (let i = 1; i <= 100; i++) s += i; s;") catch { _ => { assert false; .Undefined } }
+    assert val_to_f64_or_nan(ok_val) == 5050.0 && vm_ok.sandbox_trap().is_none()
+}
+
+test "sandbox MemoryLimit traps array, string, object, and Uint8Array bombs cleanly" {
+    assert_mem_bomb("let a = []; while (true) { a.push(1); }", 128u64, 5_000_000u64)
+    assert_mem_bomb("let s = 'abcdefgh'; for (let i = 0; i < 40; i++) { s = s + s; } s.length;", 256u64, 5_000_000u64)
+    assert_mem_bomb("let keep = []; while (true) { keep.push({ a: 1, b: 2, c: 3, d: 4 }); }", 192u64, 5_000_000u64)
+    let vm = Vm.new(); let lim = estimate_heap_bytes(vm.heap) + 64u64 * 1024u64
+    vm.configure_sandbox(SandboxConfig { max_steps: 5_000_000u64, max_memory_bytes: lim })
+    assert (try vm.eval_sandboxed("new Uint8Array(8 * 1024 * 1024).length;")) is .Err(.Trap(.MemoryLimit { .. }))
+    assert vm.sandbox_trap() is .Some(.MemoryLimit { .. }) && vm.call_depth == 0u32
+    let vm_ok = Vm.new(); vm_ok.configure_sandbox(SandboxConfig { max_steps: 5_000_000u64, max_memory_bytes: estimate_heap_bytes(vm_ok.heap) + 512u64 * 1024u64 })
+    let v_ok = vm_ok.eval_sandboxed("new Uint8Array(1024).length;") catch { _ => { assert false; .Undefined } }
+    assert val_to_f64_or_nan(v_ok) == 1024.0
+}
+
+test "sandbox DeadlineExceeded traps via virtual step_time_ns and manual clock advance" {
+    let vm1 = Vm.new_sandboxed(SandboxConfig { max_steps: 10_000_000u64, deadline_ms: 50u64, step_time_ns: 100_000u64 })
+    let r1 = try vm1.eval_sandboxed("while (true) {}")
+    assert r1 is .Err(.Trap(.DeadlineExceeded { .. }))
+    if r1 is .Err(.Trap(.DeadlineExceeded { elapsed_ms, limit_ms })) { assert limit_ms == 50u64 && elapsed_ms >= 50u64 && vm1.sandbox_trap() == .Some(.DeadlineExceeded { elapsed_ms, limit_ms }) }
+    let vm2 = Vm.new_sandboxed(SandboxConfig { max_steps: 1_000_000u64, deadline_ms: 100u64, initial_time_ms: 1_700_000_000_000.0, step_time_ns: 0u64 })
+    let .Ok(t0) = try vm2.eval_sandboxed("Date.now()") else { assert false; return }
+    assert val_to_f64_or_nan(t0) == 1_700_000_000_000.0
+    vm2.sandbox_advance_clock_ms(45u64)
+    let .Ok(t1) = try vm2.eval_sandboxed("Date.now()") else { assert false; return }
+    assert val_to_f64_or_nan(t1) == 1_700_000_000_045.0
+    vm2.sandbox_advance_clock_ms(60u64)
+    let r2 = try vm2.eval_sandboxed("Date.now()")
+    assert r2 is .Err(.Trap(.DeadlineExceeded { .. }))
+    if r2 is .Err(.Trap(.DeadlineExceeded { elapsed_ms, limit_ms })) { assert limit_ms == 100u64 && elapsed_ms == 105u64 }
+}
+
+test "sandbox CallDepthLimit traps infinite, mutual, try/catch, and .call recursion cleanly" {
+    let cfg = SandboxConfig { max_steps: 1_000_000u64, max_call_depth: 16u32 }
+    let vm1 = Vm.new_sandboxed(cfg)
+    let r1 = try vm1.eval_sandboxed("function f() { return f(); } f();")
+    assert r1 is .Err(.Trap(.CallDepthLimit { .. }))
+    if r1 is .Err(.Trap(.CallDepthLimit { depth, limit })) { assert limit == 16u32 && depth > 16u32 && vm1.sandbox_trap() == .Some(.CallDepthLimit { depth, limit }) }
+    assert vm1.call_depth == 0u32
+    for src in [
+        "function a() { return b(); } function b() { return a(); } a();",
+        "function f() { return f(); } try { f(); } catch (e) { 999; }",
+        "function f() { try { return f(); } finally {} } f();",
+        "function f() { return f.call(null); } f();",
+    ] { assert (try eval_in_sandbox(src, cfg)) is .Err(.Trap(.CallDepthLimit { .. })) }
+    let ok = eval_in_sandbox("function sum(n) { return n <= 0 ? 0 : n + sum(n - 1); } sum(10);", cfg) catch { _ => { assert false; .Undefined } }
+    assert val_to_f64_or_nan(ok) == 55.0
+}
+
+test "sandbox deterministic replay produces bit-for-bit identical clock and PRNG streams" {
+    let script = "let out = [Date.now(), new Date().getTime(), Temporal.Now.instant().epochMilliseconds]; for (let i = 0; i < 100; i++) out.push(Math.random()); out.push(Date.now(), new Date().getTime(), Temporal.Now.instant().epochMilliseconds); out.join(',');"
+    let cfg_a = SandboxConfig { max_steps: 500_000u64, initial_time_ms: 1_700_000_000_000.0, step_time_ns: 5_000u64, prng_seed: 0xDEAD_BEEF_CAFE_BABEu64 }
+    let vm1 = Vm.new_sandboxed(cfg_a); let s1 = vm1.display(vm1.eval_sandboxed(script) catch { _ => { assert false; .Undefined } })
+    let vm2 = Vm.new_sandboxed(cfg_a); let s2 = vm2.display(vm2.eval_sandboxed(script) catch { _ => { assert false; .Undefined } })
+    assert s1 == s2
+    let check_script = "let t0 = Date.now(), t1 = new Date().getTime(), t2 = Temporal.Now.instant().epochMilliseconds, ok = (t0 >= 1700000000000) && (t1 >= t0) && (t2 >= t1); for (let i = 0; i < 100; i++) { let r = Math.random(); if (!(r >= 0 && r < 1)) ok = false; } ok;"
+    let .Ok(ok_v) = try eval_in_sandbox(check_script, cfg_a) else { assert false; return }
+    assert ok_v is .Bool(true)
+    let cfg_b = SandboxConfig { max_steps: 500_000u64, initial_time_ms: 1_700_000_000_000.0, step_time_ns: 5_000u64, prng_seed: 0x1234_5678_9ABC_DEF0u64 }
+    let vm3 = Vm.new_sandboxed(cfg_b); let s3 = vm3.display(vm3.eval_sandboxed(script) catch { _ => { assert false; .Undefined } })
+    assert s3 != s1
+}
+
+test "sandbox bounds microtask loops by StepLimit and MemoryLimit while draining valid Promises" {
+    let vm_ok = Vm.new_sandboxed(SandboxConfig { max_steps: 100_000u64 })
+    let _ = vm_ok.eval_sandboxed("var out = 0; Promise.resolve(21).then(v => { out = v * 2; });") catch { _ => { assert false; .Undefined } }
+    assert val_to_f64_or_nan(vm_ok.get_global("out")) == 42.0 && vm_ok.sandbox_trap().is_none()
+    let vm_step = Vm.new_sandboxed(SandboxConfig { max_steps: 3_000u64, max_memory_bytes: 16u64 * 1024u64 * 1024u64 })
+    assert (try vm_step.eval_sandboxed("function spin() { Promise.resolve().then(spin); } spin();")) is .Err(.Trap(.StepLimit { .. }))
+    let vm_mem = Vm.new(); vm_mem.configure_sandbox(SandboxConfig { max_steps: 5_000_000u64, max_memory_bytes: estimate_heap_bytes(vm_mem.heap) + 256u64 * 1024u64 })
+    assert (try vm_mem.eval_sandboxed("let keep = []; function spin() { keep.push(new Array(256)); Promise.resolve().then(spin); } spin();")) is .Err(.Trap(.MemoryLimit { .. }))
+}
+
+test "sandbox lifecycle: clear_sandbox, JsError passthrough, and sticky trap behavior" {
+    let vm = Vm.new(); let orig_max = vm.max_instructions
+    let .Ok(v0) = try vm.eval_sandboxed("2 + 40") else { assert false; return }
+    assert val_to_f64_or_nan(v0) == 42.0 && vm.sandbox.is_some()
+    assert (try vm.eval_sandboxed("throw new TypeError('expected boom');")) is .Err(.JsError(.Runtime(_))) && vm.sandbox_trap().is_none()
+    assert (try vm.eval_sandboxed("function (")) is .Err(.JsError(.Syntax(_))) && vm.sandbox_trap().is_none()
+    vm.configure_sandbox(SandboxConfig { max_steps: 500u64 })
+    assert (try vm.eval_sandboxed("while (true) {}")) is .Err(.Trap(.StepLimit { .. }))
+    assert (try vm.eval_sandboxed("1 + 1")) is .Err(.Trap(.StepLimit { .. }))
+    vm.clear_sandbox(); assert vm.sandbox.is_none() && vm.sandbox_trap().is_none() && vm.max_instructions == orig_max
+}
+
+test "verify property: sandbox PRNG is in [0, 1), finite, deterministic, and non-trivial across random seeds" (seed: u64) {
+    verify.property(verify.TrialOptions { name: "sandbox_prng_invariants", seed: seed ^ 0x5A4E_DB0E_0001u64, trials: 12u64, shrink_replays: 16u64 }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Sometimes, "prng_low_seen")
+        rt.expect(.Sometimes, "prng_high_seen")
+        rt.expect(.Always, "prng_deterministic_in_range_nontrivial")
+        let prng_seed: u64 = match t.pick(6u64) { 0u64 => 0u64, 1u64 => 1u64, 2u64 => std.u64.MAX, 3u64 => 0x9E37_79B9_7F4A_7C15u64, _ => t.uint_span(0u64, std.u64.MAX) }
+        t.show("prng_seed", prng_seed)
+        let cfg1 = SandboxConfig { prng_seed }; let cfg2 = SandboxConfig { prng_seed: prng_seed ^ 1u64 }
+        let st_a = SandboxState.new(cfg1, 0u64, 1_000_000u64); let st_b = SandboxState.new(cfg1, 0u64, 1_000_000u64); let st_diff = SandboxState.new(cfg2, 0u64, 1_000_000u64)
+        let first_bits = 0u64; let distinct = false; let diverged = false; let low = false; let high = false
+        for i in 0u64..32u64 {
+            let r1 = st_a.next_random(); let r2 = st_b.next_random(); let r_other = st_diff.next_random()
+            if std.f64.is_nan(r1) || !std.f64.is_finite(r1) || r1 < 0.0 || r1 >= 1.0 { return false }
+            let b1 = std.f64.to_bits(r1); if b1 != std.f64.to_bits(r2) { return false }
+            if i == 0u64 { first_bits = b1 } else if b1 != first_bits { distinct = true }
+            if b1 != std.f64.to_bits(r_other) { diverged = true }
+            if r1 < 0.5 { low = true } else { high = true }
+        }
+        let ok = distinct && diverged && low && high
+        let _ = rt.sometimes("prng_low_seen", low)
+        let _ = rt.sometimes("prng_high_seen", high)
+        let _ = rt.always("prng_deterministic_in_range_nontrivial", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
+}

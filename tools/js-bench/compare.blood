@@ -1,0 +1,658 @@
+namespace js_bench
+
+@derive(std.Json)
+pub struct EngineMeta { pub name: str, pub kind: str, pub version: str, pub supports_dom: bool }
+
+@derive(std.Json)
+pub struct EngineBenchStats {
+    pub ok: bool, pub skipped: bool, pub reason: str, pub checksum: str
+    pub median_ms: f64, pub exec_ms: f64, pub parse_ms: f64, pub min_ms: f64, pub max_ms: f64
+    pub rounds_ms: Vec<f64>, pub instructions: u64, pub ic_hits: u64, pub ic_misses: u64, pub gc_reclaimed: u64
+    pub tier2_hits: u64 = 0, pub tier2_compiles: u64 = 0, pub deopts: u64 = 0, pub error: str
+}
+
+@derive(std.Json)
+pub struct EngineStatsPair { pub engine: str, pub stats: EngineBenchStats }
+
+@derive(std.Json)
+pub struct BenchComparison {
+    pub name: str, pub category: str, pub is_dom: bool, pub description: str
+    pub skipped_all: bool, pub parity_ok: bool, pub checksum: str, pub engines: Vec<EngineStatsPair>
+}
+
+@derive(std.Json)
+pub struct RatioEntry { pub label: str, pub ratio: f64 }
+
+@derive(std.Json)
+pub struct CompareSummary {
+    pub geomean_ratios: Vec<RatioEntry>, pub has_pgo: bool
+    pub pgo_speedup_ratio: f64, pub pgo_speedup_pct: f64, pub pgo_js_speedup_ratio: f64, pub pgo_js_speedup_pct: f64
+}
+
+@derive(std.Json)
+pub struct CompareReport {
+    pub schema_version: u64, pub git_branch: str, pub git_commit: str, pub rounds: u64, pub iters: u64, pub warmup: u64
+    pub engines: Vec<EngineMeta>, pub all_correct: bool, pub summary: CompareSummary, pub benchmarks: Vec<BenchComparison>
+}
+
+pub struct EngineSpec { pub name: str, pub kind: str, pub cmd: Vec<str>, pub version: str, pub supports_dom: bool }
+
+pub struct CompareConfig {
+    pub requested_engines: Vec<str>, pub include_optional: bool, pub filters: Vec<str>, pub no_dom: bool
+    pub rounds: u64, pub iters: u64, pub warmup: u64, pub out_path: str, pub diff_path: str, pub diff_engine: str
+    pub bin_release: str, pub bin_pgo: str, pub bin_single: str, pub bin_single_pgo: str
+    pub enable_tier2: bool = false, pub tier2_cache: str = "", pub tier2_opt: str = "peak", pub realworld: bool = false
+}
+
+pub fn geomean_of(xs: Vec<f64>) -> Option<f64> {
+    let (sum_ln, count): (f64, u64) = (0.0, 0)
+    for x in xs { if x > 0.0 { sum_ln += std.f64.ln(x); count += 1 } }
+    if count == 0 { .None } else { .Some(std.f64.exp(sum_ln / count.to_f64())) }
+}
+
+pub fn round_places(x: f64, scale: f64) -> f64 {
+    let scaled = x * scale
+    (if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }).to_f64() / scale
+}
+
+pub fn fmt_fixed(x: f64, decimals: u64) -> str {
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    let scale: u64 = match decimals { 1 => 10, 2 => 100, 3 => 1000, _ => 1 }
+    let total = (ax * scale.to_f64() + 0.5).to_u64()
+    let (whole, frac) = (total / scale, total % scale)
+    let out = std.bytes.Bytes.with_capacity(24)
+    if neg && total > 0 { out.push_byte('-') }
+    out.push_u64(whole)
+    if decimals > 0 {
+        out.push_byte('.')
+        if decimals == 2 && frac < 10 { out.push_byte('0') }
+        else if decimals == 3 {
+            if frac < 10 { out.push_str("00") } else if frac < 100 { out.push_byte('0') }
+        }
+        out.push_u64(frac)
+    }
+    out.to_str() ?? "0"
+}
+
+pub fn fmt_signed_fixed(x: f64, decimals: u64) -> str {
+    let body = fmt_fixed(if x < 0.0 { -x } else { x }, decimals)
+    if x < 0.0 { "-$body" } else { "+$body" }
+}
+
+priv fn pad_str(s: str, width: u64, left: bool) -> str {
+    if s.len() >= width { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(width)
+    if !left { out.push_str(s) }
+    for _ in 0..(width - s.len()) { out.push_byte(' ') }
+    if left { out.push_str(s) }
+    out.to_str() ?? s.clone()
+}
+
+priv fn repeat_char(ch: u8, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n { out.push_byte(ch) }
+    out.to_str() ?? ""
+}
+
+priv fn run_argv_capture(argv: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    (try std.sys.Process.run_status(cmd)).ok()
+}
+
+priv fn exit_is_zero(exit: std.sys.Exit) -> bool {
+    match exit { .Code { code } => code == 0u8, _ => false }
+}
+
+priv fn probe_version(argv: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let .Some(out) = run_argv_capture(argv) else { return .None }
+    if !exit_is_zero(out.status) { return .None }
+    let text = if !out.stdout.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() }
+    let lines = text.lines()
+    .Some(if lines.is_empty() { "ok" } else { lines[0].trim() })
+}
+
+priv fn git_probe(args: Vec<str>) -> str needs { std.sys.Process } {
+    let argv: Vec<str> = ["git"]
+    for a in args { argv.push(a.clone()) }
+    probe_version(argv) ?? ""
+}
+
+priv fn path_exists(p: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(p)).ok() ?? false }
+
+priv fn clone_engine_spec(e: EngineSpec) -> EngineSpec {
+    EngineSpec { name: e.name.clone(), kind: e.kind.clone(), cmd: e.cmd.clone(), version: e.version.clone(), supports_dom: e.supports_dom }
+}
+
+priv fn push_blood_bin_if_present(mut avail: Vec<EngineSpec>, override_path: str, default_path: str, name: str, version: str) needs { std.sys.Fs } {
+    let p = if !override_path.is_empty() { override_path.clone() } else { default_path.clone() }
+    if path_exists(p) { avail.push(EngineSpec { name: name.clone(), kind: "blood", cmd: [p], version: version.clone(), supports_dom: true }) }
+}
+
+priv fn detect_blood_engines(cfg: CompareConfig, mut avail: Vec<EngineSpec>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    push_blood_bin_if_present(mut avail, cfg.bin_release, ".tmp/js-bench-release", "blood-release", "blood-web (--release)")
+    push_blood_bin_if_present(mut avail, cfg.bin_pgo, ".tmp/js-bench-pgo", "blood-pgo", "blood-web (--pgo --lto thin)")
+    push_blood_bin_if_present(mut avail, cfg.bin_single, ".tmp/js-bench-single", "blood-single", "blood-web (--single IR + tail-dup)")
+    push_blood_bin_if_present(mut avail, cfg.bin_single_pgo, ".tmp/js-bench-single-pgo", "blood-single-pgo", "blood-web (--single-pgo + tail-dup + ordered)")
+    push_blood_bin_if_present(mut avail, "", ".tmp/js-bench-fast", "blood-fast", "blood-web (--fast)")
+    push_blood_bin_if_present(mut avail, "", ".tmp/js-bench-dev", "blood-dev", "blood-web (--dev)")
+    if avail.is_empty() {
+        if (try std.sys.Process.self_path()).ok() is .Some(sp) {
+            avail.push(EngineSpec { name: "blood-self", kind: "blood", cmd: [sp], version: "blood-web (self)", supports_dom: true })
+        }
+    }
+    let t2_prefs: [str; 7] = ["blood-release", "blood-single-pgo", "blood-single", "blood-pgo", "blood-fast", "blood-dev", "blood-self"]
+    let t2_bin = find_first_engine_bin(avail, t2_prefs)
+    if !t2_bin.is_empty() {
+        let t2_cache = if !cfg.tier2_cache.is_empty() { cfg.tier2_cache.clone() } else { js_blood_aot.default_cache_dir() }
+        let t2_opt = if !cfg.tier2_opt.is_empty() { cfg.tier2_opt.clone() } else { "peak" }
+        avail.push(EngineSpec { name: "blood-tier2", kind: "blood", cmd: [t2_bin, "--tier2", "--tier2-cache", t2_cache, "--tier2-opt", t2_opt.clone()], version: "blood-web (Tier-2 AOT --opt=$t2_opt)", supports_dom: true })
+    }
+}
+
+priv fn find_first_engine_bin(avail: Vec<EngineSpec>, prefs: [str; 7]) -> str {
+    for pref in prefs {
+        for e in avail { if e.name == pref && !e.cmd.is_empty() { return e.cmd[0].clone() } }
+    }
+    ""
+}
+
+priv fn detect_external_engines(cfg: CompareConfig, mut avail: Vec<EngineSpec>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.which("node", .BinaryOnly) is .Some(node_bin) {
+        if probe_version([node_bin.clone(), "--version"]) is .Some(ver) {
+            avail.push(EngineSpec { name: "node", kind: "node", cmd: [node_bin.clone()], version: "node $ver", supports_dom: false })
+            if probe_version([node_bin.clone(), "--jitless", "--version"]).is_some() {
+                avail.push(EngineSpec { name: "node-jitless", kind: "node", cmd: [node_bin, "--jitless"], version: "node $ver (--jitless)", supports_dom: false })
+            }
+        }
+    }
+    if cfg.include_optional || cfg.requested_engines.contains("bun") { detect_bun_engine(mut avail) }
+    if cfg.include_optional || cfg.requested_engines.contains("deno") {
+        if std.sys.which("deno", .BinaryOnly) is .Some(deno_bin) {
+            if probe_version([deno_bin.clone(), "--version"]) is .Some(ver) {
+                avail.push(EngineSpec { name: "deno", kind: "deno", cmd: [deno_bin], version: ver, supports_dom: false })
+            }
+        }
+    }
+    if cfg.include_optional || cfg.requested_engines.contains("qjs") {
+        if std.sys.which("qjs", .BinaryOnly) is .Some(qjs_bin) {
+            if probe_version([qjs_bin.clone(), "--help"]).is_some() {
+                avail.push(EngineSpec { name: "qjs", kind: "qjs", cmd: [qjs_bin], version: "quickjs", supports_dom: false })
+            }
+        }
+    }
+}
+
+priv fn detect_bun_engine(mut avail: Vec<EngineSpec>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.which("bun", .BinaryOnly) is .Some(bun_bin) {
+        if probe_version([bun_bin.clone(), "--version"]) is .Some(ver) {
+            avail.push(EngineSpec { name: "bun", kind: "bun", cmd: [bun_bin], version: "bun $ver", supports_dom: false })
+            return
+        }
+    }
+    if std.sys.which("mise", .BinaryOnly) is .Some(mise_bin) {
+        if probe_version([mise_bin.clone(), "x", "bun@1.4.4", "--", "bun", "--version"]) is .Some(ver) {
+            avail.push(EngineSpec { name: "bun", kind: "bun", cmd: [mise_bin, "x", "bun@1.4.4", "--", "bun"], version: "bun $ver", supports_dom: false })
+        }
+    }
+}
+
+priv fn find_engine_spec_by_name(avail: Vec<EngineSpec>, name: str) -> Option<EngineSpec> {
+    for e in avail { if e.name == name { return .Some(clone_engine_spec(e)) } }
+    .None
+}
+
+priv fn select_default_engines(avail: Vec<EngineSpec>, enable_tier2: bool) -> Vec<EngineSpec> {
+    let order: Vec<str> = ["blood-release", "blood-pgo", "blood-single", "blood-single-pgo"]
+    if enable_tier2 { order.push("blood-tier2") }
+    for x in ["node", "node-jitless", "bun", "deno", "qjs"] { order.push(x.clone()) }
+    let chosen: Vec<EngineSpec> = []
+    let has_blood = false
+    for want in order {
+        if find_engine_spec_by_name(avail, want) is .Some(e) {
+            if e.kind == "blood" { has_blood = true }
+            chosen.push(move e)
+        }
+    }
+    if !has_blood {
+        for fb in ["blood-fast", "blood-dev", "blood-self"] {
+            if find_engine_spec_by_name(avail, fb) is .Some(e) {
+                let prepended: Vec<EngineSpec> = [move e]
+                for c in move chosen { prepended.push(move c) }
+                return prepended
+            }
+        }
+    }
+    chosen
+}
+
+priv fn detect_engines(cfg: CompareConfig) -> Result<Vec<EngineSpec>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let avail: Vec<EngineSpec> = []
+    detect_blood_engines(cfg, mut avail)
+    detect_external_engines(cfg, mut avail)
+    if cfg.requested_engines.is_empty() { return .Ok(select_default_engines(avail, cfg.enable_tier2)) }
+    let selected: Vec<EngineSpec> = []
+    for req in cfg.requested_engines {
+        let .Some(e) = find_engine_spec_by_name(avail, req) else { return .Err("js_bench: requested engine `$req` not available") }
+        selected.push(move e)
+    }
+    .Ok(move selected)
+}
+
+priv fn parse_json_result(stdout: str, stderr: str, name: str, iters: u64, warmup: u64) -> BenchResult {
+    let lines = stdout.lines()
+    let idx = lines.len()
+    while idx > 0 {
+        idx -= 1
+        let ln = lines[idx].trim()
+        if ln.starts_with("{") && ln.ends_with("}") {
+            if (try std.json.decode<BenchResult>(ln)).ok() is .Some(parsed) { return parsed }
+        }
+    }
+    let msg = if !stderr.trim().is_empty() { stderr.trim() }
+        else if !stdout.trim().is_empty() { "non-JSON output: ${stdout.trim()}" }
+        else { "empty output from benchmark runner" }
+    error_result(name, msg, iters, warmup)
+}
+
+priv fn run_engine_once(eng: EngineSpec, entry: SuiteEntry, bench_file: str, node_harness: str, deno_harness: str, iters: u64, warmup: u64) -> BenchResult needs { std.sys.Process } {
+    let argv: Vec<str> = eng.cmd.clone()
+    let (iters_s, warmup_s) = ("$iters", "$warmup")
+    if eng.kind == "blood" {
+        if entry.is_dom { argv.push("--dom") }
+        for a in [bench_file.clone(), "--iters", iters_s, "--warmup", warmup_s, "--name", entry.name.clone()] { argv.push(a.clone()) }
+    } else if eng.kind == "node" || eng.kind == "bun" {
+        for a in [node_harness.clone(), bench_file.clone(), iters_s, warmup_s, entry.name.clone()] { argv.push(a.clone()) }
+    } else if eng.kind == "deno" {
+        for a in ["run", "--allow-read", "--no-prompt", deno_harness.clone(), bench_file.clone(), iters_s, warmup_s, entry.name.clone()] { argv.push(a.clone()) }
+    } else { argv.push(bench_file.clone()) }
+
+    let t0 = std.perf.now_ns()
+    let out_opt = run_argv_capture(argv)
+    let t1 = std.perf.now_ns()
+    let .Some(out) = move out_opt else { return error_result(entry.name, "failed to spawn `${eng.name}`", iters, warmup) }
+    if eng.kind == "qjs" {
+        let wall_ms = ns_to_ms(t1 - t0)
+        let logs: Vec<str> = []
+        for ln in out.stdout.lines() { let t = ln.trim(); if !t.is_empty() { logs.push(t) } }
+        let res_s = if logs.is_empty() { "" } else { logs[logs.len() - 1].clone() }
+        let ok = exit_is_zero(out.status)
+        return BenchResult {
+            ok, name: entry.name.clone(), result: res_s, parse_ms: 0.0, exec_ms: wall_ms,
+            median_ms: wall_ms, min_ms: wall_ms, max_ms: wall_ms, instructions: 0,
+            ic_hits: 0, ic_misses: 0, gc_reclaimed: 0, iters, warmup,
+            console_logs: move logs, error: if ok { "" } else { out.stderr.trim() },
+        }
+    }
+    parse_json_result(out.stdout, out.stderr, entry.name, iters, warmup)
+}
+
+priv fn extract_checksum(r: BenchResult) -> str {
+    if !r.console_logs.is_empty() { r.console_logs[r.console_logs.len() - 1].trim() } else { r.result.trim() }
+}
+
+priv fn find_engine_stats(pairs: Vec<EngineStatsPair>, name: str) -> Option<EngineBenchStats> {
+    for p in pairs {
+        if p.engine == name {
+            return .Some(EngineBenchStats {
+                ok: p.stats.ok, skipped: p.stats.skipped, reason: p.stats.reason.clone(), checksum: p.stats.checksum.clone(),
+                median_ms: p.stats.median_ms, exec_ms: p.stats.exec_ms, parse_ms: p.stats.parse_ms,
+                min_ms: p.stats.min_ms, max_ms: p.stats.max_ms, rounds_ms: p.stats.rounds_ms.clone(),
+                instructions: p.stats.instructions, ic_hits: p.stats.ic_hits, ic_misses: p.stats.ic_misses,
+                gc_reclaimed: p.stats.gc_reclaimed, tier2_hits: p.stats.tier2_hits,
+                tier2_compiles: p.stats.tier2_compiles, deopts: p.stats.deopts, error: p.stats.error.clone(),
+            })
+        }
+    }
+    .None
+}
+
+priv fn collect_ratios(benches: Vec<BenchComparison>, num_eng: str, den_eng: str, js_only: bool) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for b in benches {
+        if js_only && b.is_dom { continue }
+        let .Some(ne) = find_engine_stats(b.engines, num_eng) else { continue }
+        let .Some(de) = find_engine_stats(b.engines, den_eng) else { continue }
+        if ne.ok && de.ok && ne.median_ms > 0.0 && de.median_ms > 0.0 { out.push(ne.median_ms / de.median_ms) }
+    }
+    out
+}
+
+priv fn print_table(cols: Vec<str>, rows: Vec<Vec<str>>) needs { std.sys.Stdio } {
+    let widths: Vec<u64> = []
+    for c in 0..cols.len() {
+        let w = cols[c].len()
+        for r in rows { if c < r.len() && r[c].len() > w { w = r[c].len() } }
+        widths.push(w)
+    }
+    let hdr = std.bytes.Bytes.with_capacity(128)
+    let sep = std.bytes.Bytes.with_capacity(128)
+    for c in 0..cols.len() {
+        if c > 0 { hdr.push_str(" | "); sep.push_str("-+-") }
+        hdr.push_str(pad_str(cols[c], widths[c], c > 0))
+        sep.push_str(repeat_char('-', widths[c]))
+    }
+    write_stdout("\n${hdr.to_str() ?? ""}\n${sep.to_str() ?? ""}\n")
+    for r in rows {
+        let line = std.bytes.Bytes.with_capacity(128)
+        for c in 0..cols.len() {
+            if c > 0 { line.push_str(" | ") }
+            line.push_str(pad_str(if c < r.len() { r[c].clone() } else { "" }, widths[c], c > 0))
+        }
+        write_stdout("${line.to_str() ?? ""}\n")
+    }
+    write_stdout("\n")
+}
+
+priv fn has_engine_meta(engines: Vec<EngineMeta>, name: str) -> bool {
+    for e in engines { if e.name == name { return true } }
+    false
+}
+
+priv fn fmt_engine_ms_cell(engines: Vec<EngineStatsPair>, name: str) -> str {
+    match find_engine_stats(engines, name) {
+        .Some(st) => if st.skipped { "n/a" } else if !st.ok { "ERR" } else { fmt_fixed(st.median_ms, 2) }
+        .None => "n/a"
+    }
+}
+
+priv fn fmt_speedup_cell(engines: Vec<EngineStatsPair>, base: str, cand: str) -> str {
+    match (find_engine_stats(engines, base), find_engine_stats(engines, cand)) {
+        (.Some(bs), .Some(cs)) if bs.ok && cs.ok && bs.median_ms > 0.0 && cs.median_ms > 0.0 =>
+            "${fmt_fixed(bs.median_ms / cs.median_ms, 2)}x (${fmt_signed_fixed(((bs.median_ms - cs.median_ms) / bs.median_ms) * 100.0, 1)}%)"
+        _ => "-"
+    }
+}
+
+priv fn fmt_ratio_cell(engines: Vec<EngineStatsPair>, lhs: str, rhs: str) -> str {
+    match (find_engine_stats(engines, lhs), find_engine_stats(engines, rhs)) {
+        (.Some(ls), .Some(rs)) if ls.ok && rs.ok && ls.median_ms > 0.0 && rs.median_ms > 0.0 => "${fmt_fixed(ls.median_ms / rs.median_ms, 1)}x"
+        _ => "n/a"
+    }
+}
+
+pub fn print_compare_summary(report: CompareReport) needs { std.sys.Stdio } {
+    let speedup_pairs: [(str, str, str); 4] = [
+        ("blood-release", "blood-pgo", "pgo speedup"), ("blood-release", "blood-single", "single speedup"),
+        ("blood-release", "blood-single-pgo", "s-pgo speedup"), ("blood-release", "blood-tier2", "tier2 speedup"),
+    ]
+    let ratio_pairs: [(str, str, str); 4] = [
+        ("blood-release", "node", "rel/node"), ("blood-pgo", "node", "pgo/node"),
+        ("blood-single-pgo", "node", "s-pgo/node"), ("blood-tier2", "node", "t2/node"),
+    ]
+    let active_speedups: Vec<(str, str)> = []
+    let active_ratios: Vec<(str, str)> = []
+    let cols: Vec<str> = ["benchmark"]
+    for e in report.engines { cols.push("${e.name} (ms)") }
+    for (a, b, label) in speedup_pairs {
+        if has_engine_meta(report.engines, a) && has_engine_meta(report.engines, b) { cols.push(label.clone()); active_speedups.push((a.clone(), b.clone())) }
+    }
+    for (a, b, label) in ratio_pairs {
+        if has_engine_meta(report.engines, a) && has_engine_meta(report.engines, b) { cols.push(label.clone()); active_ratios.push((a.clone(), b.clone())) }
+    }
+    cols.push("parity")
+
+    let rows: Vec<Vec<str>> = []
+    for b in report.benchmarks {
+        let row: Vec<str> = [b.name.clone()]
+        for e in report.engines { row.push(fmt_engine_ms_cell(b.engines, e.name)) }
+        for (a, t) in active_speedups { row.push(fmt_speedup_cell(b.engines, a, t)) }
+        for (a, t) in active_ratios { row.push(fmt_ratio_cell(b.engines, a, t)) }
+        row.push(if b.skipped_all { "SKIP" } else if b.parity_ok { "OK" } else { "MISMATCH" })
+        rows.push(move row)
+    }
+    print_table(cols, rows)
+    for g in report.summary.geomean_ratios { write_stdout("geomean ${g.label}: ${fmt_fixed(g.ratio, 3)}x\n") }
+    if report.summary.has_pgo {
+        write_stdout("PGO+ThinLTO geomean speedup (all): ${fmt_fixed(report.summary.pgo_speedup_ratio, 3)}x (${fmt_signed_fixed(report.summary.pgo_speedup_pct, 2)}%)\n")
+        write_stdout("PGO+ThinLTO geomean speedup (JS):  ${fmt_fixed(report.summary.pgo_js_speedup_ratio, 3)}x (${fmt_signed_fixed(report.summary.pgo_js_speedup_pct, 2)}%)\n")
+    }
+    write_stdout("ALL_CORRECT=${if report.all_correct { "1" } else { "0" }}\n")
+}
+
+pub fn print_diff_reports(base: CompareReport, cur: CompareReport, engine_override: str) needs { std.sys.Stdio } {
+    let target = engine_override.clone()
+    if target.is_empty() {
+        for cand in ["blood-tier2", "blood-single-pgo", "blood-single", "blood-pgo", "blood-release", "blood-fast", "blood-dev", "blood-self"] {
+            if has_engine_meta(base.engines, cand) && has_engine_meta(cur.engines, cand) { target = cand.clone(); break }
+        }
+    }
+    if target.is_empty() {
+        for e in cur.engines { if has_engine_meta(base.engines, e.name) { target = e.name.clone(); break } }
+    }
+    if target.is_empty() { write_stdout("[diff] no common engine between baseline and current reports\n"); return }
+    write_stdout("\n=== Diff vs baseline ($target) ===\n")
+    let rows: Vec<Vec<str>> = []
+    let ratios: Vec<f64> = []
+    for cb in cur.benchmarks {
+        for bb in base.benchmarks {
+            if bb.name != cb.name { continue }
+            let .Some(bs) = find_engine_stats(bb.engines, target) else { break }
+            let .Some(cs) = find_engine_stats(cb.engines, target) else { break }
+            if !bs.ok || !cs.ok || bs.median_ms <= 0.0 || cs.median_ms <= 0.0 { break }
+            let ratio = bs.median_ms / cs.median_ms
+            ratios.push(ratio)
+            rows.push([cb.name.clone(), fmt_fixed(bs.median_ms, 2), fmt_fixed(cs.median_ms, 2), "${fmt_signed_fixed(((cs.median_ms - bs.median_ms) / bs.median_ms) * 100.0, 1)}%", "${fmt_fixed(ratio, 2)}x", if bs.checksum == cs.checksum { "OK" } else { "DIFF!" }])
+            break
+        }
+    }
+    if rows.is_empty() { write_stdout("[diff] no overlapping benchmarks to compare\n"); return }
+    print_table(["benchmark", "base (ms)", "cur (ms)", "delta", "speedup", "parity"], rows)
+    if geomean_of(ratios) is .Some(gm) {
+        write_stdout("geomean speedup ($target): ${fmt_fixed(gm, 3)}x (${fmt_signed_fixed((1.0 - (1.0 / gm)) * 100.0, 2)}% faster)\n\n")
+    }
+}
+
+priv fn matches_filters(entry: SuiteEntry, filters: Vec<str>) -> bool {
+    if filters.is_empty() { return true }
+    let (lname, lcat) = (std.text.ascii_lower_str(entry.name), std.text.ascii_lower_str(entry.category))
+    for f in filters {
+        let lf = std.text.ascii_lower_str(f)
+        if lname.contains(lf) || lcat.contains(lf) { return true }
+    }
+    false
+}
+
+priv fn write_text_checked(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    try { std.sys.write_text(path, text)?; .Ok(()) } catch { std.sys.IoError { .. } => .Err("js_bench: failed to write `$path`") }
+}
+
+priv fn maybe_prewarm_tier2(engines: Vec<EngineSpec>, cfg: CompareConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    for e in engines {
+        if e.name != "blood-tier2" { continue }
+        let t2_cache = if !cfg.tier2_cache.is_empty() { cfg.tier2_cache.clone() } else { js_blood_aot.default_cache_dir() }
+        let t2_opt = match parse_opt_tier(cfg.tier2_opt) { .Ok(t) => t, .Err(_) => js_blood_aot.OptTier.Peak }
+        try {
+            let _ = js_blood_aot.prewarm_tier2_cache(js_blood_aot.CacheConfig {
+                cache_dir: t2_cache, opt_tier: t2_opt, verify_check_and_lint: false, use_persistent_db: true, blood_bin: "blood",
+            })?
+        } catch { err => std.sys.Stdio.eprintln("js_bench: tier2 prewarm warning: $err") }
+        return
+    }
+}
+
+priv fn empty_engine_stats(engine_name: str, skipped: bool, reason: str, error: str) -> EngineStatsPair {
+    EngineStatsPair {
+        engine: engine_name.clone(),
+        stats: EngineBenchStats {
+            ok: false, skipped, reason: reason.clone(), checksum: "", median_ms: 0.0, exec_ms: 0.0, parse_ms: 0.0,
+            min_ms: 0.0, max_ms: 0.0, rounds_ms: [], instructions: 0, ic_hits: 0, ic_misses: 0, gc_reclaimed: 0, error: error.clone(),
+        },
+    }
+}
+
+priv fn summarize_engine_runs(entry_name: str, eng_name: str, runs: Vec<BenchResult>, mut expected_chk: str, mut saw_chk: bool, mut parity_ok: bool) -> EngineStatsPair needs { std.sys.Stdio } {
+    let failed_msg = ""
+    let (meds, execs, parses, mins, maxs): (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) = ([], [], [], [], [])
+    let (chk, chk_consistent) = ("", true)
+    for ri in 0..runs.len() {
+        let run = runs[ri]
+        if !run.ok { if failed_msg.is_empty() { failed_msg = run.error.clone() } }
+        else {
+            meds.push(run.median_ms); execs.push(run.exec_ms); parses.push(run.parse_ms); mins.push(run.min_ms); maxs.push(run.max_ms)
+            let c = extract_checksum(run)
+            if ri == 0 { chk = c } else if c != chk { chk_consistent = false }
+        }
+    }
+    if !failed_msg.is_empty() || runs.is_empty() {
+        parity_ok = false
+        std.sys.Stdio.eprintln("  [FAIL] $entry_name ($eng_name): $failed_msg")
+        return empty_engine_stats(eng_name, false, "", failed_msg)
+    }
+    if !chk_consistent || chk.is_empty() { parity_ok = false }
+    if !saw_chk { expected_chk = chk.clone(); saw_chk = true }
+    else if chk != expected_chk {
+        parity_ok = false
+        std.sys.Stdio.eprintln("  [MISMATCH] $entry_name: $eng_name produced `$chk`, expected `$expected_chk`")
+    }
+    let last_run = runs[runs.len() - 1]
+    let rounded_rounds: Vec<f64> = []
+    for m in meds { rounded_rounds.push(round_places(m, 10000.0)) }
+    EngineStatsPair {
+        engine: eng_name.clone(),
+        stats: EngineBenchStats {
+            ok: true, skipped: false, reason: "", checksum: chk,
+            median_ms: round_places(median_of(meds), 10000.0), exec_ms: round_places(median_of(execs), 10000.0),
+            parse_ms: round_places(median_of(parses), 10000.0), min_ms: round_places(min_of(mins), 10000.0),
+            max_ms: round_places(max_of(maxs), 10000.0), rounds_ms: move rounded_rounds,
+            instructions: last_run.instructions, ic_hits: last_run.ic_hits, ic_misses: last_run.ic_misses,
+            gc_reclaimed: last_run.gc_reclaimed, tier2_hits: last_run.tier2_hits,
+            tier2_compiles: last_run.tier2_compiles, deopts: last_run.deopts, error: "",
+        },
+    }
+}
+
+priv fn run_one_compare_entry(entry: SuiteEntry, engines: Vec<EngineSpec>, cfg: CompareConfig, scratch_dir: str, node_harness: str, deno_harness: str) -> Result<BenchComparison, str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let bfile = "$scratch_dir/${entry.name}${if entry.is_dom { ".html" } else { ".js" }}"
+    write_text_checked(bfile, entry.source)?
+    let per_eng_runs: Vec<Vec<BenchResult>> = []
+    for _ in 0..engines.len() { per_eng_runs.push([]) }
+    for r in 0..cfg.rounds {
+        let forward = (r % 2) == 0
+        for step in 0..engines.len() {
+            let idx = if forward { step } else { engines.len() - 1 - step }
+            if !entry.is_dom || engines[idx].supports_dom {
+                per_eng_runs[idx].push(run_engine_once(engines[idx], entry, bfile, node_harness, deno_harness, cfg.iters, cfg.warmup))
+            }
+        }
+    }
+    let eng_pairs: Vec<EngineStatsPair> = []
+    let (expected_chk, saw_chk, parity_ok, any_ran) = ("", false, true, false)
+    for ei in 0..engines.len() {
+        let eng = engines[ei]
+        if entry.is_dom && !eng.supports_dom { eng_pairs.push(empty_engine_stats(eng.name, true, "dom-only", "")); continue }
+        any_ran = true
+        eng_pairs.push(summarize_engine_runs(entry.name, eng.name, per_eng_runs[ei], mut expected_chk, mut saw_chk, mut parity_ok))
+    }
+    let skipped_all = !any_ran
+    if skipped_all { parity_ok = true }
+    .Ok(BenchComparison {
+        name: entry.name.clone(), category: entry.category.clone(), is_dom: entry.is_dom,
+        description: entry.description.clone(), skipped_all, parity_ok,
+        checksum: if parity_ok && !skipped_all { expected_chk } else { "" }, engines: move eng_pairs,
+    })
+}
+
+priv fn push_speedup_geomeans(mut geomeans: Vec<RatioEntry>, eng_metas: Vec<EngineMeta>, bench_comparisons: Vec<BenchComparison>, cand: str) {
+    if !has_engine_meta(eng_metas, "blood-release") || !has_engine_meta(eng_metas, cand) { return }
+    if geomean_of(collect_ratios(bench_comparisons, "blood-release", cand, false)) is .Some(gm) {
+        geomeans.push(RatioEntry { label: "blood-release/$cand (all speedup)", ratio: round_places(gm, 10000.0) })
+    }
+    if geomean_of(collect_ratios(bench_comparisons, "blood-release", cand, true)) is .Some(gm) {
+        geomeans.push(RatioEntry { label: "blood-release/$cand (JS speedup)", ratio: round_places(gm, 10000.0) })
+    }
+}
+
+priv fn build_compare_summary(eng_metas: Vec<EngineMeta>, bench_comparisons: Vec<BenchComparison>) -> CompareSummary {
+    let geomeans: Vec<RatioEntry> = []
+    for bn in ["blood-release", "blood-pgo", "blood-single", "blood-single-pgo", "blood-tier2", "blood-fast", "blood-dev", "blood-self"] {
+        if !has_engine_meta(eng_metas, bn) { continue }
+        for rn in ["node", "bun", "deno", "qjs"] {
+            if !has_engine_meta(eng_metas, rn) { continue }
+            if geomean_of(collect_ratios(bench_comparisons, bn, rn, true)) is .Some(gm) {
+                geomeans.push(RatioEntry { label: "$bn/$rn (JS)", ratio: round_places(gm, 10000.0) })
+            }
+        }
+    }
+    for cand in ["blood-single", "blood-single-pgo", "blood-tier2"] { push_speedup_geomeans(mut geomeans, eng_metas, bench_comparisons, cand) }
+    let (has_pgo, pgo_ratio, pgo_pct, pgo_js_ratio, pgo_js_pct) = (false, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    if geomean_of(collect_ratios(bench_comparisons, "blood-release", "blood-pgo", false)) is .Some(gm_all) {
+        has_pgo = true; pgo_ratio = round_places(gm_all, 10000.0); pgo_pct = round_places((1.0 - (1.0 / gm_all)) * 100.0, 100.0)
+    }
+    if geomean_of(collect_ratios(bench_comparisons, "blood-release", "blood-pgo", true)) is .Some(gm_js) {
+        pgo_js_ratio = round_places(gm_js, 10000.0); pgo_js_pct = round_places((1.0 - (1.0 / gm_js)) * 100.0, 100.0)
+    }
+    CompareSummary { geomean_ratios: move geomeans, has_pgo, pgo_speedup_ratio: pgo_ratio, pgo_speedup_pct: pgo_pct, pgo_js_speedup_ratio: pgo_js_ratio, pgo_js_speedup_pct: pgo_js_pct }
+}
+
+priv fn prepare_compare_scratch() -> Result<(str, str, str), str> needs { std.sys.Fs, std.sys.Process } {
+    let scratch_dir = "/tmp/opencode/js-bench-${std.sys.Process.pid()}"
+    try { std.sys.Fs.make_dir_all(scratch_dir)? } catch { std.sys.IoError { .. } => return .Err("js_bench: cannot create scratch dir `$scratch_dir`") }
+    let (node_harness, deno_harness) = ("$scratch_dir/node_bun_harness.cjs", "$scratch_dir/deno_harness.mjs")
+    write_text_checked(node_harness, node_bun_harness_js())?
+    write_text_checked(deno_harness, deno_harness_js())?
+    .Ok((scratch_dir, node_harness, deno_harness))
+}
+
+priv fn load_compare_report(path: str, label: str) -> Result<CompareReport, str> needs { std.sys.Fs } {
+    let raw = read_file_text(path)?
+    match (try std.json.decode<CompareReport>(raw)) {
+        .Ok(r) => .Ok(r)
+        .Err(_) => .Err("js_bench: invalid $label JSON `$path`")
+    }
+}
+
+pub fn run_compare_cli(cfg: CompareConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let engines = match detect_engines(cfg) { .Ok(es) => es, .Err(e) => { std.sys.Stdio.eprintln(e); return 2u8 } }
+    if engines.is_empty() { std.sys.Stdio.eprintln("js_bench: no engines detected (build with `./scripts/dev.sh bench-build --release`)"); return 2u8 }
+    let selected: Vec<SuiteEntry> = []
+    for entry in (if cfg.realworld { realworld_corpus() } else { builtin_corpus() }) {
+        if (!cfg.no_dom || !entry.is_dom) && matches_filters(entry, cfg.filters) {
+            selected.push(SuiteEntry { name: entry.name.clone(), category: entry.category.clone(), is_dom: entry.is_dom, description: entry.description.clone(), source: entry.source.clone() })
+        }
+    }
+    if selected.is_empty() { std.sys.Stdio.eprintln("js_bench: no benchmarks matched filter"); return 2u8 }
+
+    maybe_prewarm_tier2(engines, cfg)
+    let eng_desc: Vec<str> = []
+    for e in engines { eng_desc.push("${e.name} (${e.version})") }
+    write_stdout("[js_bench] engines: ${std.text.join(eng_desc, ", ")}\n")
+    write_stdout("[js_bench] corpus: ${selected.len()} benchmarks | rounds=${cfg.rounds} (ABBA) | iters=${cfg.iters} | warmup=${cfg.warmup}\n")
+
+    let (scratch_dir, node_harness, deno_harness) = match prepare_compare_scratch() { .Ok(t) => t, .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 } }
+    let (all_correct, bench_comparisons): (bool, Vec<BenchComparison>) = (true, [])
+    for entry in selected {
+        let bc = match run_one_compare_entry(entry, engines, cfg, scratch_dir, node_harness, deno_harness) { .Ok(c) => c, .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 } }
+        if !bc.parity_ok { all_correct = false }
+        bench_comparisons.push(move bc)
+    }
+    let eng_metas: Vec<EngineMeta> = []
+    for e in engines { eng_metas.push(EngineMeta { name: e.name.clone(), kind: e.kind.clone(), version: e.version.clone(), supports_dom: e.supports_dom }) }
+    let summary = build_compare_summary(eng_metas, bench_comparisons)
+    let report = CompareReport {
+        schema_version: 1, git_branch: git_probe(["rev-parse", "--abbrev-ref", "HEAD"]), git_commit: git_probe(["rev-parse", "--short", "HEAD"]),
+        rounds: cfg.rounds, iters: cfg.iters, warmup: cfg.warmup, engines: move eng_metas, all_correct, summary: move summary, benchmarks: move bench_comparisons,
+    }
+    if !cfg.out_path.is_empty() {
+        let json_out = std.json.format_pretty(std.json.encode(report)) catch { std.json.Bad { .. } => std.json.encode(report) }
+        if write_text_checked(cfg.out_path, "$json_out\n") is .Err(e) { std.sys.Stdio.eprintln(e); return 1u8 }
+    }
+    print_compare_summary(report)
+    if !cfg.out_path.is_empty() { write_stdout("[js_bench] saved report -> ${cfg.out_path}\n") }
+    if !cfg.diff_path.is_empty() {
+        match load_compare_report(cfg.diff_path, "baseline") {
+            .Ok(base) => print_diff_reports(base, report, cfg.diff_engine)
+            .Err(e) => std.sys.Stdio.eprintln(e)
+        }
+    }
+    if all_correct { 0u8 } else { 1u8 }
+}
+
+pub fn run_diff_only_cli(base_path: str, cur_path: str, engine_override: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let base = match load_compare_report(base_path, "baseline") { .Ok(r) => r, .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 } }
+    let cur = match load_compare_report(cur_path, "current") { .Ok(r) => r, .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 } }
+    print_diff_reports(base, cur, engine_override)
+    0u8
+}

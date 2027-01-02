@@ -1,0 +1,518 @@
+namespace web_js
+
+priv fn enqueue_reaction(mut vm: Vm, r: PromiseReaction, is_reject: bool, settled_val: Value) {
+    match r.resume {
+        .Frame(frame_id) => { microtask_ring_push(mut vm.microtasks, .ResumeAsync { frame_id, value: settled_val, is_throw: is_reject }); return }
+        .Gen(gid) => { microtask_ring_push(mut vm.microtasks, .ResumeAsyncGen { gid, value: settled_val, is_throw: is_reject }); return }
+        .None => {}
+    }
+    if r.child is .Some(child_pid) {
+        let handler = if is_reject { r.on_rejected } else { r.on_fulfilled }
+        microtask_ring_push(mut vm.microtasks, .PromiseReactionJob { handler, is_reject, settled_val, child: child_pid })
+    }
+}
+
+@inline(always)
+priv fn settle_promise(mut vm: Vm, pid: PromiseId, is_reject: bool, val: Value) {
+    let idx = pid.raw.to_u64()
+    if idx >= vm.heap.promises.len() || !vm.heap.promises[idx].alive || vm.heap.promises[idx].state != .Pending { return }
+    vm.heap.promises[idx].state = if is_reject { .Rejected } else { .Fulfilled }
+    vm.heap.write_barrier_root(val)
+    vm.heap.promises[idx].value = val
+    let r0 = vm.heap.promises[idx].reaction0; vm.heap.promises[idx].reaction0 = .None
+    if r0 is .Some(first) { enqueue_reaction(mut vm, first, is_reject, val) }
+    for r in std.mem.take(mut vm.heap.promises[idx].reactions) { enqueue_reaction(mut vm, r, is_reject, val) }
+}
+
+pub fn fulfill_promise(mut vm: Vm, pid: PromiseId, val: Value) { settle_promise(mut vm, pid, false, val) }
+pub fn reject_promise(mut vm: Vm, pid: PromiseId, reason: Value) { settle_promise(mut vm, pid, true, reason) }
+
+priv fn new_fulfilled_promise(mut vm: Vm, val: Value) -> Value {
+    let pid = vm.heap.alloc_promise(); fulfill_promise(mut vm, pid, val); .Promise(pid)
+}
+
+priv fn alloc_promise_res_rej_pair(mut heap: Heap, pid: PromiseId) -> (FnId, FnId) {
+    let res_fn = heap.alloc_bound_native_fn(NAT_PROMISE_RESOLVE_BOUND, "", .Some(.Promise(pid)))
+    let rej_fn = heap.alloc_bound_native_fn(NAT_PROMISE_REJECT_BOUND, "", .Some(.Promise(pid)))
+    heap.functions[res_fn.raw.to_u64()].arity = .Some(1)
+    heap.functions[rej_fn.raw.to_u64()].arity = .Some(1)
+    (res_fn, rej_fn)
+}
+
+priv fn enqueue_thenable_resolution(mut vm: Vm, pid: PromiseId, thenable: Value, then_fn: Value) {
+    let (res_fn, rej_fn) = alloc_promise_res_rej_pair(mut vm.heap, pid)
+    let job_oid = vm.heap.alloc_object()
+    vm.heap.set_prop(job_oid, "thenable", thenable); vm.heap.set_prop(job_oid, "then", then_fn)
+    vm.heap.set_prop(job_oid, "resolve", .Function(res_fn)); vm.heap.set_prop(job_oid, "reject", .Function(rej_fn))
+    let job_fn = vm.heap.alloc_bound_native_fn(NAT_PROMISE_THENABLE_JOB, "", .Some(.Object(job_oid)))
+    microtask_ring_push(mut vm.microtasks, .Callback(.Function(job_fn)))
+}
+
+priv fn promise_add_or_enqueue_reaction(mut vm: Vm, pid: PromiseId, reaction: PromiseReaction) {
+    let idx = pid.raw.to_u64()
+    if idx < vm.heap.promises.len() && vm.heap.promises[idx].alive {
+        match vm.heap.promises[idx].state {
+            .Pending => vm.heap.promise_add_reaction(pid, reaction),
+            .Fulfilled => enqueue_reaction(mut vm, reaction, false, vm.heap.promises[idx].value),
+            .Rejected => enqueue_reaction(mut vm, reaction, true, vm.heap.promises[idx].value)
+        }
+    }
+}
+
+pub fn resolve_promise(mut vm: Vm, pid: PromiseId, val: Value) {
+    let idx = pid.raw.to_u64()
+    if idx >= vm.heap.promises.len() || !vm.heap.promises[idx].alive || vm.heap.promises[idx].state != .Pending { return }
+    if val is .Promise(other_pid) {
+        if other_pid == pid { reject_promise(mut vm, pid, new_js_error(mut vm.heap, "TypeError", "Chaining cycle detected for promise")); return }
+        let oidx = other_pid.raw.to_u64()
+        if oidx >= vm.heap.promises.len() || !vm.heap.promises[oidx].alive { fulfill_promise(mut vm, pid, .Undefined); return }
+        match vm.heap.promises[oidx].state {
+            .Fulfilled => fulfill_promise(mut vm, pid, vm.heap.promises[oidx].value),
+            .Rejected => reject_promise(mut vm, pid, vm.heap.promises[oidx].value),
+            .Pending => vm.heap.promise_add_reaction(other_pid, PromiseReaction { child: .Some(pid) })
+        }
+        return
+    }
+    let then_opt: Option<Value> = match val {
+        .Object(oid) => .Some(vm.heap.get_prop(oid, "then")),
+        .Function(fid) => {
+            let fidx = fid.raw.to_u64()
+            if fidx < vm.heap.functions.len() && vm.heap.functions[fidx].props is .Some(poid) { .Some(vm.heap.get_prop(poid, "then")) } else { .None }
+        }
+        _ => .None
+    }
+    if then_opt is .Some(then_v) && is_callable_value(vm, then_v) { enqueue_thenable_resolution(mut vm, pid, val, then_v); return }
+    fulfill_promise(mut vm, pid, val)
+}
+
+priv fn promise_resolve_intrinsic_vm(mut vm: Vm, val: Value) -> PromiseId needs { HostBridge } fails { ExecError } {
+    if val is .Promise(pid) && get_member(mut vm, val, "constructor")?.strict_eq(.Function(vm.promise_ctor), vm.heap) { return pid }
+    let pid = vm.heap.alloc_promise()
+    resolve_promise_vm(mut vm, pid, val)?
+    pid
+}
+
+priv fn promise_resolve_value_vm(mut vm: Vm, val: Value) -> PromiseId needs { HostBridge } fails { ExecError } {
+    if val is .Promise(pid) { return pid }
+    let pid = vm.heap.alloc_promise()
+    resolve_promise_vm(mut vm, pid, val)?
+    pid
+}
+
+pub fn promise_then(mut vm: Vm, pid: PromiseId, on_fulfilled: Value, on_rejected: Value) -> Value {
+    let child = vm.heap.alloc_promise()
+    let reaction = PromiseReaction {
+        on_fulfilled: if on_fulfilled is .Function(_) { .Some(on_fulfilled) } else { .None },
+        on_rejected: if on_rejected is .Function(_) { .Some(on_rejected) } else { .None },
+        child: .Some(child),
+    }
+    promise_add_or_enqueue_reaction(mut vm, pid, reaction)
+    .Promise(child)
+}
+
+priv fn promise_finally_fast_vm(mut vm: Vm, pid: PromiseId, on_fin: Value) -> Value {
+    if !is_callable_value(vm, on_fin) { return promise_then(mut vm, pid, on_fin, on_fin) }
+    let ctor: Value = .Function(vm.promise_ctor)
+    let tf = alloc_promise_finally_handler(mut vm.heap, on_fin, ctor, false)
+    let cf = alloc_promise_finally_handler(mut vm.heap, on_fin, ctor, true)
+    promise_then(mut vm, pid, tf, cf)
+}
+
+pub fn is_callable_value(vm: Vm, v: Value) -> bool { v is .Function(_) || is_callable_proxy(vm, v) }
+
+priv fn get_iterator_record(mut vm: Vm, iterable: Value) -> (Value, Value) needs { HostBridge } fails { ExecError } {
+    if iterable is .Null || iterable is .Undefined { fail es_type_err(mut vm.heap, "${iterable.to_display(vm.heap)} is not iterable") }
+    let method = { let sym_id = vm.sym_iterator; get_member_sym(mut vm, iterable, sym_id)? }
+    if !is_callable_value(vm, method) { fail es_type_err(mut vm.heap, "${iterable.to_display(vm.heap)} is not iterable") }
+    let iter = invoke_value(mut vm, method, iterable, [])?
+    if !is_js_object_like(iter) { fail es_type_err(mut vm.heap, "Iterator result is not an object") }
+    (iter, get_member(mut vm, iter, "next")?)
+}
+
+priv fn iterator_close_on_error(mut vm: Vm, iter: Value) needs { HostBridge } {
+    let _ = try {
+        let ret = get_member(mut vm, iter, "return")?
+        if !(ret is .Undefined) && !(ret is .Null) && is_callable_value(vm, ret) { let _ = invoke_value(mut vm, ret, iter, [])?; true } else { false }
+    } catch { ExecError.JsThrow(_) => false, ExecError.VmError(_) => false }
+}
+
+pub fn resolve_promise_vm(mut vm: Vm, pid: PromiseId, val: Value) -> () needs { HostBridge } fails { ExecError } {
+    let idx = pid.raw.to_u64()
+    if idx >= vm.heap.promises.len() || !vm.heap.promises[idx].alive || vm.heap.promises[idx].state != .Pending { return }
+    if val is .Promise(other_pid) && other_pid == pid {
+        reject_promise(mut vm, pid, new_js_error(mut vm.heap, "TypeError", "Chaining cycle detected for promise")); return
+    }
+    if is_js_object_like(val) {
+        let gres = try get_member(mut vm, val, "then")
+        match move gres {
+            .Ok(then_v) => if is_callable_value(vm, then_v) { enqueue_thenable_resolution(mut vm, pid, val, then_v); return },
+            .Err(.JsThrow(thrown)) => { reject_promise(mut vm, pid, thrown); return }
+            .Err(.VmError(e)) => fail ExecError.VmError(e)
+        }
+    }
+    fulfill_promise(mut vm, pid, val)
+}
+
+priv fn new_promise_capability(mut vm: Vm, ctor: Value) -> (Value, Value, Value) needs { HostBridge } fails { ExecError } {
+    if !is_constructor_value(vm, ctor) { fail es_type_err(mut vm.heap, "Promise constructor is not a constructor") }
+    if ctor is .Function(cfid) && vm.heap.functions[cfid.raw.to_u64()].legacy_native_id() == NAT_PROMISE_CTOR {
+        let pid = vm.heap.alloc_promise()
+        let (res_fn, rej_fn) = alloc_promise_res_rej_pair(mut vm.heap, pid)
+        return (.Promise(pid), .Function(res_fn), .Function(rej_fn))
+    }
+    let cap_state = vm.heap.alloc_object()
+    vm.heap.set_prop(cap_state, "resolve", .Undefined); vm.heap.set_prop(cap_state, "reject", .Undefined)
+    let exec_fn = vm.heap.alloc_bound_native_fn(NAT_PROMISE_CAP_EXEC, "", .Some(.Object(cap_state)))
+    vm.heap.functions[exec_fn.raw.to_u64()].arity = .Some(2)
+    let prom = construct_value(mut vm, ctor, [.Function(exec_fn)])?
+    let res_v = vm.heap.get_prop(cap_state, "resolve"); let rej_v = vm.heap.get_prop(cap_state, "reject")
+    if !is_callable_value(vm, res_v) || !is_callable_value(vm, rej_v) { fail es_type_err(mut vm.heap, "Promise resolve or reject function is not callable") }
+    (prom, res_v, rej_v)
+}
+
+priv fn get_promise_resolve(mut vm: Vm, ctor: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let r = get_member(mut vm, ctor, "resolve")?
+    if !is_callable_value(vm, r) { fail es_type_err(mut vm.heap, "Promise resolve is not a function") }
+    r
+}
+
+priv fn promise_species_constructor(mut vm: Vm, receiver: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let default_ctor = vm.heap.env_get(vm.global_env, "Promise") ?? .Undefined
+    let ctor = get_member(mut vm, receiver, "constructor")?
+    if ctor is .Undefined { return default_ctor }
+    if !is_js_object_like(ctor) { fail es_type_err(mut vm.heap, "Promise constructor is not an object") }
+    let s = { let sym_id = vm.sym_species; get_member_sym(mut vm, ctor, sym_id)? }
+    if s is .Undefined || s is .Null { return default_ctor }
+    if !is_constructor_value(vm, s) { fail es_type_err(mut vm.heap, "Promise species is not a constructor") }
+    s
+}
+
+priv fn promise_resolve_static(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if !is_js_object_like(receiver) { fail es_type_err(mut vm.heap, "Promise.resolve called on non-object") }
+    let v = es_arg(args, 0)
+    if v is .Promise(_) && get_member(mut vm, v, "constructor")?.same_value(receiver, vm.heap) { return v }
+    let (prom, res_fn, _) = new_promise_capability(mut vm, receiver)?
+    let _ = invoke_value(mut vm, res_fn, .Undefined, [v])?
+    prom
+}
+
+priv fn promise_reject_static(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if !is_js_object_like(receiver) { fail es_type_err(mut vm.heap, "Promise.reject called on non-object") }
+    let (prom, _, rej_fn) = new_promise_capability(mut vm, receiver)?
+    let _ = invoke_value(mut vm, rej_fn, .Undefined, [es_arg(args, 0)])?
+    prom
+}
+
+priv fn drain_custom_iterator(mut vm: Vm, iter_v: Value, val: Value) -> Vec<Value> needs { HostBridge } fails { ExecError } {
+    if !is_callable_value(vm, iter_v) { fail es_type_err(mut vm.heap, "Symbol.iterator is not a function") }
+    let iter_obj = invoke_value(mut vm, iter_v, val, [])?
+    if !is_js_object_like(iter_obj) { fail es_type_err(mut vm.heap, "Iterator result is not an object") }
+    let next_fn = get_member(mut vm, iter_obj, "next")?
+    if !is_callable_value(vm, next_fn) { fail es_type_err(mut vm.heap, "Iterator next is not a function") }
+    let items: Vec<Value> = []
+    loop { let .Some(v) = es_iter_step(mut vm, iter_obj, next_fn)? else { break }; items.push(v) }
+    items
+}
+
+priv fn collect_object_iterable_values(mut vm: Vm, oid: ObjId, val: Value) -> Vec<Value> needs { HostBridge } fails { ExecError } {
+    let has_async_iter = vm.heap.has_own_sym_prop(oid, vm.sym_async_iterator) || vm.heap.get_sym_prop_meta(oid, vm.sym_async_iterator).is_some()
+    let iter_v = if has_async_iter { vm.heap.get_own_sym_prop(oid, vm.sym_iterator) ?? .Undefined } else { { let sym_id = vm.sym_iterator; get_member_sym(mut vm, val, sym_id)? } }
+    if !(iter_v is .Undefined) && !(iter_v is .Null) { return drain_custom_iterator(mut vm, iter_v, val)? }
+    if vm.has_host && HostBridge.host_iter_values(mut vm, val) is .Some(hitems) { return hitems }
+    fail es_type_err(mut vm.heap, "${val.to_display(vm.heap)} is not iterable")
+}
+
+priv fn collect_map_iterable_values(mut vm: Vm, mid: MapId, mut items: Vec<Value>) {
+    let midx = mid.raw.to_u64()
+    if midx >= vm.heap.maps.len() || !vm.heap.maps[midx].alive { return }
+    for e in vm.heap.maps[midx].entries.clone() { if !(e.key is .Uninitialized) { items.push(.Array(vm.heap.alloc_array_with([e.key, e.value]))) } }
+}
+
+priv fn collect_set_iterable_values(vm: Vm, sid: SetId, mut items: Vec<Value>) {
+    let sidx = sid.raw.to_u64()
+    if sidx >= vm.heap.sets.len() || !vm.heap.sets[sidx].alive { return }
+    for it in vm.heap.sets[sidx].items { if !(it is .Uninitialized) { items.push(it) } }
+}
+
+pub fn iterable_to_values(mut vm: Vm, val: Value) -> Vec<Value> needs { HostBridge } fails { ExecError } {
+    let items: Vec<Value> = []
+    match val {
+        .Array(aid) => for i in 0..vm.heap.array_len(aid) { items.push(vm.heap.array_get(aid, i)) },
+        .Str(sid) => for c in str_chars(vm.heap.get_str(sid)) { items.push(.Str(vm.heap.alloc_str(std.text.from_scalar(c)))) },
+        .Set(sid) => collect_set_iterable_values(vm, sid, mut items),
+        .Map(mid) => collect_map_iterable_values(mut vm, mid, mut items),
+        .Uint8Array(uid) => for i in 0..vm.heap.uint8_len(uid) { items.push(.Number((vm.heap.uint8_get(uid, i) ?? 0u8).to_f64())) },
+        .Generator(gid) => loop { tick(mut vm)?; let (v, done) = generator_step(mut vm, gid, .Undefined, false, false)?; if done { break }; items.push(v) },
+        .Host(_, _) => if vm.has_host && HostBridge.host_iter_values(mut vm, val) is .Some(hitems) { return hitems },
+        .Object(oid) => return collect_object_iterable_values(mut vm, oid, val)?,
+        _ => fail es_type_err(mut vm.heap, "${val.to_display(vm.heap)} is not iterable")
+    }
+    items
+}
+
+priv struct PromiseCombinatorSetup { cap_prom: Value, cap_res: Value, cap_rej: Value, ready: Option<(Value, Value, Value)> }
+@derive(Copy)
+priv enum CombinatorStep { Item(Value), Done, Rejected }
+@derive(Copy, Eq)
+priv enum PromiseCombinatorKind { All, AllSettled, Any }
+
+priv fn promise_combinator_setup(mut vm: Vm, receiver: Value, iter_arg: Value, non_obj_msg: str) -> PromiseCombinatorSetup needs { HostBridge } fails { ExecError } {
+    if !is_js_object_like(receiver) { fail es_type_err(mut vm.heap, non_obj_msg) }
+    let (cap_prom, cap_res, cap_rej) = new_promise_capability(mut vm, receiver)?
+    let setup_res: Result<(Value, Value, Value), ExecError> = try {
+        let p_res = get_promise_resolve(mut vm, receiver)?; let (iter, next_fn) = get_iterator_record(mut vm, iter_arg)?; (p_res, iter, next_fn)
+    }
+    match move setup_res {
+        .Ok(t) => PromiseCombinatorSetup { cap_prom, cap_res, cap_rej, ready: .Some(t) },
+        .Err(.JsThrow(thrown)) => { let _ = invoke_value(mut vm, cap_rej, .Undefined, [thrown])?; PromiseCombinatorSetup { cap_prom, cap_res, cap_rej, ready: .None } }
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+}
+
+priv fn promise_combinator_next(mut vm: Vm, next_fn: Value, iter: Value, cap_rej: Value) -> CombinatorStep needs { HostBridge } fails { ExecError } {
+    let step_res = try es_iter_step(mut vm, iter, next_fn)
+    match move step_res {
+        .Ok(.Some(v)) => .Item(v),
+        .Ok(.None) => .Done,
+        .Err(.JsThrow(thrown)) => { let _ = invoke_value(mut vm, cap_rej, .Undefined, [thrown])?; .Rejected }
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+}
+
+priv fn alloc_arity1_bound(mut heap: Heap, nat: u32, data: Value) -> Value {
+    let f = heap.alloc_bound_native_fn(nat, "", .Some(data))
+    heap.functions[f.raw.to_u64()].arity = .Some(1)
+    .Function(f)
+}
+
+priv fn promise_race(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let setup = promise_combinator_setup(mut vm, receiver, es_arg(args, 0), "Promise.race called on non-object")?
+    let .Some((promise_resolve, iter, next_fn)) = setup.ready else { return setup.cap_prom }
+    loop {
+        let next_val = match promise_combinator_next(mut vm, next_fn, iter, setup.cap_rej)? { .Item(v) => v, .Done => break, .Rejected => return setup.cap_prom }
+        let body_res: Result<(), ExecError> = try {
+            let next_prom = invoke_value(mut vm, promise_resolve, receiver, [next_val])?
+            let then_fn = get_member(mut vm, next_prom, "then")?
+            let _ = invoke_value(mut vm, then_fn, next_prom, [setup.cap_res, setup.cap_rej])?
+        }
+        match move body_res {
+            .Ok(_) => {},
+            .Err(.JsThrow(thrown)) => { iterator_close_on_error(mut vm, iter); let _ = invoke_value(mut vm, setup.cap_rej, .Undefined, [thrown])?; return setup.cap_prom }
+            .Err(.VmError(e)) => fail ExecError.VmError(e)
+        }
+    }
+    setup.cap_prom
+}
+
+priv fn promise_combinator_run(mut vm: Vm, receiver: Value, args: Vec<Value>, kind: PromiseCombinatorKind) -> Value needs { HostBridge } fails { ExecError } {
+    let err_msg = match kind { .All => "Promise.all called on non-object", .AllSettled => "Promise.allSettled called on non-object", .Any => "Promise.any called on non-object" }
+    let setup = promise_combinator_setup(mut vm, receiver, es_arg(args, 0), err_msg)?
+    let .Some((promise_resolve, iter, next_fn)) = setup.ready else { return setup.cap_prom }
+    let items_aid = vm.heap.alloc_array(); let state_oid = vm.heap.alloc_object()
+    vm.heap.set_prop(state_oid, "remaining", .Number(1.0))
+    vm.heap.set_prop(state_oid, if kind == .Any { "errors" } else { "results" }, .Array(items_aid))
+    vm.heap.set_prop(state_oid, "resolve", setup.cap_res); vm.heap.set_prop(state_oid, "reject", setup.cap_rej)
+    let index: u64 = 0
+    loop {
+        let next_val = match promise_combinator_next(mut vm, next_fn, iter, setup.cap_rej)? { .Item(v) => v, .Done => break, .Rejected => return setup.cap_prom }
+        let body_res: Result<(), ExecError> = try {
+            let _ = vm.heap.array_push(items_aid, .Undefined)
+            let next_prom = invoke_value(mut vm, promise_resolve, receiver, [next_val])?
+            let box_oid = vm.heap.alloc_object(); vm.heap.set_prop(box_oid, "called", .Bool(false))
+            let step_oid = vm.heap.alloc_object()
+            vm.heap.set_prop(step_oid, "called_box", .Object(box_oid)); vm.heap.set_prop(step_oid, "state", .Object(state_oid)); vm.heap.set_prop(step_oid, "index", .Number(index.to_f64()))
+            let (on_ful, on_rej) = match kind {
+                .All => (alloc_arity1_bound(mut vm.heap, NAT_PROMISE_ALL_STEP, .Object(step_oid)), setup.cap_rej),
+                .AllSettled => (alloc_arity1_bound(mut vm.heap, NAT_PROMISE_ALL_SETTLED_FULFILL, .Object(step_oid)), alloc_arity1_bound(mut vm.heap, NAT_PROMISE_ALL_SETTLED_REJECT, .Object(step_oid))),
+                .Any => (setup.cap_res, alloc_arity1_bound(mut vm.heap, NAT_PROMISE_ANY_REJECT_STEP, .Object(step_oid)))
+            }
+            vm.heap.set_prop(state_oid, "remaining", .Number(vm.heap.get_prop(state_oid, "remaining").to_number(vm.heap) + 1.0))
+            let then_fn = get_member(mut vm, next_prom, "then")?
+            let _ = invoke_value(mut vm, then_fn, next_prom, [on_ful, on_rej])?
+        }
+        match move body_res {
+            .Ok(_) => {},
+            .Err(.JsThrow(thrown)) => { iterator_close_on_error(mut vm, iter); let _ = invoke_value(mut vm, setup.cap_rej, .Undefined, [thrown])?; return setup.cap_prom }
+            .Err(.VmError(e)) => fail ExecError.VmError(e)
+        }
+        index += 1
+    }
+    let rem_end = vm.heap.get_prop(state_oid, "remaining").to_number(vm.heap) - 1.0
+    vm.heap.set_prop(state_oid, "remaining", .Number(rem_end))
+    if rem_end <= 0.0 {
+        if kind == .Any {
+            let agg = construct_js_error_with_opts(mut vm, "AggregateError", [.Array(items_aid), .Str(vm.heap.alloc_str("All promises were rejected"))])?
+            let _ = invoke_value(mut vm, setup.cap_rej, .Undefined, [agg])?
+        } else {
+            let res_call = try invoke_value(mut vm, setup.cap_res, .Undefined, [.Array(items_aid)])
+            if res_call is .Err(.JsThrow(thrown)) { let _ = invoke_value(mut vm, setup.cap_rej, .Undefined, [thrown])? }
+            else if res_call is .Err(.VmError(e)) { fail ExecError.VmError(e) }
+        }
+    }
+    setup.cap_prom
+}
+
+priv fn promise_any(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    promise_combinator_run(mut vm, receiver, args, .Any)?
+}
+
+priv fn alloc_async_frame(mut vm: Vm, move frame: AsyncFrame) -> u32 {
+    for i in 0..vm.async_frames.len() { if !vm.async_frames[i].alive { vm.async_frames[i] = move frame; return i.to_u32() } }
+    let id = vm.async_frames.len().to_u32(); vm.async_frames.push(move frame); id
+}
+
+priv fn run_async_frame(mut vm: Vm, move frame: AsyncFrame, resumed_val: Option<Value>, is_throw: bool) -> () needs { HostBridge } fails { ExecError } {
+    let f = move frame
+    if is_throw {
+        let thrown = resumed_val ?? .Undefined
+        if f.handlers.try_pop() is .Some(h) {
+            f.stack.truncate(h.stack_len); f.cur_env = h.env; f.stack.push(thrown); f.pc = h.catch_pc.to_u64()
+        } else { reject_promise(mut vm, f.promise, thrown); return }
+    } else if resumed_val is .Some(v) { f.stack.push(v) }
+    let promise_id = f.promise; let chunk_id = f.chunk_id; let fn_env = f.fn_env; let afunc = f.func; let arecv = f.receiver
+    if afunc.is_some() { vm.next_frame_meta = NextFrameMeta { valid: true, func: afunc, receiver: arecv, is_constructor: false } }
+    let outcome = try run_chunk_from(mut vm, chunk_id, f.pc, move f.stack, move f.handlers, f.cur_env, fn_env, true, false)
+    match move outcome {
+        .Ok(.Returned(v)) => resolve_promise_vm(mut vm, promise_id, v)?,
+        .Ok(.Yielded { value, .. }) => resolve_promise_vm(mut vm, promise_id, value)?,
+        .Ok(.Suspended { awaited, pc, stack, handlers, cur_env }) => {
+            let p_res = try promise_resolve_intrinsic_vm(mut vm, awaited)
+            match move p_res {
+                .Ok(apid) => {
+                    let fid_u32 = alloc_async_frame(mut vm, AsyncFrame { alive: true, chunk_id, pc, stack: move stack, handlers: move handlers, cur_env, fn_env, promise: promise_id, func: afunc, receiver: arecv })
+                    promise_add_or_enqueue_reaction(mut vm, apid, PromiseReaction { resume: .Frame(fid_u32) })
+                }
+                .Err(.JsThrow(thrown)) => run_async_frame(mut vm, AsyncFrame { alive: true, chunk_id, pc, stack: move stack, handlers: move handlers, cur_env, fn_env, promise: promise_id }, .Some(thrown), true)?,
+                .Err(.VmError(e)) => fail ExecError.VmError(e)
+            }
+        }
+        .Err(.JsThrow(thrown)) => reject_promise(mut vm, promise_id, thrown),
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+}
+
+priv fn value_realm_global(vm: Vm, val: Value) -> ObjId {
+    match val {
+        .Function(fid) => fn_realm_global(vm, fid) ?? vm.global_obj,
+        .Proxy(pid) => {
+            if vm.heap.get_own_prop(vm.global_obj, "\0proxy_realm_${pid.raw}") is .Some(.Object(rg)) { return rg }
+            let pidx = pid.raw.to_u64()
+            if pidx < vm.heap.proxies.len() && !vm.heap.proxies[pidx].revoked { return value_realm_global(vm, vm.heap.proxies[pidx].target) }
+            vm.global_obj
+        }
+        .Object(oid) => {
+            if vm.heap.get_own_prop(oid, "\0realm_global") is .Some(.Object(rg)) { return rg }
+            let cur_p = vm.heap.get_proto(oid); let g: u32 = 0
+            while cur_p is .Some(poid) && g < 16 {
+                g += 1
+                if vm.heap.get_own_prop(poid, "\0realm_global") is .Some(.Object(rg)) { return rg }
+                if vm.heap.get_own_prop(poid, "constructor") is .Some(.Function(cfid)) && fn_realm_global(vm, cfid) is .Some(rg) { return rg }
+                for r_raw in vm.realm_envs.keys_view() {
+                    let w_oid = ObjId { raw: r_raw }
+                    if vm.heap.get_own_prop(w_oid, "Object") is .Some(.Function(ocf)) && realm_ctor_proto(vm, ocf) == .Some(poid) { return w_oid }
+                }
+                cur_p = vm.heap.get_proto(poid)
+            }
+            vm.global_obj
+        }
+        _ => vm.global_obj
+    }
+}
+
+pub fn Vm.drain_microtasks_standalone(mut vm: Vm) -> () fails { Error } {
+    provide { HostBridge.None } { drain_microtasks_es(mut vm)? }
+}
+
+priv fn can_fast_invoke_reaction_fn(mut vm: Vm, cfid: FnId) -> bool {
+    if !vm.realm_by_env.is_empty() || vm.call_depth >= MAX_CALL_DEPTH { return false }
+    let fidx = cfid.raw.to_u64()
+    if fidx >= vm.heap.functions.len() || !vm.heap.functions[fidx].alive { return false }
+    if vm.heap.functions[fidx].is_native() || vm.heap.functions[fidx].is_class_ctor || vm.heap.functions[fidx].is_async || vm.heap.functions[fidx].is_generator { return false }
+    let fn_cid = vm.heap.functions[fidx].chunk_id.to_u64()
+    ensure_reg_chunk(mut vm, fn_cid) && vm.reg_chunks[fn_cid].is_fast_frame && vm.reg_chunks[fn_cid].this_slot.is_none()
+}
+
+priv fn invoke_promise_reaction_cb(mut vm: Vm, cb: Value, settled_val: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let realm_guard = realm_global_enter_for_callback(mut vm, cb)
+    defer { realm_global_leave(move realm_guard, mut vm) }
+    if cb is .Function(cfid) && can_fast_invoke_reaction_fn(mut vm, cfid) {
+        let fidx = cfid.raw.to_u64(); let fn_cid = vm.heap.functions[fidx].chunk_id
+        let cd_guard = call_depth_enter_unchecked(mut vm); let entry_cd = call_depth_saved(cd_guard)
+        defer { call_depth_leave(move cd_guard, mut vm) }
+        let penv = vm.heap.functions[fidx].env ?? vm.global_env
+        let p_recv: Value = if vm.chunks[fn_cid.to_u64()].is_strict { .Undefined } else { .Object(vm.current_realm_global ?? vm.global_obj) }
+        vm.next_frame_meta = NextFrameMeta { valid: true, func: .Some(FnId { raw: fidx.to_u32() }), receiver: p_recv, is_constructor: false }
+        return exec_reg_chunk_1arg(mut vm, fn_cid, settled_val.to_nan(), penv, entry_cd)?
+    }
+    invoke_value(mut vm, cb, .Undefined, [settled_val])?
+}
+
+priv fn resolve_reaction_child(mut vm: Vm, child: PromiseId, val: Value) needs { HostBridge } fails { Error } {
+    let rres = try resolve_promise_vm(mut vm, child, val)
+    match move rres { .Ok(_) => {}, .Err(.JsThrow(thrown)) => reject_promise(mut vm, child, thrown), .Err(.VmError(e)) => fail e }
+}
+
+priv fn run_callback_microtask(mut vm: Vm, cb: Value) needs { HostBridge } fails { Error } {
+    vm.gc_active_roots.push(cb)
+    let res = try invoke_value(mut vm, cb, .Undefined, [])
+    match move res {
+        .Ok(_) => {},
+        .Err(.VmError(e)) => fail e,
+        .Err(.JsThrow(thrown)) => if vm.has_host {
+            let target_g = if cb is .Function(cfid) { fn_realm_global(vm, cfid) ?? vm.global_obj } else { vm.global_obj }
+            HostBridge.host_report_uncaught_error(mut vm, target_g, thrown)
+        }
+    }
+}
+
+priv fn run_promise_reaction_job(mut vm: Vm, handler: Option<Value>, is_reject: bool, settled_val: Value, child: PromiseId) needs { HostBridge } fails { Error } {
+    vm.gc_active_roots.push(.Promise(child)); vm.gc_active_roots.push(settled_val)
+    if handler is .Some(cb_r) { vm.gc_active_roots.push(cb_r) }
+    match handler {
+        .Some(cb) => {
+            let res = try invoke_promise_reaction_cb(mut vm, cb, settled_val)
+            match move res { .Ok(v) => resolve_reaction_child(mut vm, child, v)?, .Err(.JsThrow(thrown)) => reject_promise(mut vm, child, thrown), .Err(.VmError(e)) => fail e }
+        }
+        .None => if is_reject { reject_promise(mut vm, child, settled_val) } else { resolve_reaction_child(mut vm, child, settled_val)? }
+    }
+}
+
+priv fn unwrap_async_microtask_err(heap: Heap, move res: Result<(), ExecError>) fails { Error } {
+    match move res { .Ok(_) => {}, .Err(.VmError(e)) => fail e, .Err(.JsThrow(thrown)) => fail Error.Runtime(format_uncaught(heap, thrown)) }
+}
+
+priv fn run_resume_async_microtask(mut vm: Vm, frame_id: u32, value: Value, is_throw: bool) needs { HostBridge } fails { Error } {
+    let fidx = frame_id.to_u64()
+    if fidx >= vm.async_frames.len() || !vm.async_frames[fidx].alive { return }
+    let frame = std.mem.replace(mut vm.async_frames[fidx], AsyncFrame { alive: false, chunk_id: 0, pc: 0, cur_env: vm.global_env, fn_env: vm.global_env, promise: PromiseId { raw: 0 } })
+    vm.gc_active_roots.push(.Promise(frame.promise)); vm.gc_active_roots.push(value)
+    let res = try run_async_frame(mut vm, move frame, .Some(value), is_throw)
+    unwrap_async_microtask_err(vm.heap, move res)?
+}
+
+priv fn run_resume_async_gen_microtask(mut vm: Vm, gid: GeneratorId, value: Value, is_throw: bool) needs { HostBridge } fails { Error } {
+    vm.gc_active_roots.push(.Generator(gid)); vm.gc_active_roots.push(value)
+    let res = try async_gen_on_settled(mut vm, gid, value, is_throw)
+    unwrap_async_microtask_err(vm.heap, move res)?
+}
+
+pub fn drain_microtasks_es(mut vm: Vm) -> () needs { HostBridge } fails { Error } {
+    let .Some(mt_guard) = microtask_checkpoint_try_enter(mut vm) else { return }
+    defer { microtask_checkpoint_leave(move mt_guard, mut vm) }
+    while !microtask_ring_is_empty(vm.microtasks) {
+        vm.instructions += 1
+        if vm.instructions > vm.max_instructions { fail Error.FuelExhausted }
+        let .Some(task) = microtask_ring_pop(mut vm.microtasks) else { break }
+        let gc_scope = gc_root_scope_enter(vm)
+        defer { gc_root_scope_leave(move gc_scope, mut vm) }
+        match move task {
+            .Callback(cb) => run_callback_microtask(mut vm, cb)?,
+            .PromiseReactionJob { handler, is_reject, settled_val, child } => run_promise_reaction_job(mut vm, handler, is_reject, settled_val, child)?,
+            .ResumeAsync { frame_id, value, is_throw } => run_resume_async_microtask(mut vm, frame_id, value, is_throw)?,
+            .ResumeAsyncGen { gid, value, is_throw } => run_resume_async_gen_microtask(mut vm, gid, value, is_throw)?,
+            .Host { kind, payload } => if vm.has_host { HostBridge.host_run_microtask(mut vm, kind, payload)? },
+            .Empty => {}
+        }
+    }
+    if vm.has_host { HostBridge.host_post_microtask_checkpoint(mut vm) }
+}

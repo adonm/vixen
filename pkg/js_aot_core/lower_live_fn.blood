@@ -1,0 +1,432 @@
+namespace js_aot_core
+
+// Live JS Function & Method Tier-2 Lowering
+
+priv fn is_self_recursive_snapshot_call(snap: ChunkCompileSnapshot, rc: web_js.RegChunk, name_i: u16, ic_i: u16) -> bool {
+    let ic_u = ic_i.to_u64()
+    if ic_u < rc.ics.len() && rc.ics[ic_u].kind == LIVE_IC_ENV_FAST_FN && rc.ics[ic_u].slot1.to_u64() == snap.cid { return true }
+    snapshot_env_fn_target(snap.feedback, name_i) == .Some(snap.cid)
+}
+
+priv struct GeneralSsaFnScan {
+    mutates_objects: bool, uses_math: bool
+    math_regs: Set<u32>, math_method_regs: Map<u32, str>, math_methods_used: Set<str>
+    ic_obj_shapes: Map<u32, u64>, local_alloc_regs: Set<u32>
+}
+
+priv fn scan_general_ssa_fn_op(snap: ChunkCompileSnapshot, rc: web_js.RegChunk, orig_regs: u32, n_ops: u64, op: web_js.RegOp, mut st: GeneralSsaFnScan) -> bool {
+    if is_general_ssa_core_op(op) { return true }
+    if reg_op_branch_target(op, true, true) is .Some(tu) { return tu < n_ops }
+    match op {
+        .LoadNull(_) | .ReturnR(_) | .ReturnUndef | .AddReturnR(_, _) => true
+        .NewObjectR(dst) => { st.local_alloc_regs.insert(dst.to_u32()); true }
+        .SetPropInitR(obj_r, _, _, _) => st.local_alloc_regs.contains(obj_r.to_u32())
+        .Move(d, s) => {
+            let du = d.to_u32(); let su = s.to_u32()
+            move_math_reg_tracking(du, su, mut st.math_regs, mut st.math_method_regs)
+            if st.local_alloc_regs.contains(su) { st.local_alloc_regs.insert(du) } else { let _ = st.local_alloc_regs.remove(du) }
+            true
+        }
+        .GetVarR(dst, ni, _) => {
+            let du = dst.to_u32(); let _ = st.math_regs.remove(du); let _ = st.math_method_regs.remove(du)
+            if ni.to_u64() < snap.names.len() && snap.names[ni.to_u64()] == "Math" { st.math_regs.insert(du); st.uses_math = true; true }
+            else { false }
+        }
+        .LoadConst(_, ci) => { let cidx = ci.to_u64(); cidx < rc.consts.len() && (rc.consts[cidx].is_smi() || rc.consts[cidx].is_number()) }
+        .GetPropR(dst, obj_r, ni, ic_i) => {
+            let du = dst.to_u32(); let ou = obj_r.to_u32(); let ou_is_math = st.math_regs.contains(ou)
+            let _ = st.math_regs.remove(du); let _ = st.math_method_regs.remove(du)
+            if ou_is_math && ni.to_u64() < snap.names.len() { st.math_method_regs.insert(du, snap.names[ni.to_u64()].clone()); return true }
+            if st.local_alloc_regs.contains(ou) { return true }
+            record_mono_own_ic_shape(rc, orig_regs, ou, ic_i, mut st.ic_obj_shapes)
+        }
+        .SetPropR(obj_r, _, _, ic_i) => {
+            let ou = obj_r.to_u32()
+            if st.local_alloc_regs.contains(ou) { return true }
+            st.mutates_objects = true
+            record_mono_own_ic_shape(rc, orig_regs, ou, ic_i, mut st.ic_obj_shapes)
+        }
+        .CallMethodR(_, _, _, _, _, _) | .CallBoundR(_, _, _, _, _) => {
+            check_snapshot_ssa_math_call(snap.feedback, snap.names, op, mut st.math_regs, mut st.math_method_regs, mut st.math_methods_used) == .Verified
+        }
+        _ => false
+    }
+}
+
+priv fn record_mono_own_ic_shape(rc: web_js.RegChunk, orig_regs: u32, ou: u32, ic_i: u16, mut ic_obj_shapes: Map<u32, u64>) -> bool {
+    let ic_u = ic_i.to_u64()
+    let ok = ou < orig_regs && ic_u < rc.ics.len() && rc.ics[ic_u].kind == web_js.IC_KIND_OWN_PROP && rc.ics[ic_u].count == 1u8
+    if ok && !ic_obj_shapes.contains(ou) { ic_obj_shapes.insert(ou, rc.ics[ic_u].shape0.to_u64()) }
+    ok
+}
+
+priv fn build_general_ssa_fn_entry_hints(
+    rc: web_js.RegChunk, num_params: u32, orig_regs: u32, param_types: [RegTypeFeedback], ic_obj_shapes: Map<u32, u64>,
+) -> Option<(Map<u32, RegInitHint>, Vec<IcGuard>, Vec<u32>)> {
+    let reg_hints: Map<u32, RegInitHint> = Map.new(); let ic_guards: Vec<IcGuard> = []; let live_in_regs: Vec<u32> = []
+    for p in 0u32..num_params {
+        live_in_regs.push(p)
+        let pu = p.to_u64()
+        if pu < param_types.len {
+            if !apply_param_type_hint(p, param_types[pu], mut reg_hints, mut ic_guards) { return .None }
+        } else if ic_obj_shapes.get_cloned(p) is .Some(shape) {
+            reg_hints.insert(p, .Object { shape })
+            ic_guards.push(IcGuard { kind: .Shape { expected_shape: shape }, reg: p, deopt_pc: 0u32 })
+        }
+    }
+    for r in collect_read_before_write(rc, 0u64, rc.ops.len()).items_view() {
+        if r >= num_params && r < orig_regs && !og_contains_u32(live_in_regs, r) { live_in_regs.push(r) }
+    }
+    .Some((reg_hints, ic_guards, live_in_regs))
+}
+
+priv fn apply_param_type_hint(p: u32, ty: RegTypeFeedback, mut reg_hints: Map<u32, RegInitHint>, mut ic_guards: Vec<IcGuard>) -> bool {
+    match ty {
+        .Int32 => { reg_hints.insert(p, .Int32); ic_guards.push(gi32(p, 0u32)); true }
+        .Float64 => { reg_hints.insert(p, .Float64); ic_guards.push(IcGuard { kind: .Float64, reg: p, deopt_pc: 0u32 }); true }
+        .Object { shape, plain_dense, .. } => {
+            if !plain_dense { return false }
+            reg_hints.insert(p, .Object { shape }); ic_guards.push(IcGuard { kind: .Shape { expected_shape: shape }, reg: p, deopt_pc: 0u32 }); true
+        }
+        .Bool | .Null | .Undef => true
+        _ => false
+    }
+}
+
+priv const SYNTHETIC_ALLOC_SHAPE_MIN: u64 = 0x5A00_0000u64
+priv const SYNTHETIC_ALLOC_SHAPE_MAX: u64 = 0x5A0A_0000u64
+
+priv fn is_synthetic_local_alloc(f: T2Fn, vid: u32) -> bool {
+    let rv = t2_resolve_copy(f, vid)
+    if rv.to_u64() >= f.values.len() { return false }
+    match f.values[rv.to_u64()].op {
+        .AllocObj { shape, .. } | .MaterializeObj { shape, .. } => shape >= SYNTHETIC_ALLOC_SHAPE_MIN && shape < SYNTHETIC_ALLOC_SHAPE_MAX
+        _ => false
+    }
+}
+
+priv fn reg_live_after_deopt_pc(rc: web_js.RegChunk, deopt_pc: u64, start_pc: u64, end_pc: u64, exit_pc: u64, whole_fn: bool, reg: u32) -> bool {
+    let n_ops = rc.ops.len()
+    if deopt_pc >= n_ops { return false }
+    let tail_end = if whole_fn { n_ops } else if deopt_pc >= start_pc && deopt_pc <= end_pc { end_pc + 1u64 } else { n_ops }
+    if collect_read_before_write(rc, deopt_pc, tail_end).contains(reg) { return true }
+    if whole_fn || tail_end >= n_ops { return false }
+    let (_, writes_tail) = collect_loop_io_sets(rc, deopt_pc, tail_end)
+    if writes_tail.contains(reg) { return false }
+    if collect_read_before_write(rc, start_pc, end_pc + 1u64).contains(reg) { return true }
+    exit_pc < n_ops && collect_read_before_write(rc, exit_pc, n_ops).contains(reg)
+}
+
+priv fn sanitize_synthetic_deopt_sites(mut t2: T2Fn, rc: web_js.RegChunk, start_pc: u64, end_pc: u64, exit_pc: u64, whole_fn: bool) -> bool {
+    let live_deopts: Set<u32> = Set.new()
+    for tb in t2.blocks {
+        for oid in tb.ops {
+            let v = t2.values[oid.to_u64()]
+            if v.dead { continue }
+            if is_synthetic_local_alloc(t2, oid) { return false }
+            if t2_live_deopt_id(v.op, tb.id == t2.entry) is .Some(did) { live_deopts.insert(did) }
+        }
+        if tb.term is .Deopt { deopt_id } { live_deopts.insert(deopt_id) }
+    }
+    for did in live_deopts.items_view() {
+        let du = did.to_u64()
+        if du >= t2.deopt_table.len() { continue }
+        let dpc = t2.deopt_table[du].pc.to_u64()
+        let kept: Vec<ValRecipe> = []
+        for rec in t2.deopt_table[du].values {
+            if is_synthetic_local_alloc(t2, rec.val_id) {
+                if reg_live_after_deopt_pc(rc, dpc, start_pc, end_pc, exit_pc, whole_fn, rec.bytecode_reg) { return false }
+            } else { kept.push(rec) }
+        }
+        t2.deopt_table[du].values = kept; t2.deopt_table[du].virtuals = []
+    }
+    true
+}
+
+priv fn run_t2_opt_and_lower(mut t2: T2Fn, ic_guards: Vec<IcGuard>, rc: web_js.RegChunk, start_pc: u64, end_pc: u64, exit_pc: u64, whole_fn: bool) -> Option<FnSpec> {
+    let av0 = analyze_av(t2); let _ = apply_av_rewrites(mut t2, av0)
+    let pea_stats = run_pea(mut t2); let folded = t2_fold_unbox_box(mut t2)
+    let av = if pea_stats.scalarized_loads > 0u32 || folded > 0u32 {
+        t2_rewrite_collapsed_copies(mut t2)
+        let av1 = analyze_av(t2); let _ = apply_av_rewrites(mut t2, av1); av1
+    } else { av0 }
+    let _ = plan_vectorize_t2fn(mut t2, av)
+    if !sanitize_synthetic_deopt_sites(mut t2, rc, start_pc, end_pc, exit_pc, whole_fn) { return .None }
+    if (try verify_t2fn(t2)).is_err() { return .None }
+    let .Some(spec) = lower_t2fn_to_fn_spec(t2, ic_guards) else { return .None }
+    if (try verify_fn(spec)).is_err() { .None } else { .Some(spec) }
+}
+
+priv fn lower_general_ssa_fn_from_snapshot(snap: ChunkCompileSnapshot) -> Option<LiveFnPlan> {
+    let rc = snapshot_to_reg_chunk(snap); let n_ops = rc.ops.len()
+    if n_ops == 0u64 || !rc.is_fast_frame || rc.this_slot.is_some() { return .None }
+    let orig_regs = rc.num_regs.to_u32(); let num_params = rc.num_params.to_u32()
+    if orig_regs == 0u32 || orig_regs > 128u32 || num_params > orig_regs { return .None }
+    let st = GeneralSsaFnScan {
+        mutates_objects: false, uses_math: false, math_regs: Set.new(), math_method_regs: Map.new()
+        math_methods_used: Set.new(), ic_obj_shapes: Map.new(), local_alloc_regs: Set.new()
+    }
+    for pc in 0u64..n_ops { if !scan_general_ssa_fn_op(snap, rc, orig_regs, n_ops, rc.ops[pc], mut st) { return .None } }
+    let .Some((builtin_method_guards, global_binding_guards)) = build_snapshot_math_guards(snap.feedback, st.uses_math, st.math_methods_used) else { return .None }
+    let .Some((reg_hints, ic_guards, live_in_regs)) = build_general_ssa_fn_entry_hints(rc, num_params, orig_regs, snap.feedback.param_types, st.ic_obj_shapes) else { return .None }
+    let empty_env_regs: Map<u16, u32> = Map.new(); let empty_env_f64: Map<u16, (u32, u32)> = Map.new()
+    let (src_h, ic_h) = hash_reg_chunk_code(rc, 0u64, n_ops)
+    let fn_name = sanitize_t2_ident("live_fn_", snap.chunk_name, snap.cid)
+    let .Some(t2) = lower_reg_chunk_to_t2fn_with_names(
+        fn_name, rc, snap.names, st.uses_math, 0u64, n_ops - 1u64, n_ops, orig_regs,
+        reg_hints, empty_env_regs, empty_env_f64, live_in_regs, [], src_h, ic_h, true, num_params,
+    ) else { return .None }
+    let .Some(spec) = run_t2_opt_and_lower(mut t2, ic_guards, rc, 0u64, n_ops - 1u64, n_ops, true) else { return .None }
+    let obj_param_regs: Vec<u32> = []
+    for p in 0u32..num_params { if reg_hints.get_cloned(p) is .Some(.Object { .. }) { obj_param_regs.push(p) } }
+    .Some(LiveFnPlan {
+        spec, cid: snap.cid, num_regs: orig_regs, num_params, obj_param_regs, mutates_objects: st.mutates_objects
+        is_self_recursive: false, has_this_param: false, returns_object: false
+        expected_proto_epoch: if st.uses_math { .Some(snap.feedback.proto_epoch) } else { .None }
+        builtin_method_guards, global_binding_guards
+    })
+}
+
+pub fn lower_live_reg_fn(vm: web_js.Vm, cid: u64, callee_env: web_js.EnvId, arg_samples: [web_js.NanVal]) -> Option<LiveFnPlan> {
+    if capture_fn_compile_snapshot(vm, cid, callee_env, arg_samples) is .Some(snap) {
+        if lower_from_feedback_snapshot(snap) is .Some(plan) { return .Some(plan) }
+    }
+    try_lower_str_transform_fn(vm, cid, callee_env, arg_samples)
+}
+
+pub fn lower_live_reg_method(vm: web_js.Vm, cid: u64, callee_env: web_js.EnvId, recv_shape_hint: u64) -> Option<LiveFnPlan> {
+    let .Some(snap) = capture_method_compile_snapshot(vm, cid, callee_env, recv_shape_hint) else { return .None }
+    lower_from_feedback_snapshot(snap)
+}
+
+priv struct LiveFnScan {
+    obj_regs: Set<u32>, mono_shapes: Map<u32, u64>, mutates_objects: bool
+    is_self_recursive: bool, has_any_jump: bool, poly_reads: Vec<(u64, u32, u32, u16)>
+}
+
+priv fn is_live_fn_simple_op(op: web_js.RegOp) -> bool {
+    if reg_op_arith_dst(op).is_some() || reg_op_basic_bit_dst(op).is_some() || reg_op_shift_dst(op).is_some() || reg_op_is_inc_dec(op) { return true }
+    match op {
+        .LoadSmi(_, _) | .LtRR(_, _, _) | .LeRR(_, _, _) | .StrictEqRR(_, _, _)
+        | .AddReturnR(_, _) | .ReturnR(_) | .ReturnUndef | .CheckInit(_) | .SetResult(_) => true
+        _ => false
+    }
+}
+
+priv fn scan_live_fn_prop_op(rc: web_js.RegChunk, pc: u64, num_params: u32, this_slot_u: Option<u32>, op: web_js.RegOp, mut st: LiveFnScan) -> bool {
+    let (is_get, dst_u, or_u, ic_i) = match op {
+        .GetPropR(dst, obj_r, _, ic_i) => (true, dst.to_u32(), obj_r.to_u32(), ic_i)
+        .SetPropR(obj_r, _, _, ic_i) => (false, 0u32, obj_r.to_u32(), ic_i)
+        _ => return false
+    }
+    let ic_u = ic_i.to_u64()
+    if !(or_u < num_params || this_slot_u == .Some(or_u)) || ic_u >= rc.ics.len() { return false }
+    let ic = rc.ics[ic_u]
+    if ic.kind != web_js.IC_KIND_OWN_PROP || ic.count == 0u8 || (!is_get && ic.count != 1u8) { return false }
+    st.obj_regs.insert(or_u)
+    if !is_get {
+        st.mono_shapes.insert(or_u, ic.shape0.to_u64()); st.mutates_objects = true
+    } else if ic.count == 1u8 {
+        if st.mono_shapes.get_cloned(or_u) is .Some(prev) {
+            if prev != ic.shape0.to_u64() { let _ = st.mono_shapes.remove(or_u) }
+        } else { st.mono_shapes.insert(or_u, ic.shape0.to_u64()) }
+    } else {
+        let _ = st.mono_shapes.remove(or_u); st.poly_reads.push((pc, dst_u, or_u, ic_i))
+    }
+    true
+}
+
+priv fn scan_live_fn_op(snap: ChunkCompileSnapshot, rc: web_js.RegChunk, pc: u64, num_params: u32, this_slot_u: Option<u32>, mut st: LiveFnScan) -> bool {
+    let op = rc.ops[pc]
+    if is_live_fn_simple_op(op) { return true }
+    if reg_op_branch_target(op, false, true).is_some() { st.has_any_jump = true; return true }
+    match op {
+        .Move(d, s) => { if st.obj_regs.contains(s.to_u32()) { st.obj_regs.insert(d.to_u32()) }; true }
+        .LoadConst(_, ci) => is_const_smi(rc, ci)
+        .GetPropR(_, _, _, _) | .SetPropR(_, _, _, _) => scan_live_fn_prop_op(rc, pc, num_params, this_slot_u, op, mut st)
+        .CallVar1SubRI(_, name_i, _, _, ic_i) => {
+            if num_params != 1u32 || !is_self_recursive_snapshot_call(snap, rc, name_i, ic_i) { return false }
+            st.is_self_recursive = true; true
+        }
+        .CallVarR(_, name_i, _, argc, ic_i) => {
+            if argc.to_u32() != num_params || !is_self_recursive_snapshot_call(snap, rc, name_i, ic_i) { return false }
+            st.is_self_recursive = true; true
+        }
+        _ => false
+    }
+}
+
+priv struct HoistedPolyInfo {
+    hoisted_map: Map<u64, u32>, hoisted_obj: Option<u32>, hoisted_dsts: Vec<u32>, hoisted_arms: Vec<PolyShapeMultiArm>
+}
+
+priv fn poly_reads_share_shapes(rc: web_js.RegChunk, poly_reads: [(u64, u32, u32, u16)], first_obj: u32, first_arms: [PolyShapeArm]) -> bool {
+    if first_arms.is_empty() { return false }
+    for pr in poly_reads {
+        if pr.2 != first_obj { return false }
+        let pr_arms = ic_own_arms(rc.ics[pr.3.to_u64()])
+        if pr_arms.len() != first_arms.len { return false }
+        for fa in first_arms { if find_slot_for_shape(pr_arms, fa.expected_shape).is_none() { return false } }
+    }
+    true
+}
+
+priv fn try_hoist_poly_reads(rc: web_js.RegChunk, st: LiveFnScan, mut next_tmp: u32) -> HoistedPolyInfo {
+    let info = HoistedPolyInfo { hoisted_map: Map.new(), hoisted_obj: .None, hoisted_dsts: [], hoisted_arms: [] }
+    if st.has_any_jump || st.mutates_objects || st.poly_reads.len() < 2u64 { return info }
+    let first_obj = st.poly_reads[0].2
+    let first_arms = ic_own_arms(rc.ics[st.poly_reads[0].3.to_u64()])
+    if !poly_reads_share_shapes(rc, st.poly_reads, first_obj, first_arms) { return info }
+    info.hoisted_obj = .Some(first_obj)
+    for pr in st.poly_reads {
+        let sreg = next_tmp; next_tmp += 1u32
+        info.hoisted_map.insert(pr.0, sreg); info.hoisted_dsts.push(sreg)
+    }
+    for fa in first_arms {
+        let offs: Vec<u32> = []
+        for pr in st.poly_reads { offs.push(find_slot_for_shape(ic_own_arms(rc.ics[pr.3.to_u64()]), fa.expected_shape) ?? 0u32) }
+        info.hoisted_arms.push(PolyShapeMultiArm { expected_shape: fa.expected_shape, slot_offsets: offs })
+    }
+    info
+}
+
+@derive(Copy)
+priv struct LiveFnTemps { alu: LoopEmitTemps, tmp_box: u32, tmp_arg: u32, tmp_ret: u32 }
+
+priv fn emit_live_fn_op(
+    rc: web_js.RegChunk, pc: u64, temps: LiveFnTemps, obj_regs: Set<u32>,
+    hoisted_poly_map: Map<u64, u32>, mut returns_object: bool, mut instrs: Vec<RegInstr>,
+) -> bool {
+    let op = rc.ops[pc]; let pc32 = pc.to_u32()
+    if emit_i32_common_op(mut instrs, op, temps.alu, 0u64, pc, pc32) || emit_i32_load_op(mut instrs, rc, op) { return true }
+    match op {
+        .Move(dst, src) => {
+            let su = src.to_u32(); let du = dst.to_u32()
+            push_op(mut instrs, if obj_regs.contains(su) { .Move { dst: du, src: su } } else { .MoveI32 { dst: du, src: su } }); true
+        }
+        .GetPropR(dst, obj_r, _, ic_i) => {
+            let du = dst.to_u32(); let ou = obj_r.to_u32()
+            if hoisted_poly_map.get_cloned(pc) is .Some(sreg) {
+                push_op(mut instrs, .UnboxInt32 { dst: du, src: sreg, deopt_pc: pc32 })
+            } else {
+                let ic = rc.ics[ic_i.to_u64()]
+                if ic.count == 1u8 {
+                    push_op(mut instrs, .GuardShape { obj_reg: ou, expected_shape: ic.shape0.to_u64(), deopt_pc: pc32 })
+                    push_op(mut instrs, .LoadSlot { dst: du, obj_reg: ou, slot_offset: ic.slot0, deopt_pc: pc32 })
+                } else {
+                    instrs.push(.GetPropPoly { dst: du, obj_reg: ou, tmp_cmp_reg: temps.alu.tmp_cmp, arms: ic_own_arms(ic), deopt_pc: pc32 })
+                }
+                push_op(mut instrs, .UnboxInt32 { dst: du, src: du, deopt_pc: pc32 })
+            }
+            true
+        }
+        .SetPropR(obj_r, _, val_r, ic_i) => {
+            let ic = rc.ics[ic_i.to_u64()]
+            push_op(mut instrs, .GuardShape { obj_reg: obj_r.to_u32(), expected_shape: ic.shape0.to_u64(), deopt_pc: pc32 })
+            push_op(mut instrs, .BoxInt32 { dst: temps.tmp_box, src: val_r.to_u32() })
+            push_op(mut instrs, .StoreSlot { obj_reg: obj_r.to_u32(), slot_offset: ic.slot0, src: temps.tmp_box, deopt_pc: pc32 }); true
+        }
+        .CallVar1SubRI(dst, arg_r, sub_imm, _, _) => {
+            push_op(mut instrs, .ConstI32 { dst: temps.alu.tmp_imm0, val: sub_imm })
+            push_op(mut instrs, .SubI32Ovf { dst: temps.tmp_arg, lhs: arg_r.to_u32(), rhs: temps.alu.tmp_imm0, deopt_pc: pc32 })
+            push_op(mut instrs, .CallSelf { dst: dst.to_u32(), arg_regs: [temps.tmp_arg], i32_fast: true, deopt_pc: pc32 }); true
+        }
+        .CallVarR(dst, _, arg_base, argc, _) => {
+            let a_regs: Vec<u32> = []
+            for k in 0u32..argc.to_u32() { a_regs.push(arg_base.to_u32() + k) }
+            push_op(mut instrs, .CallSelf { dst: dst.to_u32(), arg_regs: a_regs, i32_fast: true, deopt_pc: pc32 }); true
+        }
+        .AddReturnR(a, b) => {
+            push_op(mut instrs, .AddI32Ovf { dst: temps.tmp_ret, lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 })
+            instrs.push(.Return { reg: temps.tmp_ret, kind: .Int32 }); true
+        }
+        .ReturnR(r) => {
+            let ru = r.to_u32()
+            if obj_regs.contains(ru) { returns_object = true; instrs.push(.Return { reg: ru, kind: .Tagged }) }
+            else { instrs.push(.Return { reg: ru, kind: .Int32 }) }
+            true
+        }
+        .ReturnUndef => {
+            push_op(mut instrs, .ConstTagged { dst: temps.tmp_ret, bits: VAL_UNDEFINED })
+            instrs.push(.Return { reg: temps.tmp_ret, kind: .Tagged }); true
+        }
+        _ => false
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum SnapshotParamTypesOutcome { Valid, Mismatch }
+
+priv fn verify_snapshot_param_types(num_params: u32, param_types: [RegTypeFeedback], obj_regs: Set<u32>) -> SnapshotParamTypesOutcome {
+    for p in 0u32..num_params {
+        let pu = p.to_u64()
+        if pu >= param_types.len { continue }
+        let pt = param_types[pu]
+        if obj_regs.contains(p) { if !(pt is .Object { .. }) { return .Mismatch } }
+        else if pt != .Int32 { return .Mismatch }
+    }
+    .Valid
+}
+
+priv fn emit_live_fn_param_guards(
+    num_params: u32, this_slot_u: Option<u32>, obj_regs: Set<u32>, mono_shapes: Map<u32, u64>,
+    mut obj_param_regs: Vec<u32>, mut ic_guards: Vec<IcGuard>, mut instrs: Vec<RegInstr>,
+) {
+    for p in 0u32..num_params {
+        if obj_regs.contains(p) {
+            obj_param_regs.push(p)
+            if mono_shapes.get_cloned(p) is .Some(sh) { ic_guards.push(IcGuard { kind: .Shape { expected_shape: sh }, reg: p, deopt_pc: 0u32 }) }
+        } else { push_i32_guard(mut ic_guards, mut instrs, p, 0u32) }
+    }
+    if this_slot_u is .Some(ts_u) {
+        obj_param_regs.push(num_params)
+        if mono_shapes.get_cloned(ts_u) is .Some(sh) { ic_guards.push(IcGuard { kind: .Shape { expected_shape: sh }, reg: num_params, deopt_pc: 0u32 }) }
+        if ts_u != num_params { push_op(mut instrs, .Move { dst: ts_u, src: num_params }) }
+    }
+}
+
+priv fn lower_leaf_fn_from_snapshot(snap: ChunkCompileSnapshot, allow_this: bool, recv_shape_hint: u64) -> Option<LiveFnPlan> {
+    let rc = snapshot_to_reg_chunk(snap); let n_ops = rc.ops.len()
+    if n_ops == 0u64 || !rc.is_fast_frame || (!allow_this && rc.this_slot.is_some()) { return .None }
+    let this_slot_u: Option<u32> = if allow_this { match rc.this_slot { .Some(ts) => .Some(ts.to_u32()), .None => .None } } else { .None }
+    let orig_regs = rc.num_regs.to_u32(); let num_params = rc.num_params.to_u32()
+    if orig_regs == 0u32 || orig_regs > 128u32 { return .None }
+    let has_this_param = this_slot_u.is_some()
+    let tier2_arg_count = if has_this_param { num_params + 1u32 } else { num_params }
+    let min_regs = if tier2_arg_count > orig_regs { tier2_arg_count } else { orig_regs }
+    let st = LiveFnScan { obj_regs: Set.new(), mono_shapes: Map.new(), mutates_objects: false, is_self_recursive: false, has_any_jump: false, poly_reads: [] }
+    if this_slot_u is .Some(ts_u) {
+        st.obj_regs.insert(ts_u)
+        if recv_shape_hint != 0u64 { st.mono_shapes.insert(ts_u, recv_shape_hint) }
+    }
+    for pc in 0u64..n_ops { if !scan_live_fn_op(snap, rc, pc, num_params, this_slot_u, mut st) { return .None } }
+    if verify_snapshot_param_types(num_params, snap.feedback.param_types, st.obj_regs) is .Mismatch { return .None }
+    let next_tmp = min_regs + 6u32
+    let hoisted = try_hoist_poly_reads(rc, st, mut next_tmp)
+    let temps = LiveFnTemps { alu: mk_temps(min_regs), tmp_box: min_regs + 3u32, tmp_arg: min_regs + 4u32, tmp_ret: min_regs + 5u32 }
+    if next_tmp > MAX_REGS { return .None }
+    let obj_param_regs: Vec<u32> = []; let ic_guards: Vec<IcGuard> = []; let instrs: Vec<RegInstr> = []
+    emit_live_fn_param_guards(num_params, this_slot_u, st.obj_regs, st.mono_shapes, mut obj_param_regs, mut ic_guards, mut instrs)
+    if hoisted.hoisted_obj is .Some(hobj) {
+        instrs.push(.GetPropsPoly { dst_regs: hoisted.hoisted_dsts, obj_reg: hobj, tmp_cmp_reg: temps.alu.tmp_cmp, arms: hoisted.hoisted_arms, deopt_pc: 0u32 })
+    }
+    let returns_object = false
+    let orig_to_snap: Vec<u32> = Vec.with_capacity(n_ops + 1u64)
+    for pc in 0u64..n_ops {
+        orig_to_snap.push(instrs.len().to_u32())
+        if !emit_live_fn_op(rc, pc, temps, st.obj_regs, hoisted.hoisted_map, mut returns_object, mut instrs) { return .None }
+    }
+    orig_to_snap.push(instrs.len().to_u32())
+    push_op(mut instrs, .ConstTagged { dst: temps.tmp_ret, bits: VAL_UNDEFINED })
+    instrs.push(.Return { reg: temps.tmp_ret, kind: .Tagged })
+    patch_snapshot_jumps(mut instrs, orig_to_snap)
+    let (source_hash, ic_profile_hash) = hash_reg_chunk_code(rc, 0u64, n_ops)
+    let chunk_snap = RegChunkSnapshot {
+        name: sanitize_t2_ident("fn_", snap.chunk_name, snap.cid), reg_count: next_tmp, arg_count: tier2_arg_count
+        instrs, ic_guards, source_hash, ic_profile_hash
+    }
+    let spec_res = try lower_reg_chunk(chunk_snap)
+    let .Ok(spec) = move spec_res else { return .None }
+    if (try verify_fn(spec)).is_err() { return .None }
+    .Some(LiveFnPlan { spec, cid: snap.cid, num_regs: orig_regs, num_params, obj_param_regs, mutates_objects: st.mutates_objects, is_self_recursive: st.is_self_recursive, has_this_param, returns_object })
+}

@@ -1,0 +1,578 @@
+namespace paint
+
+// ---------------------------------------------------------------------------
+// Direct `layout.FragmentTree` -> `DisplayList` Builder (`caps: []`, zero `unsafe`).
+// Walks `FragmentTree.fragments` + `web_html.Arena` + `css.Tree` directly without
+// materializing legacy `DisplayDoc` / `BlockNode` trees, honoring `Mode.HeadlessNoPaint`
+// zero-work early exit, `Mode.HitTestOnly`, and CSS stacking contexts.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct FragLayerEntry {
+    fid: layout.FragId
+    z_index: i32
+    order: u64
+}
+
+priv struct FragLayerScratch {
+    neg_layers: Vec<FragLayerEntry> = []
+    normal_fids: Vec<layout.FragId> = []
+    pos_layers: Vec<FragLayerEntry> = []
+}
+
+priv fn find_direct_child_tag(doc: web_html.Arena, parent: web_html.NodeId, tag: str) -> Option<web_html.NodeId> {
+    let pi = parent.index()
+    if pi >= doc.nodes.len() { return .None }
+    let cur = doc.nodes[pi].first_child
+    while cur is .Some(cid) {
+        let ci = cid.index()
+        if ci >= doc.nodes.len() { break }
+        if doc.nodes[ci].kind is .Element(el) {
+            if el.tag == tag { return .Some(cid) }
+        }
+        cur = doc.nodes[ci].next_sibling
+    }
+    .None
+}
+
+priv fn resolve_fragment_canvas_bg(
+    doc: web_html.Arena,
+    styles: css.Tree,
+) -> (Option<css.Rgba>, Option<u32>) {
+    let n_styles = styles.styles.len()
+    if find_direct_child_tag(doc, web_html.ROOT_NODE, "html") is .Some(hid) {
+        let hi = hid.index()
+        if hi < n_styles {
+            if styles.styles[hi].background is .Some(c) {
+                if c.a > 0 { return (.Some(c), .Some(hid.raw)) }
+            }
+        }
+        if find_direct_child_tag(doc, hid, "body") is .Some(bid) {
+            let bi = bid.index()
+            if bi < n_styles {
+                if styles.styles[bi].background is .Some(c) {
+                    if c.a > 0 { return (.Some(c), .Some(bid.raw)) }
+                }
+            }
+        }
+    }
+    (.None, .None)
+}
+
+priv fn is_interactive_element(el: web_html.ElementData, st: css.ComputedStyle) -> bool {
+    if st.cursor_pointer { return true }
+    let t = el.tag
+    if t == "a" || t == "button" || t == "input" || t == "select" || t == "textarea" || t == "summary" || t == "label" {
+        return true
+    }
+    for a in el.attrs {
+        if web_html.eq_ignore_ascii_case(a.name, "onclick")
+            || web_html.eq_ignore_ascii_case(a.name, "href")
+            || web_html.eq_ignore_ascii_case(a.name, "tabindex") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_direct_fragment_text(doc: web_html.Arena, dom_id: web_html.NodeId) -> str {
+    let idx = dom_id.index()
+    if idx >= doc.nodes.len() { return "" }
+    let raw = web_html.collapse_ws(doc.text_content(dom_id))
+    raw
+}
+
+priv fn frag_is_positioned(st: css.ComputedStyle, pos: css.Position) -> bool {
+    pos != .Static || st.position != .Static || st.z_index != 0
+}
+
+priv fn sort_frag_layers(mut entries: Vec<FragLayerEntry>) {
+    let n = entries.len()
+    if n <= 1 { return }
+    // Insertion sort (small per-container positioned counts, stable on `order`).
+    for i in 1..n {
+        let key = entries[i]
+        let j = i
+        while j > 0 {
+            let prev = entries[j - 1]
+            let swap = prev.z_index > key.z_index || (prev.z_index == key.z_index && prev.order > key.order)
+            if !swap { break }
+            entries[j] = prev
+            j -= 1
+        }
+        entries[j] = key
+    }
+}
+
+@inline
+priv fn frag_child_id(
+    tree: layout.FragmentTree,
+    child_start: u64,
+    use_roots: bool,
+    k: u64,
+) -> layout.FragId {
+    if use_roots { tree.root_frags[k] } else { tree.child_ids[child_start + k] }
+}
+
+priv fn frag_layer_info(
+    f: layout.Fragment,
+    styles: css.Tree,
+) -> (bool, i32) {
+    let di = f.dom_id.index()
+    if di < styles.styles.len() {
+        let st = styles.styles[di]
+        (frag_is_positioned(st, f.position), st.z_index)
+    } else {
+        (f.position != .Static, 0)
+    }
+}
+
+priv fn has_positioned_frag_child(
+    tree: layout.FragmentTree,
+    styles: css.Tree,
+    child_start: u64,
+    count: u64,
+    use_roots: bool,
+) -> bool {
+    let n_frags = tree.fragments.len()
+    for k in 0..count {
+        let fi = frag_child_id(tree, child_start, use_roots, k).index()
+        if fi >= n_frags { continue }
+        let (is_pos, _) = frag_layer_info(tree.fragments[fi], styles)
+        if is_pos { return true }
+    }
+    false
+}
+
+priv fn ensure_layer_scratch(mut stack: Vec<FragLayerScratch>, depth: u64) {
+    let need = depth + 1u64
+    if stack.len() < need {
+        let add = need - stack.len()
+        stack.reserve(add)
+        for _ in 0..add { stack.push(FragLayerScratch {}) }
+    }
+}
+
+priv fn partition_frag_children_into(
+    tree: layout.FragmentTree,
+    styles: css.Tree,
+    child_start: u64,
+    count: u64,
+    use_roots: bool,
+    mut stack: Vec<FragLayerScratch>,
+    depth: u64,
+) {
+    ensure_layer_scratch(mut stack, depth)
+    stack[depth].neg_layers.clear()
+    stack[depth].normal_fids.clear()
+    stack[depth].pos_layers.clear()
+    let n_frags = tree.fragments.len()
+    for k in 0..count {
+        let fid = frag_child_id(tree, child_start, use_roots, k)
+        let fi = fid.index()
+        if fi >= n_frags { continue }
+        let (is_pos, zi) = frag_layer_info(tree.fragments[fi], styles)
+        if !is_pos {
+            stack[depth].normal_fids.push(fid)
+        } else if zi < 0 {
+            stack[depth].neg_layers.push(FragLayerEntry { fid, z_index: zi, order: k })
+        } else {
+            stack[depth].pos_layers.push(FragLayerEntry { fid, z_index: zi, order: k })
+        }
+    }
+    sort_frag_layers(mut stack[depth].neg_layers)
+    sort_frag_layers(mut stack[depth].pos_layers)
+}
+
+priv fn emit_fragment_children(
+    tree: layout.FragmentTree,
+    doc: web_html.Arena,
+    styles: css.Tree,
+    palette: css.Palette,
+    mode: Mode,
+    child_start: u64,
+    child_count: u64,
+    use_roots: bool,
+    shift_x: f32,
+    shift_y: f32,
+    propagated_bg_dom: Option<u32>,
+    mut ops: Vec<Op>,
+    mut svg_count: u64,
+    mut image_count: u64,
+    mut scratch_stack: Vec<FragLayerScratch>,
+    depth: u64,
+) {
+    let count = if use_roots { tree.root_frags.len() } else { child_count }
+    if count == 0 { return }
+
+    // Fast scan to see if any child is positioned/z-indexed (zero allocs in the common static case).
+    if !has_positioned_frag_child(tree, styles, child_start, count, use_roots) {
+        for k in 0..count {
+            let fid = frag_child_id(tree, child_start, use_roots, k)
+            emit_fragment_node(
+                tree, doc, styles, palette, mode, fid, shift_x, shift_y,
+                propagated_bg_dom, mut ops, mut svg_count, mut image_count, mut scratch_stack, depth,
+            )
+        }
+        return
+    }
+
+    partition_frag_children_into(tree, styles, child_start, count, use_roots, mut scratch_stack, depth)
+    let neg_len = scratch_stack[depth].neg_layers.len()
+    for i in 0..neg_len {
+        let fid = scratch_stack[depth].neg_layers[i].fid
+        emit_fragment_node(
+            tree, doc, styles, palette, mode, fid, shift_x, shift_y,
+            propagated_bg_dom, mut ops, mut svg_count, mut image_count, mut scratch_stack, depth,
+        )
+    }
+    let norm_len = scratch_stack[depth].normal_fids.len()
+    for i in 0..norm_len {
+        let fid = scratch_stack[depth].normal_fids[i]
+        emit_fragment_node(
+            tree, doc, styles, palette, mode, fid, shift_x, shift_y,
+            propagated_bg_dom, mut ops, mut svg_count, mut image_count, mut scratch_stack, depth,
+        )
+    }
+    let pos_len = scratch_stack[depth].pos_layers.len()
+    for i in 0..pos_len {
+        let fid = scratch_stack[depth].pos_layers[i].fid
+        emit_fragment_node(
+            tree, doc, styles, palette, mode, fid, shift_x, shift_y,
+            propagated_bg_dom, mut ops, mut svg_count, mut image_count, mut scratch_stack, depth,
+        )
+    }
+}
+
+priv fn emit_fragment_box_decorations(
+    rect: layout.Rect,
+    st: css.ComputedStyle,
+    radius: f32,
+    skip_propagated_bg: bool,
+    mut ops: Vec<Op>,
+) {
+    // 1. Box shadow
+    if st.shadow_color is .Some(sc) {
+        if sc.a > 0 {
+            ops.push(.BoxShadow {
+                rect
+                offset_x: 0.0
+                offset_y: st.shadow_dy
+                blur_radius: nonneg_f32(st.shadow_blur)
+                spread_radius: 0.0
+                color: sc
+                radius
+                inset: false
+            })
+        }
+    }
+    // 2. Background fill
+    if !skip_propagated_bg {
+        if st.background is .Some(bg) {
+            if bg.a > 0 {
+                ops.push(.FillRect { rect, color: bg, radius })
+            }
+        }
+    }
+}
+
+priv fn emit_fragment_text_op(
+    rect: layout.Rect,
+    move text: str,
+    st: css.ComputedStyle,
+    mut ops: Vec<Op>,
+) {
+    if text.is_empty() { return }
+    ops.push(.Text {
+        rect
+        text: move text
+        color: st.color
+        font_size: st.font_size
+        bold: st.font_weight == .Bold
+        italic: st.italic
+        monospace: st.monospace
+        font_family: st.font_family.clone()
+    })
+}
+
+priv fn emit_fragment_element_full(
+    doc: web_html.Arena,
+    frag: layout.Fragment,
+    el: web_html.ElementData,
+    st: css.ComputedStyle,
+    palette: css.Palette,
+    rect: layout.Rect,
+    content_rect: layout.Rect,
+    mut ops: Vec<Op>,
+    mut svg_count: u64,
+    mut image_count: u64,
+) {
+    if el.tag == "hr" {
+        ops.push(.Rule { rect, color: st.border_color ?? palette.border })
+        return
+    }
+    if el.tag == "img" {
+        let src = el.attr("src") ?? ""
+        let alt = el.attr("alt") ?? ""
+        ops.push(.Image { rect, src, alt })
+        image_count += 1
+        return
+    }
+    if el.tag == "svg" {
+        ops.push(.Svg { rect, markup: "<svg></svg>" })
+        svg_count += 1
+        return
+    }
+    if frag.child_count == 0 {
+        let text = collect_direct_fragment_text(doc, frag.dom_id)
+        let t_rect = if content_rect.width > 0.0 && content_rect.height > 0.0 {
+            content_rect
+        } else {
+            rect
+        }
+        emit_fragment_text_op(t_rect, move text, st, mut ops)
+    }
+}
+
+priv fn emit_fragment_dom_node(
+    doc: web_html.Arena,
+    frag: layout.Fragment,
+    st: css.ComputedStyle,
+    palette: css.Palette,
+    rect: layout.Rect,
+    content_rect: layout.Rect,
+    is_full: bool,
+    mut ops: Vec<Op>,
+    mut svg_count: u64,
+    mut image_count: u64,
+) {
+    let di = frag.dom_id.index()
+    if di >= doc.nodes.len() { return }
+    if doc.nodes[di].kind is .Element(el) {
+        if is_interactive_element(el, st) {
+            ops.push(.HitRegion { rect, dom_id: frag.dom_id.raw, tag: el.tag.clone() })
+        }
+        if el.tag == "a" {
+            if el.attr("href") is .Some(href) {
+                ops.push(.LinkOverlay { rect, href })
+            }
+        }
+        if is_full {
+            emit_fragment_element_full(
+                doc, frag, el, st, palette, rect, content_rect, mut ops, mut svg_count, mut image_count,
+            )
+        }
+        return
+    }
+    if is_full {
+        if doc.nodes[di].kind is .Text(raw_t) {
+            let text = web_html.collapse_ws(raw_t)
+            emit_fragment_text_op(rect, move text, st, mut ops)
+        }
+    }
+}
+
+priv fn emit_fragment_border(
+    frag: layout.Fragment,
+    st: css.ComputedStyle,
+    rect: layout.Rect,
+    radius: f32,
+    mut ops: Vec<Op>,
+) {
+    if st.border_style == .None || st.border_style == .Hidden { return }
+    let bw = f32_max(
+        nonneg_f32(st.border_width),
+        f32_max(
+            f32_max(nonneg_f32(frag.border_top), nonneg_f32(frag.border_bottom)),
+            f32_max(nonneg_f32(frag.border_left), nonneg_f32(frag.border_right)),
+        ),
+    )
+    if bw <= 0.0 { return }
+    let bc = st.border_color ?? st.color
+    if bc.a == 0 { return }
+    if st.border_style == .Solid {
+        ops.push(.BorderRect { rect, color: bc, width: bw, radius })
+    } else {
+        ops.push(.StyledBorderRect {
+            rect
+            color: bc
+            width: bw
+            radii: CornerRadii.uniform(radius)
+            style: st.border_style
+        })
+    }
+}
+
+priv fn emit_fragment_node(
+    tree: layout.FragmentTree,
+    doc: web_html.Arena,
+    styles: css.Tree,
+    palette: css.Palette,
+    mode: Mode,
+    fid: layout.FragId,
+    shift_x: f32,
+    shift_y: f32,
+    propagated_bg_dom: Option<u32>,
+    mut ops: Vec<Op>,
+    mut svg_count: u64,
+    mut image_count: u64,
+    mut scratch_stack: Vec<FragLayerScratch>,
+    depth: u64,
+) {
+    let fi = fid.index()
+    if fi >= tree.fragments.len() { return }
+    let frag = tree.fragments[fi]
+    let di = frag.dom_id.index()
+    let st = if di < styles.styles.len() { styles.styles[di].clone() } else { css.ComputedStyle { color: palette.text } }
+
+    if st.opacity <= 0.0 || st.clip_zero || st.display == .None { return }
+
+    let rect = layout.Rect {
+        x: frag.rect.x + shift_x
+        y: frag.rect.y + shift_y
+        width: frag.rect.width
+        height: frag.rect.height
+    }
+    let content_rect = layout.Rect {
+        x: frag.content_rect.x + shift_x
+        y: frag.content_rect.y + shift_y
+        width: frag.content_rect.width
+        height: frag.content_rect.height
+    }
+    let child_shift_x = shift_x + frag.pending_dx
+    let child_shift_y = shift_y + frag.pending_dy
+    let radius = nonneg_f32(st.border_radius)
+    let is_visible = !frag.visibility_hidden && !st.visibility_hidden
+    let is_full = mode == .Full
+
+    let pushed_opacity = is_full && st.opacity < 0.999
+    if pushed_opacity {
+        ops.push(.PushOpacity { alpha: std.num.clamp(st.opacity, 0.0, 1.0) })
+    }
+
+    let pushed_tf = st.translate_x != 0.0 || st.translate_y != 0.0
+    if pushed_tf {
+        ops.push(.PushTransform { tx: st.translate_x, ty: st.translate_y, sx: 1.0, sy: 1.0 })
+    }
+
+    let skip_propagated_bg = match propagated_bg_dom {
+        .Some(raw) => raw == frag.dom_id.raw
+        .None => false
+    }
+
+    let has_visible_area = is_visible && rect.width > 0.0 && rect.height > 0.0
+    if has_visible_area {
+        if is_full {
+            emit_fragment_box_decorations(rect, st, radius, skip_propagated_bg, mut ops)
+        }
+        emit_fragment_dom_node(
+            doc, frag, st, palette, rect, content_rect, is_full, mut ops, mut svg_count, mut image_count,
+        )
+    }
+
+    // 4. Children with optional clip / scroll container scope
+    let is_scroll = st.overflow == .Scroll || st.overflow == .Auto
+    let is_clip = !is_scroll && (frag.overflow_clips || st.overflow == .Hidden)
+    let c0 = frag.child_start.to_u64()
+    let safe_c_len = if c0 <= tree.child_ids.len() {
+        std.num.min(frag.child_count.to_u64(), tree.child_ids.len() - c0)
+    } else {
+        0u64
+    }
+
+    if is_scroll {
+        let ch = f32_max(rect.height, frag.subtree_bounds.height)
+        ops.push(.PushScroll { rect, content_height: ch, dom_id: frag.dom_id.raw, radius })
+    } else if is_clip {
+        let (crect, crad) = compute_overflow_clip_rect_and_radius(rect, radius, st)
+        ops.push(.PushClip { rect: crect, radius: crad })
+    }
+    emit_fragment_children(
+        tree, doc, styles, palette, mode, c0, safe_c_len, false,
+        child_shift_x, child_shift_y, propagated_bg_dom, mut ops, mut svg_count, mut image_count,
+        mut scratch_stack, depth + 1,
+    )
+    if is_scroll {
+        ops.push(.PopScroll)
+    } else if is_clip {
+        ops.push(.PopClip)
+    }
+
+    // 5. Borders painted over children (standard CSS box painting order)
+    if is_full && has_visible_area {
+        emit_fragment_border(frag, st, rect, radius, mut ops)
+    }
+
+    if pushed_tf { ops.push(.PopTransform) }
+    if pushed_opacity { ops.push(.PopOpacity) }
+}
+
+/// Build a `DisplayList` directly from a frozen `layout.FragmentTree`, `web_html.Arena`, and `css.Tree`
+/// with explicit `css.Palette` and `Mode` (`Full`, `HitTestOnly`, or `HeadlessNoPaint`).
+/// Never rebuilds legacy `DisplayDoc` / `BlockNode` trees.
+pub fn build_display_list_from_fragments_with_palette(
+    tree: layout.FragmentTree,
+    doc: web_html.Arena,
+    styles: css.Tree,
+    palette: css.Palette,
+    mode: Mode,
+) -> DisplayList {
+    let (canvas_bg_opt, propagated_bg_dom) = resolve_fragment_canvas_bg(doc, styles)
+    let background = canvas_bg_opt ?? palette.bg
+
+    // Zero-work early exit for headless no-paint mode (0 ops, 0 heap allocations).
+    if mode == .HeadlessNoPaint {
+        return DisplayList {
+            viewport_width: tree.viewport_width
+            content_height: tree.content_height
+            background
+            ops: []
+            svg_count: 0
+            image_count: 0
+        }
+    }
+
+    let est_ops = tree.fragments.len() * 2 + 8
+    let ops: Vec<Op> = Vec.with_capacity(est_ops)
+    let svg_count: u64 = 0
+    let image_count: u64 = 0
+    let scratch_stack: Vec<FragLayerScratch> = []
+
+    if mode == .Full {
+        if canvas_bg_opt is .Some(c) {
+            if c.a > 0 && tree.viewport_width > 0.0 {
+                let canvas_h = f32_max(tree.content_height, 600.0)
+                ops.push(.FillRect {
+                    rect: layout.Rect { x: 0.0, y: 0.0, width: tree.viewport_width, height: canvas_h }
+                    color: c
+                    radius: 0.0
+                })
+            }
+        }
+    }
+
+    emit_fragment_children(
+        tree, doc, styles, palette, mode, 0, 0, true, 0.0, 0.0,
+        propagated_bg_dom, mut ops, mut svg_count, mut image_count, mut scratch_stack, 0,
+    )
+
+    DisplayList {
+        viewport_width: tree.viewport_width
+        content_height: tree.content_height
+        background
+        ops: move ops
+        svg_count
+        image_count
+    }
+}
+
+/// Build a `DisplayList` directly from a frozen `layout.FragmentTree`, `web_html.Arena`, and `css.Tree`
+/// respecting `Mode.HeadlessNoPaint` zero-work early exit, without rebuilding legacy `LayoutBox` trees.
+pub fn build_display_list_from_fragments(
+    tree: layout.FragmentTree,
+    doc: web_html.Arena,
+    styles: css.Tree,
+    mode: Mode,
+) -> DisplayList {
+    build_display_list_from_fragments_with_palette(tree, doc, styles, css.Palette.dark(), mode)
+}

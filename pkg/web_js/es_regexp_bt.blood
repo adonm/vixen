@@ -1,0 +1,603 @@
+namespace web_js
+
+priv fn regexp_needs_bt_group_open(pattern: str, i: u64, has_prop_esc: bool, mut group_has_inner_cap: Vec<bool>) -> bool {
+    let is_cap = true
+    if i + 2 < pattern.len() && pattern.byte(i + 1) == '?' {
+        let c2 = pattern.byte(i + 2)
+        if c2 == '=' || c2 == '!' || c2 == '<' { return true }
+        if (c2 == 'i' || c2 == 'm' || c2 == 's' || c2 == '-') && !has_prop_esc { return true }
+        is_cap = false
+    }
+    if is_cap { for elem in mut group_has_inner_cap { elem = true } }
+    group_has_inner_cap.push(false)
+    false
+}
+priv fn regexp_needs_bt_group_close(pattern: str, i: u64, has_prop_esc: bool, mut group_has_inner_cap: Vec<bool>) -> bool {
+    let had_inner = group_has_inner_cap.try_pop() ?? false
+    if has_prop_esc || i + 1 >= pattern.len() { return false }
+    let nb = pattern.byte(i + 1)
+    if nb != '*' && nb != '+' && nb != '{' { return false }
+    had_inner || pattern.contains("??") || pattern.contains("*?") || pattern.contains("+?")
+}
+priv fn regexp_needs_bt(pattern: str, unicode_mode: bool) -> bool {
+    let n = pattern.len(); let i: u64 = 0; let in_class = false
+    let has_prop_esc = pattern.contains("\\p{") || pattern.contains("\\P{")
+    let group_has_inner_cap: Vec<bool> = []
+    while i < n {
+        let b = pattern.byte(i)
+        if in_class {
+            if b == '\\' && i + 1 < n { i += 2; continue }
+            if b == ']' { in_class = false }
+            i += 1; continue
+        }
+        if b == '[' { in_class = true; i += 1; continue }
+        if b == '\\' && i + 1 < n {
+            let nxt = pattern.byte(i + 1)
+            if (nxt >= '1' && nxt <= '9') || nxt == 'k' { return true }
+            if unicode_mode && (nxt == 'Z' || nxt == 'z' || nxt == 'A') { return true }
+            i += 2; continue
+        }
+        if b == '(' && regexp_needs_bt_group_open(pattern, i, has_prop_esc, mut group_has_inner_cap) { return true }
+        if b == ')' && regexp_needs_bt_group_close(pattern, i, has_prop_esc, mut group_has_inner_cap) { return true }
+        i += 1
+    }
+    false
+}
+priv enum BtNode {
+    Empty, Literal(u32), Dot,
+    CharClass { negated: bool, ranges: Vec<(u32, u32)>, escapes: Vec<u8> },
+    AnchorStart, AnchorEnd, AnchorBufStart, AnchorBufEnd, AnchorBufEndOptNl,
+    WordBoundary(bool), BackRefNum(u32), BackRefName(str), Seq(Vec<u32>), Alt(Vec<u32>),
+    Group { child: u32, cap_idx: u32 }, ModGroup { child: u32, set_mask: u8, clear_mask: u8 },
+    Repeat { child: u32, min: u32, max: u32, greedy: bool, sub_cap_lo: u32, sub_cap_hi: u32 },
+    Lookahead { child: u32, positive: bool }, Lookbehind { child: u32, positive: bool },
+}
+pub struct BtProgram { nodes: Vec<BtNode> = [], root: u32 = 0, num_caps: u32 = 0, cap_names: Vec<str> = [""], distinct_names: Vec<str> = [] }
+priv struct BtParser { pat: str, pos: u64 = 0, opts: RegExpFlags, prog: BtProgram = BtProgram {}, total_caps: u32 = 0, has_named_groups: bool = false }
+priv fn bt_scan_pattern_groups(pat: str) -> (u32, bool) {
+    let n = pat.len(); let i: u64 = 0; let in_class = false; let caps: u32 = 0; let has_named = false
+    while i < n {
+        let b = pat.byte(i)
+        if b == '\\' && i + 1 < n { i += 2; continue }
+        if in_class { if b == ']' { in_class = false }; i += 1; continue }
+        if b == '[' { in_class = true; i += 1; continue }
+        if b == '(' {
+            if i + 1 < n && pat.byte(i + 1) == '?' {
+                if i + 2 < n && pat.byte(i + 2) == '<' {
+                    let is_lb = i + 3 < n && (pat.byte(i + 3) == '=' || pat.byte(i + 3) == '!')
+                    if !is_lb { caps += 1; has_named = true }
+                }
+            } else { caps += 1 }
+        }
+        i += 1
+    }
+    (caps, has_named)
+}
+priv fn BtParser.add_node(mut p: BtParser, move node: BtNode) -> u32 {
+    let id = p.prog.nodes.len().to_u32(); p.prog.nodes.push(move node); id
+}
+priv fn bt_is_line_term(cp: u32) -> bool { cp == 10u32 || cp == 13u32 || cp == 0x2028u32 || cp == 0x2029u32 }
+priv fn bt_is_word(cp: u32) -> bool { (cp >= 48u32 && cp <= 57u32) || (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32) || cp == 95u32 }
+priv fn bt_is_word_ic(cp: u32, unicode_ic: bool) -> bool { bt_is_word(cp) || (unicode_ic && (cp == 0x017Fu32 || cp == 0x212Au32)) }
+priv fn bt_fold_cp(cp: u32, ignore_case: bool) -> u32 { if ignore_case && cp >= 65u32 && cp <= 90u32 { cp + 32u32 } else { cp } }
+priv fn bt_is_space(cp: u32) -> bool {
+    cp == 9u32 || cp == 10u32 || cp == 11u32 || cp == 12u32 || cp == 13u32 || cp == 32u32
+        || cp == 0x00A0u32 || cp == 0x1680u32 || cp == 0x2028u32 || cp == 0x2029u32
+        || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32 || cp == 0xFEFFu32 || (cp >= 0x2000u32 && cp <= 0x200Au32)
+}
+priv fn bt_hex_digit(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u32()) }
+    else if b >= 'a' && b <= 'f' { .Some((b - 'a' + 10).to_u32()) }
+    else if b >= 'A' && b <= 'F' { .Some((b - 'A' + 10).to_u32()) }
+    else { .None }
+}
+priv fn bt_parse_hex_digits(pat: str, start: u64, count: u64) -> Option<u32> {
+    if start + count > pat.len() { return .None }
+    let acc: u32 = 0
+    for k in 0..count {
+        let .Some(d) = bt_hex_digit(pat.byte(start + k)) else { return .None }
+        acc = (acc << 4u32) | d
+    }
+    .Some(acc)
+}
+priv fn bt_parse_braced_unicode_escape(mut p: BtParser) -> Option<u32> {
+    let n = p.pat.len(); let j = p.pos + 1; let acc: u32 = 0; let cnt: u64 = 0
+    while j < n && p.pat.byte(j) != '}' {
+        let .Some(d) = bt_hex_digit(p.pat.byte(j)) else { return .None }
+        acc = (acc << 4u32) | d; cnt += 1; j += 1
+    }
+    if j < n && p.pat.byte(j) == '}' && cnt > 0 && acc <= 0x10FFFFu32 { p.pos = j + 1; return .Some(acc) }
+    .None
+}
+priv fn bt_parse_unicode_escape_cp(mut p: BtParser, umode: bool) -> Option<u32> {
+    if umode && p.pos < p.pat.len() && p.pat.byte(p.pos) == '{' { return bt_parse_braced_unicode_escape(mut p) }
+    if bt_parse_hex_digits(p.pat, p.pos, 4) is .Some(v) { p.pos += 4; return .Some(v) }
+    .Some(117u32)
+}
+priv fn bt_decode_escape_cp(mut p: BtParser) -> Option<u32> {
+    let n = p.pat.len()
+    if p.pos >= n { return .None }
+    let b = p.pat.byte(p.pos); p.pos += 1
+    let umode = p.opts.unicode || p.opts.unicode_sets
+    match b {
+        'n' => return .Some(10u32), 'r' => return .Some(13u32), 't' => return .Some(9u32),
+        'f' => return .Some(12u32), 'v' => return .Some(11u32),
+        '0' => {
+            if !umode && p.pos < n && p.pat.byte(p.pos) >= '0' && p.pat.byte(p.pos) <= '7' {
+                let (oct_cp, next_pos) = parse_re_legacy_octal(p.pat, p.pos - 1); p.pos = next_pos; return .Some(oct_cp)
+            }
+            return .Some(0u32)
+        },
+        'c' if p.pos < n && is_re_ascii_alpha(p.pat.byte(p.pos)) => { let cb = p.pat.byte(p.pos); p.pos += 1; return .Some((cb % 32u8).to_u32()) },
+        'x' => { if bt_parse_hex_digits(p.pat, p.pos, 2) is .Some(v) { p.pos += 2; return .Some(v) }; return .Some(120u32) },
+        'u' => return bt_parse_unicode_escape_cp(mut p, umode),
+        _ => (),
+    }
+    p.pos -= 1; let dec = std.text.decode_char(p.pat, p.pos); p.pos += dec.len; let cp: u32 = dec.c; .Some(cp)
+}
+priv fn bt_decode_class_escape(mut p: BtParser, mut escapes: Vec<u8>) -> Option<u32> fails { Error } {
+    let n = p.pat.len()
+    if p.pos >= n { fail Error.Syntax("Unterminated escape in character class") }
+    let eb = p.pat.byte(p.pos); let umode = p.opts.unicode || p.opts.unicode_sets
+    if is_re_short_class_esc(eb) { escapes.push(eb); p.pos += 1; return .None }
+    if eb == 'b' { p.pos += 1; return .Some(8u32) }
+    if !umode && eb == 'c' {
+        if p.pos + 1 < n && is_re_class_ctrl_letter(p.pat.byte(p.pos + 1)) {
+            let cb = p.pat.byte(p.pos + 1); p.pos += 2; return .Some((cb % 32u8).to_u32())
+        }
+        return .Some(92u32)
+    }
+    if !umode && eb >= '0' && eb <= '7' { let (oct_cp, next_pos) = parse_re_legacy_octal(p.pat, p.pos); p.pos = next_pos; return .Some(oct_cp) }
+    if !umode && (eb == '8' || eb == '9') { p.pos += 1; return .Some(eb.to_u32()) }
+    bt_decode_escape_cp(mut p)
+}
+priv fn bt_parse_class_atom(mut p: BtParser, mut escapes: Vec<u8>) -> Option<u32> fails { Error } {
+    if p.pat.byte(p.pos) == '\\' { p.pos += 1; return bt_decode_class_escape(mut p, mut escapes)? }
+    let dec = std.text.decode_char(p.pat, p.pos); p.pos += dec.len; let cp: u32 = dec.c; .Some(cp)
+}
+priv fn bt_parse_class(mut p: BtParser) -> u32 fails { Error } {
+    let n = p.pat.len(); p.pos += 1
+    let negated = p.pos < n && p.pat.byte(p.pos) == '^'
+    if negated { p.pos += 1 }
+    let ranges: Vec<(u32, u32)> = []; let escapes: Vec<u8> = []
+    while p.pos < n && p.pat.byte(p.pos) != ']' {
+        let lo_cp = bt_parse_class_atom(mut p, mut escapes)?
+        let has_dash = p.pos + 1 < n && p.pat.byte(p.pos) == '-' && p.pat.byte(p.pos + 1) != ']'
+        if lo_cp is .Some(lo) {
+            if !has_dash { ranges.push((lo, lo)); continue }
+            p.pos += 1
+            if bt_parse_class_atom(mut p, mut escapes)? is .Some(hi) {
+                if hi < lo { fail Error.Syntax("Range out of order in character class") }
+                ranges.push((lo, hi))
+            } else { ranges.push((lo, lo)); ranges.push((45u32, 45u32)) }
+        } else if has_dash {
+            p.pos += 1; ranges.push((45u32, 45u32))
+            if bt_parse_class_atom(mut p, mut escapes)? is .Some(hi) { ranges.push((hi, hi)) }
+        }
+    }
+    if p.pos >= n || p.pat.byte(p.pos) != ']' { fail Error.Syntax("Unterminated character class") }
+    p.pos += 1
+    p.add_node(.CharClass { negated, ranges: move ranges, escapes: move escapes })
+}
+priv fn bt_expect_close_paren(mut p: BtParser, msg: str) fails { Error } {
+    if p.pos >= p.pat.len() || p.pat.byte(p.pos) != ')' { fail Error.Syntax(msg.clone()) }
+    p.pos += 1
+}
+priv fn bt_parse_mod_group(mut p: BtParser) -> u32 fails { Error } {
+    let n = p.pat.len(); let set_mask: u8 = 0u8; let clear_mask: u8 = 0u8; let in_rem = false
+    while p.pos < n && p.pat.byte(p.pos) != ':' {
+        match p.pat.byte(p.pos) {
+            '-' => { in_rem = true },
+            'i' => { if in_rem { clear_mask |= 1u8 } else { set_mask |= 1u8 } },
+            'm' => { if in_rem { clear_mask |= 2u8 } else { set_mask |= 2u8 } },
+            's' => { if in_rem { clear_mask |= 4u8 } else { set_mask |= 4u8 } },
+            _ => (),
+        }
+        p.pos += 1
+    }
+    if p.pos >= n { fail Error.Syntax("Unterminated modifier group") }
+    p.pos += 1; let inner = bt_parse_disjunction(mut p)?; bt_expect_close_paren(mut p, "Unterminated modifier group")?
+    p.add_node(.ModGroup { child: inner, set_mask, clear_mask })
+}
+priv fn bt_parse_angle_group(mut p: BtParser) -> u32 fails { Error } {
+    p.pos += 1
+    if p.pos >= p.pat.len() { fail Error.Syntax("Invalid group") }
+    let c3 = p.pat.byte(p.pos)
+    if c3 == '=' || c3 == '!' {
+        p.pos += 1; let inner = bt_parse_disjunction(mut p)?; bt_expect_close_paren(mut p, "Unterminated lookbehind")?
+        return p.add_node(.Lookbehind { child: inner, positive: c3 == '=' })
+    }
+    let (gname, next_pos) = parse_regexp_group_name(p.pat, p.pos)?; p.pos = next_pos
+    p.prog.num_caps += 1; let cap_idx = p.prog.num_caps
+    p.prog.cap_names.push(gname.clone())
+    if !p.prog.distinct_names.contains(gname) { p.prog.distinct_names.push(move gname) }
+    let inner = bt_parse_disjunction(mut p)?; bt_expect_close_paren(mut p, "Unterminated named group")?
+    p.add_node(.Group { child: inner, cap_idx })
+}
+priv fn bt_parse_group(mut p: BtParser) -> u32 fails { Error } {
+    p.pos += 1
+    if p.pos < p.pat.len() && p.pat.byte(p.pos) == '?' {
+        p.pos += 1
+        if p.pos >= p.pat.len() { fail Error.Syntax("Invalid group") }
+        let c2 = p.pat.byte(p.pos)
+        if c2 == ':' { p.pos += 1; let inner = bt_parse_disjunction(mut p)?; bt_expect_close_paren(mut p, "Unterminated group")?; return inner }
+        if c2 == '=' || c2 == '!' {
+            p.pos += 1; let inner = bt_parse_disjunction(mut p)?; bt_expect_close_paren(mut p, "Unterminated lookahead")?
+            return p.add_node(.Lookahead { child: inner, positive: c2 == '=' })
+        }
+        if c2 == '<' { return bt_parse_angle_group(mut p)? }
+        return bt_parse_mod_group(mut p)?
+    }
+    p.prog.num_caps += 1; let cap_idx = p.prog.num_caps; p.prog.cap_names.push("")
+    let inner = bt_parse_disjunction(mut p)?; bt_expect_close_paren(mut p, "Unterminated capturing group")?
+    p.add_node(.Group { child: inner, cap_idx })
+}
+priv fn bt_parse_decimal_escape(mut p: BtParser, eb: u8, umode: bool) -> u32 fails { Error } {
+    let n = p.pat.len(); let scan = p.pos; let num: u32 = 0
+    while scan < n && p.pat.byte(scan) >= '0' && p.pat.byte(scan) <= '9' {
+        if num < 1000000u32 { num = num * 10u32 + (p.pat.byte(scan) - '0').to_u32() }
+        scan += 1
+    }
+    if num <= p.total_caps { p.pos = scan; return p.add_node(.BackRefNum(num)) }
+    if !umode {
+        if eb <= '7' { let (oct_cp, next_pos) = parse_re_legacy_octal(p.pat, p.pos); p.pos = next_pos; return p.add_node(.Literal(oct_cp)) }
+        p.pos += 1; return p.add_node(.Literal(eb.to_u32()))
+    }
+    fail Error.Syntax("Invalid decimal escape")
+}
+priv fn bt_parse_backslash_atom(mut p: BtParser) -> u32 fails { Error } {
+    let n = p.pat.len(); p.pos += 1
+    if p.pos >= n { fail Error.Syntax("Trailing backslash") }
+    let eb = p.pat.byte(p.pos); let umode = p.opts.unicode || p.opts.unicode_sets
+    match eb {
+        'b' => { p.pos += 1; return p.add_node(.WordBoundary(true)) },
+        'B' => { p.pos += 1; return p.add_node(.WordBoundary(false)) },
+        'A' if umode => { p.pos += 1; return p.add_node(.AnchorBufStart) },
+        'z' if umode => { p.pos += 1; return p.add_node(.AnchorBufEnd) },
+        'Z' if umode => { p.pos += 1; return p.add_node(.AnchorBufEndOptNl) },
+        'd' | 'D' | 'w' | 'W' | 's' | 'S' => { p.pos += 1; return p.add_node(.CharClass { negated: false, ranges: [], escapes: [eb] }) },
+        'c' => {
+            if p.pos + 1 < n && is_re_ascii_alpha(p.pat.byte(p.pos + 1)) { let cb = p.pat.byte(p.pos + 1); p.pos += 2; return p.add_node(.Literal((cb % 32u8).to_u32())) }
+            if !umode { return p.add_node(.Literal(92u32)) }
+            fail Error.Syntax("Invalid control escape")
+        },
+        d if d >= '1' && d <= '9' => return bt_parse_decimal_escape(mut p, eb, umode)?,
+        'k' => {
+            if (umode || p.has_named_groups) && p.pos + 1 < n && p.pat.byte(p.pos + 1) == '<' {
+                let (gname, next_pos) = parse_regexp_group_name(p.pat, p.pos + 2)?; p.pos = next_pos; return p.add_node(.BackRefName(move gname))
+            }
+            if !umode && !p.has_named_groups { p.pos += 1; return p.add_node(.Literal(107u32)) }
+        },
+        _ => (),
+    }
+    let .Some(cp) = bt_decode_escape_cp(mut p) else { fail Error.Syntax("Invalid escape sequence") }
+    p.add_node(.Literal(cp))
+}
+priv fn bt_parse_atom(mut p: BtParser) -> u32 fails { Error } {
+    match p.pat.byte(p.pos) {
+        '^' => { p.pos += 1; p.add_node(.AnchorStart) }, '$' => { p.pos += 1; p.add_node(.AnchorEnd) },
+        '.' => { p.pos += 1; p.add_node(.Dot) }, '[' => bt_parse_class(mut p)?,
+        '(' => bt_parse_group(mut p)?, '\\' => bt_parse_backslash_atom(mut p)?,
+        _ => { let dec = std.text.decode_char(p.pat, p.pos); p.pos += dec.len; p.add_node(.Literal(dec.c)) },
+    }
+}
+priv fn bt_parse_quant_u32(mut p: BtParser) -> (u32, bool) {
+    let n = p.pat.len(); let start = p.pos; let val_u64: u64 = 0
+    while p.pos < n && p.pat.byte(p.pos) >= '0' && p.pat.byte(p.pos) <= '9' {
+        let d = (p.pat.byte(p.pos) - '0').to_u64()
+        val_u64 = if val_u64 < 429496729u64 { val_u64 * 10u64 + d } else { 0xFFFFFFFEu64 }
+        p.pos += 1
+    }
+    (val_u64.to_u32(), p.pos > start)
+}
+priv fn bt_parse_brace_quantifier(mut p: BtParser) -> Option<(u32, u32)> fails { Error } {
+    let n = p.pat.len(); let save = p.pos; p.pos += 1
+    let (v1, has_d1) = bt_parse_quant_u32(mut p)
+    if !has_d1 || p.pos >= n { p.pos = save; return .None }
+    if p.pat.byte(p.pos) == '}' { p.pos += 1; return .Some((v1, v1)) }
+    if p.pat.byte(p.pos) != ',' { p.pos = save; return .None }
+    p.pos += 1
+    if p.pos < n && p.pat.byte(p.pos) == '}' { p.pos += 1; return .Some((v1, 0xFFFFFFFFu32)) }
+    let (v2, has_d2) = bt_parse_quant_u32(mut p)
+    if has_d2 && p.pos < n && p.pat.byte(p.pos) == '}' {
+        p.pos += 1
+        if v2 < v1 { fail Error.Syntax("Numbers out of order in quantifier") }
+        return .Some((v1, v2))
+    }
+    p.pos = save; .None
+}
+priv fn bt_parse_quantifier(mut p: BtParser) -> Option<(u32, u32)> fails { Error } {
+    if p.pos >= p.pat.len() { return .None }
+    match p.pat.byte(p.pos) {
+        '*' => { p.pos += 1; .Some((0u32, 0xFFFFFFFFu32)) }, '+' => { p.pos += 1; .Some((1u32, 0xFFFFFFFFu32)) },
+        '?' => { p.pos += 1; .Some((0u32, 1u32)) }, '{' => bt_parse_brace_quantifier(mut p)?, _ => .None,
+    }
+}
+priv fn bt_parse_term(mut p: BtParser) -> u32 fails { Error } {
+    let cap_before = p.prog.num_caps; let atom = bt_parse_atom(mut p)?; let cap_after = p.prog.num_caps
+    let .Some((min, max)) = bt_parse_quantifier(mut p)? else { return atom }
+    let greedy = true
+    if p.pos < p.pat.len() && p.pat.byte(p.pos) == '?' { greedy = false; p.pos += 1 }
+    let sub_lo = if cap_after > cap_before { cap_before + 1u32 } else { 0u32 }
+    let sub_hi = if cap_after > cap_before { cap_after } else { 0u32 }
+    p.add_node(.Repeat { child: atom, min, max, greedy, sub_cap_lo: sub_lo, sub_cap_hi: sub_hi })
+}
+priv fn bt_parse_alternative(mut p: BtParser) -> u32 fails { Error } {
+    let n = p.pat.len(); let items: Vec<u32> = []
+    while p.pos < n { let b = p.pat.byte(p.pos); if b == '|' || b == ')' { break }; items.push(bt_parse_term(mut p)?) }
+    if items.is_empty() { return p.add_node(.Empty) }
+    if items.len() == 1 { return items[0] }
+    p.add_node(.Seq(move items))
+}
+priv fn bt_parse_disjunction(mut p: BtParser) -> u32 fails { Error } {
+    let branches: Vec<u32> = [bt_parse_alternative(mut p)?]
+    while p.pos < p.pat.len() && p.pat.byte(p.pos) == '|' { p.pos += 1; branches.push(bt_parse_alternative(mut p)?) }
+    if branches.len() == 1 { return branches[0] }
+    p.add_node(.Alt(move branches))
+}
+priv fn bt_parse_pattern(pattern: str, opts: RegExpFlags) -> BtProgram fails { Error } {
+    let (total_caps, has_named_groups) = bt_scan_pattern_groups(pattern)
+    let p = BtParser { pat: pattern.clone(), pos: 0, opts, prog: BtProgram {}, total_caps, has_named_groups }
+    let root = bt_parse_disjunction(mut p)?
+    if p.pos != pattern.len() { fail Error.Syntax("Unexpected character in regular expression") }
+    p.prog.root = root; p.prog
+}
+@derive(Copy)
+priv enum BtTask {
+    MatchNode { nid: u32, dir: i32 }, CloseCap { cap_idx: u32, start_pos: u64, dir: i32 },
+    RepeatStep { nid: u32, dir: i32, count: u32, prev_pos: u64 }, RestoreFlags { prev_i: bool, prev_m: bool, prev_s: bool },
+}
+priv fn bt_match_class_cp(cp: u32, negated: bool, ranges: Vec<(u32, u32)>, escapes: Vec<u8>, ignore_case: bool, unicode_ic: bool) -> bool {
+    let fcp = bt_fold_cp(cp, ignore_case)
+    let hit = for r in ranges {
+        if (cp >= r.0 && cp <= r.1) || (ignore_case && fcp >= bt_fold_cp(r.0, true) && fcp <= bt_fold_cp(r.1, true)) { break true }
+    } else { false }
+    let final_hit = if hit { true } else {
+        for e in escapes {
+            let m = match e {
+                'd' => cp >= 48u32 && cp <= 57u32, 'D' => !(cp >= 48u32 && cp <= 57u32),
+                'w' => bt_is_word_ic(cp, unicode_ic), 'W' => !bt_is_word_ic(cp, unicode_ic),
+                's' => bt_is_space(cp), 'S' => !bt_is_space(cp), _ => false,
+            }
+            if m { break true }
+        } else { false }
+    }
+    if negated { !final_hit } else { final_hit }
+}
+priv fn bt_match_backref_span(cps: [u32], cur_pos: u64, dir: i32, clo: u64, chi: u64, ignore_case: bool) -> Option<u64> {
+    let mlen = chi - clo
+    let (base, next_pos): (u64, u64) = if dir >= 0 {
+        if cur_pos + mlen > cps.len() { return .None }; (cur_pos, cur_pos + mlen)
+    } else {
+        if cur_pos < mlen { return .None }; (cur_pos - mlen, cur_pos - mlen)
+    }
+    for j in 0..mlen { if bt_fold_cp(cps[base + j], ignore_case) != bt_fold_cp(cps[clo + j], ignore_case) { return .None } }
+    .Some(next_pos)
+}
+priv enum BtStepOutcome { Continue, Fail, Matched(u64, Vec<Option<(u64, u64)>>) }
+@inline(always)
+priv fn bt_clear_sub_caps(mut caps: Vec<Option<(u64, u64)>>, sub_cap_lo: u32, sub_cap_hi: u32) {
+    if sub_cap_lo == 0u32 { return }
+    for ci in sub_cap_lo.to_u64()..=sub_cap_hi.to_u64() { if ci < caps.len() { caps[ci] = .None } }
+}
+@inline(always)
+priv fn bt_push_repeat_iter(mut caps: Vec<Option<(u64, u64)>>, mut tasks: Vec<BtTask>, sub_lo: u32, sub_hi: u32, nid: u32, child: u32, dir: i32, count: u32, cur_pos: u64) {
+    bt_clear_sub_caps(mut caps, sub_lo, sub_hi)
+    tasks.push(.RepeatStep { nid, dir, count: count + 1u32, prev_pos: cur_pos })
+    tasks.push(.MatchNode { nid: child, dir })
+}
+@inline(always)
+priv fn bt_step_char_pos(cur_pos: u64, n: u64, dir: i32) -> Option<(u64, u64)> {
+    if dir >= 0 { if cur_pos >= n { .None } else { .Some((cur_pos, cur_pos + 1)) } }
+    else { if cur_pos == 0 { .None } else { .Some((cur_pos - 1, cur_pos - 1)) } }
+}
+@inline(always)
+priv fn bt_apply_mod_flags(mut cur_opts: RegExpFlags, set_mask: u8, clear_mask: u8) {
+    if (set_mask & 1u8) != 0u8 { cur_opts.ignore_case = true }; if (clear_mask & 1u8) != 0u8 { cur_opts.ignore_case = false }
+    if (set_mask & 2u8) != 0u8 { cur_opts.multiline = true }; if (clear_mask & 2u8) != 0u8 { cur_opts.multiline = false }
+    if (set_mask & 4u8) != 0u8 { cur_opts.dot_all = true }; if (clear_mask & 4u8) != 0u8 { cur_opts.dot_all = false }
+}
+priv fn bt_find_named_cap(prog: BtProgram, caps: [Option<(u64, u64)>], nm: str) -> Option<(u64, u64)> {
+    for gi in 1..prog.cap_names.len() { if prog.cap_names[gi] == nm && caps[gi] is .Some(sp) { return .Some(sp) } }
+    .None
+}
+@inline(always)
+priv fn bt_match_anchor_node(node: BtNode, cur_opts: RegExpFlags, cps: [u32], cur_pos: u64) -> bool {
+    let n = cps.len
+    match node {
+        .AnchorStart => cur_pos == 0 || (cur_opts.multiline && cur_pos > 0 && bt_is_line_term(cps[cur_pos - 1])),
+        .AnchorEnd => cur_pos == n || (cur_opts.multiline && cur_pos < n && bt_is_line_term(cps[cur_pos])),
+        .AnchorBufStart => cur_pos == 0, .AnchorBufEnd => cur_pos == n,
+        .AnchorBufEndOptNl => cur_pos == n || (cur_pos + 1 == n && bt_is_line_term(cps[cur_pos])) || (cur_pos + 2 == n && cps[cur_pos] == 13u32 && cps[cur_pos + 1] == 10u32),
+        .WordBoundary(is_b) => {
+            let uic = cur_opts.ignore_case && (cur_opts.unicode || cur_opts.unicode_sets)
+            ((cur_pos > 0 && bt_is_word_ic(cps[cur_pos - 1], uic)) != (cur_pos < n && bt_is_word_ic(cps[cur_pos], uic))) == is_b
+        },
+        _ => true,
+    }
+}
+@inline(always)
+priv fn bt_match_leaf_node(node: BtNode, prog: BtProgram, cur_opts: RegExpFlags, cps: [u32], mut cur_pos: u64, caps: [Option<(u64, u64)>], dir: i32) -> bool {
+    match node {
+        .Empty => true,
+        .Literal(want) => {
+            let .Some((ci, np)) = bt_step_char_pos(cur_pos, cps.len, dir) else { return false }
+            if bt_fold_cp(cps[ci], cur_opts.ignore_case) != bt_fold_cp(want, cur_opts.ignore_case) { return false }
+            cur_pos = np; true
+        },
+        .Dot => {
+            let .Some((ci, np)) = bt_step_char_pos(cur_pos, cps.len, dir) else { return false }
+            if !cur_opts.dot_all && bt_is_line_term(cps[ci]) { return false }
+            cur_pos = np; true
+        },
+        .CharClass { negated, ranges, escapes } => {
+            let .Some((ci, np)) = bt_step_char_pos(cur_pos, cps.len, dir) else { return false }
+            let uic = cur_opts.ignore_case && (cur_opts.unicode || cur_opts.unicode_sets)
+            if !bt_match_class_cp(cps[ci], negated, ranges, escapes, cur_opts.ignore_case, uic) { return false }
+            cur_pos = np; true
+        },
+        .AnchorStart | .AnchorEnd | .AnchorBufStart | .AnchorBufEnd | .AnchorBufEndOptNl | .WordBoundary(_) => bt_match_anchor_node(node, cur_opts, cps, cur_pos),
+        .BackRefNum(k) => {
+            let ki = k.to_u64()
+            if ki < caps.len && caps[ki] is .Some((clo, chi)) {
+                let .Some(np) = bt_match_backref_span(cps, cur_pos, dir, clo, chi, cur_opts.ignore_case) else { return false }
+                cur_pos = np
+            }
+            true
+        },
+        .BackRefName(nm) => {
+            if bt_find_named_cap(prog, caps, nm) is .Some((clo, chi)) {
+                let .Some(np) = bt_match_backref_span(cps, cur_pos, dir, clo, chi, cur_opts.ignore_case) else { return false }
+                cur_pos = np
+            }
+            true
+        },
+        _ => true,
+    }
+}
+priv fn bt_handle_repeat_step(prog: BtProgram, cur_opts: RegExpFlags, cps: Vec<u32>, cur_pos: u64, nid: u32, dir: i32, count: u32, prev_pos: u64, mut caps: Vec<Option<(u64, u64)>>, mut tasks: Vec<BtTask>, mut steps: u64) -> BtStepOutcome {
+    let .Repeat { child, min, max, greedy, sub_cap_lo, sub_cap_hi } = prog.nodes[nid.to_u64()] else { return .Fail }
+    if count > min && cur_pos == prev_pos { return .Fail }
+    if count < min { bt_push_repeat_iter(mut caps, mut tasks, sub_cap_lo, sub_cap_hi, nid, child, dir, count, cur_pos); return .Continue }
+    if count == max { return .Continue }
+    if greedy {
+        let try_caps = caps.clone(); let try_tasks = tasks.clone()
+        bt_push_repeat_iter(mut try_caps, mut try_tasks, sub_cap_lo, sub_cap_hi, nid, child, dir, count, cur_pos)
+        if bt_run(prog, cur_opts, cps, cur_pos, move try_caps, move try_tasks, mut steps) is .Some((ep, rc)) { return .Matched(ep, move rc) }
+        return .Continue
+    }
+    let skip_caps = caps.clone(); let skip_tasks = tasks.clone()
+    if bt_run(prog, cur_opts, cps, cur_pos, move skip_caps, move skip_tasks, mut steps) is .Some((ep, rc)) { return .Matched(ep, move rc) }
+    bt_push_repeat_iter(mut caps, mut tasks, sub_cap_lo, sub_cap_hi, nid, child, dir, count, cur_pos)
+    .Continue
+}
+priv fn bt_push_seq_tasks(items: [u32], dir: i32, mut tasks: Vec<BtTask>) {
+    if dir >= 0 {
+        loop (k: u64 = items.len) { if k == 0 { break }; let idx = k - 1; tasks.push(.MatchNode { nid: items[idx], dir }); continue(idx) }
+    } else {
+        for idx in 0..items.len { tasks.push(.MatchNode { nid: items[idx], dir }) }
+    }
+}
+priv fn bt_run_alt(prog: BtProgram, cur_opts: RegExpFlags, cps: Vec<u32>, cur_pos: u64, caps: Vec<Option<(u64, u64)>>, tasks: Vec<BtTask>, branches: [u32], dir: i32, mut steps: u64) -> Option<(u64, Vec<Option<(u64, u64)>>)> {
+    for bi in 0..branches.len {
+        let b_caps = caps.clone(); let b_tasks = tasks.clone(); b_tasks.push(.MatchNode { nid: branches[bi], dir })
+        if bt_run(prog, cur_opts, cps, cur_pos, move b_caps, move b_tasks, mut steps) is .Some(res) { return .Some(move res) }
+    }
+    .None
+}
+priv fn bt_run_lookaround(prog: BtProgram, cur_opts: RegExpFlags, cps: Vec<u32>, cur_pos: u64, mut caps: Vec<Option<(u64, u64)>>, child: u32, positive: bool, dir: i32, mut steps: u64) -> bool {
+    let sub_caps = caps.clone(); let sub_tasks: Vec<BtTask> = [.MatchNode { nid: child, dir }]
+    let sub_res = bt_run(prog, cur_opts, cps, cur_pos, move sub_caps, move sub_tasks, mut steps)
+    if positive { let .Some((_, nc)) = move sub_res else { return false }; caps = move nc; return true }
+    sub_res.is_none()
+}
+priv fn bt_run(prog: BtProgram, opts: RegExpFlags, cps: Vec<u32>, pos: u64, move caps: Vec<Option<(u64, u64)>>, move tasks: Vec<BtTask>, mut steps: u64) -> Option<(u64, Vec<Option<(u64, u64)>>)> {
+    let cur_pos = pos; let cur_opts = opts
+    while !tasks.is_empty() {
+        steps += 1; if steps > 2_000_000u64 { return .None }
+        let .Some(task) = tasks.try_pop() else { break }
+        match task {
+            .RestoreFlags { prev_i, prev_m, prev_s } => { cur_opts.ignore_case = prev_i; cur_opts.multiline = prev_m; cur_opts.dot_all = prev_s },
+            .CloseCap { cap_idx, start_pos, dir } => {
+                let ci = cap_idx.to_u64()
+                if ci < caps.len() { caps[ci] = if dir >= 0 { .Some((start_pos, cur_pos)) } else { .Some((cur_pos, start_pos)) } }
+            },
+            .RepeatStep { nid, dir, count, prev_pos } => match bt_handle_repeat_step(prog, cur_opts, cps, cur_pos, nid, dir, count, prev_pos, mut caps, mut tasks, mut steps) {
+                .Continue => continue, .Fail => return .None, .Matched(ep, rc) => return .Some((ep, move rc)),
+            },
+            .MatchNode { nid, dir } => match prog.nodes[nid.to_u64()] {
+                .Seq(items) => bt_push_seq_tasks(items, dir, mut tasks),
+                .Alt(branches) => return bt_run_alt(prog, cur_opts, cps, cur_pos, caps, tasks, branches, dir, mut steps),
+                .Group { child, cap_idx } => {
+                    if cap_idx > 0u32 { tasks.push(.CloseCap { cap_idx, start_pos: cur_pos, dir }) }
+                    tasks.push(.MatchNode { nid: child, dir })
+                },
+                .ModGroup { child, set_mask, clear_mask } => {
+                    tasks.push(.RestoreFlags { prev_i: cur_opts.ignore_case, prev_m: cur_opts.multiline, prev_s: cur_opts.dot_all })
+                    bt_apply_mod_flags(mut cur_opts, set_mask, clear_mask); tasks.push(.MatchNode { nid: child, dir })
+                },
+                .Repeat { .. } => tasks.push(.RepeatStep { nid, dir, count: 0u32, prev_pos: 0xFFFFFFFFFFFFFFFFu64 }),
+                .Lookahead { child, positive } => { if !bt_run_lookaround(prog, cur_opts, cps, cur_pos, mut caps, child, positive, 1, mut steps) { return .None } },
+                .Lookbehind { child, positive } => { if !bt_run_lookaround(prog, cur_opts, cps, cur_pos, mut caps, child, positive, -1, mut steps) { return .None } },
+                _ => { if !bt_match_leaf_node(prog.nodes[nid.to_u64()], prog, cur_opts, cps.view_of(), mut cur_pos, caps.view_of(), dir) { return .None } },
+            },
+        }
+    }
+    .Some((cur_pos, move caps))
+}
+priv fn bt_build_program(pattern: str, opts: RegExpFlags) -> BtProgram fails { Error } {
+    let bt_pat = if pattern.contains("\\p{") || pattern.contains("\\P{") {
+        translate_js_regexp_pattern(pattern, opts.dot_all, opts.unicode, opts.unicode_sets, opts.ignore_case)
+    } else { pattern.clone() }
+    bt_parse_pattern(bt_pat, opts)?
+}
+
+@derive(Copy, Eq)
+pub struct BtMatchFlags { pub sticky: bool = false, pub real_pua: bool = false }
+
+priv fn bt_match_at_fresh(pattern: str, opts: RegExpFlags, input: str, start_byte: u64, flags: BtMatchFlags) -> Option<JsRegExpMatch> {
+    let prog = match try bt_build_program(pattern, opts) { .Ok(p) => p, .Err(_) => return .None }
+    bt_match_at(prog, opts, input, start_byte, flags)
+}
+
+priv fn bt_match_at(prog: BtProgram, opts: RegExpFlags, input: str, start_byte: u64, flags: BtMatchFlags) -> Option<JsRegExpMatch> {
+    let sticky = flags.sticky; let real_pua = flags.real_pua
+    let cps: Vec<u32> = []; let byte_offs: Vec<u64> = []; let bi: u64 = 0; let start_cp: u64 = 0; let found_start = false
+    while bi < input.len() {
+        if !found_start && bi >= start_byte { start_cp = cps.len(); found_start = true }
+        byte_offs.push(bi)
+        let dec = std.text.decode_char(input, bi); let cp_raw: u32 = dec.c
+        let cp: u32 = if real_pua && cp_raw >= 0x10F000u32 && cp_raw <= 0x10F7FFu32 { 0xF0000u32 + (cp_raw - 0x10F000u32) } else { cp_raw }
+        cps.push(cp); bi += dec.len
+    }
+    byte_offs.push(input.len())
+    if !found_start { if start_byte > input.len() { return .None }; start_cp = cps.len() }
+    let cap_count = prog.num_caps.to_u64() + 1; let max_try = if sticky { start_cp } else { cps.len() }; let steps: u64 = 0
+    for try_pos in start_cp..=max_try {
+        let caps: Vec<Option<(u64, u64)>> = Vec.with_capacity(cap_count)
+        for _ in 0..cap_count { caps.push(.None) }
+        let tasks: Vec<BtTask> = [.MatchNode { nid: prog.root, dir: 1 }]
+        if bt_run(prog, opts, cps, try_pos, move caps, move tasks, mut steps) is .Some((end_cp, res_caps)) {
+            let byte_spans: Vec<Option<(u64, u64)>> = Vec.with_capacity(cap_count)
+            byte_spans.push(.Some((byte_offs[try_pos], byte_offs[end_cp])))
+            for gi in 1..cap_count {
+                match res_caps[gi] { .Some((lo_c, hi_c)) => byte_spans.push(.Some((byte_offs[lo_c], byte_offs[hi_c]))), .None => byte_spans.push(.None) }
+            }
+            return .Some(JsRegExpMatch { spans: move byte_spans, group_names: prog.cap_names.clone(), distinct_names: prog.distinct_names.clone() })
+        }
+    }
+    .None
+}
+
+priv fn bt_match_digest(m: Option<JsRegExpMatch>) -> str {
+    match m {
+        .None => "none",
+        .Some(mm) => {
+            let out = "m"
+            for sp in mm.spans {
+                match sp { .Some((lo, hi)) => { out.push(":${lo}-${hi}") }, .None => out.push(":-") }
+            }
+            out.push("|")
+            for nm in mm.group_names { out.push("$nm,") }
+            out.push("/")
+            for nm in mm.distinct_names { out.push("$nm,") }
+            out
+        }
+    }
+}
+
+/// Fresh-parse match digest for differential tests against the cached program path.
+pub fn bt_match_digest_fresh(pattern: str, opts: RegExpFlags, input: str, start_byte: u64, flags: BtMatchFlags) -> str {
+    bt_match_digest(bt_match_at_fresh(pattern, opts, input, start_byte, flags))
+}
+
+/// Cached-program match digest using the program stored on the heap RegExp record.
+pub fn bt_match_digest_cached(heap: Heap, rid: RegExpId, input: str, start_byte: u64, flags: BtMatchFlags) -> str {
+    let i = rid.raw.to_u64()
+    if i >= heap.regexps.len() || !heap.regexps[i].alive { return "missing" }
+    let re = heap.regexps[i]
+    match re.bt_prog {
+        .Some(prog) => bt_match_digest(bt_match_at(prog, re.options, input, start_byte, flags)),
+        .None => bt_match_digest(bt_match_at_fresh(re.pattern, re.options, input, start_byte, flags)),
+    }
+}

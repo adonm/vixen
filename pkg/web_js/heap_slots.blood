@@ -1,0 +1,784 @@
+namespace web_js
+
+@derive(Copy, Eq, Hash, Show) pub struct HostSlotId { pub raw: u32 }
+
+@derive(Copy, Eq, Hash, Show) pub struct VmSlot { pub raw: u32 }
+
+@derive(Eq) pub struct SymPropEntry { pub sym: SymId, pub val: NanVal, pub meta: PropMeta }
+
+@derive(Eq) priv struct PrivFieldEntry { class_id: u32, name: str, val: NanVal, meta: PropMeta }
+
+priv struct SlotTable {
+    alive: bool = true
+    slots: Vec<(u32, NanVal)> = []
+    keyed: Option<Map<u32, Map<str, NanVal>>> = .None
+}
+
+@derive(Copy, Eq, Hash, Show) pub struct EnvMetaId { pub raw: u32 }
+
+pub struct EnvMeta {
+    pub alive: bool = true,
+    pub new_target: Option<Value> = .None,
+    pub home_obj: Option<Value> = .None,
+    pub super_val: Option<Value> = .None,
+    pub derived_inst: Option<Value> = .None,
+    pub ctor: Option<Value> = .None,
+    pub in_field_init: bool = false,
+    pub module_id: Option<u32> = .None,
+    pub module_exports: Option<ObjId> = .None,
+    pub ab_skip: Set<str> = Set.new(),
+    pub priv_ctors: Map<u32, FnId> = Map.new(),
+    pub priv_protos: Map<u32, ObjId> = Map.new(),
+}
+
+pub enum PropKey { Str(str), Sym(SymId) }
+
+priv fn Heap.note_obj_side_table(mut h: Heap, raw_oid: u32, flag: u16) {
+    let i = raw_oid.to_u64()
+    if i < h.objects.len() && h.objects[i].alive {
+        h.objects[i].obj_flags |= flag
+        if (h.objects[i].obj_flags & OBJ_FLAG_OLD_MARK) == 0u16 { h.nursery_has_side_meta = true }
+    }
+}
+
+priv fn Heap.note_arr_side_table(mut h: Heap, raw_aid: u32) {
+    let i = raw_aid.to_u64()
+    if i < h.arrays.len() && h.arrays[i].alive {
+        if (h.arrays[i].arr_flags & ARR_FLAG_OLD_MARK) == 0u8 { h.nursery_has_side_meta = true }
+    }
+}
+
+priv fn Heap.release_slot_table(mut h: Heap, table_raw: u32, kind: u8) {
+    let t = table_raw.to_u64()
+    if kind == 0u8 {
+        if t >= h.host_slot_arena.len() || !h.host_slot_arena[t].alive { return }
+        h.host_slot_arena[t] = SlotTable { alive: false }
+        h.free_host_slots.push(table_raw)
+    } else {
+        if t >= h.vm_slot_arena.len() || !h.vm_slot_arena[t].alive { return }
+        h.vm_slot_arena[t] = SlotTable { alive: false }
+        h.free_vm_slots.push(table_raw)
+    }
+}
+
+priv fn Heap.alloc_slot_table(mut h: Heap, owner_raw: u32, kind: u8) -> u32 {
+    if kind != 2u8 {
+        let raw = if h.free_host_slots.try_pop() is .Some(free_raw) {
+            h.host_slot_arena[free_raw.to_u64()] = SlotTable { alive: true }; free_raw
+        } else {
+            let nr = h.host_slot_arena.len().to_u32(); h.host_slot_arena.push(SlotTable { alive: true }); nr
+        }
+        if kind == 1u8 { h.arr_host_slots.insert(owner_raw, raw) } else { h.obj_host_slots.insert(owner_raw, raw) }
+        return raw
+    }
+    let raw = if h.free_vm_slots.try_pop() is .Some(free_raw) {
+        h.vm_slot_arena[free_raw.to_u64()] = SlotTable { alive: true }; free_raw
+    } else {
+        let nr = h.vm_slot_arena.len().to_u32(); h.vm_slot_arena.push(SlotTable { alive: true }); nr
+    }
+    h.obj_vm_slots.insert(owner_raw, raw)
+    raw
+}
+
+priv fn Heap.ensure_host_table(mut h: Heap, owner_raw: u32, kind: u8) -> u32 {
+    if kind == 1u8 {
+        if h.arr_host_slots.lookup(owner_raw) is .Some(tid) { return tid }
+    } else if h.obj_host_slots.lookup(owner_raw) is .Some(tid) { return tid }
+    h.alloc_slot_table(owner_raw, kind)
+}
+
+priv fn Heap.ensure_vm_table(mut h: Heap, owner_raw: u32) -> u32 {
+    if h.obj_vm_slots.lookup(owner_raw) is .Some(tid) { return tid }
+    h.alloc_slot_table(owner_raw, 2u8)
+}
+
+priv fn Heap.slot_table_get_at(h: Heap, table_raw: u32, kind: u8, slot: u32) -> Option<NanVal> {
+    let t = table_raw.to_u64()
+    if kind == 0u8 {
+        if t >= h.host_slot_arena.len() || !h.host_slot_arena[t].alive { return .None }
+        for e in h.host_slot_arena[t].slots { if e.0 == slot { return .Some(e.1) } }
+        return .None
+    }
+    if t >= h.vm_slot_arena.len() || !h.vm_slot_arena[t].alive { return .None }
+    for e in h.vm_slot_arena[t].slots { if e.0 == slot { return .Some(e.1) } }
+    .None
+}
+
+priv fn Heap.slot_table_set(mut h: Heap, table_raw: u32, kind: u8, slot: u32, val: NanVal) {
+    let t = table_raw.to_u64()
+    if kind == 0u8 {
+        if t >= h.host_slot_arena.len() || !h.host_slot_arena[t].alive { return }
+        for i in 0u64..h.host_slot_arena[t].slots.len() {
+            if h.host_slot_arena[t].slots[i].0 == slot { h.host_slot_arena[t].slots[i].1 = val; return }
+        }
+        h.host_slot_arena[t].slots.push((slot, val))
+    } else {
+        if t >= h.vm_slot_arena.len() || !h.vm_slot_arena[t].alive { return }
+        for i in 0u64..h.vm_slot_arena[t].slots.len() {
+            if h.vm_slot_arena[t].slots[i].0 == slot { h.vm_slot_arena[t].slots[i].1 = val; return }
+        }
+        h.vm_slot_arena[t].slots.push((slot, val))
+    }
+}
+
+priv fn Heap.slot_table_delete(mut h: Heap, table_raw: u32, kind: u8, slot: u32) -> bool {
+    let t = table_raw.to_u64()
+    if kind == 0u8 {
+        if t >= h.host_slot_arena.len() || !h.host_slot_arena[t].alive { return false }
+        for i in 0u64..h.host_slot_arena[t].slots.len() {
+            if h.host_slot_arena[t].slots[i].0 == slot { let _ = h.host_slot_arena[t].slots.try_remove(i); return true }
+        }
+        false
+    } else {
+        if t >= h.vm_slot_arena.len() || !h.vm_slot_arena[t].alive { return false }
+        for i in 0u64..h.vm_slot_arena[t].slots.len() {
+            if h.vm_slot_arena[t].slots[i].0 == slot { let _ = h.vm_slot_arena[t].slots.try_remove(i); return true }
+        }
+        false
+    }
+}
+
+priv fn Heap.slot_table_get_keyed_at(h: Heap, table_raw: u32, kind: u8, slot: u32, key: view str) -> Option<NanVal> {
+    let t = table_raw.to_u64()
+    if kind == 0u8 {
+        if t >= h.host_slot_arena.len() || !h.host_slot_arena[t].alive { return .None }
+        if h.host_slot_arena[t].keyed is .Some(km) && km.get_view(slot) is .Some(inner) {
+            if inner.get_view_str(key) is .Some(v) { return .Some(v) }
+        }
+        return .None
+    }
+    if t >= h.vm_slot_arena.len() || !h.vm_slot_arena[t].alive { return .None }
+    if h.vm_slot_arena[t].keyed is .Some(km) && km.get_view(slot) is .Some(inner) {
+        if inner.get_view_str(key) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+priv fn slot_table_set_keyed_in(mut table: SlotTable, slot: u32, key: view str, val: NanVal) {
+    let outer: Map<u32, Map<str, NanVal>> = std.mem.take(mut table.keyed) ?? Map.new()
+    let inner: Map<str, NanVal> = outer.remove(slot) ?? Map.new()
+    inner.insert(key.to_owned(), val)
+    outer.insert(slot, move inner)
+    table.keyed = .Some(move outer)
+}
+
+priv fn Heap.slot_table_set_keyed(mut h: Heap, table_raw: u32, kind: u8, slot: u32, key: view str, val: NanVal) {
+    let t = table_raw.to_u64()
+    if kind == 0u8 {
+        if t >= h.host_slot_arena.len() || !h.host_slot_arena[t].alive { return }
+        let tbl = std.mem.replace(mut h.host_slot_arena[t], SlotTable { alive: false })
+        slot_table_set_keyed_in(mut tbl, slot, key, val)
+        h.host_slot_arena[t] = move tbl
+    } else {
+        if t >= h.vm_slot_arena.len() || !h.vm_slot_arena[t].alive { return }
+        let tbl = std.mem.replace(mut h.vm_slot_arena[t], SlotTable { alive: false })
+        slot_table_set_keyed_in(mut tbl, slot, key, val)
+        h.vm_slot_arena[t] = move tbl
+    }
+}
+
+priv fn Heap.slot_table_delete_keyed(mut h: Heap, table_raw: u32, kind: u8, slot: u32, key: view str) -> bool {
+    let t = table_raw.to_u64()
+    let tbl = if kind == 0u8 {
+        if t >= h.host_slot_arena.len() || !h.host_slot_arena[t].alive { return false }
+        std.mem.replace(mut h.host_slot_arena[t], SlotTable { alive: false })
+    } else {
+        if t >= h.vm_slot_arena.len() || !h.vm_slot_arena[t].alive { return false }
+        std.mem.replace(mut h.vm_slot_arena[t], SlotTable { alive: false })
+    }
+    let removed = false
+    if std.mem.take(mut tbl.keyed) is .Some(outer) {
+        if outer.remove(slot) is .Some(inner) {
+            if inner.contains_str(key) {
+                let _ = inner.remove(key); removed = true
+            }
+            if !inner.is_empty() { outer.insert(slot, move inner) }
+            tbl.keyed = .Some(move outer)
+        }
+    }
+    if kind == 0u8 { h.host_slot_arena[t] = move tbl } else { h.vm_slot_arena[t] = move tbl }
+    removed
+}
+
+pub fn Heap.get_host_slot(h: Heap, oid: ObjId, slot: HostSlotId) -> Option<Value> {
+    let i = oid.raw.to_u64()
+    if i >= h.objects.len() || !h.objects[i].alive { return .None }
+    let .Some(tid) = h.obj_host_slots.lookup(oid.raw) else { return .None }
+    match h.slot_table_get_at(tid, 0u8, slot.raw) { .Some(nv) => .Some(nv.to_value()), .None => .None }
+}
+
+pub fn Heap.set_host_slot(mut h: Heap, oid: ObjId, slot: HostSlotId, val: Value) {
+    let i = oid.raw.to_u64()
+    if i >= h.objects.len() || !h.objects[i].alive { return }
+    let tid = h.ensure_host_table(oid.raw, 0u8)
+    h.write_barrier_obj(i, val)
+    h.slot_table_set(tid, 0u8, slot.raw, val.to_nan())
+    h.note_obj_side_table(oid.raw, OBJ_FLAG_HAS_HOST_SLOTS)
+}
+
+pub fn Heap.delete_host_slot(mut h: Heap, oid: ObjId, slot: HostSlotId) -> bool {
+    let .Some(tid) = h.obj_host_slots.lookup(oid.raw) else { return false }
+    h.slot_table_delete(tid, 0u8, slot.raw)
+}
+
+pub fn Heap.has_host_slot(h: Heap, oid: ObjId, slot: HostSlotId) -> bool {
+    let i = oid.raw.to_u64()
+    if i >= h.objects.len() || !h.objects[i].alive { return false }
+    let .Some(tid) = h.obj_host_slots.lookup(oid.raw) else { return false }
+    h.slot_table_get_at(tid, 0u8, slot.raw).is_some()
+}
+
+pub fn Heap.get_host_keyed_slot(h: Heap, oid: ObjId, slot: HostSlotId, key: str) -> Option<Value> {
+    let i = oid.raw.to_u64()
+    if i >= h.objects.len() || !h.objects[i].alive { return .None }
+    let .Some(tid) = h.obj_host_slots.lookup(oid.raw) else { return .None }
+    match h.slot_table_get_keyed_at(tid, 0u8, slot.raw, key) { .Some(nv) => .Some(nv.to_value()), .None => .None }
+}
+
+pub fn Heap.set_host_keyed_slot(mut h: Heap, oid: ObjId, slot: HostSlotId, key: str, val: Value) {
+    let i = oid.raw.to_u64()
+    if i >= h.objects.len() || !h.objects[i].alive { return }
+    let tid = h.ensure_host_table(oid.raw, 0u8)
+    h.write_barrier_obj(i, val)
+    h.slot_table_set_keyed(tid, 0u8, slot.raw, key, val.to_nan())
+    h.note_obj_side_table(oid.raw, OBJ_FLAG_HAS_HOST_SLOTS)
+}
+
+pub fn Heap.delete_host_keyed_slot(mut h: Heap, oid: ObjId, slot: HostSlotId, key: str) -> bool {
+    let .Some(tid) = h.obj_host_slots.lookup(oid.raw) else { return false }
+    h.slot_table_delete_keyed(tid, 0u8, slot.raw, key)
+}
+
+pub fn Heap.host_keyed_slot_keys(h: Heap, oid: ObjId, slot: HostSlotId) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(tid) = h.obj_host_slots.lookup(oid.raw) else { return out }
+    let t = tid.to_u64()
+    if t >= h.host_slot_arena.len() || !h.host_slot_arena[t].alive { return out }
+    if h.host_slot_arena[t].keyed is .Some(km) && km.get_view(slot.raw) is .Some(inner) {
+        for k in inner.keys_view() { out.push(k.clone()) }
+    }
+    out
+}
+
+pub fn Heap.get_array_host_slot(h: Heap, aid: ArrId, slot: HostSlotId) -> Option<Value> {
+    let i = aid.raw.to_u64()
+    if i >= h.arrays.len() || !h.arrays[i].alive { return .None }
+    let .Some(tid) = h.arr_host_slots.lookup(aid.raw) else { return .None }
+    match h.slot_table_get_at(tid, 0u8, slot.raw) { .Some(nv) => .Some(nv.to_value()), .None => .None }
+}
+
+pub fn Heap.set_array_host_slot(mut h: Heap, aid: ArrId, slot: HostSlotId, val: Value) {
+    let i = aid.raw.to_u64()
+    if i >= h.arrays.len() || !h.arrays[i].alive { return }
+    let tid = h.ensure_host_table(aid.raw, 1u8)
+    h.write_barrier_arr(i, val)
+    h.slot_table_set(tid, 0u8, slot.raw, val.to_nan())
+    h.note_arr_side_table(aid.raw)
+}
+
+pub fn Heap.delete_array_host_slot(mut h: Heap, aid: ArrId, slot: HostSlotId) -> bool {
+    let .Some(tid) = h.arr_host_slots.lookup(aid.raw) else { return false }
+    h.slot_table_delete(tid, 0u8, slot.raw)
+}
+
+pub fn Heap.set_array_observable(mut h: Heap, aid: ArrId, on: u8) {
+    let i = aid.raw.to_u64()
+    if i < h.arrays.len() && h.arrays[i].alive { h.arrays[i].is_observable_array = on != 0u8 }
+}
+
+pub fn Heap.is_array_observable(h: Heap, aid: ArrId) -> bool {
+    let i = aid.raw.to_u64()
+    i < h.arrays.len() && h.arrays[i].alive && h.arrays[i].is_observable_array
+}
+
+pub fn Heap.is_observable_array(h: Heap, aid: ArrId) -> bool { h.is_array_observable(aid) }
+
+pub fn Heap.get_vm_slot(h: Heap, oid: ObjId, slot: VmSlot) -> Option<Value> {
+    let i = oid.raw.to_u64()
+    if i >= h.objects.len() || !h.objects[i].alive { return .None }
+    let .Some(tid) = h.obj_vm_slots.lookup(oid.raw) else { return .None }
+    match h.slot_table_get_at(tid, 1u8, slot.raw) { .Some(nv) => .Some(nv.to_value()), .None => .None }
+}
+
+pub fn Heap.set_vm_slot(mut h: Heap, oid: ObjId, slot: VmSlot, val: Value) {
+    let i = oid.raw.to_u64()
+    if i >= h.objects.len() || !h.objects[i].alive { return }
+    let tid = h.ensure_vm_table(oid.raw)
+    h.write_barrier_obj(i, val)
+    h.slot_table_set(tid, 1u8, slot.raw, val.to_nan())
+    h.note_obj_side_table(oid.raw, OBJ_FLAG_HAS_VM_SLOTS)
+}
+
+pub fn Heap.delete_vm_slot(mut h: Heap, oid: ObjId, slot: VmSlot) -> bool {
+    let .Some(tid) = h.obj_vm_slots.lookup(oid.raw) else { return false }
+    h.slot_table_delete(tid, 1u8, slot.raw)
+}
+
+pub fn Heap.has_vm_slot(h: Heap, oid: ObjId, slot: VmSlot) -> bool {
+    let i = oid.raw.to_u64()
+    if i >= h.objects.len() || !h.objects[i].alive { return false }
+    let .Some(tid) = h.obj_vm_slots.lookup(oid.raw) else { return false }
+    h.slot_table_get_at(tid, 1u8, slot.raw).is_some()
+}
+
+pub fn Heap.get_vm_keyed_slot(h: Heap, oid: ObjId, slot: VmSlot, key: str) -> Option<Value> {
+    let i = oid.raw.to_u64()
+    if i >= h.objects.len() || !h.objects[i].alive { return .None }
+    let .Some(tid) = h.obj_vm_slots.lookup(oid.raw) else { return .None }
+    match h.slot_table_get_keyed_at(tid, 1u8, slot.raw, key) { .Some(nv) => .Some(nv.to_value()), .None => .None }
+}
+
+pub fn Heap.set_vm_keyed_slot(mut h: Heap, oid: ObjId, slot: VmSlot, key: str, val: Value) {
+    let i = oid.raw.to_u64()
+    if i >= h.objects.len() || !h.objects[i].alive { return }
+    let tid = h.ensure_vm_table(oid.raw)
+    h.write_barrier_obj(i, val)
+    h.slot_table_set_keyed(tid, 1u8, slot.raw, key, val.to_nan())
+    h.note_obj_side_table(oid.raw, OBJ_FLAG_HAS_VM_SLOTS)
+}
+
+pub fn Heap.delete_vm_keyed_slot(mut h: Heap, oid: ObjId, slot: VmSlot, key: str) -> bool {
+    let .Some(tid) = h.obj_vm_slots.lookup(oid.raw) else { return false }
+    h.slot_table_delete_keyed(tid, 1u8, slot.raw, key)
+}
+
+pub fn Heap.vm_keyed_slot_keys(h: Heap, oid: ObjId, slot: VmSlot) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(tid) = h.obj_vm_slots.lookup(oid.raw) else { return out }
+    let t = tid.to_u64()
+    if t >= h.vm_slot_arena.len() || !h.vm_slot_arena[t].alive { return out }
+    if h.vm_slot_arena[t].keyed is .Some(km) && km.get_view(slot.raw) is .Some(inner) {
+        for k in inner.keys_view() { out.push(k.clone()) }
+    }
+    out
+}
+
+pub fn Heap.gc_release_obj_host_slots(mut h: Heap, raw_oid: u32) {
+    if h.obj_host_slots.remove(raw_oid) is .Some(tid) { h.release_slot_table(tid, 0u8) }
+}
+pub fn Heap.gc_release_obj_vm_slots(mut h: Heap, raw_oid: u32) {
+    if h.obj_vm_slots.remove(raw_oid) is .Some(tid) { h.release_slot_table(tid, 1u8) }
+}
+pub fn Heap.gc_release_arr_host_slots(mut h: Heap, raw_aid: u32) {
+    if h.arr_host_slots.remove(raw_aid) is .Some(tid) { h.release_slot_table(tid, 0u8) }
+}
+
+priv fn Heap.put_sym_list(mut h: Heap, oid: ObjId, raw_oid: u32, move list: Vec<SymPropEntry>) {
+    if list.is_empty() {
+        h.objects[oid.raw.to_u64()].obj_flags &= ~OBJ_FLAG_HAS_SYMS
+    } else {
+        h.obj_sym_props.insert(raw_oid, move list)
+        h.note_obj_side_table(raw_oid, OBJ_FLAG_HAS_SYMS)
+    }
+}
+
+pub fn Heap.get_own_sym_prop(h: Heap, oid: ObjId, sym: SymId) -> Option<Value> {
+    let i = oid.raw.to_u64()
+    if i >= h.objects.len() || !h.objects[i].alive { return .None }
+    if (h.objects[i].obj_flags & OBJ_FLAG_HAS_SYMS) == 0u16 { return .None }
+    if h.obj_sym_props.get_view(oid.raw) is .Some(list) {
+        for e in list { if e.sym == sym { return .Some(e.val.to_value()) } }
+    }
+    .None
+}
+
+pub fn Heap.has_own_sym_prop(h: Heap, oid: ObjId, sym: SymId) -> bool { h.get_own_sym_prop(oid, sym).is_some() }
+
+pub fn Heap.get_sym_prop(h: Heap, oid: ObjId, sym: SymId) -> Option<Value> {
+    let cur: Option<ObjId> = .Some(oid)
+    for _ in 0u32..64u32 {
+        let .Some(cid) = cur else { break }
+        let i = cid.raw.to_u64()
+        if i >= h.objects.len() || !h.objects[i].alive { return .None }
+        if h.get_own_sym_prop(cid, sym) is .Some(v) { return .Some(v) }
+        cur = h.objects[i].proto
+    }
+    .None
+}
+
+pub fn Heap.set_sym_prop(mut h: Heap, oid: ObjId, sym: SymId, val: Value) {
+    let i = oid.raw.to_u64()
+    if i >= h.objects.len() || !h.objects[i].alive { return }
+    h.write_barrier_obj(i, val)
+    let nv = val.to_nan()
+    let list = h.obj_sym_props.remove(oid.raw) ?? []
+    let found = for j in 0u64..list.len() {
+        if list[j].sym == sym { list[j].val = nv; break true }
+    } else { false }
+    if !found { list.push(SymPropEntry { sym, val: nv, meta: PropMeta {} }) }
+    h.put_sym_list(oid, oid.raw, move list)
+}
+
+pub fn Heap.set_sym_prop_meta(mut h: Heap, oid: ObjId, sym: SymId, meta: PropMeta) {
+    let i = oid.raw.to_u64()
+    if i >= h.objects.len() || !h.objects[i].alive { return }
+    if meta.getter is .Some(g) { h.write_barrier_obj(i, g) }
+    if meta.setter is .Some(s) { h.write_barrier_obj(i, s) }
+    let list = h.obj_sym_props.remove(oid.raw) ?? []
+    let found = for j in 0u64..list.len() {
+        if list[j].sym == sym { list[j].meta = meta; break true }
+    } else { false }
+    if !found { list.push(SymPropEntry { sym, val: NAN_UNDEF, meta }) }
+    h.put_sym_list(oid, oid.raw, move list)
+    h.objects[i].has_meta = true
+    if !h.building_builtins { h.env_epoch = h.env_epoch.wrapping_add(1u32); h.proto_epoch = h.proto_epoch.wrapping_add(1u32) }
+}
+
+pub fn Heap.delete_sym_prop(mut h: Heap, oid: ObjId, sym: SymId) -> bool {
+    let i = oid.raw.to_u64()
+    if i >= h.objects.len() || !h.objects[i].alive { return false }
+    let list = h.obj_sym_props.remove(oid.raw) ?? []
+    let removed = for j in 0u64..list.len() {
+        if list[j].sym == sym { let _ = list.try_remove(j); break true }
+    } else { false }
+    h.put_sym_list(oid, oid.raw, move list)
+    if removed && !h.building_builtins { h.env_epoch = h.env_epoch.wrapping_add(1u32); h.proto_epoch = h.proto_epoch.wrapping_add(1u32) }
+    removed
+}
+
+pub fn Heap.get_sym_prop_meta(h: Heap, oid: ObjId, sym: SymId) -> Option<PropMeta> {
+    let i = oid.raw.to_u64()
+    if i >= h.objects.len() || !h.objects[i].alive || !h.objects[i].has_meta { return .None }
+    if h.obj_sym_props.get_view(oid.raw) is .Some(list) {
+        for e in list { if e.sym == sym { return .Some(e.meta) } }
+    }
+    .None
+}
+
+pub fn Heap.bind_builtin_sym(mut h: Heap, oid: ObjId, sym: SymId, val: Value, flags: u8) {
+    h.set_sym_prop(oid, sym, val)
+    let meta = PropMeta { writable: (flags & 1u8) != 0u8, enumerable: (flags & 2u8) != 0u8, configurable: (flags & 4u8) != 0u8, is_accessor: false }
+    h.set_sym_prop_meta(oid, sym, meta)
+}
+
+pub fn Heap.define_sym_accessor(mut h: Heap, oid: ObjId, sym: SymId, kind: AccessorKind, func: Value, enum_flag: u8) {
+    let i = oid.raw.to_u64()
+    if i >= h.objects.len() || !h.objects[i].alive { return }
+    if !h.has_own_sym_prop(oid, sym) { h.set_sym_prop(oid, sym, .Undefined) }
+    let meta = match h.get_sym_prop_meta(oid, sym) {
+        .Some(ex) if ex.is_accessor => ex
+        _ => PropMeta { is_accessor: true, enumerable: enum_flag != 0u8, configurable: true, writable: false }
+    }
+    if kind is .Setter { meta.setter = .Some(func) } else { meta.getter = .Some(func) }
+    h.set_sym_prop_meta(oid, sym, meta)
+}
+
+pub fn Heap.object_own_prop_symbols(h: Heap, obj: ObjId) -> Vec<SymId> {
+    let out: Vec<SymId> = []
+    let i = obj.raw.to_u64()
+    if i >= h.objects.len() || !h.objects[i].alive { return out }
+    if (h.objects[i].obj_flags & OBJ_FLAG_HAS_SYMS) == 0u16 { return out }
+    if h.obj_sym_props.get_view(obj.raw) is .Some(list) {
+        for e in list { out.push(e.sym) }
+    }
+    out
+}
+
+pub fn Heap.get_priv_field(h: Heap, oid: ObjId, class_id: u32, name: str) -> Option<Value> {
+    let i = oid.raw.to_u64()
+    if i >= h.objects.len() || !h.objects[i].alive { return .None }
+    if h.obj_priv_fields.get_view(oid.raw) is .Some(list) {
+        for e in list { if e.class_id == class_id && e.name == name { return .Some(e.val.to_value()) } }
+    }
+    .None
+}
+
+pub fn Heap.has_priv_field(h: Heap, oid: ObjId, class_id: u32, name: str) -> bool {
+    h.get_priv_field(oid, class_id, name).is_some()
+}
+
+pub fn Heap.set_priv_field(mut h: Heap, oid: ObjId, class_id: u32, name: str, val: Value) {
+    let i = oid.raw.to_u64()
+    if i >= h.objects.len() || !h.objects[i].alive { return }
+    h.write_barrier_obj(i, val)
+    let nv = val.to_nan()
+    let list = h.obj_priv_fields.remove(oid.raw) ?? []
+    let found = for j in 0u64..list.len() {
+        if list[j].class_id == class_id && list[j].name == name { list[j].val = nv; break true }
+    } else { false }
+    if !found { list.push(PrivFieldEntry { class_id, name: name.clone(), val: nv, meta: PropMeta {} }) }
+    if list.is_empty() {
+        h.objects[i].obj_flags &= ~OBJ_FLAG_HAS_PRIV
+    } else {
+        h.obj_priv_fields.insert(oid.raw, move list)
+        h.note_obj_side_table(oid.raw, OBJ_FLAG_HAS_PRIV)
+    }
+}
+
+pub fn Heap.get_priv_field_meta(h: Heap, oid: ObjId, class_id: u32, name: str) -> Option<PropMeta> {
+    let i = oid.raw.to_u64()
+    if i >= h.objects.len() || !h.objects[i].alive { return .None }
+    if h.obj_priv_fields.get_view(oid.raw) is .Some(list) {
+        for e in list { if e.class_id == class_id && e.name == name { return .Some(e.meta) } }
+    }
+    .None
+}
+
+pub fn Heap.set_priv_field_meta(mut h: Heap, oid: ObjId, class_id: u32, name: str, meta: PropMeta) {
+    let i = oid.raw.to_u64()
+    if i >= h.objects.len() || !h.objects[i].alive { return }
+    if meta.getter is .Some(g) { h.write_barrier_obj(i, g) }
+    if meta.setter is .Some(s) { h.write_barrier_obj(i, s) }
+    let list = h.obj_priv_fields.remove(oid.raw) ?? []
+    let found = for j in 0u64..list.len() {
+        if list[j].class_id == class_id && list[j].name == name { list[j].meta = meta; break true }
+    } else { false }
+    if !found { list.push(PrivFieldEntry { class_id, name: name.clone(), val: NAN_UNDEF, meta }) }
+    h.obj_priv_fields.insert(oid.raw, move list)
+    h.objects[i].has_meta = true
+    h.note_obj_side_table(oid.raw, OBJ_FLAG_HAS_PRIV)
+}
+
+pub fn Heap.add_priv_brand(mut h: Heap, oid: ObjId, class_id: u32) {
+    let i = oid.raw.to_u64()
+    if i >= h.objects.len() || !h.objects[i].alive { return }
+    let list = h.obj_priv_brands.remove(oid.raw) ?? []
+    if !list.contains(class_id) { list.push(class_id) }
+    h.obj_priv_brands.insert(oid.raw, move list)
+    h.note_obj_side_table(oid.raw, OBJ_FLAG_HAS_PRIV)
+}
+
+pub fn Heap.has_priv_brand(h: Heap, oid: ObjId, class_id: u32) -> bool {
+    if h.obj_priv_brands.get_view(oid.raw) is .Some(list) { list.contains(class_id) } else { false }
+}
+
+pub fn Heap.ensure_env_meta(mut h: Heap, env: EnvId) -> EnvMetaId {
+    let e = env.raw.to_u64()
+    if e >= h.envs.len() || !h.envs[e].alive { return EnvMetaId { raw: 0u32 } }
+    if h.envs[e].meta is .Some(ex) { return ex }
+    let raw = if h.free_env_metas.try_pop() is .Some(free_raw) {
+        h.env_metas[free_raw.to_u64()] = EnvMeta { alive: true }; free_raw
+    } else {
+        let nr = h.env_metas.len().to_u32(); h.env_metas.push(EnvMeta { alive: true }); nr
+    }
+    h.envs[e].meta = .Some(EnvMetaId { raw })
+    EnvMetaId { raw }
+}
+
+pub fn Heap.get_env_meta_id(h: Heap, env: EnvId) -> Option<EnvMetaId> {
+    let e = env.raw.to_u64()
+    if e < h.envs.len() && h.envs[e].alive { h.envs[e].meta } else { .None }
+}
+
+pub fn Heap.gc_release_env_meta(mut h: Heap, env_raw: u32) {
+    let e = env_raw.to_u64()
+    if e >= h.envs.len() { return }
+    let .Some(mid) = h.envs[e].meta else { return }
+    h.envs[e].meta = .None
+    let m = mid.raw.to_u64()
+    if m < h.env_metas.len() && h.env_metas[m].alive {
+        h.env_metas[m] = EnvMeta { alive: false }
+        h.free_env_metas.push(mid.raw)
+    }
+}
+
+priv fn Heap.env_meta_slot(mut h: Heap, env: EnvId) -> Option<EnvMetaId> {
+    let e = env.raw.to_u64()
+    if e >= h.envs.len() || !h.envs[e].alive { return .None }
+    .Some(h.ensure_env_meta(env))
+}
+
+priv fn Heap.write_env_meta_val(mut h: Heap, env: EnvId, v: Option<Value>) {
+    if v is .Some(val) { h.write_barrier_env(env, val) }
+}
+
+priv fn Heap.set_env_meta_opt_val(mut h: Heap, env: EnvId, field_id: u8, v: Option<Value>) {
+    let .Some(mid) = h.env_meta_slot(env) else { return }
+    h.write_env_meta_val(env, v)
+    let m = mid.raw.to_u64()
+    if field_id == 0u8 { h.env_metas[m].new_target = v }
+    else if field_id == 1u8 { h.env_metas[m].home_obj = v }
+    else if field_id == 2u8 { h.env_metas[m].super_val = v }
+    else if field_id == 3u8 { h.env_metas[m].derived_inst = v }
+    else { h.env_metas[m].ctor = v }
+}
+
+pub fn Heap.set_env_meta_new_target(mut h: Heap, env: EnvId, v: Option<Value>) { h.set_env_meta_opt_val(env, 0u8, v) }
+pub fn Heap.set_env_meta_home_obj(mut h: Heap, env: EnvId, v: Option<Value>) { h.set_env_meta_opt_val(env, 1u8, v) }
+pub fn Heap.set_env_meta_super_val(mut h: Heap, env: EnvId, v: Option<Value>) { h.set_env_meta_opt_val(env, 2u8, v) }
+pub fn Heap.set_env_meta_derived_inst(mut h: Heap, env: EnvId, v: Option<Value>) { h.set_env_meta_opt_val(env, 3u8, v) }
+pub fn Heap.set_env_meta_ctor(mut h: Heap, env: EnvId, v: Option<Value>) { h.set_env_meta_opt_val(env, 4u8, v) }
+
+pub fn Heap.set_env_meta_in_field_init(mut h: Heap, env: EnvId, on: u8) {
+    let .Some(mid) = h.env_meta_slot(env) else { return }
+    h.env_metas[mid.raw.to_u64()].in_field_init = on != 0u8
+}
+
+pub fn Heap.set_env_meta_module(mut h: Heap, env: EnvId, module_id: Option<u32>, exports: Option<ObjId>) {
+    let .Some(mid) = h.env_meta_slot(env) else { return }
+    if exports is .Some(oid) { h.write_barrier_env(env, .Object(oid)) }
+    let m = mid.raw.to_u64()
+    h.env_metas[m].module_id = module_id; h.env_metas[m].module_exports = exports
+}
+
+pub fn Heap.env_meta_ab_skip_add(mut h: Heap, env: EnvId, name: str) {
+    let .Some(mid) = h.env_meta_slot(env) else { return }
+    let _ = h.env_metas[mid.raw.to_u64()].ab_skip.insert(name.clone())
+}
+
+pub fn Heap.env_meta_ab_skip_has(h: Heap, env: EnvId, name: str) -> bool {
+    let e = env.raw.to_u64()
+    if e >= h.envs.len() || !h.envs[e].alive { return false }
+    let .Some(mid) = h.envs[e].meta else { return false }
+    let m = mid.raw.to_u64()
+    m < h.env_metas.len() && h.env_metas[m].alive && h.env_metas[m].ab_skip.contains(name)
+}
+
+pub fn Heap.set_env_meta_priv_ctor(mut h: Heap, env: EnvId, class_id: u32, fid: FnId) {
+    let .Some(mid) = h.env_meta_slot(env) else { return }
+    h.write_barrier_env(env, .Function(fid))
+    h.env_metas[mid.raw.to_u64()].priv_ctors.insert(class_id, fid)
+}
+
+pub fn Heap.get_env_meta_priv_ctor(h: Heap, env: EnvId, class_id: u32) -> Option<FnId> {
+    let e = env.raw.to_u64()
+    if e >= h.envs.len() || !h.envs[e].alive { return .None }
+    let .Some(mid) = h.envs[e].meta else { return .None }
+    let m = mid.raw.to_u64()
+    if m < h.env_metas.len() && h.env_metas[m].alive { h.env_metas[m].priv_ctors.lookup(class_id) } else { .None }
+}
+
+pub fn Heap.set_env_meta_priv_proto(mut h: Heap, env: EnvId, class_id: u32, proto: ObjId) {
+    let .Some(mid) = h.env_meta_slot(env) else { return }
+    h.write_barrier_env(env, .Object(proto))
+    h.env_metas[mid.raw.to_u64()].priv_protos.insert(class_id, proto)
+}
+
+pub fn Heap.get_env_meta_priv_proto(h: Heap, env: EnvId, class_id: u32) -> Option<ObjId> {
+    let e = env.raw.to_u64()
+    if e >= h.envs.len() || !h.envs[e].alive { return .None }
+    let .Some(mid) = h.envs[e].meta else { return .None }
+    let m = mid.raw.to_u64()
+    if m < h.env_metas.len() && h.env_metas[m].alive { h.env_metas[m].priv_protos.lookup(class_id) } else { .None }
+}
+
+priv fn slot_table_trace_full(raw_owner: u32, map: Map<u32, u32>, arena: Vec<SlotTable>, mut val_work: Vec<Value>) {
+    let .Some(tid) = map.lookup(raw_owner) else { return }
+    let ti = tid.to_u64()
+    if ti >= arena.len() || !arena[ti].alive { return }
+    for e in arena[ti].slots { if e.1.is_gc_ref() { val_work.push(e.1.to_value()) } }
+    if arena[ti].keyed is .Some(km) {
+        for inner in km.values_view() { for v in inner.values_view() { if v.is_gc_ref() { val_work.push(v.to_value()) } } }
+    }
+}
+
+pub fn Heap.trace_host_slots_full(h: Heap, raw_owner: u32, kind: u8, mut val_work: Vec<Value>) {
+    if kind == 1u8 { slot_table_trace_full(raw_owner, h.arr_host_slots, h.host_slot_arena, mut val_work) }
+    else { slot_table_trace_full(raw_owner, h.obj_host_slots, h.host_slot_arena, mut val_work) }
+}
+
+pub fn Heap.trace_vm_slots_full(h: Heap, raw_owner: u32, mut val_work: Vec<Value>) {
+    slot_table_trace_full(raw_owner, h.obj_vm_slots, h.vm_slot_arena, mut val_work)
+}
+
+priv fn push_young_work(h: Heap, nv: NanVal, mut work: Vec<NanVal>) {
+    if h.val_is_young_nan(nv) { work.push(nv) }
+}
+
+priv fn slot_table_trace_minor(h: Heap, raw_owner: u32, map: Map<u32, u32>, arena: Vec<SlotTable>, mut work: Vec<NanVal>) {
+    let .Some(tid) = map.lookup(raw_owner) else { return }
+    let ti = tid.to_u64()
+    if ti >= arena.len() || !arena[ti].alive { return }
+    for e in arena[ti].slots { push_young_work(h, e.1, mut work) }
+    if arena[ti].keyed is .Some(km) {
+        for inner in km.values_view() { for v in inner.values_view() { push_young_work(h, v, mut work) } }
+    }
+}
+
+pub fn Heap.trace_host_slots_minor(h: Heap, raw_owner: u32, kind: u8, mut work: Vec<NanVal>) {
+    if kind == 1u8 { slot_table_trace_minor(h, raw_owner, h.arr_host_slots, h.host_slot_arena, mut work) }
+    else { slot_table_trace_minor(h, raw_owner, h.obj_host_slots, h.host_slot_arena, mut work) }
+}
+
+pub fn Heap.trace_vm_slots_minor(h: Heap, raw_owner: u32, mut work: Vec<NanVal>) {
+    slot_table_trace_minor(h, raw_owner, h.obj_vm_slots, h.vm_slot_arena, mut work)
+}
+
+
+priv fn env_meta_trace_full(m: EnvMeta, mut val_work: Vec<Value>) {
+    if m.new_target is .Some(v) { val_work.push(v) }
+    if m.home_obj is .Some(v) { val_work.push(v) }
+    if m.super_val is .Some(v) { val_work.push(v) }
+    if m.derived_inst is .Some(v) { val_work.push(v) }
+    if m.ctor is .Some(v) { val_work.push(v) }
+    if m.module_exports is .Some(oid) { val_work.push(.Object(oid)) }
+    for fid in m.priv_ctors.values_view() { val_work.push(.Function(fid)) }
+    for oid in m.priv_protos.values_view() { val_work.push(.Object(oid)) }
+}
+
+priv fn env_meta_trace_minor(h: Heap, m: EnvMeta, mut work: Vec<NanVal>) {
+    if m.new_target is .Some(v) { push_young_work(h, v.to_nan(), mut work) }
+    if m.home_obj is .Some(v) { push_young_work(h, v.to_nan(), mut work) }
+    if m.super_val is .Some(v) { push_young_work(h, v.to_nan(), mut work) }
+    if m.derived_inst is .Some(v) { push_young_work(h, v.to_nan(), mut work) }
+    if m.ctor is .Some(v) { push_young_work(h, v.to_nan(), mut work) }
+    if m.module_exports is .Some(oid) { push_young_work(h, NanVal.from_obj(oid), mut work) }
+    for fid in m.priv_ctors.values_view() { push_young_work(h, NanVal.from_fn(fid), mut work) }
+    for oid in m.priv_protos.values_view() { push_young_work(h, NanVal.from_obj(oid), mut work) }
+}
+
+pub fn Heap.trace_env_meta_full(h: Heap, env_raw: u32, mut val_work: Vec<Value>) {
+    let e = env_raw.to_u64()
+    if e >= h.envs.len() { return }
+    let .Some(mid) = h.envs[e].meta else { return }
+    let m = mid.raw.to_u64()
+    if m < h.env_metas.len() && h.env_metas[m].alive { env_meta_trace_full(h.env_metas[m], mut val_work) }
+}
+
+pub fn Heap.trace_env_meta_minor(h: Heap, env_raw: u32, mut work: Vec<NanVal>) {
+    let e = env_raw.to_u64()
+    if e >= h.envs.len() { return }
+    let .Some(mid) = h.envs[e].meta else { return }
+    let m = mid.raw.to_u64()
+    if m < h.env_metas.len() && h.env_metas[m].alive { env_meta_trace_minor(h, h.env_metas[m], mut work) }
+}
+
+pub fn Heap.trace_obj_sym_full(h: Heap, raw_oid: u32, mut val_work: Vec<Value>) {
+    if h.obj_sym_props.get_view(raw_oid) is .Some(list) {
+        for e in list {
+            if e.val.is_gc_ref() { val_work.push(e.val.to_value()) }
+            if e.meta.getter is .Some(g) { val_work.push(g) }
+            if e.meta.setter is .Some(s) { val_work.push(s) }
+        }
+    }
+}
+
+pub fn Heap.trace_obj_sym_minor(h: Heap, raw_oid: u32, mut work: Vec<NanVal>) {
+    if h.obj_sym_props.get_view(raw_oid) is .Some(list) {
+        for e in list {
+            push_young_work(h, e.val, mut work)
+            if e.meta.getter is .Some(g) { push_young_work(h, g.to_nan(), mut work) }
+            if e.meta.setter is .Some(s) { push_young_work(h, s.to_nan(), mut work) }
+        }
+    }
+}
+
+pub fn Heap.trace_obj_priv_full(h: Heap, raw_oid: u32, mut val_work: Vec<Value>) {
+    if h.obj_priv_fields.get_view(raw_oid) is .Some(list) {
+        for e in list {
+            if e.val.is_gc_ref() { val_work.push(e.val.to_value()) }
+            if e.meta.getter is .Some(g) { val_work.push(g) }
+            if e.meta.setter is .Some(s) { val_work.push(s) }
+        }
+    }
+}
+
+pub fn Heap.trace_obj_priv_minor(h: Heap, raw_oid: u32, mut work: Vec<NanVal>) {
+    if h.obj_priv_fields.get_view(raw_oid) is .Some(list) {
+        for e in list {
+            push_young_work(h, e.val, mut work)
+            if e.meta.getter is .Some(g) { push_young_work(h, g.to_nan(), mut work) }
+            if e.meta.setter is .Some(s) { push_young_work(h, s.to_nan(), mut work) }
+        }
+    }
+}
+
+pub fn Heap.release_obj_side_tables(mut h: Heap, raw_oid: u32) {
+    let i = raw_oid.to_u64()
+    if i >= h.objects.len() { return }
+    let f = h.objects[i].obj_flags
+    if (f & OBJ_FLAG_HAS_SYMS) != 0u16 { let _ = h.obj_sym_props.remove(raw_oid) }
+    if (f & OBJ_FLAG_HAS_PRIV) != 0u16 { let _ = h.obj_priv_fields.remove(raw_oid); let _ = h.obj_priv_brands.remove(raw_oid) }
+    if (f & OBJ_FLAG_HAS_HOST_SLOTS) != 0u16 { h.gc_release_obj_host_slots(raw_oid) }
+    if (f & OBJ_FLAG_HAS_VM_SLOTS) != 0u16 { h.gc_release_obj_vm_slots(raw_oid) }
+}

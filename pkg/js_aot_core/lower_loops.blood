@@ -1,0 +1,804 @@
+namespace js_aot_core
+
+// Live OSR Loop Discovery, Dispatch & Core Loop Lowerers
+
+pub fn is_pass2_tail_jump(rc: web_js.RegChunk, pc: u64) -> bool {
+    if pc == 0u64 || pc >= rc.ops.len() || !(rc.ops[pc] is .Jump(_)) { return false }
+    match rc.ops[pc - 1u64] {
+        .IncRJump(_, _) | .IncRLtRIJump(_, _, _) | .IncRLtRRJump(_, _, _)
+        | .LtRRJumpFalse(_, _, _) | .LtRIJumpFalse(_, _, _) | .LeRIJumpFalse(_, _, _) => true
+        _ => false
+    }
+}
+
+priv fn backedge_header_at(rc: web_js.RegChunk, be: u64) -> Option<u64> {
+    match rc.ops[be] {
+        .IncRJump(_, t) | .IncRLtRIJump(_, _, t) | .IncRLtRRJump(_, _, t) => .Some(t.to_u64())
+        .Jump(t) => if t.to_u64() < be && !is_pass2_tail_jump(rc, be) { .Some(t.to_u64()) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn find_enclosing_pass2_tail_loop(rc: web_js.RegChunk, header_pc: u64, backedge_pc: u64) -> Option<(u64, u64, u64)> {
+    let n = rc.ops.len()
+    let scan_end = if backedge_pc + 12u64 < n { backedge_pc + 12u64 } else { n }
+    for k in (backedge_pc + 1u64)..scan_end {
+        let .Jump(exit_u32) = rc.ops[k] else { continue }
+        let inner_exit = exit_u32.to_u64()
+        if inner_exit < header_pc {
+            for be in inner_exit..header_pc {
+                if backedge_header_at(rc, be) is .Some(ohdr) && ohdr < inner_exit && be >= inner_exit { return .Some((ohdr, be, be + 1u64)) }
+            }
+        }
+        break
+    }
+    .None
+}
+
+priv fn find_immediate_enclosing_loop(rc: web_js.RegChunk, header_pc: u64, backedge_pc: u64) -> Option<(u64, u64, u64)> {
+    for be in (backedge_pc + 1u64)..rc.ops.len() {
+        if backedge_header_at(rc, be) is .Some(ohdr) && ohdr <= header_pc && be > backedge_pc { return .Some((ohdr, be, be + 1u64)) }
+    }
+    find_enclosing_pass2_tail_loop(rc, header_pc, backedge_pc)
+}
+
+pub fn find_enclosing_loop(rc: web_js.RegChunk, header_pc: u64, backedge_pc: u64) -> Option<(u64, u64, u64)> {
+    let .Some((cur_h, cur_b, cur_e)) = find_immediate_enclosing_loop(rc, header_pc, backedge_pc) else { return .None }
+    for _ in 0u32..4u32 {
+        if find_immediate_enclosing_loop(rc, cur_h, cur_b) is .Some((nh, nb, ne)) { cur_h = nh; cur_b = nb; cur_e = ne } else { break }
+    }
+    .Some((cur_h, cur_b, cur_e))
+}
+
+pub fn find_enclosing_loops_at_pc(rc: web_js.RegChunk, pc: u64) -> Vec<(u64, u64, u64)> {
+    let found: Vec<(u64, u64, u64)> = []
+    for be in pc..rc.ops.len() {
+        if backedge_header_at(rc, be) is .Some(hdr) && hdr <= pc && pc <= be { found.push((hdr, be, be + 1u64)) }
+    }
+    let out: Vec<(u64, u64, u64)> = []
+    let idx = found.len()
+    while idx > 0u64 { idx -= 1u64; out.push(found[idx]) }
+    out
+}
+
+pub fn lower_specialized_reg_loop(vm: web_js.Vm, sess: web_js.RegSession, cid: u64, header_pc: u64, backedge_pc: u64, exit_pc: u64) -> Option<LiveLoopPlan> {
+    if cid >= vm.reg_chunks.len() || cid >= vm.chunks.len() { return .None }
+    let rc = vm.reg_chunks[cid]; let n_ops = rc.ops.len(); let orig_regs = rc.num_regs.to_u32()
+    if backedge_pc >= n_ops || header_pc > backedge_pc || exit_pc > n_ops || orig_regs == 0u32 || orig_regs > 120u32 { return .None }
+    if try_lower_pure_reg_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(p) { return .Some(p) }
+    if try_lower_obj_array_call_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(p) { return .Some(p) }
+    if try_lower_typedarray_simd_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(p) { return .Some(p) }
+    if try_lower_proto_method_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(p) { return .Some(p) }
+    if try_lower_dense_array_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(p) { return .Some(p) }
+    if try_lower_map_set_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(p) { return .Some(p) }
+    if try_lower_charcode_scan_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(p) { return .Some(p) }
+    try_lower_str_concat_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc)
+}
+
+pub fn lower_live_reg_loop(vm: web_js.Vm, sess: web_js.RegSession, cid: u64, header_pc: u64, backedge_pc: u64, exit_pc: u64) -> Option<LiveLoopPlan> {
+    if lower_specialized_reg_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(p) { return .Some(p) }
+    try_lower_general_ssa_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc)
+}
+
+// Try 9: General CFG-SSA `T2IR` OSR Loop Lowerer
+
+priv struct GeneralSsaLoopScan {
+    reads: Set<u32>, writes: Set<u32>, f64_written_regs: Set<u32>
+    env_name_ids: Vec<u16>, seen_env_names: Set<u16>, env_written_names: Set<u16>
+    reg_from_env_name: Map<u32, u16>, f64_written_env_names: Set<u16>
+    uses_math: bool, math_regs: Set<u32>, math_method_regs: Map<u32, str>, math_methods_used: Set<str>
+}
+
+priv fn scan_general_ssa_loop_op(snap: ChunkCompileSnapshot, rc: web_js.RegChunk, op: web_js.RegOp, mut st: GeneralSsaLoopScan) -> bool {
+    reg_op_io_regs(op, mut st.reads, mut st.writes)
+    if is_general_ssa_core_op(op) { return true }
+    if reg_op_branch_target(op, true, true) is .Some(tu) { return tu <= rc.ops.len() }
+    match op {
+        .NewObjectR(_) | .SetPropInitR(_, _, _, _) | .SetPropR(_, _, _, _) | .GetElemR(_, _, _) | .ReturnR(_) | .ReturnUndef | .AddReturnR(_, _) => true
+        .Move(d, s) => { move_math_reg_tracking(d.to_u32(), s.to_u32(), mut st.math_regs, mut st.math_method_regs); true }
+        .GetPropR(dst, obj_r, ni, _) => {
+            let du = dst.to_u32(); let ou_is_math = st.math_regs.contains(obj_r.to_u32())
+            let _ = st.math_regs.remove(du); let _ = st.math_method_regs.remove(du)
+            if ou_is_math && ni.to_u64() < snap.names.len() { st.math_method_regs.insert(du, snap.names[ni.to_u64()].clone()) }
+            true
+        }
+        .GetVarR(dst, ni, _) => {
+            let du = dst.to_u32(); let _ = st.math_regs.remove(du); let _ = st.math_method_regs.remove(du)
+            if ni.to_u64() < snap.names.len() && snap.names[ni.to_u64()] == "Math" { st.math_regs.insert(du); st.uses_math = true }
+            else {
+                if !st.seen_env_names.contains(ni) { st.seen_env_names.insert(ni); st.env_name_ids.push(ni) }
+                st.reg_from_env_name.insert(du, ni)
+            }
+            true
+        }
+        .CallMethodR(_, _, _, _, _, _) | .CallBoundR(_, _, _, _, _) => {
+            check_snapshot_ssa_math_call(snap.feedback, snap.names, op, mut st.math_regs, mut st.math_method_regs, mut st.math_methods_used) == .Verified
+        }
+        .SetVarR(ni, _, _, _) => {
+            if !st.seen_env_names.contains(ni) { st.seen_env_names.insert(ni); st.env_name_ids.push(ni) }
+            st.env_written_names.insert(ni); true
+        }
+        .SetElemR(ar, _, _) => {
+            let aru = ar.to_u32(); st.f64_written_regs.insert(aru)
+            if st.reg_from_env_name.get_cloned(aru) is .Some(ni) { st.f64_written_env_names.insert(ni) }
+            true
+        }
+        .LoadConst(_, ci) => { let cidx = ci.to_u64(); cidx < rc.consts.len() && rc.consts[cidx].is_number() }
+        _ => false
+    }
+}
+
+priv struct GeneralSsaLoopHints {
+    reg_hints: Map<u32, RegInitHint>, live_in_regs: Vec<u32>, live_in_f64_regs: Vec<u32>
+    live_out_regs: Vec<u32>, live_out_f64_regs: Vec<u32>
+    f64_regs: Vec<(u32, u32, u32, bool)>, f64_vars: Vec<(str, u32, u32, bool)>
+    env_i32_vars: Vec<(str, u32)>, env_var_regs: Map<u16, u32>, env_f64_vars: Map<u16, (u32, u32)>
+    next_f64_base: u32, next_shadow_reg: u32, seen_bufs: Set<u32>
+}
+
+priv fn try_alloc_ssa_f64_buf(buf_id: u32, len: u32, mut h: GeneralSsaLoopHints) -> Option<(u32, u32)> {
+    if len == 0u32 || len > 1_048_576u32 || h.seen_bufs.contains(buf_id) { return .None }
+    h.seen_bufs.insert(buf_id)
+    let bo = h.next_f64_base; h.next_f64_base += len
+    .Some((bo, len))
+}
+
+priv fn promote_ssa_loop_env_vars_snapshot(fb: IcFeedbackSnapshot, st: GeneralSsaLoopScan, mut h: GeneralSsaLoopHints) -> bool {
+    for ni in st.env_name_ids {
+        let .Some(ev) = snapshot_env_var_feedback(fb, ni) else { return false }
+        match ev.ty {
+            .TypedF64 { buf_id, len } => {
+                let .Some((bo, ln)) = try_alloc_ssa_f64_buf(buf_id, len, mut h) else { return false }
+                h.env_f64_vars.insert(ni, (bo, ln))
+                h.f64_vars.push((ev.name.clone(), ln, bo, st.f64_written_env_names.contains(ni)))
+            }
+            .Int32 | .Float64 => {
+                let is_f64 = ev.ty == .Float64
+                let sr = h.next_shadow_reg; h.next_shadow_reg += 1u32
+                h.env_var_regs.insert(ni, sr); h.env_i32_vars.push((ev.name.clone(), sr))
+                h.reg_hints.insert(sr, if is_f64 { .Float64 } else { .Int32 })
+                if is_f64 { h.live_in_f64_regs.push(sr) } else { h.live_in_regs.push(sr) }
+                if st.env_written_names.contains(ni) {
+                    if is_f64 { h.live_out_f64_regs.push(sr) } else { h.live_out_regs.push(sr) }
+                }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn collect_ssa_loop_reg_hints_snapshot(
+    reg_types: [RegTypeFeedback], rc: web_js.RegChunk, header_pc: u64, backedge_pc: u64, exit_pc: u64,
+    st: GeneralSsaLoopScan, mut h: GeneralSsaLoopHints,
+) -> bool {
+    let orig_regs = rc.num_regs.to_u32()
+    let post_reads = collect_read_before_write(rc, exit_pc, rc.ops.len())
+    let read_before_write = collect_read_before_write(rc, header_pc, backedge_pc + 1u64)
+    for r in 0u32..orig_regs {
+        let ru = r.to_u64()
+        let ty = if ru < reg_types.len { reg_types[ru] } else { RegTypeFeedback.Undef }
+        if read_before_write.contains(r) {
+            match ty {
+                .Int32 => { h.reg_hints.insert(r, .Int32); h.live_in_regs.push(r) }
+                .Float64 => { h.reg_hints.insert(r, .Float64); h.live_in_f64_regs.push(r) }
+                .TypedF64 { buf_id, len } => {
+                    let .Some((bo, ln)) = try_alloc_ssa_f64_buf(buf_id, len, mut h) else { return false }
+                    h.reg_hints.insert(r, .TypedF64 { base_offset: bo, len: ln })
+                    h.f64_regs.push((r, ln, bo, st.f64_written_regs.contains(r)))
+                }
+                _ => if !st.writes.contains(r) { return false }
+            }
+        }
+        if st.writes.contains(r) && !st.reg_from_env_name.contains(r) && post_reads.contains(r) {
+            if h.reg_hints.get_cloned(r) == .Some(.Float64) { h.live_out_f64_regs.push(r) } else { h.live_out_regs.push(r) }
+        }
+    }
+    true
+}
+
+priv fn lower_general_ssa_loop_from_snapshot(snap: ChunkCompileSnapshot) -> Option<LiveLoopPlan> {
+    let .Some(osr) = snap.osr_loop else { return .None }
+    let rc = snapshot_to_reg_chunk(snap); let n_ops = rc.ops.len()
+    let header_pc = osr.header_pc; let backedge_pc = osr.backedge_pc; let exit_pc = osr.exit_pc
+    let orig_regs = rc.num_regs.to_u32()
+    if n_ops == 0u64 || backedge_pc >= n_ops || header_pc > backedge_pc || exit_pc > n_ops || orig_regs == 0u32 || orig_regs > 120u32 { return .None }
+    let st = GeneralSsaLoopScan {
+        reads: Set.new(), writes: Set.new(), f64_written_regs: Set.new(), env_name_ids: [], seen_env_names: Set.new()
+        env_written_names: Set.new(), reg_from_env_name: Map.new(), f64_written_env_names: Set.new()
+        uses_math: false, math_regs: Set.new(), math_method_regs: Map.new(), math_methods_used: Set.new()
+    }
+    for pc in header_pc..(backedge_pc + 1u64) { if !scan_general_ssa_loop_op(snap, rc, rc.ops[pc], mut st) { return .None } }
+    let .Some((builtin_method_guards, global_binding_guards)) = build_snapshot_math_guards(snap.feedback, st.uses_math, st.math_methods_used) else { return .None }
+    let h = GeneralSsaLoopHints {
+        reg_hints: Map.new(), live_in_regs: [], live_in_f64_regs: [], live_out_regs: [], live_out_f64_regs: []
+        f64_regs: [], f64_vars: [], env_i32_vars: [], env_var_regs: Map.new(), env_f64_vars: Map.new()
+        next_f64_base: 0u32, next_shadow_reg: orig_regs, seen_bufs: Set.new()
+    }
+    if !promote_ssa_loop_env_vars_snapshot(snap.feedback, st, mut h) { return .None }
+    if !collect_ssa_loop_reg_hints_snapshot(snap.feedback.reg_types, rc, header_pc, backedge_pc, exit_pc, st, mut h) { return .None }
+    let all_in: Vec<u32> = []; let all_out: Vec<u32> = []
+    for r in h.live_in_regs { all_in.push(r) }
+    for r in h.live_in_f64_regs { all_in.push(r) }
+    for r in h.live_out_regs { all_out.push(r) }
+    for r in h.live_out_f64_regs { all_out.push(r) }
+    if all_out.is_empty() && h.f64_regs.is_empty() && h.f64_vars.is_empty() { return .None }
+    let (src_h, ic_h) = hash_reg_chunk_code(rc, header_pc, backedge_pc + 1u64)
+    let fn_name = "live_ssa_loop_${snap.cid}_${header_pc}"
+    let .Some(t2) = lower_reg_chunk_to_t2fn_with_names(
+        fn_name, rc, snap.names, st.uses_math, header_pc, backedge_pc, exit_pc, h.next_shadow_reg,
+        h.reg_hints, h.env_var_regs, h.env_f64_vars, all_in, all_out, src_h, ic_h, false, 0u32,
+    ) else { return .None }
+    let ic_guards: Vec<IcGuard> = []
+    for r in h.live_in_regs { ic_guards.push(gi32(r, header_pc.to_u32())) }
+    for r in h.live_in_f64_regs { ic_guards.push(IcGuard { kind: .Float64, reg: r, deopt_pc: header_pc.to_u32() }) }
+    let .Some(spec) = run_t2_opt_and_lower(mut t2, ic_guards, rc, header_pc, backedge_pc, exit_pc, false) else { return .None }
+    let mspec = ModuleSpec { name: fn_name, fns: [spec], entry_fn: 0u32 }
+    let is_ta_kind = !h.f64_regs.is_empty() || !h.f64_vars.is_empty() || !h.env_i32_vars.is_empty() || !h.live_in_f64_regs.is_empty() || !h.live_out_f64_regs.is_empty()
+    let kind: LiveLoopKind = if is_ta_kind {
+        .TypedArraySimdLoop {
+            f64_vars: h.f64_vars, u8_vars: [], f64_regs: h.f64_regs, u8_regs: [], env_i32_vars: h.env_i32_vars
+            live_in_regs: h.live_in_regs, live_out_regs: h.live_out_regs, live_in_f64_regs: h.live_in_f64_regs, live_out_f64_regs: h.live_out_f64_regs
+        }
+    } else { .PureRegLoop { live_in_regs: h.live_in_regs, live_out_regs: h.live_out_regs } }
+    .Some(LiveLoopPlan { mspec, cid: snap.cid, header_pc, backedge_pc, exit_pc, num_regs: orig_regs, kind, builtin_method_guards, global_binding_guards })
+}
+
+priv fn try_lower_general_ssa_loop(vm: web_js.Vm, sess: web_js.RegSession, cid: u64, header_pc: u64, backedge_pc: u64, exit_pc: u64) -> Option<LiveLoopPlan> {
+    let .Some(snap) = capture_osr_compile_snapshot(vm, sess, cid, header_pc, backedge_pc, exit_pc) else { return .None }
+    lower_osr_from_snapshot(snap)
+}
+
+// Try 1: Pure Register Numeric Loop Lowerer
+
+priv fn is_pure_reg_loop_op(rc: web_js.RegChunk, op: web_js.RegOp, header_pc: u64, exit_pc: u64) -> bool {
+    if reg_op_branch_target(op, false, true) is .Some(tu) { return tu >= header_pc && tu <= exit_pc }
+    if reg_op_basic_bit_dst(op).is_some() || reg_op_shift_dst(op).is_some() || reg_op_is_inc_dec(op) { return true }
+    if !(op is .NegR(_, _)) && reg_op_arith_dst(op).is_some() { return true }
+    match op {
+        .LoadSmi(_, _) | .Move(_, _) | .LtRR(_, _, _) | .LeRR(_, _, _) | .StrictEqRR(_, _, _)
+        | .CheckInit(_) | .LoadUninit(_) | .LoadUndef(_) | .SetResult(_) => true
+        .LoadConst(_, ci) => is_const_smi(rc, ci)
+        _ => false
+    }
+}
+
+priv fn try_lower_pure_reg_loop(vm: web_js.Vm, sess: web_js.RegSession, cid: u64, header_pc: u64, backedge_pc: u64, exit_pc: u64) -> Option<LiveLoopPlan> {
+    let rc = vm.reg_chunks[cid]; let ch = vm.chunks[cid]; let orig_regs = rc.num_regs.to_u32()
+    let reads: Set<u32> = Set.new(); let writes: Set<u32> = Set.new()
+    for pc in header_pc..(backedge_pc + 1u64) {
+        let op = rc.ops[pc]; reg_op_io_regs(op, mut reads, mut writes)
+        if !is_pure_reg_loop_op(rc, op, header_pc, exit_pc) { return .None }
+    }
+    let live_in_regs: Vec<u32> = []; let live_out_regs: Vec<u32> = []
+    for r in 0u32..orig_regs {
+        let v = sess.reg_or_undef(r.to_u64())
+        if reads.contains(r) { if v.is_smi() { live_in_regs.push(r) } else if !writes.contains(r) { return .None } }
+        if writes.contains(r) { live_out_regs.push(r) }
+    }
+    let total_regs = orig_regs + 3u32
+    if live_out_regs.is_empty() || total_regs > MAX_REGS { return .None }
+    let temps = mk_temps(orig_regs); let ic_guards: Vec<IcGuard> = []; let instrs: Vec<RegInstr> = []
+    for r in live_in_regs { push_i32_guard(mut ic_guards, mut instrs, r, header_pc.to_u32()) }
+    let span = (backedge_pc - header_pc) + 1u64
+    let orig_to_snap: Vec<u32> = Vec.with_capacity(span + 1u64)
+    for rel in 0u64..span {
+        let pc = header_pc + rel; let op = rc.ops[pc]
+        orig_to_snap.push(instrs.len().to_u32())
+        if emit_i32_common_op(mut instrs, op, temps, header_pc, rel, pc.to_u32()) || emit_i32_load_op(mut instrs, rc, op) { continue }
+        match op { .Move(dst, src) => push_op(mut instrs, .MoveI32 { dst: dst.to_u32(), src: src.to_u32() }), _ => return .None }
+    }
+    orig_to_snap.push(instrs.len().to_u32())
+    emit_loop_i32_writeback_and_return(live_out_regs, [], mut instrs)
+    let meta = LoopModuleMeta { fn_prefix: "loop_", mod_prefix: "osr_loop_", total_regs, ic_hash_salt: 0u64 }
+    let .Some(mspec) = finalize_single_fn_loop_module(rc, ch, cid, header_pc, backedge_pc, meta, orig_to_snap, move instrs, move ic_guards) else { return .None }
+    .Some(LiveLoopPlan { mspec, cid, header_pc, backedge_pc, exit_pc, num_regs: orig_regs, kind: .PureRegLoop { live_in_regs, live_out_regs } })
+}
+
+// Try 2: Object-Array Call Loop Lowerer (`prop-ic-mono` & `prop-ic-poly`)
+
+priv struct ObjArrayScan {
+    arr_var_name: str, arr_reg: Option<u32>, arr_regs: Set<u32>, obj_elem_regs: Set<u32>
+    fn_regs: Map<u32, u64>, callee_cid_opt: Option<u64>, env_i32_map: Map<str, u32>
+    env_i32_vars: Vec<(str, u32)>, next_reg: u32, reads: Set<u32>, writes: Set<u32>
+}
+
+priv fn record_obj_array_callee(target_cid: u64, mut st: ObjArrayScan) -> bool {
+    if st.callee_cid_opt is .Some(prev) { prev == target_cid } else { st.callee_cid_opt = .Some(target_cid); true }
+}
+
+priv fn resolve_call_var_target_cid(vm: web_js.Vm, sess: web_js.RegSession, rc: web_js.RegChunk, ch: web_js.Chunk, ni: u16, ic_i: u16) -> Option<u64> {
+    let ic_u = ic_i.to_u64()
+    if ic_u < rc.ics.len() && rc.ics[ic_u].kind == LIVE_IC_ENV_FAST_FN { return .Some(rc.ics[ic_u].slot1.to_u64()) }
+    let .Some(nv) = vm.read_env_var_nan(sess.cur_env(), ch.names[ni.to_u64()]) else { return .None }
+    let .Some((tcid, _)) = vm.resolve_fn_chunk(nv.to_value()) else { return .None }
+    .Some(tcid.to_u64())
+}
+
+priv fn scan_obj_array_get_var(vm: web_js.Vm, sess: web_js.RegSession, vname: str, du: u32, mut st: ObjArrayScan) -> bool {
+    let .Some(nv) = vm.read_env_var_nan(sess.cur_env(), vname) else { return false }
+    if nv.is_arr() {
+        if !vm.array_is_dense_packed(nv.as_arr()) { return false }
+        if st.arr_var_name.is_empty() { st.arr_var_name = vname.clone() } else if st.arr_var_name != vname { return false }
+        st.arr_regs.insert(du); true
+    } else if nv.is_fn() {
+        let .Some((tcid, _)) = vm.resolve_fn_chunk(nv.to_value()) else { return false }
+        st.fn_regs.insert(du, tcid.to_u64()); true
+    } else { intern_env_i32_var(vm, sess, vname, mut st.env_i32_map, mut st.env_i32_vars, mut st.next_reg) }
+}
+
+priv fn is_obj_array_simple_op(op: web_js.RegOp) -> bool {
+    if reg_op_basic_bit_dst(op).is_some() || reg_op_is_inc_dec(op) { return true }
+    if !(op is .MulAddI32RI(_, _, _, _)) && !(op is .NegR(_, _)) && reg_op_arith_dst(op).is_some() { return true }
+    match op { .LoadSmi(_, _) | .CheckInit(_) | .LoadUninit(_) | .LoadUndef(_) | .SetResult(_) => true, _ => false }
+}
+
+priv fn scan_obj_array_op(vm: web_js.Vm, sess: web_js.RegSession, rc: web_js.RegChunk, ch: web_js.Chunk, header_pc: u64, exit_pc: u64, op: web_js.RegOp, mut st: ObjArrayScan) -> bool {
+    reg_op_io_regs(op, mut st.reads, mut st.writes)
+    if is_obj_array_simple_op(op) { return true }
+    if reg_op_branch_target(op, false, false) is .Some(tu) { return tu >= header_pc && tu <= exit_pc }
+    match op {
+        .GetVarR(dst, ni, _) => scan_obj_array_get_var(vm, sess, ch.names[ni.to_u64()], dst.to_u32(), mut st)
+        .SetVarR(ni, _, _, _) => intern_env_i32_var(vm, sess, ch.names[ni.to_u64()], mut st.env_i32_map, mut st.env_i32_vars, mut st.next_reg)
+        .GetElemR(dst, obj_r, _) => {
+            let or_u = obj_r.to_u32()
+            if !st.arr_regs.contains(or_u) { return false }
+            if st.arr_var_name.is_empty() {
+                if st.arr_reg is .Some(prev_r) { if prev_r != or_u { return false } } else { st.arr_reg = .Some(or_u) }
+            }
+            st.obj_elem_regs.insert(dst.to_u32()); true
+        }
+        .CallR(_, callee_r, _, _) => {
+            let .Some(target_cid) = st.fn_regs.get_cloned(callee_r.to_u32()) else { return false }
+            record_obj_array_callee(target_cid, mut st)
+        }
+        .CallVarR(_, ni, _, _, ic_i) => {
+            let .Some(target_cid) = resolve_call_var_target_cid(vm, sess, rc, ch, ni, ic_i) else { return false }
+            record_obj_array_callee(target_cid, mut st)
+        }
+        .Move(dst, src) => {
+            let su = src.to_u32(); let du = dst.to_u32()
+            if st.obj_elem_regs.contains(su) { st.obj_elem_regs.insert(du) }
+            if st.fn_regs.get_cloned(su) is .Some(fcid) { st.fn_regs.insert(du, fcid) }
+            true
+        }
+        .LoadConst(_, ci) => is_const_smi(rc, ci)
+        _ => false
+    }
+}
+
+priv fn emit_obj_array_call(dst: u16, arg_base: u16, argc: u8, callee_plan: LiveFnPlan, box_tmps: [u32], safe_deopt_pc: u32, mut instrs: Vec<RegInstr>) -> bool {
+    if argc.to_u32() != callee_plan.num_params || argc > 3u8 { return false }
+    let call_args: Vec<u32> = []
+    for k in 0u32..argc.to_u32() {
+        let ar = arg_base.to_u32() + k
+        if og_contains_u32(callee_plan.obj_param_regs, k) { call_args.push(ar) }
+        else { let bt = box_tmps[k.to_u64()]; push_op(mut instrs, .BoxInt32 { dst: bt, src: ar }); call_args.push(bt) }
+    }
+    push_op(mut instrs, .CallFn { dst: box_tmps[0], fn_idx: 1u32, arg_regs: call_args, i32_fast: false, deopt_pc: safe_deopt_pc })
+    push_op(mut instrs, .UnboxInt32 { dst: dst.to_u32(), src: box_tmps[0], deopt_pc: safe_deopt_pc }); true
+}
+
+priv fn emit_obj_array_loop_op(
+    rc: web_js.RegChunk, ch: web_js.Chunk, op: web_js.RegOp, header_pc: u64, rel: u64, pc32: u32, safe_deopt_pc: u32,
+    temps: LoopEmitTemps, box_tmps: [u32], callee_plan: LiveFnPlan, env_i32_map: Map<str, u32>,
+    mut obj_elem_regs: Set<u32>, mut instrs: Vec<RegInstr>,
+) -> bool {
+    if emit_env_i32_var_op(op, ch, env_i32_map, mut instrs) || emit_i32_common_op(mut instrs, op, temps, header_pc, rel, pc32) || emit_i32_load_op(mut instrs, rc, op) { return true }
+    match op {
+        .GetElemR(dst, _, idx_r) => { push_op(mut instrs, .LoadSlotIndexed { dst: dst.to_u32(), idx_reg: idx_r.to_u32(), base_offset: 0u32, deopt_pc: safe_deopt_pc }); true }
+        .CallR(dst, _, arg_base, argc) | .CallVarR(dst, _, arg_base, argc, _) => emit_obj_array_call(dst, arg_base, argc, callee_plan, box_tmps, safe_deopt_pc, mut instrs)
+        .Move(dst, src) => {
+            let su = src.to_u32(); let du = dst.to_u32()
+            if obj_elem_regs.contains(su) { push_op(mut instrs, .Move { dst: du, src: su }); obj_elem_regs.insert(du) }
+            else { push_op(mut instrs, .MoveI32 { dst: du, src: su }) }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn try_lower_obj_array_call_loop(vm: web_js.Vm, sess: web_js.RegSession, cid: u64, header_pc: u64, backedge_pc: u64, exit_pc: u64) -> Option<LiveLoopPlan> {
+    let rc = vm.reg_chunks[cid]; let ch = vm.chunks[cid]; let orig_regs = rc.num_regs.to_u32()
+    let st = ObjArrayScan {
+        arr_var_name: "", arr_reg: .None, arr_regs: Set.new(), obj_elem_regs: Set.new(), fn_regs: Map.new()
+        callee_cid_opt: .None, env_i32_map: Map.new(), env_i32_vars: [], next_reg: orig_regs + 6u32, reads: Set.new(), writes: Set.new()
+    }
+    for r in 0u32..orig_regs {
+        let .Some(v) = sess.reg_opt(r.to_u64()) else { continue }
+        if v.is_arr() && vm.array_is_dense_packed(v.as_arr()) { st.arr_regs.insert(r) }
+        else if v.is_fn() { if vm.resolve_fn_chunk(v.to_value()) is .Some((tcid, _)) { st.fn_regs.insert(r, tcid.to_u64()) } }
+    }
+    for pc in header_pc..(backedge_pc + 1u64) { if !scan_obj_array_op(vm, sess, rc, ch, header_pc, exit_pc, rc.ops[pc], mut st) { return .None } }
+    if (st.arr_var_name.is_empty() && st.arr_reg.is_none()) || (st.arr_reg is .Some(ar) && st.writes.contains(ar)) { return .None }
+    let .Some(callee_cid) = st.callee_cid_opt else { return .None }
+    let .Some(callee_plan) = lower_live_reg_fn(vm, callee_cid, sess.cur_env(), []) else { return .None }
+    let total_regs = st.next_reg
+    if total_regs > MAX_REGS { return .None }
+    let temps = mk_temps(orig_regs); let box_tmps: Vec<u32> = [orig_regs + 3u32, orig_regs + 4u32, orig_regs + 5u32]
+    let skip_regs: Set<u32> = Set.new()
+    for r in st.arr_regs.items_view() { skip_regs.insert(r) }
+    for r in st.obj_elem_regs.items_view() { skip_regs.insert(r) }
+    for r in st.fn_regs.keys_view() { skip_regs.insert(r) }
+    let live_in_regs: Vec<u32> = []; let live_out_regs: Vec<u32> = []; let ic_guards: Vec<IcGuard> = []; let instrs: Vec<RegInstr> = []
+    collect_i32_live_local_regs(sess, orig_regs, header_pc, st.reads, st.writes, skip_regs, skip_regs, mut live_in_regs, mut live_out_regs, mut ic_guards, mut instrs)
+    emit_env_i32_guards(st.env_i32_vars, header_pc, mut ic_guards, mut instrs)
+    let span = (backedge_pc - header_pc) + 1u64
+    let orig_to_snap: Vec<u32> = Vec.with_capacity(span + 1u64); let safe_deopt_pc = header_pc.to_u32()
+    for rel in 0u64..span {
+        let pc = header_pc + rel; let pc32 = pc.to_u32(); let op = rc.ops[pc]
+        orig_to_snap.push(instrs.len().to_u32())
+        if op is .LtRIJumpFalse(_, _, _) || op is .LeRIJumpFalse(_, _, _) || op is .LtRRJumpFalse(_, _, _) { safe_deopt_pc = pc32 }
+        if !emit_obj_array_loop_op(rc, ch, op, header_pc, rel, pc32, safe_deopt_pc, temps, box_tmps, callee_plan, st.env_i32_map, mut st.obj_elem_regs, mut instrs) { return .None }
+    }
+    orig_to_snap.push(instrs.len().to_u32())
+    emit_loop_i32_writeback_and_return(live_out_regs, st.env_i32_vars, mut instrs)
+    let meta = LoopModuleMeta { fn_prefix: "objloop_", mod_prefix: "osr_obj_", total_regs, ic_hash_salt: callee_plan.spec.ic_profile_hash }
+    let .Some(mspec) = finalize_multi_fn_loop_module(rc, ch, cid, header_pc, backedge_pc, meta, [callee_plan.spec], orig_to_snap, move instrs, move ic_guards) else { return .None }
+    .Some(LiveLoopPlan {
+        mspec, cid, header_pc, backedge_pc, exit_pc, num_regs: orig_regs
+        kind: .ObjArrayCallLoop { arr_var_name: st.arr_var_name, arr_reg: st.arr_reg, callee_cid, callee_mutates_objects: callee_plan.mutates_objects, env_i32_vars: st.env_i32_vars, live_in_regs, live_out_regs }
+    })
+}
+
+// Try 4: Monomorphic Prototype Method Call Loop Lowerer (`proto-method-hot`)
+
+priv fn resolve_proto_method_from_ic(vm: web_js.Vm, rc: web_js.RegChunk, ic_i: u16) -> Option<(u64, web_js.EnvId, u32, u32, u32, u64)> {
+    let ic_u = ic_i.to_u64()
+    if ic_u >= rc.ics.len() { return .None }
+    let ic = rc.ics[ic_u]
+    if ic.kind != web_js.IC_KIND_PROTO_PROP || ic.count != 1u8 || ic.epoch != vm.heap.proto_epoch { return .None }
+    let hidx = ic.target0.to_u64(); let hsu = ic.slot0.to_u64()
+    if hidx >= vm.heap.objects.len() || !vm.heap.objects[hidx].alive || hsu >= vm.heap.obj_slot_len(hidx) { return .None }
+    let fn_nv = web_js.NanVal { raw: vm.heap.obj_slot_raw(hidx, hsu) }
+    if !fn_nv.is_fn() { return .None }
+    let .Some((mcid, menv)) = vm.resolve_fn_chunk(fn_nv.to_value()) else { return .None }
+    .Some((mcid.to_u64(), menv, ic.shape0, ic.target0, ic.slot0, fn_nv.raw))
+}
+
+priv struct ProtoLoopScan {
+    cold_deopt_end: Map<u64, u64>, obj_var_map: Map<str, u32>, obj_vars: Vec<(str, u32, u32, u32)>
+    env_i32_map: Map<str, u32>, env_i32_vars: Vec<(str, u32)>
+    method_cid_to_fn_idx: Map<u64, u32>, method_plans: Vec<LiveFnPlan>
+    proto_guards: Vec<(u32, u32, u64)>, seen_proto_guards: Set<u64>
+    obj_regs: Set<u32>, method_regs: Map<u32, u32>, call_site_fn_idx: Map<u64, (u32, u32)>
+    reads: Set<u32>, writes: Set<u32>, next_reg: u32, any_method_calls: bool
+}
+
+priv fn intern_proto_method_ic(vm: web_js.Vm, rc: web_js.RegChunk, ic_i: u16, mut st: ProtoLoopScan) -> Option<(u32, u32)> {
+    let .Some((mcid, menv, recv_sh, h_oid, h_slot, fn_raw)) = resolve_proto_method_from_ic(vm, rc, ic_i) else { return .None }
+    let fn_idx = match st.method_cid_to_fn_idx.get_cloned(mcid) {
+        .Some(existing) => existing
+        .None => {
+            let .Some(mplan) = lower_live_reg_method(vm, mcid, menv, recv_sh.to_u64()) else { return .None }
+            let idx = (st.method_plans.len() + 1u64).to_u32()
+            st.method_cid_to_fn_idx.insert(mcid, idx); st.method_plans.push(mplan); idx
+        }
+    }
+    let gk = (h_oid.to_u64() << 32u64) | h_slot.to_u64()
+    if !st.seen_proto_guards.contains(gk) { st.seen_proto_guards.insert(gk); st.proto_guards.push((h_oid, h_slot, fn_raw)) }
+    .Some((fn_idx, recv_sh))
+}
+
+priv fn proto_loop_i32_dst(op: web_js.RegOp) -> Option<u32> {
+    if reg_op_basic_bit_dst(op) is .Some(d) { return .Some(d) }
+    if reg_op_ord_cmp_dst(op) is .Some(d) { return .Some(d) }
+    if !(op is .MulAddI32RI(_, _, _, _)) { if reg_op_arith_dst(op) is .Some(d) { return .Some(d) } }
+    match op { .LoadSmi(d, _) => .Some(d.to_u32()), _ => .None }
+}
+
+priv fn scan_proto_loop_get_var(vm: web_js.Vm, sess: web_js.RegSession, vname: str, du: u32, mut st: ProtoLoopScan) -> bool {
+    let .Some(nv) = vm.read_env_var_nan(sess.cur_env(), vname) else { return false }
+    let _ = st.method_regs.remove(du)
+    if nv.is_obj() {
+        let oid = nv.as_obj()
+        if !vm.object_is_plain_dense(oid) { return false }
+        let .Some(poid) = vm.heap.objects[oid.raw.to_u64()].proto else { return false }
+        if st.obj_var_map.get_cloned(vname).is_none() {
+            let sreg = st.next_reg; st.next_reg += 1u32
+            st.obj_var_map.insert(vname.clone(), sreg); st.obj_vars.push((vname.clone(), sreg, vm.object_shape_raw(oid), poid.raw))
+        }
+        st.obj_regs.insert(du); true
+    } else if nv.is_smi() {
+        let _ = st.obj_regs.remove(du)
+        intern_env_i32_var(vm, sess, vname, mut st.env_i32_map, mut st.env_i32_vars, mut st.next_reg)
+    } else { false }
+}
+
+priv fn record_proto_call_result(pc: u64, du: u32, argc: u8, fn_idx: u32, recv_sh: u32, mut st: ProtoLoopScan) -> bool {
+    let mplan = st.method_plans[(fn_idx - 1u32).to_u64()]
+    if argc.to_u32() != mplan.num_params || !mplan.has_this_param { return false }
+    st.any_method_calls = true
+    if mplan.returns_object { st.obj_regs.insert(du) } else { let _ = st.obj_regs.remove(du) }
+    st.call_site_fn_idx.insert(pc, (fn_idx, recv_sh)); true
+}
+
+priv fn scan_proto_loop_op(vm: web_js.Vm, sess: web_js.RegSession, rc: web_js.RegChunk, ch: web_js.Chunk, pc: u64, header_pc: u64, exit_pc: u64, mut st: ProtoLoopScan) -> bool {
+    let op = rc.ops[pc]; reg_op_io_regs(op, mut st.reads, mut st.writes)
+    if reg_op_is_noop_meta(op) || reg_op_is_inc_dec(op) { return true }
+    if proto_loop_i32_dst(op) is .Some(du) { let _ = st.obj_regs.remove(du); return true }
+    if reg_op_branch_target(op, false, true) is .Some(tu) { return tu >= header_pc && tu <= exit_pc }
+    match op {
+        .GetVarR(dst, ni, _) => scan_proto_loop_get_var(vm, sess, ch.names[ni.to_u64()], dst.to_u32(), mut st)
+        .SetVarR(ni, _, _, _) => intern_env_i32_var(vm, sess, ch.names[ni.to_u64()], mut st.env_i32_map, mut st.env_i32_vars, mut st.next_reg)
+        .GetPropR(dst, obj_r, _, ic_i) => {
+            if !st.obj_regs.contains(obj_r.to_u32()) { return false }
+            let .Some((fn_idx, recv_sh)) = intern_proto_method_ic(vm, rc, ic_i, mut st) else { return false }
+            st.method_regs.insert(dst.to_u32(), fn_idx); st.call_site_fn_idx.insert(pc, (fn_idx, recv_sh)); true
+        }
+        .CallBoundR(dst, recv_r, callee_r, _, argc) => {
+            if !st.obj_regs.contains(recv_r.to_u32()) { return false }
+            let .Some(fn_idx) = st.method_regs.get_cloned(callee_r.to_u32()) else { return false }
+            record_proto_call_result(pc, dst.to_u32(), argc, fn_idx, 0u32, mut st)
+        }
+        .CallMethodR(dst, recv_r, _, _, argc, ic_i) => {
+            if !st.obj_regs.contains(recv_r.to_u32()) { return false }
+            let .Some((fn_idx, recv_sh)) = intern_proto_method_ic(vm, rc, ic_i, mut st) else { return false }
+            record_proto_call_result(pc, dst.to_u32(), argc, fn_idx, recv_sh, mut st)
+        }
+        .Move(dst, src) => {
+            let du = dst.to_u32()
+            if st.obj_regs.contains(src.to_u32()) { st.obj_regs.insert(du) } else { let _ = st.obj_regs.remove(du) }
+            true
+        }
+        .LoadConst(d, ci) => { if !is_const_smi(rc, ci) { return false }; let _ = st.obj_regs.remove(d.to_u32()); true }
+        _ => false
+    }
+}
+
+priv fn emit_proto_method_call(
+    dst: u16, recv_r: u16, arg_base: u16, argc: u8, fn_idx: u32, recv_sh: u32, pc32: u32,
+    box_tmps: [u32], tmp_ret: u32, method_plans: [LiveFnPlan], mut cur_is_obj: Set<u32>, mut instrs: Vec<RegInstr>,
+) -> bool {
+    let mplan = method_plans[(fn_idx - 1u32).to_u64()]
+    if recv_sh != 0u32 { push_op(mut instrs, .GuardShape { obj_reg: recv_r.to_u32(), expected_shape: recv_sh.to_u64(), deopt_pc: pc32 }) }
+    let call_args: Vec<u32> = []; let bt = 0u64
+    for k in 0u32..argc.to_u32() {
+        let ar = arg_base.to_u32() + k
+        if cur_is_obj.contains(ar) { call_args.push(ar) }
+        else {
+            if bt >= box_tmps.len { return false }
+            let breg = box_tmps[bt]; bt += 1u64
+            push_op(mut instrs, .BoxInt32 { dst: breg, src: ar }); call_args.push(breg)
+        }
+    }
+    call_args.push(recv_r.to_u32())
+    push_op(mut instrs, .CallFn { dst: tmp_ret, fn_idx, arg_regs: call_args, i32_fast: false, deopt_pc: pc32 })
+    let du = dst.to_u32()
+    if mplan.returns_object { push_op(mut instrs, .Move { dst: du, src: tmp_ret }); cur_is_obj.insert(du) }
+    else { push_op(mut instrs, .UnboxInt32 { dst: du, src: tmp_ret, deopt_pc: pc32 }); let _ = cur_is_obj.remove(du) }
+    true
+}
+
+priv fn emit_proto_loop_op(
+    rc: web_js.RegChunk, ch: web_js.Chunk, cur_pc: u64, header_pc: u64, pc_rel: u64, temps: LoopEmitTemps,
+    box_tmps: [u32], tmp_ret: u32, st: ProtoLoopScan, mut cur_is_obj: Set<u32>, mut instrs: Vec<RegInstr>,
+) -> bool {
+    let op = rc.ops[cur_pc]; let pc32 = cur_pc.to_u32()
+    if reg_op_is_noop_meta(op) || emit_i32_inc_dec_op(mut instrs, op, temps.tmp_imm0, pc32) { return true }
+    if emit_i32_alu_op(mut instrs, op, temps, pc32) is .Some(du) { let _ = cur_is_obj.remove(du); return true }
+    if emit_loop_branch_op(mut instrs, op, temps, header_pc, pc_rel, pc32) { return true }
+    match op {
+        .GetVarR(dst, ni, _) => {
+            let vname = ch.names[ni.to_u64()]; let du = dst.to_u32()
+            if st.obj_var_map.get_cloned(vname) is .Some(sreg) { push_op(mut instrs, .Move { dst: du, src: sreg }); cur_is_obj.insert(du) }
+            else if st.env_i32_map.get_cloned(vname) is .Some(sreg) { push_op(mut instrs, .MoveI32 { dst: du, src: sreg }); let _ = cur_is_obj.remove(du) }
+            true
+        }
+        .SetVarR(ni, src, _, _) => {
+            if st.env_i32_map.get_cloned(ch.names[ni.to_u64()]) is .Some(sreg) { push_op(mut instrs, .MoveI32 { dst: sreg, src: src.to_u32() }) }
+            true
+        }
+        .GetPropR(_, obj_r, _, _) => {
+            if st.call_site_fn_idx.get_cloned(cur_pc) is .Some((_, recv_sh)) && recv_sh != 0u32 {
+                push_op(mut instrs, .GuardShape { obj_reg: obj_r.to_u32(), expected_shape: recv_sh.to_u64(), deopt_pc: pc32 })
+            }
+            true
+        }
+        .CallBoundR(dst, recv_r, _, arg_base, argc) => {
+            let .Some((fn_idx, _)) = st.call_site_fn_idx.get_cloned(cur_pc) else { return false }
+            emit_proto_method_call(dst, recv_r, arg_base, argc, fn_idx, 0u32, pc32, box_tmps, tmp_ret, st.method_plans, mut cur_is_obj, mut instrs)
+        }
+        .CallMethodR(dst, recv_r, _, arg_base, argc, _) => {
+            let .Some((fn_idx, recv_sh)) = st.call_site_fn_idx.get_cloned(cur_pc) else { return false }
+            emit_proto_method_call(dst, recv_r, arg_base, argc, fn_idx, recv_sh, pc32, box_tmps, tmp_ret, st.method_plans, mut cur_is_obj, mut instrs)
+        }
+        .LoadSmi(dst, iv) => { push_op(mut instrs, .ConstI32 { dst: dst.to_u32(), val: iv }); let _ = cur_is_obj.remove(dst.to_u32()); true }
+        .LoadConst(dst, ci) => { push_op(mut instrs, .ConstI32 { dst: dst.to_u32(), val: rc.consts[ci.to_u64()].as_smi() }); let _ = cur_is_obj.remove(dst.to_u32()); true }
+        .Move(dst, src) => {
+            let su = src.to_u32(); let du = dst.to_u32()
+            if cur_is_obj.contains(su) { push_op(mut instrs, .Move { dst: du, src: su }); cur_is_obj.insert(du) }
+            else { push_op(mut instrs, .MoveI32 { dst: du, src: su }); let _ = cur_is_obj.remove(du) }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn try_lower_proto_method_loop(vm: web_js.Vm, sess: web_js.RegSession, cid: u64, header_pc: u64, backedge_pc: u64, exit_pc: u64) -> Option<LiveLoopPlan> {
+    let rc = vm.reg_chunks[cid]; let ch = vm.chunks[cid]; let orig_regs = rc.num_regs.to_u32()
+    let jump_targets = collect_loop_jump_targets(rc, header_pc, backedge_pc)
+    let st = ProtoLoopScan {
+        cold_deopt_end: Map.new(), obj_var_map: Map.new(), obj_vars: [], env_i32_map: Map.new(), env_i32_vars: []
+        method_cid_to_fn_idx: Map.new(), method_plans: [], proto_guards: [], seen_proto_guards: Set.new()
+        obj_regs: Set.new(), method_regs: Map.new(), call_site_fn_idx: Map.new()
+        reads: Set.new(), writes: Set.new(), next_reg: orig_regs + 8u32, any_method_calls: false
+    }
+    let pc = header_pc
+    while pc <= backedge_pc {
+        if detect_cold_side_exit(vm, rc, ch, pc, backedge_pc, jump_targets, false, false) is .Some(merge_pc) {
+            reg_op_io_regs(rc.ops[pc], mut st.reads, mut st.writes); st.cold_deopt_end.insert(pc + 1u64, merge_pc); pc = merge_pc; continue
+        }
+        if !scan_proto_loop_op(vm, sess, rc, ch, pc, header_pc, exit_pc, mut st) { return .None }
+        pc += 1u64
+    }
+    let total_regs = st.next_reg
+    if !st.any_method_calls || st.obj_vars.is_empty() || st.method_plans.is_empty() || total_regs > MAX_REGS { return .None }
+    let temps = mk_temps(orig_regs); let box_tmps: Vec<u32> = [orig_regs + 3u32, orig_regs + 4u32, orig_regs + 5u32, orig_regs + 6u32]
+    let tmp_ret = orig_regs + 7u32; let empty_set: Set<u32> = Set.new()
+    let (live_in_regs, live_out_regs, ic_guards, instrs) = init_i32_loop_guards(sess, rc, header_pc, st.reads, st.writes, empty_set, empty_set, st.env_i32_vars)
+    for (_, sreg, shape_raw, _) in st.obj_vars { ic_guards.push(IcGuard { kind: .Shape { expected_shape: shape_raw.to_u64() }, reg: sreg, deopt_pc: header_pc.to_u32() }) }
+    let cur_is_obj: Set<u32> = Set.new(); let span = (backedge_pc - header_pc) + 1u64
+    let orig_to_snap: Vec<u32> = Vec.with_capacity(span + 1u64); let pc_rel = 0u64
+    while pc_rel < span {
+        let cur_pc = header_pc + pc_rel
+        if st.cold_deopt_end.get_cloned(cur_pc) is .Some(merge_pc) {
+            push_cold_deopt_site(cur_pc, merge_pc, mut orig_to_snap, mut instrs); pc_rel = merge_pc - header_pc; continue
+        }
+        orig_to_snap.push(instrs.len().to_u32())
+        if !emit_proto_loop_op(rc, ch, cur_pc, header_pc, pc_rel, temps, box_tmps, tmp_ret, st, mut cur_is_obj, mut instrs) { return .None }
+        pc_rel += 1u64
+    }
+    orig_to_snap.push(instrs.len().to_u32())
+    emit_loop_i32_writeback_and_return(live_out_regs, st.env_i32_vars, mut instrs)
+    let (_, ic_base) = hash_reg_chunk_code(rc, header_pc, backedge_pc + 1u64)
+    let combined_ic = ic_base; let mutates_objects = false; let extra_fns: Vec<FnSpec> = []
+    for mp in st.method_plans {
+        combined_ic = fnv1a_mix(combined_ic, mp.spec.ic_profile_hash)
+        if mp.mutates_objects { mutates_objects = true }
+        extra_fns.push(mp.spec.clone())
+    }
+    let meta = LoopModuleMeta { fn_prefix: "protoloop_", mod_prefix: "osr_proto_", total_regs, ic_hash_salt: ic_base ^ combined_ic }
+    let .Some(mspec) = finalize_multi_fn_loop_module(rc, ch, cid, header_pc, backedge_pc, meta, extra_fns, orig_to_snap, move instrs, move ic_guards) else { return .None }
+    .Some(LiveLoopPlan {
+        mspec, cid, header_pc, backedge_pc, exit_pc, num_regs: orig_regs
+        kind: .ProtoMethodLoop { obj_vars: st.obj_vars, proto_guards: st.proto_guards, expected_proto_epoch: vm.heap.proto_epoch, mutates_objects, env_i32_vars: st.env_i32_vars, live_in_regs, live_out_regs }
+    })
+}
+
+// Try 5: Dense Numeric Array Push + Indexed Mutation/Sum Loop Lowerer
+
+priv struct DenseArrayScan {
+    arr_regs: Set<u32>, push_fn_regs: Set<u32>, arr_local_reg: Option<u32>, arr_var_name: str
+    is_local_new: bool, saw_array_op: bool, env_i32_map: Map<str, u32>, env_i32_vars: Vec<(str, u32)>
+    next_reg: u32, reads: Set<u32>, writes: Set<u32>
+}
+
+priv fn dense_array_i32_dst(op: web_js.RegOp) -> Option<u32> {
+    if reg_op_basic_bit_dst(op) is .Some(d) { return .Some(d) }
+    if !(op is .MulAddI32RI(_, _, _, _)) { if reg_op_arith_dst(op) is .Some(d) { return .Some(d) } }
+    match op { .LoadSmi(d, _) => .Some(d.to_u32()), _ => .None }
+}
+
+priv fn scan_dense_array_get_var(vm: web_js.Vm, sess: web_js.RegSession, vname: str, du: u32, mut st: DenseArrayScan) -> bool {
+    let .Some(nv) = vm.read_env_var_nan(sess.cur_env(), vname) else { return false }
+    if nv.is_arr() && !st.is_local_new {
+        if !vm.array_is_dense_packed(nv.as_arr()) { return false }
+        if st.arr_var_name.is_empty() { st.arr_var_name = vname.clone() } else if st.arr_var_name != vname { return false }
+        st.arr_regs.insert(du); true
+    } else if nv.is_smi() {
+        let _ = st.arr_regs.remove(du)
+        intern_env_i32_var(vm, sess, vname, mut st.env_i32_map, mut st.env_i32_vars, mut st.next_reg)
+    } else { false }
+}
+
+priv fn scan_dense_array_get_prop(vm: web_js.Vm, rc: web_js.RegChunk, du: u32, ou: u32, pname: str, ic_i: u16, mut st: DenseArrayScan) -> bool {
+    if !st.arr_regs.contains(ou) { return false }
+    let _ = st.arr_regs.remove(du)
+    if pname == "push" {
+        if !is_native_array_push_ic(vm, rc, ic_i) { return false }
+        st.push_fn_regs.insert(du); true
+    } else if pname == "length" { let _ = st.push_fn_regs.remove(du); st.saw_array_op = true; true }
+    else { false }
+}
+
+priv fn scan_dense_array_call(vm: web_js.Vm, rc: web_js.RegChunk, ch: web_js.Chunk, op: web_js.RegOp, mut st: DenseArrayScan) -> bool {
+    let (dst, recv_r, ok) = match op {
+        .CallBoundR(d, r, c, _, argc) => (d, r, argc == 1u8 && st.push_fn_regs.contains(c.to_u32()))
+        .CallMethodR(d, r, ni, _, argc, ic_i) => (d, r, argc == 1u8 && ch.names[ni.to_u64()] == "push" && is_native_array_push_ic(vm, rc, ic_i))
+        _ => return false
+    }
+    if !ok || !st.arr_regs.contains(recv_r.to_u32()) { return false }
+    let _ = st.arr_regs.remove(dst.to_u32()); st.saw_array_op = true; true
+}
+
+priv fn scan_dense_array_op(vm: web_js.Vm, sess: web_js.RegSession, rc: web_js.RegChunk, ch: web_js.Chunk, header_pc: u64, exit_pc: u64, op: web_js.RegOp, mut st: DenseArrayScan) -> bool {
+    reg_op_io_regs(op, mut st.reads, mut st.writes)
+    if reg_op_is_noop_meta(op) || reg_op_is_inc_dec(op) { return true }
+    if dense_array_i32_dst(op) is .Some(du) { let _ = st.arr_regs.remove(du); let _ = st.push_fn_regs.remove(du); return true }
+    if reg_op_branch_target(op, false, true) is .Some(tu) { return tu >= header_pc && tu <= exit_pc }
+    match op {
+        .NewArrayR(dst, _, init_len) => {
+            if init_len != 0u16 || !st.arr_var_name.is_empty() { return false }
+            st.is_local_new = true; st.arr_regs.insert(dst.to_u32()); st.saw_array_op = true; true
+        }
+        .Move(dst, src) => {
+            let du = dst.to_u32()
+            if st.arr_regs.contains(src.to_u32()) {
+                st.arr_regs.insert(du); if du < rc.num_locals.to_u32() { st.arr_local_reg = .Some(du) }
+            } else { let _ = st.arr_regs.remove(du) }
+            let _ = st.push_fn_regs.remove(du); true
+        }
+        .GetVarR(dst, ni, _) => scan_dense_array_get_var(vm, sess, ch.names[ni.to_u64()], dst.to_u32(), mut st)
+        .SetVarR(ni, _, _, _) => intern_env_i32_var(vm, sess, ch.names[ni.to_u64()], mut st.env_i32_map, mut st.env_i32_vars, mut st.next_reg)
+        .GetPropR(dst, obj_r, ni, ic_i) => scan_dense_array_get_prop(vm, rc, dst.to_u32(), obj_r.to_u32(), ch.names[ni.to_u64()], ic_i, mut st)
+        .CallBoundR(_, _, _, _, _) | .CallMethodR(_, _, _, _, _, _) => scan_dense_array_call(vm, rc, ch, op, mut st)
+        .GetElemR(dst, obj_r, _) => { if !st.arr_regs.contains(obj_r.to_u32()) { return false }; let _ = st.arr_regs.remove(dst.to_u32()); st.saw_array_op = true; true }
+        .SetElemR(obj_r, _, _) => { if !st.arr_regs.contains(obj_r.to_u32()) { return false }; st.saw_array_op = true; true }
+        .LoadConst(d, ci) => { if !is_const_smi(rc, ci) { return false }; let _ = st.arr_regs.remove(d.to_u32()); let _ = st.push_fn_regs.remove(d.to_u32()); true }
+        _ => false
+    }
+}
+
+priv fn emit_dense_array_loop_op(
+    rc: web_js.RegChunk, ch: web_js.Chunk, op: web_js.RegOp, header_pc: u64, rel: u64, pc32: u32,
+    temps: LoopEmitTemps, arr_regs: Set<u32>, env_i32_map: Map<str, u32>, mut instrs: Vec<RegInstr>,
+) -> bool {
+    if emit_env_i32_var_op(op, ch, env_i32_map, mut instrs) || emit_i32_common_op(mut instrs, op, temps, header_pc, rel, pc32) || emit_i32_load_op(mut instrs, rc, op) { return true }
+    match op {
+        .NewArrayR(_, _, _) => { push_op(mut instrs, .VecI32Reset { arr_id: 0u32 }); true }
+        .Move(dst, src) => {
+            if !arr_regs.contains(src.to_u32()) && !arr_regs.contains(dst.to_u32()) { push_op(mut instrs, .MoveI32 { dst: dst.to_u32(), src: src.to_u32() }) }
+            true
+        }
+        .GetPropR(dst, _, ni, _) => { if ch.names[ni.to_u64()] == "length" { push_op(mut instrs, .VecI32Len { dst: dst.to_u32(), arr_id: 0u32 }) }; true }
+        .CallBoundR(dst, _, _, arg_base, _) | .CallMethodR(dst, _, _, arg_base, _, _) => { push_op(mut instrs, .VecI32Push { dst: dst.to_u32(), arr_id: 0u32, val_reg: arg_base.to_u32() }); true }
+        .GetElemR(dst, _, idx_r) => { push_op(mut instrs, .VecI32Get { dst: dst.to_u32(), arr_id: 0u32, idx_reg: idx_r.to_u32(), deopt_pc: pc32 }); true }
+        .SetElemR(_, idx_r, val_r) => { push_op(mut instrs, .VecI32Set { arr_id: 0u32, idx_reg: idx_r.to_u32(), val_reg: val_r.to_u32(), deopt_pc: pc32 }); true }
+        _ => false
+    }
+}
+
+priv fn try_lower_dense_array_loop(vm: web_js.Vm, sess: web_js.RegSession, cid: u64, header_pc: u64, backedge_pc: u64, exit_pc: u64) -> Option<LiveLoopPlan> {
+    if vm.heap.array_proto_has_indices { return .None }
+    let rc = vm.reg_chunks[cid]; let ch = vm.chunks[cid]; let orig_regs = rc.num_regs.to_u32()
+    let st = DenseArrayScan {
+        arr_regs: Set.new(), push_fn_regs: Set.new(), arr_local_reg: .None, arr_var_name: "", is_local_new: false
+        saw_array_op: false, env_i32_map: Map.new(), env_i32_vars: [], next_reg: orig_regs + 6u32, reads: Set.new(), writes: Set.new()
+    }
+    let (loop_reads, loop_writes) = collect_loop_io_sets(rc, header_pc, backedge_pc + 1u64)
+    for r in 0u32..orig_regs {
+        if !loop_reads.contains(r) || loop_writes.contains(r) { continue }
+        if sess.reg_opt(r.to_u64()) is .Some(v) && v.is_arr() && vm.array_is_dense_packed(v.as_arr()) {
+            st.arr_regs.insert(r); if st.arr_local_reg.is_none() { st.arr_local_reg = .Some(r) }
+        }
+    }
+    for pc in header_pc..(backedge_pc + 1u64) { if !scan_dense_array_op(vm, sess, rc, ch, header_pc, exit_pc, rc.ops[pc], mut st) { return .None } }
+    let total_regs = st.next_reg
+    if !st.saw_array_op || (!st.is_local_new && st.arr_var_name.is_empty() && st.arr_local_reg.is_none()) || total_regs > MAX_REGS { return .None }
+    let temps = mk_temps(orig_regs); let tmp_len = orig_regs + 3u32; let skip_regs: Set<u32> = Set.new()
+    for r in st.arr_regs.items_view() { skip_regs.insert(r) }
+    for r in st.push_fn_regs.items_view() { skip_regs.insert(r) }
+    let (live_in_regs, live_out_regs, ic_guards, instrs) = init_i32_loop_guards(sess, rc, header_pc, st.reads, st.writes, skip_regs, skip_regs, st.env_i32_vars)
+    if !st.is_local_new {
+        let h32 = header_pc.to_u32()
+        push_i32_guard(mut ic_guards, mut instrs, tmp_len, h32)
+        push_op(mut instrs, .VecI32LoadFromSlots { arr_id: 0u32, len_reg: tmp_len, base_offset: 0u32, deopt_pc: h32 })
+    }
+    let span = (backedge_pc - header_pc) + 1u64
+    let orig_to_snap: Vec<u32> = Vec.with_capacity(span + 1u64)
+    for rel in 0u64..span {
+        let pc = header_pc + rel; orig_to_snap.push(instrs.len().to_u32())
+        if !emit_dense_array_loop_op(rc, ch, rc.ops[pc], header_pc, rel, pc.to_u32(), temps, st.arr_regs, st.env_i32_map, mut instrs) { return .None }
+    }
+    orig_to_snap.push(instrs.len().to_u32())
+    if !st.is_local_new { push_op(mut instrs, .VecI32WriteToSlots { arr_id: 0u32, base_offset: 0u32, deopt_pc: backedge_pc.to_u32() }) }
+    emit_loop_i32_writeback_and_return(live_out_regs, st.env_i32_vars, mut instrs)
+    let salt = if st.is_local_new { 0xA11A_0001u64 } else { 0xA11A_0002u64 }
+    let meta = LoopModuleMeta { fn_prefix: "arrloop_", mod_prefix: "osr_arr_", total_regs, ic_hash_salt: salt }
+    let .Some(mspec) = finalize_single_fn_loop_module(rc, ch, cid, header_pc, backedge_pc, meta, orig_to_snap, move instrs, move ic_guards) else { return .None }
+    .Some(LiveLoopPlan {
+        mspec, cid, header_pc, backedge_pc, exit_pc, num_regs: orig_regs
+        kind: .DenseArrayPushSumLoop { arr_local_reg: st.arr_local_reg, arr_var_name: st.arr_var_name, is_local_new: st.is_local_new, expected_proto_epoch: vm.heap.proto_epoch, env_i32_vars: st.env_i32_vars, live_in_regs, live_out_regs }
+    })
+}

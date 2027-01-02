@@ -1,0 +1,1413 @@
+namespace web_js
+
+// ============================================================================
+// Zipp-Style Tiny `@overflow(wrap)` Hot Loop (`exec_reg_lite`) & Fast Helpers
+// ============================================================================
+
+@derive(Copy)
+priv enum LiteYield {
+    Returned(NanVal)
+    FuelExhausted
+    GrowRegs(u64)
+    Tier2Call {
+        callee_cid: u64, dst_reg: u16, arg_base: u16, argc: u8,
+        recv_nan: Option<NanVal>, inline_arg0: Option<NanVal>, callee_env: EnvId,
+    }
+    Tier2Loop { header_pc: u64, backedge_pc: u64, exit_pc: u64 }
+    SlowOp
+}
+
+@inline(always)
+priv fn ensure_reg_window(mut regs: Vec<NanVal>, needed: u64) {
+    if needed <= regs.len() { return }
+    regs.reserve(needed - regs.len())
+    while regs.len() < needed { regs.push(NAN_UNDEF) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn parse_int_ascii_base10_fast(s: str) -> Option<NanVal> {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x0Bu8 || b == 0x0Cu8 { i += 1u64 }
+        else if b >= 0x80u8 { return .None } else { break }
+    }
+    if i >= n { return .None }
+    let neg = false
+    let first = s.byte(i)
+    if first == 0x2Du8 { neg = true; i += 1u64 } else if first == 0x2Bu8 { i += 1u64 }
+    let acc: i64 = 0i64
+    let digits: u32 = 0u32
+    while i < n {
+        let b = s.byte(i)
+        if b >= 0x30u8 && b <= 0x39u8 {
+            acc = acc * 10i64 + (b - 0x30u8).to_i64()
+            digits += 1u32
+            if digits > 9u32 { return .None }
+            i += 1u64
+        } else { break }
+    }
+    if digits == 0u32 { return .None }
+    if neg {
+        if acc == 0i64 { .Some(NanVal { raw: NEG_ZERO_BITS }) } else { .Some(NanVal.from_smi((-acc).to_i32())) }
+    } else { .Some(NanVal.from_smi(acc.to_i32())) }
+}
+
+@inline(always)
+priv fn is_fast_str_native_id(nid: u32) -> bool {
+    nid == NAT_STR_CHAR_CODE_AT || nid == NAT_STR_CHAR_AT || nid == NAT_STR_SLICE || nid == NAT_STR_SUBSTRING
+        || nid == NAT_STR_INDEX_OF || nid == NAT_STR_LAST_INDEX_OF || nid == NAT_STR_INCLUDES
+        || nid == NAT_STR_STARTS_WITH || nid == NAT_STR_ENDS_WITH || nid == NAT_STR_TRIM
+        || nid == NAT_STR_TRIM_START || nid == NAT_STR_TRIM_END || nid == NAT_STR_SPLIT
+}
+
+@inline(always)
+priv fn is_plain_lite_obj(heap: Heap, oidx: u64) -> bool {
+    oidx < heap.objects.len() && heap.objects[oidx].alive && !heap.objects[oidx].is_exotic && !heap.objects[oidx].has_meta
+        && heap.objects[oidx].proto_proxy.is_none() && heap.objects[oidx].proto_arr.is_none() && heap.objects[oidx].proto_val.is_none()
+}
+
+// ----------------------------------------------------------------------------
+// Out-of-line ASCII String Native Fast Paths
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn str_fast_char_code_or_at(mut heap: Heap, sid: StrId, sidx: u64, regs: [NanVal], arg_abs: u64, argc: u8, is_code: bool) -> Option<NanVal> {
+    let idx_i: i32 = if argc == 0u8 { 0i32 } else {
+        let a0 = regs[arg_abs]
+        if a0.is_smi() { a0.as_smi() } else if a0.is_undef() { 0i32 } else { return .None }
+    }
+    let sf = heap.ensure_str_view_classified(sid)
+    if sf != STR_FLAG_FLAT_ASCII && sf != STR_FLAG_SLICE_ASCII { return .None }
+    let sv: view str = if sf == STR_FLAG_FLAT_ASCII { heap.strings[sidx] } else { heap.str_view(sid) }
+    if idx_i < 0i32 || idx_i.to_u64() >= sv.len() { return .Some(if is_code { NAN_NAN } else { NanVal.from_str(heap.empty_str_id()) }) }
+    let b = sv.byte(idx_i.to_u64())
+    .Some(if is_code { NanVal.from_smi(b.to_i32()) } else { NanVal.from_str(heap.ascii_char_id(b)) })
+}
+
+@overflow(wrap)
+priv fn str_clamp_slice_arg(v: NanVal, len_u: u64, default_u: u64, wrap_neg: bool) -> u64 {
+    if v.is_undef() { return default_u }
+    let raw = v.as_smi().to_i64()
+    let len_i = len_u.to_i64()
+    if wrap_neg {
+        if raw < 0i64 { let k = len_i + raw; if k < 0i64 { 0u64 } else { k.to_u64() } }
+        else if raw > len_i { len_u } else { raw.to_u64() }
+    } else if raw <= 0i64 { 0u64 } else if raw >= len_i { len_u } else { raw.to_u64() }
+}
+
+@overflow(wrap)
+priv fn str_fast_slice_or_substring(mut heap: Heap, sid: StrId, sidx: u64, recv: NanVal, regs: [NanVal], arg_abs: u64, argc: u8, is_slice: bool) -> Option<NanVal> {
+    if argc == 0u8 { return .Some(recv) }
+    let a0 = regs[arg_abs]
+    let a1 = if argc >= 2u8 { regs[arg_abs + 1u64] } else { NAN_UNDEF }
+    if (!a0.is_smi() && !a0.is_undef()) || (!a1.is_smi() && !a1.is_undef()) || !is_ascii_view_flag(heap.ensure_str_view_classified(sid)) { return .None }
+    let len_u = heap.str_view(sid).len()
+    let s_u = str_clamp_slice_arg(a0, len_u, 0u64, is_slice)
+    let e_u = str_clamp_slice_arg(a1, len_u, len_u, is_slice)
+    if is_slice { return .Some(NanVal.from_str(heap.alloc_ascii_slice(sidx, s_u, e_u))) }
+    .Some(NanVal.from_str(heap.alloc_ascii_slice(sidx, if s_u < e_u { s_u } else { e_u }, if s_u < e_u { e_u } else { s_u })))
+}
+
+@overflow(wrap)
+priv fn str_index_result_nan(found: Option<u64>) -> NanVal {
+    match found {
+        .Some(p) => if p <= 2147483647u64 { NanVal.from_smi(p.to_i32()) } else { NanVal.from_f64_raw(p.to_f64()) }
+        .None => NanVal.from_smi(-1i32)
+    }
+}
+
+@overflow(wrap)
+priv fn str_fast_search(mut heap: Heap, nid: u32, sid: StrId, regs: [NanVal], arg_abs: u64, argc: u8) -> Option<NanVal> {
+    if argc == 0u8 { return .None }
+    let a0 = regs[arg_abs]
+    let a1 = if argc >= 2u8 { regs[arg_abs + 1u64] } else { NAN_UNDEF }
+    if !a0.is_str() || (!a1.is_smi() && !a1.is_undef()) || !is_ascii_view_flag(heap.ensure_str_view_classified(sid)) { return .None }
+    let nsid = a0.as_str()
+    if !is_ascii_view_flag(heap.ensure_str_view_classified(nsid)) {
+        return .Some(if nid == NAT_STR_INDEX_OF || nid == NAT_STR_LAST_INDEX_OF { NanVal.from_smi(-1i32) } else { NAN_FALSE })
+    }
+    let sv = heap.str_view(sid); let nv = heap.str_view(nsid); let hlen = sv.len()
+    let pos = str_clamp_slice_arg(a1, hlen, if nid == NAT_STR_LAST_INDEX_OF || nid == NAT_STR_ENDS_WITH { hlen } else { 0u64 }, false)
+    if nid == NAT_STR_INDEX_OF { return .Some(str_index_result_nan(ascii_find_bytes_from(sv, nv, pos))) }
+    if nid == NAT_STR_INCLUDES { return .Some(NanVal.from_bool(ascii_find_bytes_from(sv, nv, pos).is_some())) }
+    if nid == NAT_STR_LAST_INDEX_OF { return .Some(str_index_result_nan(ascii_last_index_of(sv, nv, pos))) }
+    if nid == NAT_STR_STARTS_WITH { return .Some(NanVal.from_bool(ascii_starts_with_at(sv, nv, pos))) }
+    .Some(NanVal.from_bool(ascii_ends_with_at(sv, nv, pos)))
+}
+
+@overflow(wrap)
+priv fn str_fast_trim_or_split(mut heap: Heap, nid: u32, sid: StrId, sidx: u64, regs: [NanVal], arg_abs: u64, argc: u8) -> Option<NanVal> {
+    if nid == NAT_STR_SPLIT {
+        if argc != 1u8 { return .None }
+        let a0 = regs[arg_abs]
+        if !a0.is_str() || heap.needs_safepoint_gc() || !is_ascii_view_flag(heap.ensure_str_view_classified(sid)) { return .None }
+        let nsid = a0.as_str()
+        if !is_ascii_view_flag(heap.ensure_str_view_classified(nsid)) { return .None }
+        return .Some(NanVal.from_arr(heap.split_ascii(sidx, nsid.raw.to_u64(), .None)))
+    }
+    if !is_ascii_view_flag(heap.ensure_str_view_classified(sid)) { return .None }
+    let (lo, hi) = ascii_trim_bounds(heap.str_view(sid), nid != NAT_STR_TRIM_END, nid != NAT_STR_TRIM_START)
+    .Some(NanVal.from_str(heap.alloc_ascii_slice(sidx, lo, hi)))
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn try_exec_str_native_fast_nan(mut heap: Heap, nid: u32, recv: NanVal, regs: [NanVal], arg_abs: u64, argc: u8) -> Option<NanVal> {
+    let sid = recv.as_str(); let sidx = sid.raw.to_u64()
+    match nid {
+        NAT_STR_CHAR_CODE_AT => str_fast_char_code_or_at(mut heap, sid, sidx, regs, arg_abs, argc, true)
+        NAT_STR_CHAR_AT => str_fast_char_code_or_at(mut heap, sid, sidx, regs, arg_abs, argc, false)
+        NAT_STR_SLICE => str_fast_slice_or_substring(mut heap, sid, sidx, recv, regs, arg_abs, argc, true)
+        NAT_STR_SUBSTRING => str_fast_slice_or_substring(mut heap, sid, sidx, recv, regs, arg_abs, argc, false)
+        NAT_STR_INDEX_OF | NAT_STR_INCLUDES | NAT_STR_LAST_INDEX_OF | NAT_STR_STARTS_WITH | NAT_STR_ENDS_WITH => str_fast_search(mut heap, nid, sid, regs, arg_abs, argc)
+        NAT_STR_TRIM | NAT_STR_TRIM_START | NAT_STR_TRIM_END | NAT_STR_SPLIT => str_fast_trim_or_split(mut heap, nid, sid, sidx, regs, arg_abs, argc)
+        _ => .None
+    }
+}
+
+priv fn has_clean_default_obj_proto(heap: Heap, oidx: u64, atom_opt: Option<AtomId>) -> bool {
+    if heap.objects[oidx].proto.is_none() { return true }
+    if heap.objects[oidx].proto != heap.default_object_proto { return false }
+    let .Some(dop) = heap.default_object_proto else { return false }
+    let pidx = dop.raw.to_u64()
+    pidx < heap.objects.len() && heap.objects[pidx].alive && !heap.objects[pidx].has_meta
+        && heap.objects[pidx].proto.is_none() && heap.objects[pidx].proto_proxy.is_none()
+        && match atom_opt { .Some(a) => heap.get_own_prop_atom_nan(dop, a).is_none(), .None => true }
+}
+
+@cold
+priv fn try_get_obj_str_elem_nan(mut heap: Heap, obj: NanVal, key: NanVal) -> Option<NanVal> {
+    if !obj.is_obj() { return .None }
+    let oid = obj.as_obj(); let oidx = oid.raw.to_u64()
+    if !is_plain_lite_obj(heap, oidx) { return .None }
+    let ksid = key.as_str()
+    let _ = heap.ensure_str_view_classified(ksid)
+    if ksid.raw.to_u64() >= heap.strings.len() { return .None }
+    let kv = heap.str_view(ksid)
+    if !kv.is_empty() && kv.byte(0) == 0u8 { return .None }
+    if heap.lookup_atom_for_str_id(ksid) is .Some(atom) {
+        if heap.get_own_prop_atom_nan(oid, atom) is .Some(v) { return .Some(v) }
+        if has_clean_default_obj_proto(heap, oidx, .Some(atom)) { return .Some(NAN_UNDEF) }
+    } else if has_clean_default_obj_proto(heap, oidx, .None) { return .Some(NAN_UNDEF) }
+    .None
+}
+
+@cold
+priv fn try_set_obj_str_elem_nan(mut heap: Heap, obj: NanVal, key: NanVal, val: NanVal) -> bool {
+    if !obj.is_obj() { return false }
+    let oid = obj.as_obj(); let oidx = oid.raw.to_u64()
+    if !is_plain_lite_obj(heap, oidx) { return false }
+    let ksid = key.as_str()
+    let _ = heap.ensure_str_view_classified(ksid)
+    if ksid.raw.to_u64() >= heap.strings.len() { return false }
+    let kv = heap.str_view(ksid)
+    if (!kv.is_empty() && kv.byte(0) == 0u8) || (kv.len() == 9u64 && kv == "__proto__") { return false }
+    let atom = heap.intern_atom_for_str_id(ksid)
+    let shp = heap.objects[oidx].shape
+    if shp != DICT_SHAPE {
+        if heap.shape_slot_atom(shp, atom) is .Some(slot) {
+            let su = slot.to_u64()
+            if su < heap.obj_slot_len(oidx) {
+                heap.write_barrier_obj_nan(oidx, val); heap.obj_set_slot_nan(oidx, su, val)
+                if heap.obj_is_proto(oidx) { heap.proto_epoch = heap.proto_epoch.wrapping_add(1u32) }
+                return true
+            }
+        }
+    } else if heap.get_own_prop_atom_nan(oid, atom).is_some() {
+        let _ = heap.set_prop_atom_with_slot_nan(oid, atom, val); return true
+    }
+    if !heap.objects[oidx].extensible || (heap.objects[oidx].proto.is_some() && heap.proto_chain_prop_blocks_set(oid, heap.str_view(ksid))) { return false }
+    let _ = heap.set_prop_atom_with_slot_nan(oid, atom, val)
+    true
+}
+
+@cold
+priv fn try_exec_arr_join_nan(mut heap: Heap, recv: NanVal, regs: [NanVal], arg_abs: u64, argc: u8) -> Option<NanVal> {
+    let aidx = recv.raw.to_u32().to_u64()
+    if !heap_is_plain_dense_array(heap, aidx) || heap.array_proto_has_indices { return .None }
+    if argc == 1u8 && !regs[arg_abs].is_undef() && !regs[arg_abs].is_str() { return .None }
+    let sep_opt: Option<StrId> = if argc == 1u8 && regs[arg_abs].is_str() { .Some(regs[arg_abs].as_str()) } else { .None }
+    match heap.join_dense_array(aidx, sep_opt) { .Some(jsid) => .Some(NanVal.from_str(jsid)), .None => .None }
+}
+
+// ----------------------------------------------------------------------------
+// Hot Dispatch State, Bail Signals, and `@inline(always)` Operation Helpers
+// ----------------------------------------------------------------------------
+
+@derive(Copy) priv struct LiteSlow {}
+
+@derive(Copy)
+priv enum LiteExit {
+    Returned(NanVal)
+    FuelExhausted
+    GrowRegs(u64)
+    Tier2Call { callee_cid: u64, dst_reg: u16, arg_base: u16, argc: u8, recv_nan: Option<NanVal>, inline_arg0: Option<NanVal>, callee_env: EnvId }
+    Tier2Loop { header_pc: u64, backedge_pc: u64, exit_pc: u64 }
+}
+
+@derive(Copy)
+priv struct LiteConfig {
+    global_obj: ObjId, global_env: EnvId, array_proto: ObjId, map_proto: ObjId,
+    set_proto: ObjId, string_proto: ObjId, regexp_proto: ObjId, regexp_result_shape: ShapeId,
+    has_realms: bool, has_adopted_sheets: bool, max_ins: u64,
+    tier2_call_threshold: u32, tier2_loop_threshold: u32, skip_osr_key: u64,
+}
+
+priv struct LiteState {
+    cid: u64, pc: u64, op_pc: u64, bp: u64, ops_len: u64,
+    cur_env: EnvId, fn_env: EnvId, result_slot: NanVal,
+    ins: u64, ic_hits: u64, loop_backedge_hits: u32,
+}
+
+@inline(always) @overflow(wrap) priv fn lite_check_init(v: NanVal) fails { LiteSlow } { if v.is_uninit() { fail LiteSlow {} } }
+
+@inline(always) @overflow(wrap)
+priv fn lite_add_rr(mut heap: Heap, va: NanVal, vb: NanVal) -> NanVal fails { LiteSlow } {
+    if nan_both_smi(va, vb) { return nan_add_smi(va.as_smi(), vb.as_smi()) }
+    if nan_both_num(va, vb) { return NanVal.from_f64_raw(va.as_num_f64() + vb.as_num_f64()) }
+    if va.is_str() && vb.is_str() { if heap.concat_strs(va.as_str(), vb.as_str()) is .Some(c) { return NanVal.from_str(c) }; fail LiteSlow {} }
+    if va.is_str() && vb.is_smi() { let r = heap.smi_to_str(vb.as_smi()); if heap.concat_strs(va.as_str(), r) is .Some(c) { return NanVal.from_str(c) }; fail LiteSlow {} }
+    if va.is_smi() && vb.is_str() { let l = heap.smi_to_str(va.as_smi()); if heap.concat_strs(l, vb.as_str()) is .Some(c) { return NanVal.from_str(c) }; fail LiteSlow {} }
+    fail LiteSlow {}
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_add_ri(mut heap: Heap, va: NanVal, imm: i32) -> NanVal fails { LiteSlow } {
+    if va.is_smi() { return nan_add_smi(va.as_smi(), imm) }
+    if va.is_f64() { return NanVal.from_f64_raw(va.as_f64() + imm.to_f64()) }
+    if va.is_str() { let r = heap.smi_to_str(imm); if heap.concat_strs(va.as_str(), r) is .Some(c) { return NanVal.from_str(c) } }
+    fail LiteSlow {}
+}
+
+@inline(always) @overflow(wrap) priv fn lite_add_i32_rr(va: NanVal, vb: NanVal) -> NanVal fails { LiteSlow } {
+    if nan_both_smi(va, vb) { return NanVal.from_smi(va.as_smi() + vb.as_smi()) }
+    if nan_both_num(va, vb) { return NanVal.from_smi(nan_f64_to_i32(va.as_num_f64() + vb.as_num_f64())) }
+    fail LiteSlow {}
+}
+@inline(always) @overflow(wrap) priv fn lite_add_i32_ri(va: NanVal, imm: i32) -> NanVal fails { LiteSlow } {
+    if va.is_smi() { return NanVal.from_smi(va.as_smi() + imm) }
+    if va.is_f64() { return NanVal.from_smi(nan_f64_to_i32(va.as_f64() + imm.to_f64())) }
+    fail LiteSlow {}
+}
+@inline(always) @overflow(wrap) priv fn lite_mul_add_i32_ri(va: NanVal, k1: i32, k2: i32) -> NanVal fails { LiteSlow } {
+    if va.is_smi() { return NanVal.from_smi((va.as_smi().to_i64() * k1.to_i64() + k2.to_i64()).to_i32()) }
+    if va.is_f64() { return NanVal.from_smi(nan_f64_to_i32(va.as_f64() * k1.to_f64() + k2.to_f64())) }
+    fail LiteSlow {}
+}
+@inline(always) @overflow(wrap) priv fn lite_sub_rr(va: NanVal, vb: NanVal) -> NanVal fails { LiteSlow } {
+    if nan_both_smi(va, vb) { return nan_sub_smi(va.as_smi(), vb.as_smi()) }
+    if nan_both_num(va, vb) { return NanVal.from_f64_raw(va.as_num_f64() - vb.as_num_f64()) }
+    fail LiteSlow {}
+}
+@inline(always) @overflow(wrap) priv fn lite_sub_ri(va: NanVal, imm: i32) -> NanVal fails { LiteSlow } {
+    if va.is_smi() { return nan_sub_smi(va.as_smi(), imm) }
+    if va.is_f64() { return NanVal.from_f64_raw(va.as_f64() - imm.to_f64()) }
+    fail LiteSlow {}
+}
+@inline(always) @overflow(wrap) priv fn lite_mul_rr(va: NanVal, vb: NanVal) -> NanVal fails { LiteSlow } {
+    if nan_both_smi(va, vb) { return nan_mul_smi(va.as_smi(), vb.as_smi()) }
+    if nan_both_num(va, vb) { return NanVal.from_f64_raw(va.as_num_f64() * vb.as_num_f64()) }
+    fail LiteSlow {}
+}
+@inline(always) @overflow(wrap) priv fn lite_mul_ri(va: NanVal, imm: i32) -> NanVal fails { LiteSlow } {
+    if va.is_smi() { return nan_mul_smi(va.as_smi(), imm) }
+    if va.is_f64() { return NanVal.from_f64_raw(va.as_f64() * imm.to_f64()) }
+    fail LiteSlow {}
+}
+@inline(always) @overflow(wrap) priv fn lite_div_rr(va: NanVal, vb: NanVal) -> NanVal fails { LiteSlow } {
+    if nan_both_num(va, vb) { return NanVal.from_f64_raw(va.as_num_f64() / vb.as_num_f64()) }; fail LiteSlow {}
+}
+@inline(always) @overflow(wrap) priv fn lite_rem_rr(va: NanVal, vb: NanVal) -> NanVal fails { LiteSlow } {
+    if nan_both_smi(va, vb) {
+        let ai = va.as_smi(); let bi = vb.as_smi()
+        return if ai >= 0i32 && bi > 0i32 { NanVal.from_smi(ai % bi) } else { NanVal.from_f64_raw(ai.to_f64() % bi.to_f64()) }
+    }
+    if nan_both_num(va, vb) { return NanVal.from_f64_raw(va.as_num_f64() % vb.as_num_f64()) }
+    fail LiteSlow {}
+}
+@inline(always) @overflow(wrap) priv fn lite_bit_and_rr(va: NanVal, vb: NanVal) -> NanVal fails { LiteSlow } { if !nan_both_num(va, vb) { fail LiteSlow {} }; nan_bit_and_num(va, vb) }
+@inline(always) @overflow(wrap) priv fn lite_bit_and_ri(va: NanVal, imm: i32) -> NanVal fails { LiteSlow } { if !va.is_number() { fail LiteSlow {} }; NanVal.from_smi(nan_num_to_i32(va) & imm) }
+@inline(always) @overflow(wrap) priv fn lite_bit_or_rr(va: NanVal, vb: NanVal) -> NanVal fails { LiteSlow } { if !nan_both_num(va, vb) { fail LiteSlow {} }; nan_bit_or_num(va, vb) }
+@inline(always) @overflow(wrap) priv fn lite_bit_or_ri(va: NanVal, imm: i32) -> NanVal fails { LiteSlow } { if !va.is_number() { fail LiteSlow {} }; NanVal.from_smi(nan_num_to_i32(va) | imm) }
+@inline(always) @overflow(wrap) priv fn lite_bit_xor_rr(va: NanVal, vb: NanVal) -> NanVal fails { LiteSlow } { if !nan_both_num(va, vb) { fail LiteSlow {} }; nan_bit_xor_num(va, vb) }
+@inline(always) @overflow(wrap) priv fn lite_shl_rr(va: NanVal, vb: NanVal) -> NanVal fails { LiteSlow } { if !nan_both_num(va, vb) { fail LiteSlow {} }; nan_shl_num(va, vb) }
+@inline(always) @overflow(wrap) priv fn lite_shr_rr(va: NanVal, vb: NanVal) -> NanVal fails { LiteSlow } { if !nan_both_num(va, vb) { fail LiteSlow {} }; nan_shr_num(va, vb) }
+@inline(always) @overflow(wrap) priv fn lite_ushr_rr(va: NanVal, vb: NanVal) -> NanVal fails { LiteSlow } { if !nan_both_num(va, vb) { fail LiteSlow {} }; nan_ushr_num(va, vb) }
+@inline(always) @overflow(wrap) priv fn lite_ushr_ri(va: NanVal, imm: i32) -> NanVal fails { LiteSlow } {
+    if !va.is_number() { fail LiteSlow {} }
+    let u = std.i32.cast_unsigned(nan_num_to_i32(va)) >> imm.to_u32()
+    if u <= 0x7FFF_FFFFu32 { NanVal.from_smi(std.u32.cast_signed(u)) } else { NanVal.from_f64_raw(u.to_f64()) }
+}
+@inline(always) @overflow(wrap) priv fn lite_neg_r(va: NanVal) -> NanVal fails { LiteSlow } {
+    if va.is_smi() {
+        let ai = va.as_smi()
+        if ai == 0i32 { return NanVal { raw: NEG_ZERO_BITS } }
+        if ai == -2147483648i32 { return NanVal.from_f64_raw(2147483648.0) }
+        return NanVal.from_smi(-ai)
+    }
+    if va.is_f64() { return NanVal.from_f64_raw(-va.as_f64()) }
+    fail LiteSlow {}
+}
+@inline(always) @overflow(wrap) priv fn lite_bit_not_r(va: NanVal) -> NanVal fails { LiteSlow } { if !va.is_number() { fail LiteSlow {} }; NanVal.from_smi(~nan_num_to_i32(va)) }
+@inline(always) @overflow(wrap) priv fn lite_lt_rr(va: NanVal, vb: NanVal) -> NanVal fails { LiteSlow } { if !nan_both_num(va, vb) { fail LiteSlow {} }; NanVal.from_bool(nan_lt_num(va, vb)) }
+@inline(always) @overflow(wrap) priv fn lite_le_rr(va: NanVal, vb: NanVal) -> NanVal fails { LiteSlow } { if !nan_both_num(va, vb) { fail LiteSlow {} }; NanVal.from_bool(nan_le_num(va, vb)) }
+@inline(always) @overflow(wrap) priv fn lite_gt_rr(va: NanVal, vb: NanVal) -> NanVal fails { LiteSlow } { if !nan_both_num(va, vb) { fail LiteSlow {} }; NanVal.from_bool(nan_gt_num(va, vb)) }
+@inline(always) @overflow(wrap) priv fn lite_ge_rr(va: NanVal, vb: NanVal) -> NanVal fails { LiteSlow } { if !nan_both_num(va, vb) { fail LiteSlow {} }; NanVal.from_bool(nan_ge_num(va, vb)) }
+@inline(always) @overflow(wrap) priv fn lite_inc_r(v: NanVal) -> NanVal fails { LiteSlow } {
+    if v.is_smi() { return nan_add_smi(v.as_smi(), 1i32) }
+    if v.is_f64() { return NanVal.from_f64_raw(v.as_f64() + 1.0) }
+    fail LiteSlow {}
+}
+@inline(always) @overflow(wrap) priv fn lite_dec_r(v: NanVal) -> NanVal fails { LiteSlow } {
+    if v.is_smi() { return nan_sub_smi(v.as_smi(), 1i32) }
+    if v.is_f64() { return NanVal.from_f64_raw(v.as_f64() - 1.0) }
+    fail LiteSlow {}
+}
+
+// ----------------------------------------------------------------------------
+// Control Flow, Loop Back-Edges, Tier-0.5 Loop Runners, and Tier-2 OSR Gate
+// ----------------------------------------------------------------------------
+
+@inline(always) @overflow(wrap)
+priv fn lite_backedge_tier2_gate(mut st: LiteState, chunk_tier2_ids: [i32], cfg: LiteConfig, t: u64) -> bool fails { LiteExit } {
+    if st.ins > cfg.max_ins { fail LiteExit.FuelExhausted }
+    if cfg.tier2_loop_threshold == 0u32 { return true }
+    if ((st.cid << 32u64) | t) == cfg.skip_osr_key { return true }
+    st.loop_backedge_hits += 1u32
+    let t2_st = if st.cid < chunk_tier2_ids.len { chunk_tier2_ids[st.cid] } else { TIER2_INELIGIBLE }
+    let eff_th = if t2_st >= 0i32 || t2_st == TIER2_LOOP_ONLY || t2_st == TIER2_LOOP_ONLY_FN_INELIGIBLE { 1u32 } else { cfg.tier2_loop_threshold }
+    if t2_st != TIER2_INELIGIBLE && st.loop_backedge_hits >= eff_th {
+        st.loop_backedge_hits = 0u32
+        fail LiteExit.Tier2Loop { header_pc: t, backedge_pc: st.op_pc, exit_pc: st.op_pc + 1u64 }
+    }
+    t2_st == TIER2_INELIGIBLE
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_try_str_loop(rc: RegChunk, chunks: Vec<Chunk>, mut heap: Heap, mut regs: [NanVal], mut st: LiteState, cfg: LiteConfig) -> bool fails { LiteExit } {
+    if st.op_pc >= rc.str_loop_by_pc.len() { return false }
+    let sl_id = rc.str_loop_by_pc[st.op_pc]
+    if sl_id == STR_LOOP_NONE { return false }
+    match run_str_loop(rc.str_loops[sl_id.to_u64()], chunks[st.cid], mut heap, mut regs, st.bp, st.ins, cfg.max_ins) {
+        .Done(ex_pc, nins) => { st.ins = nins; st.pc = ex_pc; true }
+        .Bail(b_pc, nins) => { st.ins = nins; st.pc = b_pc; true }
+        .Fuel(nins) => { st.ins = nins; fail LiteExit.FuelExhausted }
+        .Skipped => false
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_try_num_loop(rc: RegChunk, mut heap: Heap, mut regs: [NanVal], mut st: LiteState, cfg: LiteConfig) -> bool {
+    if st.op_pc >= rc.num_loop_by_pc.len() { return false }
+    let nl_id = rc.num_loop_by_pc[st.op_pc]
+    if nl_id == NUM_LOOP_NONE { return false }
+    match run_num_loop(rc.num_loops[nl_id.to_u64()], rc.ics, mut heap, mut regs, st.bp, st.cur_env, cfg.array_proto, cfg.has_adopted_sheets, st.ins, cfg.max_ins, st.result_slot) {
+        .Done(ex_pc, nins, nres) => { st.ins = nins; st.result_slot = nres; st.pc = ex_pc; true }
+        .Bail(b_pc, nins, nres) => { st.ins = nins; st.result_slot = nres; st.pc = b_pc; true }
+        .Skipped => false
+    }
+}
+
+@inline(always) @overflow(wrap) priv fn lite_jump(mut st: LiteState, chunk_tier2_ids: [i32], cfg: LiteConfig, t: u64) fails { LiteExit } {
+    if t <= st.op_pc { let _ = lite_backedge_tier2_gate(mut st, chunk_tier2_ids, cfg, t)? }
+    st.pc = t
+}
+@inline(always) @overflow(wrap) priv fn lite_jump_cond(mut st: LiteState, heap: Heap, cfg: LiteConfig, cond_v: NanVal, t: u64, jump_if_true: bool) fails { LiteExit } {
+    if nan_is_truthy(cond_v, heap) == jump_if_true { if t <= st.op_pc && st.ins > cfg.max_ins { fail LiteExit.FuelExhausted }; st.pc = t }
+}
+@inline(always) @overflow(wrap) priv fn lite_lt_ri_jump_false(mut st: LiteState, va: NanVal, imm: i32, tgt: u64) fails { LiteSlow } {
+    if va.is_smi() { if !(va.as_smi() < imm) { st.pc = tgt }; return }
+    if va.is_f64() { if !(va.as_f64() < imm.to_f64()) { st.pc = tgt }; return }
+    fail LiteSlow {}
+}
+@inline(always) @overflow(wrap) priv fn lite_le_ri_jump_false(mut st: LiteState, va: NanVal, imm: i32, tgt: u64) fails { LiteSlow } {
+    if va.is_smi() { if !(va.as_smi() <= imm) { st.pc = tgt }; return }
+    if va.is_f64() { if !(va.as_f64() <= imm.to_f64()) { st.pc = tgt }; return }
+    fail LiteSlow {}
+}
+@inline(always) @overflow(wrap) priv fn lite_lt_rr_jump_false(mut st: LiteState, va: NanVal, vb: NanVal, tgt: u64) fails { LiteSlow } {
+    if nan_both_smi(va, vb) { if !(va.as_smi() < vb.as_smi()) { st.pc = tgt }; return }
+    if nan_both_num(va, vb) { if !(va.as_num_f64() < vb.as_num_f64()) { st.pc = tgt }; return }
+    fail LiteSlow {}
+}
+@inline(always) @overflow(wrap) priv fn lite_strict_eq_ri_jump_false(mut st: LiteState, va: NanVal, imm: i32, tgt: u64) {
+    if va.is_smi() { if va.as_smi() != imm { st.pc = tgt } }
+    else if va.is_f64() { if va.as_f64() != imm.to_f64() { st.pc = tgt } }
+    else { st.pc = tgt }
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_inc_r_jump(rc: RegChunk, chunks: Vec<Chunk>, mut heap: Heap, mut regs: [NanVal], chunk_tier2_ids: [i32], mut st: LiteState, cfg: LiteConfig, d: RegOpData) fails { LiteSlow, LiteExit } {
+    let idx = st.bp + d.a.to_u64(); let v = regs[idx]; let t = d.imm0.to_u64()
+    if v.is_smi() {
+        regs[idx] = nan_add_smi(v.as_smi(), 1i32)
+        if t <= st.op_pc && lite_backedge_tier2_gate(mut st, chunk_tier2_ids, cfg, t)? {
+            if lite_try_str_loop(rc, chunks, mut heap, mut regs, mut st, cfg)? || lite_try_num_loop(rc, mut heap, mut regs, mut st, cfg) { return }
+        }
+        st.pc = t; return
+    }
+    if v.is_f64() {
+        regs[idx] = NanVal.from_f64_raw(v.as_f64() + 1.0)
+        if t <= st.op_pc {
+            if st.ins > cfg.max_ins { fail LiteExit.FuelExhausted }
+            let allow_str = cfg.tier2_loop_threshold == 0u32 || ((st.cid << 32u64) | t) == cfg.skip_osr_key || (st.cid < chunk_tier2_ids.len && chunk_tier2_ids[st.cid] == TIER2_INELIGIBLE)
+            if allow_str && lite_try_str_loop(rc, chunks, mut heap, mut regs, mut st, cfg)? { return }
+        }
+        st.pc = t; return
+    }
+    fail LiteSlow {}
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_inc_lt_taken_smi(rc: RegChunk, mut heap: Heap, mut regs: [NanVal], chunk_tier2_ids: [i32], mut st: LiteState, cfg: LiteConfig, t: u64) fails { LiteExit } {
+    if lite_backedge_tier2_gate(mut st, chunk_tier2_ids, cfg, t)? && lite_try_num_loop(rc, mut heap, mut regs, mut st, cfg) { return }
+    st.pc = t
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_inc_r_lt_ri_jump(rc: RegChunk, mut heap: Heap, mut regs: [NanVal], chunk_tier2_ids: [i32], mut st: LiteState, cfg: LiteConfig, d: RegOpData) fails { LiteSlow, LiteExit } {
+    let idx = st.bp + d.a.to_u64(); let lim = d.imm0; let t = d.imm1.to_u64(); let v = regs[idx]
+    if v.is_smi() {
+        let nv = nan_add_smi(v.as_smi(), 1i32); regs[idx] = nv
+        if (if nv.is_smi() { nv.as_smi() < lim } else { nv.as_f64() < lim.to_f64() }) { lite_inc_lt_taken_smi(rc, mut heap, mut regs, chunk_tier2_ids, mut st, cfg, t)? }
+        return
+    }
+    if v.is_f64() {
+        let nf = v.as_f64() + 1.0; regs[idx] = NanVal.from_f64_raw(nf)
+        if nf < lim.to_f64() { if st.ins > cfg.max_ins { fail LiteExit.FuelExhausted }; st.pc = t }
+        return
+    }
+    fail LiteSlow {}
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_inc_r_lt_rr_jump(rc: RegChunk, mut heap: Heap, mut regs: [NanVal], chunk_tier2_ids: [i32], mut st: LiteState, cfg: LiteConfig, d: RegOpData) fails { LiteSlow, LiteExit } {
+    let idx = st.bp + d.a.to_u64(); let t = d.imm0.to_u64(); let v = regs[idx]; let lv = regs[st.bp + d.b.to_u64()]
+    if nan_both_smi(v, lv) {
+        let nv = nan_add_smi(v.as_smi(), 1i32); regs[idx] = nv
+        if (if nv.is_smi() { nv.as_smi() < lv.as_smi() } else { nv.as_f64() < lv.as_smi().to_f64() }) { lite_inc_lt_taken_smi(rc, mut heap, mut regs, chunk_tier2_ids, mut st, cfg, t)? }
+        return
+    }
+    if nan_both_num(v, lv) {
+        let nf = v.as_num_f64() + 1.0; regs[idx] = NanVal.from_f64_raw(nf)
+        if nf < lv.as_num_f64() { if st.ins > cfg.max_ins { fail LiteExit.FuelExhausted }; st.pc = t }
+        return
+    }
+    fail LiteSlow {}
+}
+
+@inline(always) @overflow(wrap) priv fn lite_guard_loop_hoist(mut st: LiteState, v: NanVal, tgt: u64) { if !v.is_number() && !v.is_uint8_array() { st.pc = tgt } }
+@inline(always) @overflow(wrap) priv fn lite_guard_var_mut(rc: RegChunk, ic_u: u64, heap: Heap, cur_env: EnvId) fails { LiteSlow } {
+    if rc.ics[ic_u].target0 == cur_env.raw && rc.ics[ic_u].epoch == heap.env_epoch { return }; fail LiteSlow {}
+}
+
+// ----------------------------------------------------------------------------
+// Environment Variables, Properties, Elements, and Allocations
+// ----------------------------------------------------------------------------
+
+@inline(always) @overflow(wrap)
+priv fn lite_get_var(rc: RegChunk, chunks: Vec<Chunk>, cid: u64, heap: Heap, cur_env: EnvId, global_env: EnvId, ni: u16, ic_u: u64) -> NanVal fails { LiteSlow } {
+    if rc.ics[ic_u].target0 == cur_env.raw && rc.ics[ic_u].epoch == heap.env_epoch {
+        let v = heap.envs[rc.ics[ic_u].shape0.to_u64()].bindings.values_view()[rc.ics[ic_u].slot0.to_u64()]
+        if !v.is_uninit() { return v }
+    } else if rc.ics[ic_u].target0 != IC_UNINIT && cur_env != global_env {
+        let eidx = cur_env.raw.to_u64()
+        if eidx < heap.envs.len() && heap.envs[eidx].alive && !heap.env_has_with(eidx) {
+            if heap.envs[eidx].bindings.index_of_str_opt(chunks[cid].names[ni.to_u64()]) is .Some(slot) {
+                let v = heap.envs[eidx].bindings.values_view()[slot]
+                if !v.is_uninit() { return v }
+            }
+        }
+    }
+    fail LiteSlow {}
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_set_var(rc: RegChunk, mut heap: Heap, mut st: LiteState, nv: NanVal, ic_u: u64, sr: bool) fails { LiteSlow } {
+    if rc.ics[ic_u].target0 != st.cur_env.raw || rc.ics[ic_u].epoch != heap.env_epoch { fail LiteSlow {} }
+    let owner_raw = rc.ics[ic_u].shape0
+    if nv.is_gc_ref() { heap.write_barrier_env_nan(EnvId { raw: owner_raw }, nv) }
+    let vals = heap.envs[owner_raw.to_u64()].bindings.values_view_mut(); vals[rc.ics[ic_u].slot0.to_u64()] = nv
+    if sr { st.result_slot = nv }
+}
+
+@inline(always) @overflow(wrap) priv fn lite_push_env(mut heap: Heap, mut st: LiteState, has_realms: bool) fails { LiteSlow } {
+    if has_realms { fail LiteSlow {} }; st.cur_env = heap.alloc_env(.Some(st.cur_env))
+}
+@inline(always) @overflow(wrap) priv fn lite_pop_env(heap: Heap, mut st: LiteState, has_realms: bool) fails { LiteSlow } {
+    if has_realms { fail LiteSlow {} }; if heap.env_parent(st.cur_env) is .Some(p) { st.cur_env = p }
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_ic_builtin_proto_prop(rc: RegChunk, ic_u: u64, heap: Heap, proto: ObjId, mut ic_hits: u64) -> Option<NanVal> {
+    if rc.ics[ic_u].kind != IC_KIND_BUILTIN_PROTO_PROP || rc.ics[ic_u].shape0 != proto.raw || rc.ics[ic_u].epoch != heap.proto_epoch { return .None }
+    let hidx = rc.ics[ic_u].target0.to_u64(); let hsu = rc.ics[ic_u].slot0.to_u64()
+    if hidx < heap.objects.len() && heap.objects[hidx].alive && hsu < heap.obj_slot_len(hidx) { ic_hits += 1u64; return .Some(heap.obj_slot_nan(hidx, hsu)) }
+    .None
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_lookup_obj_proto_ic(rc: RegChunk, ic_u: u64, heap: Heap, oidx: u64, obj_shape: u32, mut ic_hits: u64) -> Option<NanVal> {
+    if rc.ics[ic_u].kind != IC_KIND_PROTO_PROP || rc.ics[ic_u].epoch != heap.proto_epoch { return .None }
+    let .Some(poid) = heap.objects[oidx].proto else { return .None }
+    let holder_opt: Option<(u32, u32)> = if rc.ics[ic_u].shape0 == obj_shape && rc.ics[ic_u].proto0 == poid.raw {
+        .Some((rc.ics[ic_u].target0, rc.ics[ic_u].slot0))
+    } else { ic_lookup_proto_prop(rc.ics[ic_u], obj_shape, poid.raw, heap.proto_epoch) }
+    let .Some((h_raw, h_slot)) = holder_opt else { return .None }
+    let hidx = h_raw.to_u64(); let hsu = h_slot.to_u64()
+    if hidx < heap.objects.len() && heap.objects[hidx].alive && hsu < heap.obj_slot_len(hidx) { ic_hits += 1u64; return .Some(heap.obj_slot_nan(hidx, hsu)) }
+    .None
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_get_prop_obj(rc: RegChunk, heap: Heap, obj: NanVal, ic_u: u64, mut ic_hits: u64) -> NanVal fails { LiteSlow } {
+    let oidx = obj.raw.to_u32().to_u64()
+    if oidx >= heap.objects.len() || !heap.objects[oidx].alive || heap.objects[oidx].is_exotic || heap.objects[oidx].has_meta { fail LiteSlow {} }
+    let obj_shape = heap.objects[oidx].shape.raw
+    if rc.ics[ic_u].match_own_shape(obj_shape) is .Some(slot) { ic_hits += 1u64; return heap.obj_slot_nan(oidx, slot.to_u64()) }
+    if lite_lookup_obj_proto_ic(rc, ic_u, heap, oidx, obj_shape, mut ic_hits) is .Some(v) { return v }
+    if ic_u < rc.chain_ics.len() && rc.chain_ics[ic_u].w0.meta != 0u32 && heap.objects[oidx].proto_proxy.is_none() && heap.objects[oidx].proto_arr.is_none() && heap.objects[oidx].proto_val.is_none() {
+        match heap.chain_probe_ic_checked(ObjId { raw: obj.raw.to_u32() }, oidx, obj_shape, rc.chain_ics[ic_u]) {
+            .Hit(hoid, hslot) => { ic_hits += 1u64; return heap.obj_slot_nan(hoid.raw.to_u64(), hslot.to_u64()) }
+            .Missing => { ic_hits += 1u64; return NAN_UNDEF }
+            .Miss => {}
+        }
+    }
+    fail LiteSlow {}
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_get_prop_arr(rc: RegChunk, ch: Chunk, heap: Heap, obj: NanVal, ni: u16, ic_u: u64, array_proto: ObjId, mut ic_hits: u64) -> NanVal fails { LiteSlow } {
+    let aidx = obj.raw.to_u32().to_u64()
+    if aidx >= heap.arrays.len() || !heap.arrays[aidx].alive { fail LiteSlow {} }
+    if ch.name_atoms[ni.to_u64()] == ATOM_LENGTH && heap.arrays[aidx].virtual_len.is_none() {
+        let len = heap.arrays[aidx].items.len()
+        return if len <= 2147483647u64 { NanVal.from_smi(len.to_i32()) } else { NanVal.from_f64_raw(len.to_f64()) }
+    }
+    if (heap.arrays[aidx].arr_flags & ARR_FLAG_HAS_MATCH_META) != 0u8 {
+        if heap.get_arr_match_meta_prop(ArrId { raw: aidx.to_u32() }, ch.names[ni.to_u64()]) is .Some(mv) { return mv }
+        fail LiteSlow {}
+    }
+    if heap.arrays[aidx].extra_props.is_none() && heap.arrays[aidx].custom_proto.is_none()
+        && heap.arrays[aidx].proto_proxy.is_none() && heap.arrays[aidx].proto_val.is_none() && !heap.arrays[aidx].proto_is_null
+    {
+        if lite_ic_builtin_proto_prop(rc, ic_u, heap, array_proto, mut ic_hits) is .Some(v) { return v }
+    }
+    fail LiteSlow {}
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_get_prop_collection(rc: RegChunk, ch: Chunk, heap: Heap, obj: NanVal, ni: u16, ic_u: u64, cfg: LiteConfig, mut ic_hits: u64) -> NanVal fails { LiteSlow } {
+    if obj.is_map() {
+        let midx = obj.raw.to_u32().to_u64()
+        if midx < heap.maps.len() && heap.maps[midx].alive && heap.maps[midx].custom_proto.is_none() {
+            if ch.name_atoms[ni.to_u64()] == ATOM_SIZE { return NanVal.from_smi(heap.maps[midx].live_count.to_i32()) }
+            if lite_ic_builtin_proto_prop(rc, ic_u, heap, cfg.map_proto, mut ic_hits) is .Some(v) { return v }
+        }
+        fail LiteSlow {}
+    }
+    if obj.is_set() {
+        let sidx = obj.raw.to_u32().to_u64()
+        if sidx < heap.sets.len() && heap.sets[sidx].alive && heap.sets[sidx].custom_proto.is_none() {
+            if ch.name_atoms[ni.to_u64()] == ATOM_SIZE { return NanVal.from_smi(heap.sets[sidx].live_count.to_i32()) }
+            if lite_ic_builtin_proto_prop(rc, ic_u, heap, cfg.set_proto, mut ic_hits) is .Some(v) { return v }
+        }
+        fail LiteSlow {}
+    }
+    if obj.is_regexp() {
+        let ridx = obj.raw.to_u32().to_u64()
+        if ridx < heap.regexps.len() && heap.regexps[ridx].alive && heap.regexps[ridx].extra_props.is_none() {
+            if lite_ic_builtin_proto_prop(rc, ic_u, heap, cfg.regexp_proto, mut ic_hits) is .Some(v) { return v }
+        }
+    }
+    fail LiteSlow {}
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_get_prop_non_obj(rc: RegChunk, ch: Chunk, mut heap: Heap, obj: NanVal, ni: u16, ic_u: u64, cfg: LiteConfig, mut ic_hits: u64) -> NanVal fails { LiteSlow } {
+    if obj.is_arr() { return lite_get_prop_arr(rc, ch, heap, obj, ni, ic_u, cfg.array_proto, mut ic_hits)? }
+    if obj.is_str() {
+        if ch.name_atoms[ni.to_u64()] == ATOM_LENGTH {
+            if heap.str_ascii_len(obj.as_str()) is .Some(n) { return if n <= 2147483647u64 { NanVal.from_smi(n.to_i32()) } else { NanVal.from_f64_raw(n.to_f64()) } }
+            fail LiteSlow {}
+        }
+        if lite_ic_builtin_proto_prop(rc, ic_u, heap, cfg.string_proto, mut ic_hits) is .Some(v) { return v }
+        fail LiteSlow {}
+    }
+    lite_get_prop_collection(rc, ch, heap, obj, ni, ic_u, cfg, mut ic_hits)?
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_get_prop(rc: RegChunk, chunks: Vec<Chunk>, cid: u64, mut heap: Heap, obj: NanVal, ni: u16, ic_u: u64, cfg: LiteConfig, mut ic_hits: u64) -> NanVal fails { LiteSlow } {
+    if obj.is_obj() { return lite_get_prop_obj(rc, heap, obj, ic_u, mut ic_hits)? }
+    lite_get_prop_non_obj(rc, chunks[cid], mut heap, obj, ni, ic_u, cfg, mut ic_hits)?
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_set_prop(rc: RegChunk, mut heap: Heap, obj: NanVal, val: NanVal, ic_u: u64, mut ic_hits: u64) fails { LiteSlow } {
+    if !obj.is_obj() { fail LiteSlow {} }
+    let oidx = obj.raw.to_u32().to_u64()
+    if oidx >= heap.objects.len() || !heap.objects[oidx].alive || heap.objects[oidx].is_exotic || heap.objects[oidx].has_meta { fail LiteSlow {} }
+    let obj_shape = heap.objects[oidx].shape.raw
+    if rc.ics[ic_u].match_own_shape(obj_shape) is .Some(slot) {
+        heap.write_barrier_obj_nan(oidx, val); heap.obj_set_slot_nan(oidx, slot.to_u64(), val)
+        if heap.obj_is_proto(oidx) { heap.proto_epoch = heap.proto_epoch.wrapping_add(1u32) }
+        ic_hits += 1u64; return
+    }
+    if rc.ics[ic_u].epoch == heap.proto_epoch && heap.objects[oidx].extensible && rc.ics[ic_u].match_transition(obj_shape) is .Some((to_shape, _)) {
+        heap.write_barrier_obj_nan(oidx, val); heap.objects[oidx].shape = ShapeId { raw: to_shape }
+        let _ = heap.obj_push_slot_nan(oidx, val)
+        if heap.obj_is_proto(oidx) { heap.proto_epoch = heap.proto_epoch.wrapping_add(1u32) }
+        ic_hits += 1u64; return
+    }
+    fail LiteSlow {}
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_set_prop_init(rc: RegChunk, mut heap: Heap, obj: NanVal, val: NanVal, ic_u: u64, mut ic_hits: u64) fails { LiteSlow } {
+    if !obj.is_obj() || val.is_fn() { fail LiteSlow {} }
+    let oidx = obj.raw.to_u32().to_u64()
+    if oidx >= heap.objects.len() || !heap.objects[oidx].alive || !heap.objects[oidx].extensible || heap.objects[oidx].has_meta { fail LiteSlow {} }
+    let obj_shape = heap.objects[oidx].shape.raw
+    let .Some((tgt, slot)) = rc.ics[ic_u].match_transition(obj_shape) else { fail LiteSlow {} }
+    heap.write_barrier_obj_nan(oidx, val)
+    if tgt == obj_shape { heap.obj_set_slot_nan(oidx, slot.to_u64(), val) }
+    else { heap.objects[oidx].shape = ShapeId { raw: tgt }; let _ = heap.obj_push_slot_nan(oidx, val) }
+    ic_hits += 1u64
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_resolve_ta_buf(heap: Heap, obj: NanVal, idx_u: u64, need_mut: bool) -> (TypedArrayKind, u64, u64, u64) fails { LiteSlow } {
+    let uidx = obj.raw.to_u32().to_u64()
+    if uidx >= heap.uint8_arrays.len() || !heap.uint8_arrays[uidx].alive || heap.uint8_arrays[uidx].is_auto_length { fail LiteSlow {} }
+    let ta = heap.uint8_arrays[uidx]
+    if idx_u >= ta.length { fail LiteSlow {} }
+    let bidx = ta.buffer.raw.to_u64()
+    if bidx >= heap.array_buffers.len() || !heap.array_buffers[bidx].alive || heap.array_buffers[bidx].detached || (need_mut && heap.array_buffers[bidx].immutable) { fail LiteSlow {} }
+    (ta.kind, bidx, ta.byte_offset, ta.length)
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_get_elem_ta(heap: Heap, obj: NanVal, idx_u: u64) -> NanVal fails { LiteSlow } {
+    let (kind, bidx, off, len) = lite_resolve_ta_buf(heap, obj, idx_u, false)?
+    if kind == .Uint8 && off + len <= heap.array_buffers[bidx].bytes.len() { return NanVal.from_smi(heap.array_buffers[bidx].bytes[off + idx_u].to_i32()) }
+    if kind == .Float64 && off + len * 8u64 <= heap.array_buffers[bidx].bytes.len() {
+        return NanVal.from_f64_raw(std.f64.from_bits(std.bytes.load_u64_le(heap.array_buffers[bidx].bytes, off + idx_u * 8u64)))
+    }
+    fail LiteSlow {}
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_get_elem_arr(heap: Heap, obj: NanVal, idx_u: u64, regexp_result_shape: ShapeId) -> NanVal fails { LiteSlow } {
+    let aidx = obj.raw.to_u32().to_u64()
+    if aidx >= heap.arrays.len() || !heap.arrays[aidx].alive || idx_u >= heap.arrays[aidx].items.len() { fail LiteSlow {} }
+    let fast_ep_ok = match heap.arrays[aidx].extra_props {
+        .None => true
+        .Some(ep) => ep.raw.to_u64() < heap.objects.len() && heap.objects[ep.raw.to_u64()].shape == regexp_result_shape
+    }
+    if !fast_ep_ok { fail LiteSlow {} }
+    let ev = heap.arrays[aidx].items[idx_u]
+    if ev.is_uninit() { fail LiteSlow {} }
+    ev
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_get_elem(mut heap: Heap, obj: NanVal, iv: NanVal, regexp_result_shape: ShapeId) -> NanVal fails { LiteSlow } {
+    if iv.is_smi() {
+        let idx_i = iv.as_smi()
+        if idx_i < 0i32 { fail LiteSlow {} }
+        let idx_u = idx_i.to_u64()
+        if obj.is_arr() { return lite_get_elem_arr(heap, obj, idx_u, regexp_result_shape)? }
+        if obj.is_uint8_array() { return lite_get_elem_ta(heap, obj, idx_u)? }
+        if obj.is_str() {
+            let sid = obj.as_str()
+            if is_ascii_view_flag(heap.ensure_str_view_classified(sid)) {
+                let sv = heap.str_view(sid)
+                if idx_u < sv.len() { return NanVal.from_str(heap.ascii_char_id(sv.byte(idx_u))) }
+            }
+        }
+        fail LiteSlow {}
+    }
+    if iv.is_str() && try_get_obj_str_elem_nan(mut heap, obj, iv) is .Some(rv) { return rv }
+    fail LiteSlow {}
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_set_elem_ta(mut heap: Heap, obj: NanVal, idx_u: u64, val: NanVal) fails { LiteSlow } {
+    if !val.is_number() { fail LiteSlow {} }
+    let (kind, bidx, off, len) = lite_resolve_ta_buf(heap, obj, idx_u, true)?
+    if kind == .Uint8 && off + len <= heap.array_buffers[bidx].bytes.len() { heap.array_buffers[bidx].bytes[off + idx_u] = (nan_num_to_i32(val) & 255i32).to_u8(); return }
+    if kind == .Float64 && off + len * 8u64 <= heap.array_buffers[bidx].bytes.len() { heap.array_buffers[bidx].bytes.put_u64_le(off + idx_u * 8u64, std.f64.to_bits(val.as_num_f64())); return }
+    fail LiteSlow {}
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_set_elem(mut heap: Heap, obj: NanVal, iv: NanVal, val: NanVal) fails { LiteSlow } {
+    if iv.is_smi() {
+        let idx_i = iv.as_smi()
+        if idx_i < 0i32 { fail LiteSlow {} }
+        let idx_u = idx_i.to_u64()
+        if obj.is_arr() {
+            let aidx = obj.raw.to_u32().to_u64()
+            if aidx < heap.arrays.len() && heap.arrays[aidx].alive && heap.arrays[aidx].extra_props.is_none()
+                && heap.arrays[aidx].proto_proxy.is_none() && heap.arrays[aidx].proto_val.is_none()
+                && !heap.array_proto_has_indices && idx_u < heap.arrays[aidx].items.len()
+            { heap.write_barrier_arr_nan(aidx, val); heap.arrays[aidx].items[idx_u] = val; return }
+            fail LiteSlow {}
+        }
+        if obj.is_uint8_array() { lite_set_elem_ta(mut heap, obj, idx_u, val)?; return }
+        fail LiteSlow {}
+    }
+    if iv.is_str() && try_set_obj_str_elem_nan(mut heap, obj, iv, val) { return }
+    fail LiteSlow {}
+}
+
+@inline(always) @overflow(wrap) priv fn lite_new_object(mut heap: Heap, has_realms: bool) -> NanVal fails { LiteSlow } {
+    if has_realms || heap.needs_safepoint_gc() { fail LiteSlow {} }; NanVal.from_obj(heap.alloc_object())
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_new_array(mut heap: Heap, regs: [NanVal], bp: u64, d: RegOpData, has_realms: bool) -> NanVal fails { LiteSlow } {
+    if has_realms || heap.needs_safepoint_gc() { fail LiteSlow {} }
+    let len_u = d.c.to_u64()
+    let aid = if len_u == 0u64 { heap.alloc_array() } else {
+        let items: Vec<NanVal> = Vec.with_capacity(len_u)
+        let base = bp + d.b.to_u64()
+        for i in 0u64..len_u { items.push(regs[base + i]) }
+        heap.alloc_array_with_nan(move items)
+    }
+    NanVal.from_arr(aid)
+}
+
+// ----------------------------------------------------------------------------
+// Unified Fast JS Call, Leaf/CbFast Eval, Native Method Fast Paths, & Return
+// ----------------------------------------------------------------------------
+
+@inline(always) @overflow(wrap)
+priv fn lite_check_tier2_call(mut chunk_hot_calls: [u32], chunk_tier2_ids: [i32], cfg: LiteConfig, fn_cid: u64, dst: u16, arg_base: u16, argc: u8, recv_nan: Option<NanVal>, inline_arg0: Option<NanVal>, callee_env: EnvId) fails { LiteExit } {
+    if fn_cid < chunk_hot_calls.len { chunk_hot_calls[fn_cid] = chunk_hot_calls[fn_cid] + 1u32 }
+    if cfg.tier2_call_threshold == 0u32 || fn_cid >= chunk_tier2_ids.len { return }
+    let t2 = chunk_tier2_ids[fn_cid]
+    if t2 >= 0i32 || ((t2 == TIER2_NONE || t2 == TIER2_LOOP_ONLY) && chunk_hot_calls[fn_cid] >= cfg.tier2_call_threshold) {
+        fail LiteExit.Tier2Call { callee_cid: fn_cid, dst_reg: dst, arg_base, argc, recv_nan, inline_arg0, callee_env }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_load_4args(regs: [NanVal], sb: u64, argc: u8) -> (u64, u64, u64, u64) {
+    (
+        if argc > 0u8 { regs[sb].raw } else { NAN_UNDEF.raw },
+        if argc > 1u8 { regs[sb + 1u64].raw } else { NAN_UNDEF.raw },
+        if argc > 2u8 { regs[sb + 2u64].raw } else { NAN_UNDEF.raw },
+        if argc > 3u8 { regs[sb + 3u64].raw } else { NAN_UNDEF.raw },
+    )
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_try_leaf(fn_rc: RegChunk, fn_ch: Chunk, heap: Heap, mut st: LiteState, cfg: LiteConfig, call_depth: u32, fid_raw: u32, fn_parent_env: EnvId, a0: u64, a1: u64, a2: u64, a3: u64, argc: u8, recv_opt: Option<NanVal>, allow_rec: bool) -> Option<NanVal> {
+    let lk = fn_rc.leaf_kind
+    if lk == LEAF_KIND_REC {
+        if !allow_rec || cfg.tier2_call_threshold != 0u32 { return .None }
+        if try_exec_rec_leaf(heap, fn_rc, fn_ch, FnId { raw: fid_raw }, fn_parent_env, NanVal.from_raw(a0), NanVal.from_raw(a1), argc, call_depth, st.ins, cfg.max_ins) is .Some((rv_raw, steps)) {
+            st.ins += steps; return .Some(NanVal.from_raw(rv_raw))
+        }
+        return .None
+    }
+    let rv_opt = if lk == 1u8 { try_exec_numeric_leaf(fn_rc, a0, a1, a2, a3, argc) } else {
+        let recv_raw = match recv_opt { .Some(rv) => rv.raw, .None => if fn_rc.is_strict { NAN_UNDEF.raw } else { NanVal.from_obj(cfg.global_obj).raw } }
+        let ih = st.ic_hits
+        let res = try_exec_inline_leaf(fn_rc, fn_ch, heap, fn_parent_env, recv_raw, a0, a1, a2, a3, argc, mut ih)
+        st.ic_hits = ih; res
+    }
+    if rv_opt is .Some(rv_raw) { st.ins += fn_rc.op_tags.len(); return .Some(NanVal.from_raw(rv_raw)) }
+    .None
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_try_leaf_or_cb(fn_rc: RegChunk, fn_ch: Chunk, heap: Heap, regs: [NanVal], mut st: LiteState, cfg: LiteConfig, call_depth: u32, fid_raw: u32, fn_parent_env: EnvId, arg_base: u16, argc: u8, recv_opt: Option<NanVal>, allow_rec: bool, allow_cb: bool) -> Option<NanVal> {
+    if fn_rc.leaf_kind != 0u8 {
+        let (a0, a1, a2, a3) = lite_load_4args(regs, st.bp + arg_base.to_u64(), argc)
+        return lite_try_leaf(fn_rc, fn_ch, heap, mut st, cfg, call_depth, fid_raw, fn_parent_env, a0, a1, a2, a3, argc, recv_opt, allow_rec)
+    }
+    if allow_cb && fn_rc.cb_fast is .Some(cb_plan) && argc <= 4u8 {
+        let (a0, a1, a2, a3) = lite_load_4args(regs, st.bp + arg_base.to_u64(), argc)
+        let ih = st.ic_hits
+        let cb_res = cb_fast_eval(cb_plan, fn_rc.cb_fast_arms, fn_rc.consts, fn_rc.ics, heap, fn_parent_env, a0, a1, a2, a3, argc, mut ih)
+        st.ic_hits = ih
+        if cb_res is .Hit(rv_raw, used) { st.ins += used.to_u64(); return .Some(NanVal.from_raw(rv_raw)) }
+    }
+    .None
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_enter_js_frame(reg_chunks: Vec<RegChunk>, mut regs: [NanVal], mut frames: Vec<RegFrame>, mut call_depth: u32, mut st: LiteState, cfg: LiteConfig, fn_cid: u64, fid_raw: u32, fn_parent_env: EnvId, dst: u16, arg_base: u16, argc: u8, recv_opt: Option<NanVal>) fails { LiteExit } {
+    let new_bp = st.bp + reg_chunks[st.cid].num_regs.to_u64()
+    let fn_regs = reg_chunks[fn_cid].num_regs.to_u64()
+    if new_bp + fn_regs > regs.len { fail LiteExit.GrowRegs(new_bp + fn_regs) }
+    let fn_params = reg_chunks[fn_cid].num_params.to_u64()
+    let copy_n = if argc.to_u64() < fn_params { argc.to_u64() } else { fn_params }
+    let src_base = st.bp + arg_base.to_u64()
+    for i in 0..copy_n { regs[new_bp + i] = regs[src_base + i] }
+    for i in copy_n..reg_chunks[fn_cid].num_locals.to_u64() { regs[new_bp + i] = NAN_UNDEF }
+    let call_recv = recv_opt ?? (if reg_chunks[fn_cid].is_strict { NAN_UNDEF } else { NanVal.from_obj(cfg.global_obj) })
+    if reg_chunks[fn_cid].this_slot is .Some(ts) { regs[new_bp + ts.to_u64()] = call_recv }
+    frames.push(RegFrame { cid: st.cid.to_u32(), pc: st.pc.to_u32(), bp: st.bp.to_u32(), dst_reg: dst, cur_env: st.cur_env, fn_env: st.fn_env, result_slot: st.result_slot, prev_realm_raw: 4294967295u32, callee_fid_raw: fid_raw, callee_recv: call_recv })
+    call_depth += 1u32
+    st.cid = fn_cid; st.ops_len = reg_chunks[fn_cid].op_tags.len(); st.pc = 0u64; st.bp = new_bp
+    st.cur_env = fn_parent_env; st.fn_env = fn_parent_env; st.result_slot = NAN_UNDEF
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_dispatch_js_fn(reg_chunks: Vec<RegChunk>, chunks: Vec<Chunk>, heap: Heap, mut regs: [NanVal], mut frames: Vec<RegFrame>, mut chunk_hot_calls: [u32], chunk_tier2_ids: [i32], mut call_depth: u32, mut st: LiteState, cfg: LiteConfig, fn_cid: u64, fid_raw: u32, fn_parent_env: EnvId, dst: u16, arg_base: u16, argc: u8, recv_opt: Option<NanVal>, allow_rec: bool, allow_cb: bool) fails { LiteExit } {
+    lite_check_tier2_call(mut chunk_hot_calls, chunk_tier2_ids, cfg, fn_cid, dst, arg_base, argc, recv_opt, .None, fn_parent_env)?
+    if lite_try_leaf_or_cb(reg_chunks[fn_cid], chunks[fn_cid], heap, regs, mut st, cfg, call_depth, fid_raw, fn_parent_env, arg_base, argc, recv_opt, allow_rec, allow_cb) is .Some(rv) {
+        regs[st.bp + dst.to_u64()] = rv; return
+    }
+    lite_enter_js_frame(reg_chunks, mut regs, mut frames, mut call_depth, mut st, cfg, fn_cid, fid_raw, fn_parent_env, dst, arg_base, argc, recv_opt)?
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_fn_is_plain_fast_js(heap: Heap, reg_chunks: Vec<RegChunk>, fidx: u64) -> Option<u64> {
+    if fidx >= heap.functions.len() || !heap.functions[fidx].is_plain_js() { return .None }
+    let fn_cid = heap.functions[fidx].chunk_id.to_u64()
+    if fn_cid < reg_chunks.len() && reg_chunks[fn_cid].is_fast_frame && !reg_chunks[fn_cid].op_tags.is_empty() { .Some(fn_cid) } else { .None }
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_fast_array_push(mut heap: Heap, recv: NanVal, arg0: NanVal, has_adopted_sheets: bool) -> Option<NanVal> {
+    if !recv.is_arr() || heap.array_proto_has_indices || has_adopted_sheets { return .None }
+    let aidx = recv.raw.to_u32().to_u64()
+    if !heap_is_plain_dense_array(heap, aidx) { return .None }
+    heap.write_barrier_arr_nan(aidx, arg0); heap.arrays[aidx].items.push(arg0)
+    let nlen = heap.arrays[aidx].items.len()
+    .Some(if nlen <= 2147483647u64 { NanVal.from_smi(nlen.to_i32()) } else { NanVal.from_f64_raw(nlen.to_f64()) })
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_fast_math_native(nid: u32, regs: [NanVal], arg_abs: u64, argc: u8) -> Option<NanVal> {
+    if nid == NAT_MATH_FLOOR && argc == 1u8 {
+        let a0 = regs[arg_abs]
+        if a0.is_smi() { return .Some(a0) }
+        if a0.is_f64() { return .Some(NanVal.from_f64(std.f64.floor(a0.as_f64()))) }
+        return .None
+    }
+    if nid == NAT_MATH_IMUL && argc == 2u8 {
+        let a0 = regs[arg_abs]; let a1 = regs[arg_abs + 1u64]
+        if nan_both_smi(a0, a1) {
+            return .Some(NanVal.from_smi(std.u32.cast_signed(std.u32.wrapping_mul(std.i32.cast_unsigned(a0.as_smi()), std.i32.cast_unsigned(a1.as_smi())))))
+        }
+        if nan_both_num(a0, a1) {
+            return .Some(NanVal.from_smi(std.u32.cast_signed(std.u32.wrapping_mul(std.i32.cast_unsigned(nan_num_to_i32(a0)), std.i32.cast_unsigned(nan_num_to_i32(a1))))))
+        }
+    }
+    .None
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_fast_map_native(mut heap: Heap, nid: u32, recv: NanVal, regs: [NanVal], arg_abs: u64, argc: u8, check_custom_proto: bool) -> Option<NanVal> {
+    if !recv.is_map() { return .None }
+    let mid = MapId { raw: recv.raw.to_u32() }; let midx = mid.raw.to_u64()
+    if midx >= heap.maps.len() || !heap.maps[midx].alive || (check_custom_proto && heap.maps[midx].custom_proto.is_some()) { return .None }
+    if nid == NAT_MAP_SET && argc == 2u8 { heap.map_set(mid, regs[arg_abs].to_value(), regs[arg_abs + 1u64].to_value()); return .Some(recv) }
+    if argc != 1u8 { return .None }
+    let k = regs[arg_abs].to_value()
+    if nid == NAT_MAP_GET { return .Some(heap.map_get(mid, k).to_nan()) }
+    if nid == NAT_MAP_HAS { return .Some(NanVal.from_bool(heap.map_has(mid, k))) }
+    if nid == NAT_MAP_DELETE { return .Some(NanVal.from_bool(heap.map_delete(mid, k))) }
+    .None
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_fast_set_native(mut heap: Heap, nid: u32, recv: NanVal, regs: [NanVal], arg_abs: u64, argc: u8, check_custom_proto: bool) -> Option<NanVal> {
+    if !recv.is_set() || argc != 1u8 { return .None }
+    let sid = SetId { raw: recv.raw.to_u32() }; let sidx = sid.raw.to_u64()
+    if sidx >= heap.sets.len() || !heap.sets[sidx].alive || (check_custom_proto && heap.sets[sidx].custom_proto.is_some()) { return .None }
+    let v = regs[arg_abs].to_value()
+    if nid == NAT_SET_ADD { heap.set_add(sid, v); return .Some(recv) }
+    if nid == NAT_SET_HAS { return .Some(NanVal.from_bool(heap.set_has(sid, v))) }
+    if nid == NAT_SET_DELETE { return .Some(NanVal.from_bool(heap.set_delete(sid, v))) }
+    .None
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_fast_regexp_native(mut heap: Heap, nid: u32, recv: NanVal, a0: NanVal, regexp_result_shape: ShapeId) -> Option<NanVal> {
+    if !recv.is_regexp() || !a0.is_str() || (nid != NAT_REGEXP_EXEC && nid != NAT_REGEXP_TEST) { return .None }
+    exec_regexp_ascii_fast_nan(mut heap, RegExpId { raw: recv.raw.to_u32() }, a0.as_str(), regexp_result_shape, nid == NAT_REGEXP_TEST)
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_fast_bound_native(mut heap: Heap, nid: u32, recv: NanVal, regs: [NanVal], arg_abs: u64, argc: u8, cfg: LiteConfig) -> Option<NanVal> {
+    if nid == NAT_ARRAY_PUSH && argc == 1u8 { return lite_fast_array_push(mut heap, recv, regs[arg_abs], cfg.has_adopted_sheets) }
+    if nid == NAT_MAP_SET || nid == NAT_MAP_GET || nid == NAT_MAP_HAS || nid == NAT_MAP_DELETE { return lite_fast_map_native(mut heap, nid, recv, regs, arg_abs, argc, false) }
+    if nid == NAT_SET_ADD || nid == NAT_SET_HAS || nid == NAT_SET_DELETE { return lite_fast_set_native(mut heap, nid, recv, regs, arg_abs, argc, false) }
+    if nid == NAT_MATH_FLOOR || nid == NAT_MATH_IMUL { return lite_fast_math_native(nid, regs, arg_abs, argc) }
+    if is_fast_str_native_id(nid) && recv.is_str() { return try_exec_str_native_fast_nan(mut heap, nid, recv, regs, arg_abs, argc) }
+    if (nid == NAT_REGEXP_EXEC || nid == NAT_REGEXP_TEST) && argc == 1u8 { return lite_fast_regexp_native(mut heap, nid, recv, regs[arg_abs], cfg.regexp_result_shape) }
+    .None
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_fast_var_native(mut heap: Heap, nid: u32, regs: [NanVal], arg_abs: u64, argc: u8) -> Option<NanVal> {
+    if nid == NAT_PARSE_INT && (argc == 1u8 || argc == 2u8) {
+        let a0 = regs[arg_abs]
+        let radix_ok = argc == 1u8 || { let a1 = regs[arg_abs + 1u64]; (a1.is_smi() && a1.as_smi() == 10i32) || a1.is_undef() }
+        if radix_ok && a0.is_str() {
+            let sid = a0.as_str(); let sidx = sid.raw.to_u64()
+            if sidx < heap.str_flags.len() && heap.str_flags[sidx] == STR_FLAG_FLAT_ASCII { return parse_int_ascii_base10_fast(heap.strings[sidx]) }
+            let _ = heap.ensure_str_view_classified(sid)
+            if sidx < heap.strings.len() { return parse_int_ascii_base10_fast(heap.str_view(sid)) }
+        }
+        return .None
+    }
+    if nid == NAT_STRING && argc == 1u8 {
+        let a0 = regs[arg_abs]
+        if a0.is_str() { return .Some(a0) }
+        if a0.is_smi() { return .Some(NanVal.from_str(heap.smi_to_str(a0.as_smi()))) }
+        if a0.is_bool() { return .Some(NanVal.from_str(heap.alloc_str(if a0.raw == NAN_TRUE.raw { "true" } else { "false" }))) }
+    }
+    .None
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_call_r(reg_chunks: Vec<RegChunk>, chunks: Vec<Chunk>, heap: Heap, mut regs: [NanVal], mut frames: Vec<RegFrame>, mut chunk_hot_calls: [u32], chunk_tier2_ids: [i32], mut call_depth: u32, mut st: LiteState, cfg: LiteConfig, d: RegOpData) fails { LiteSlow, LiteExit } {
+    if st.ins > cfg.max_ins { fail LiteExit.FuelExhausted }
+    let callee = regs[st.bp + d.b.to_u64()]
+    if cfg.has_realms || !callee.is_fn() || call_depth >= MAX_CALL_DEPTH { fail LiteSlow {} }
+    let fidx = callee.raw.to_u32().to_u64()
+    let .Some(fn_cid) = lite_fn_is_plain_fast_js(heap, reg_chunks, fidx) else { fail LiteSlow {} }
+    lite_dispatch_js_fn(reg_chunks, chunks, heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, fn_cid, fidx.to_u32(), heap.functions[fidx].env ?? cfg.global_env, d.a, d.c, d.d.to_u8(), .None, true, true)?
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_call_bound_r(reg_chunks: Vec<RegChunk>, chunks: Vec<Chunk>, mut heap: Heap, mut regs: [NanVal], mut frames: Vec<RegFrame>, mut chunk_hot_calls: [u32], chunk_tier2_ids: [i32], mut call_depth: u32, mut st: LiteState, cfg: LiteConfig, d: RegOpData) fails { LiteSlow, LiteExit } {
+    if st.ins > cfg.max_ins { fail LiteExit.FuelExhausted }
+    let callee = regs[st.bp + d.c.to_u64()]
+    if cfg.has_realms || !callee.is_fn() || call_depth >= MAX_CALL_DEPTH { fail LiteSlow {} }
+    let fidx = callee.raw.to_u32().to_u64()
+    if fidx >= heap.functions.len() || !heap.functions[fidx].alive { fail LiteSlow {} }
+    let nid = heap.functions[fidx].legacy_native_id(); let recv = regs[st.bp + d.b.to_u64()]; let argc = d.imm0.to_u8()
+    if nid == 0u32 {
+        let .Some(fn_cid) = lite_fn_is_plain_fast_js(heap, reg_chunks, fidx) else { fail LiteSlow {} }
+        lite_dispatch_js_fn(reg_chunks, chunks, heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, fn_cid, fidx.to_u32(), heap.functions[fidx].env ?? cfg.global_env, d.a, d.d, argc, .Some(recv), false, false)?
+        return
+    }
+    if lite_fast_bound_native(mut heap, nid, recv, regs, st.bp + d.d.to_u64(), argc, cfg) is .Some(rv) { regs[st.bp + d.a.to_u64()] = rv; return }
+    fail LiteSlow {}
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_call_var_r(reg_chunks: Vec<RegChunk>, chunks: Vec<Chunk>, mut heap: Heap, mut regs: [NanVal], mut frames: Vec<RegFrame>, mut chunk_hot_calls: [u32], chunk_tier2_ids: [i32], mut call_depth: u32, mut st: LiteState, cfg: LiteConfig, d: RegOpData) fails { LiteSlow, LiteExit } {
+    if st.ins > cfg.max_ins { fail LiteExit.FuelExhausted }
+    let ic_u = d.d.to_u64()
+    if cfg.has_realms || reg_chunks[st.cid].ics[ic_u].target0 != st.cur_env.raw || reg_chunks[st.cid].ics[ic_u].epoch != heap.env_epoch || call_depth >= MAX_CALL_DEPTH { fail LiteSlow {} }
+    let cv = heap.envs[reg_chunks[st.cid].ics[ic_u].shape0.to_u64()].bindings.values_view()[reg_chunks[st.cid].ics[ic_u].slot0.to_u64()]
+    let argc = d.imm0.to_u8()
+    if reg_chunks[st.cid].ics[ic_u].kind == IC_KIND_ENV_FAST_FN && cv.raw == NanVal.from_fn(FnId { raw: reg_chunks[st.cid].ics[ic_u].shape1 }).raw {
+        lite_dispatch_js_fn(reg_chunks, chunks, heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, reg_chunks[st.cid].ics[ic_u].slot1.to_u64(), reg_chunks[st.cid].ics[ic_u].shape1, EnvId { raw: reg_chunks[st.cid].ics[ic_u].target1 }, d.a, d.c, argc, .None, true, false)?
+        return
+    }
+    if !cv.is_fn() { fail LiteSlow {} }
+    let fidx = cv.raw.to_u32().to_u64()
+    if fidx >= heap.functions.len() || !heap.functions[fidx].alive { fail LiteSlow {} }
+    let nid = heap.functions[fidx].legacy_native_id()
+    if nid == 0u32 {
+        let .Some(fn_cid) = lite_fn_is_plain_fast_js(heap, reg_chunks, fidx) else { fail LiteSlow {} }
+        lite_dispatch_js_fn(reg_chunks, chunks, heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, fn_cid, fidx.to_u32(), heap.functions[fidx].env ?? cfg.global_env, d.a, d.c, argc, .None, true, true)?
+        return
+    }
+    if lite_fast_var_native(mut heap, nid, regs, st.bp + d.c.to_u64(), argc) is .Some(rv) { regs[st.bp + d.a.to_u64()] = rv; return }
+    fail LiteSlow {}
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_call_var1_sub_ri(reg_chunks: Vec<RegChunk>, chunks: Vec<Chunk>, heap: Heap, mut regs: [NanVal], mut frames: Vec<RegFrame>, mut chunk_hot_calls: [u32], chunk_tier2_ids: [i32], mut call_depth: u32, mut st: LiteState, cfg: LiteConfig, d: RegOpData) fails { LiteSlow, LiteExit } {
+    if st.ins > cfg.max_ins { fail LiteExit.FuelExhausted }
+    let ic_u = d.d.to_u64()
+    if cfg.has_realms || reg_chunks[st.cid].ics[ic_u].kind != IC_KIND_ENV_FAST_FN || reg_chunks[st.cid].ics[ic_u].target0 != st.cur_env.raw || reg_chunks[st.cid].ics[ic_u].epoch != heap.env_epoch || call_depth >= MAX_CALL_DEPTH { fail LiteSlow {} }
+    let cv = heap.envs[reg_chunks[st.cid].ics[ic_u].shape0.to_u64()].bindings.values_view()[reg_chunks[st.cid].ics[ic_u].slot0.to_u64()]
+    let va = regs[st.bp + d.b.to_u64()]
+    let fid_raw = reg_chunks[st.cid].ics[ic_u].shape1
+    if cv.raw != NanVal.from_fn(FnId { raw: fid_raw }).raw || !va.is_smi() { fail LiteSlow {} }
+    let fn_cid = reg_chunks[st.cid].ics[ic_u].slot1.to_u64()
+    let arg0_v = nan_sub_smi(va.as_smi(), d.imm0)
+    let fn_parent_env = EnvId { raw: reg_chunks[st.cid].ics[ic_u].target1 }
+    lite_check_tier2_call(mut chunk_hot_calls, chunk_tier2_ids, cfg, fn_cid, d.a, 0u16, 1u8, .None, .Some(arg0_v), fn_parent_env)?
+    if reg_chunks[fn_cid].leaf_kind == LEAF_KIND_REC && cfg.tier2_call_threshold == 0u32 {
+        if try_exec_rec_leaf(heap, reg_chunks[fn_cid], chunks[fn_cid], FnId { raw: fid_raw }, fn_parent_env, arg0_v, NAN_UNDEF, 1u8, call_depth, st.ins, cfg.max_ins) is .Some((rv_raw, steps)) {
+            regs[st.bp + d.a.to_u64()] = NanVal.from_raw(rv_raw); st.ins += steps; return
+        }
+    } else if reg_chunks[fn_cid].is_numeric_leaf {
+        if try_exec_numeric_leaf(reg_chunks[fn_cid], arg0_v.raw, NAN_UNDEF.raw, NAN_UNDEF.raw, NAN_UNDEF.raw, 1u8) is .Some(rv_raw) {
+            regs[st.bp + d.a.to_u64()] = NanVal.from_raw(rv_raw); st.ins += reg_chunks[fn_cid].op_tags.len(); return
+        }
+    }
+    let new_bp = st.bp + reg_chunks[st.cid].num_regs.to_u64()
+    let fn_regs = reg_chunks[fn_cid].num_regs.to_u64()
+    if new_bp + fn_regs > regs.len { fail LiteExit.GrowRegs(new_bp + fn_regs) }
+    if fn_cid == st.cid && reg_chunks[fn_cid].num_locals == 1u16 && reg_chunks[fn_cid].this_slot.is_none() {
+        regs[new_bp] = arg0_v
+        frames.push(RegFrame { cid: st.cid.to_u32(), pc: st.pc.to_u32(), bp: st.bp.to_u32(), dst_reg: d.a, cur_env: st.cur_env, fn_env: st.fn_env, result_slot: st.result_slot, prev_realm_raw: 4294967295u32, callee_fid_raw: fid_raw, callee_recv: NAN_UNDEF })
+        call_depth += 1u32; st.pc = 0u64; st.bp = new_bp; st.result_slot = NAN_UNDEF; return
+    }
+    let start_z: u64 = if reg_chunks[fn_cid].num_params >= 1u16 { regs[new_bp] = arg0_v; 1u64 } else { 0u64 }
+    for i in start_z..reg_chunks[fn_cid].num_locals.to_u64() { regs[new_bp + i] = NAN_UNDEF }
+    let call_recv = if reg_chunks[fn_cid].is_strict { NAN_UNDEF } else { NanVal.from_obj(cfg.global_obj) }
+    if reg_chunks[fn_cid].this_slot is .Some(ts) { regs[new_bp + ts.to_u64()] = call_recv }
+    frames.push(RegFrame { cid: st.cid.to_u32(), pc: st.pc.to_u32(), bp: st.bp.to_u32(), dst_reg: d.a, cur_env: st.cur_env, fn_env: st.fn_env, result_slot: st.result_slot, prev_realm_raw: 4294967295u32, callee_fid_raw: fid_raw, callee_recv: call_recv })
+    call_depth += 1u32
+    st.cid = fn_cid; st.ops_len = reg_chunks[fn_cid].op_tags.len(); st.pc = 0u64; st.bp = new_bp
+    st.cur_env = fn_parent_env; st.fn_env = fn_parent_env; st.result_slot = NAN_UNDEF
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_call_method_obj(reg_chunks: Vec<RegChunk>, chunks: Vec<Chunk>, heap: Heap, mut regs: [NanVal], mut frames: Vec<RegFrame>, mut chunk_hot_calls: [u32], chunk_tier2_ids: [i32], mut call_depth: u32, mut st: LiteState, cfg: LiteConfig, recv: NanVal, d: RegOpData) fails { LiteSlow, LiteExit } {
+    if cfg.has_realms || call_depth >= MAX_CALL_DEPTH { fail LiteSlow {} }
+    let oidx = recv.raw.to_u32().to_u64()
+    if !is_plain_lite_obj(heap, oidx) { fail LiteSlow {} }
+    let obj_shape = heap.objects[oidx].shape.raw
+    let ic_u = d.d.to_u64()
+    let callee_opt: Option<NanVal> = if reg_chunks[st.cid].ics[ic_u].kind == IC_KIND_PROTO_PROP {
+        lite_lookup_obj_proto_ic(reg_chunks[st.cid], ic_u, heap, oidx, obj_shape, mut st.ic_hits)
+    } else if reg_chunks[st.cid].ics[ic_u].match_own_shape(obj_shape) is .Some(slot) {
+        let su = slot.to_u64()
+        if su < heap.obj_slot_len(oidx) { st.ic_hits += 1u64; .Some(heap.obj_slot_nan(oidx, su)) } else { .None }
+    } else { .None }
+    if callee_opt.is_none() && ic_u < reg_chunks[st.cid].chain_ics.len() && reg_chunks[st.cid].chain_ics[ic_u].w0.meta != 0u32 {
+        if heap.chain_probe_ic_checked(ObjId { raw: recv.raw.to_u32() }, oidx, obj_shape, reg_chunks[st.cid].chain_ics[ic_u]) is .Hit(hoid, hslot) {
+            st.ic_hits += 1u64; callee_opt = .Some(heap.obj_slot_nan(hoid.raw.to_u64(), hslot.to_u64()))
+        }
+    }
+    let .Some(callee) = callee_opt else { fail LiteSlow {} }
+    if !callee.is_fn() { fail LiteSlow {} }
+    let fidx = callee.raw.to_u32().to_u64()
+    if fidx >= heap.functions.len() || !heap.functions[fidx].alive { fail LiteSlow {} }
+    let nid = heap.functions[fidx].legacy_native_id(); let argc = d.imm1.to_u8()
+    if nid == 0u32 {
+        let .Some(fn_cid) = lite_fn_is_plain_fast_js(heap, reg_chunks, fidx) else { fail LiteSlow {} }
+        lite_dispatch_js_fn(reg_chunks, chunks, heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, fn_cid, fidx.to_u32(), heap.functions[fidx].env ?? cfg.global_env, d.a, d.c, argc, .Some(recv), false, false)?
+        return
+    }
+    if lite_fast_math_native(nid, regs, st.bp + d.c.to_u64(), argc) is .Some(rv) { regs[st.bp + d.a.to_u64()] = rv; return }
+    fail LiteSlow {}
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_call_method_str(mut heap: Heap, sslot: u32, recv: NanVal, regs: [NanVal], arg_abs: u64, argc: u8, mut ic_hits: u64) -> NanVal fails { LiteSlow } {
+    if sslot == NAT_STR_CHAR_CODE_AT && argc == 1u8 {
+        let a0 = regs[arg_abs]; let sid = recv.as_str(); let sidx = sid.raw.to_u64()
+        if a0.is_smi() && sidx < heap.str_flags.len() {
+            let sf = heap.str_flags[sidx]
+            if sf == STR_FLAG_FLAT_ASCII || sf == STR_FLAG_SLICE_ASCII {
+                let ii = a0.as_smi(); ic_hits += 1u64
+                let sv: view str = if sf == STR_FLAG_FLAT_ASCII { heap.strings[sidx] } else { heap.str_view(sid) }
+                return if ii >= 0i32 && ii.to_u64() < sv.len() { NanVal.from_smi(sv.byte(ii.to_u64()).to_i32()) } else { NAN_NAN }
+            }
+        }
+    }
+    if try_exec_str_native_fast_nan(mut heap, sslot, recv, regs, arg_abs, argc) is .Some(rv) { ic_hits += 1u64; return rv }
+    fail LiteSlow {}
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_call_method_builtin(mut heap: Heap, rc: RegChunk, ic_u: u64, recv: NanVal, regs: [NanVal], arg_abs: u64, argc: u8, cfg: LiteConfig, mut ic_hits: u64) -> NanVal fails { LiteSlow } {
+    if rc.ics[ic_u].kind != IC_KIND_NATIVE_CALL || rc.ics[ic_u].epoch != heap.proto_epoch { fail LiteSlow {} }
+    let sh0 = rc.ics[ic_u].shape0; let sl0 = rc.ics[ic_u].slot0
+    if recv.is_str() && !cfg.has_realms && sh0 == cfg.string_proto.raw { return lite_call_method_str(mut heap, sl0, recv, regs, arg_abs, argc, mut ic_hits)? }
+    if recv.is_arr() && sh0 == cfg.array_proto.raw {
+        if sl0 == NAT_ARRAY_PUSH && argc == 1u8 { if lite_fast_array_push(mut heap, recv, regs[arg_abs], cfg.has_adopted_sheets) is .Some(rv) { return rv } }
+        else if sl0 == NAT_ARRAY_JOIN && argc <= 1u8 { if try_exec_arr_join_nan(mut heap, recv, regs, arg_abs, argc) is .Some(rv) { ic_hits += 1u64; return rv } }
+        fail LiteSlow {}
+    }
+    if recv.is_map() && sh0 == cfg.map_proto.raw { if lite_fast_map_native(mut heap, sl0, recv, regs, arg_abs, argc, true) is .Some(rv) { ic_hits += 1u64; return rv }; fail LiteSlow {} }
+    if recv.is_set() && sh0 == cfg.set_proto.raw { if lite_fast_set_native(mut heap, sl0, recv, regs, arg_abs, argc, true) is .Some(rv) { ic_hits += 1u64; return rv }; fail LiteSlow {} }
+    if recv.is_regexp() && argc == 1u8 && sh0 == cfg.regexp_proto.raw { if lite_fast_regexp_native(mut heap, sl0, recv, regs[arg_abs], cfg.regexp_result_shape) is .Some(rv) { ic_hits += 1u64; return rv } }
+    fail LiteSlow {}
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_call_method_r(reg_chunks: Vec<RegChunk>, chunks: Vec<Chunk>, mut heap: Heap, mut regs: [NanVal], mut frames: Vec<RegFrame>, mut chunk_hot_calls: [u32], chunk_tier2_ids: [i32], mut call_depth: u32, mut st: LiteState, cfg: LiteConfig, d: RegOpData) fails { LiteSlow, LiteExit } {
+    if st.ins > cfg.max_ins { fail LiteExit.FuelExhausted }
+    let recv = regs[st.bp + d.b.to_u64()]
+    if recv.is_obj() { lite_call_method_obj(reg_chunks, chunks, heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, recv, d)?; return }
+    regs[st.bp + d.a.to_u64()] = lite_call_method_builtin(mut heap, reg_chunks[st.cid], d.d.to_u64(), recv, regs, st.bp + d.c.to_u64(), d.imm1.to_u8(), cfg, mut st.ic_hits)?
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_return(reg_chunks: Vec<RegChunk>, mut regs: [NanVal], mut frames: Vec<RegFrame>, mut call_depth: u32, has_realms: bool, mut st: LiteState, rv: NanVal) fails { LiteSlow, LiteExit } {
+    if !has_realms && frames.try_pop() is .Some(fr) {
+        call_depth -= 1u32
+        let ncid = fr.cid.to_u64()
+        if ncid != st.cid { st.cid = ncid; st.ops_len = reg_chunks[ncid].op_tags.len() }
+        st.cur_env = fr.cur_env; st.fn_env = fr.fn_env; st.pc = fr.pc.to_u64(); st.bp = fr.bp.to_u64(); st.result_slot = fr.result_slot
+        regs[st.bp + fr.dst_reg.to_u64()] = rv
+        return
+    }
+    if has_realms && !frames.is_empty() { fail LiteSlow {} }
+    fail LiteExit.Returned(rv)
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_add_return_r(reg_chunks: Vec<RegChunk>, mut regs: [NanVal], mut frames: Vec<RegFrame>, mut call_depth: u32, has_realms: bool, mut st: LiteState, d: RegOpData) fails { LiteSlow, LiteExit } {
+    let va = regs[st.bp + d.a.to_u64()]; let vb = regs[st.bp + d.b.to_u64()]
+    if !nan_both_num(va, vb) { fail LiteSlow {} }
+    lite_return(reg_chunks, mut regs, mut frames, mut call_depth, has_realms, mut st, nan_add_num(va, vb))?
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_call_method_mono(reg_chunks: Vec<RegChunk>, chunks: Vec<Chunk>, heap: Heap, mut regs: [NanVal], mut frames: Vec<RegFrame>, mut chunk_hot_calls: [u32], chunk_tier2_ids: [i32], mut call_depth: u32, mut st: LiteState, cfg: LiteConfig, d: RegOpData) -> bool fails { LiteExit } {
+    if cfg.has_realms || call_depth >= MAX_CALL_DEPTH { return false }
+    let recv = regs[st.bp + d.b.to_u64()]
+    if !recv.is_obj() { return false }
+    let oidx = recv.raw.to_u32().to_u64()
+    if !is_plain_lite_obj(heap, oidx) { return false }
+    let ic_u = d.d.to_u64()
+    let rc = reg_chunks[st.cid]
+    if ic_u >= rc.ics.len() { return false }
+    let ic = rc.ics[ic_u]
+    let obj_shape = heap.objects[oidx].shape.raw
+    let hit = false
+    let cidx: u64 = 0u64
+    let cslot: u32 = 0u32
+    if ic.kind == IC_KIND_OWN_PROP && ic.shape0 == obj_shape {
+        cidx = recv.raw.to_u32().to_u64(); cslot = ic.slot0; hit = true
+    } else if ic.kind == IC_KIND_PROTO_PROP && ic.epoch == heap.proto_epoch && ic.shape0 == obj_shape {
+        match heap.objects[oidx].proto {
+            .Some(poid) => if ic.proto0 == poid.raw { cidx = ic.target0.to_u64(); cslot = ic.slot0; hit = true }
+            .None => {}
+        }
+    }
+    if !hit || cidx >= heap.objects.len() || !heap.objects[cidx].alive || cslot.to_u64() >= heap.obj_slot_len(cidx) { return false }
+    let callee = heap.obj_slot_nan(cidx, cslot.to_u64())
+    if !callee.is_fn() { return false }
+    let fidx = callee.raw.to_u32().to_u64()
+    if fidx >= heap.functions.len() || !heap.functions[fidx].alive || heap.functions[fidx].legacy_native_id() != 0u32 { return false }
+    let fn_cid = heap.functions[fidx].chunk_id.to_u64()
+    if fn_cid >= reg_chunks.len() || !reg_chunks[fn_cid].is_fast_frame || reg_chunks[fn_cid].op_tags.is_empty() { return false }
+    st.ic_hits += 1u64
+    lite_dispatch_js_fn(reg_chunks, chunks, heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, fn_cid, fidx.to_u32(), heap.functions[fidx].env ?? cfg.global_env, d.a, d.c, d.imm1.to_u8(), .Some(recv), false, false)?
+    true
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_get_prop_hot(rc: RegChunk, chunks: Vec<Chunk>, mut heap: Heap, mut regs: [NanVal], d: RegOpData, cfg: LiteConfig, mut st: LiteState) fails { LiteSlow } {
+    let bp = st.bp
+    let obj = regs[bp + d.b.to_u64()]
+    let dst = bp + d.a.to_u64()
+    let ic_u = d.d.to_u64()
+    if obj.is_obj() && ic_u < rc.ics.len() {
+        let ic = rc.ics[ic_u]
+        if ic.kind == IC_KIND_OWN_PROP {
+            let oidx = obj.raw.to_u32().to_u64()
+            if oidx < heap.objects.len() && heap.objects[oidx].alive && !heap.objects[oidx].is_exotic && !heap.objects[oidx].has_meta
+                && heap.objects[oidx].shape.raw == ic.shape0
+            {
+                let su = ic.slot0.to_u64()
+                if su < heap.obj_slot_len(oidx) {
+                    regs[dst] = heap.obj_slot_nan(oidx, su); st.ic_hits += 1u64; return
+                }
+            }
+        }
+    }
+    regs[dst] = lite_get_prop(rc, chunks, st.cid, mut heap, obj, d.c, ic_u, cfg, mut st.ic_hits)?
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_set_prop_hot(rc: RegChunk, mut heap: Heap, mut regs: [NanVal], d: RegOpData, mut st: LiteState) fails { LiteSlow } {
+    let bp = st.bp
+    let obj = regs[bp + d.a.to_u64()]
+    let val = regs[bp + d.c.to_u64()]
+    let ic_u = d.d.to_u64()
+    if obj.is_obj() && ic_u < rc.ics.len() {
+        let ic = rc.ics[ic_u]
+        if ic.kind == IC_KIND_OWN_PROP {
+            let oidx = obj.raw.to_u32().to_u64()
+            if oidx < heap.objects.len() && heap.objects[oidx].alive && !heap.objects[oidx].is_exotic && !heap.objects[oidx].has_meta
+                && heap.objects[oidx].shape.raw == ic.shape0
+            {
+                let su = ic.slot0.to_u64()
+                if su < heap.obj_slot_len(oidx) {
+                    heap.write_barrier_obj_nan(oidx, val); heap.obj_set_slot_nan(oidx, su, val)
+                    if heap.obj_is_proto(oidx) { heap.proto_epoch = heap.proto_epoch.wrapping_add(1u32) }
+                    st.ic_hits += 1u64; return
+                }
+            }
+        }
+    }
+    lite_set_prop(rc, mut heap, obj, val, ic_u, mut st.ic_hits)?
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_get_elem_hot(mut heap: Heap, mut regs: [NanVal], bp: u64, d: RegOpData, regexp_result_shape: ShapeId) fails { LiteSlow } {
+    let obj = regs[bp + d.b.to_u64()]
+    let iv = regs[bp + d.c.to_u64()]
+    let dst = bp + d.a.to_u64()
+    if obj.is_arr() && iv.is_smi() {
+        let ii = iv.as_smi()
+        let aidx = obj.raw.to_u32().to_u64()
+        if ii >= 0i32 && aidx < heap.arrays.len() && heap.arrays[aidx].alive && heap.arrays[aidx].extra_props.is_none()
+            && ii.to_u64() < heap.arrays[aidx].items.len()
+        {
+            let ev = heap.arrays[aidx].items[ii.to_u64()]
+            if !ev.is_uninit() { regs[dst] = ev; return }
+        }
+    }
+    regs[dst] = lite_get_elem(mut heap, obj, iv, regexp_result_shape)?
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_set_elem_hot(mut heap: Heap, mut regs: [NanVal], bp: u64, d: RegOpData) fails { LiteSlow } {
+    let obj = regs[bp + d.a.to_u64()]
+    let iv = regs[bp + d.b.to_u64()]
+    let val = regs[bp + d.c.to_u64()]
+    if obj.is_arr() && iv.is_smi() {
+        let ii = iv.as_smi()
+        let aidx = obj.raw.to_u32().to_u64()
+        if ii >= 0i32 && aidx < heap.arrays.len() && heap.arrays[aidx].alive && heap.arrays[aidx].extra_props.is_none()
+            && heap.arrays[aidx].proto_proxy.is_none() && heap.arrays[aidx].proto_val.is_none()
+            && !heap.array_proto_has_indices && ii.to_u64() < heap.arrays[aidx].items.len()
+        {
+            heap.write_barrier_arr_nan(aidx, val); heap.arrays[aidx].items[ii.to_u64()] = val; return
+        }
+    }
+    lite_set_elem(mut heap, obj, iv, val)?
+}
+
+@inline(always) @overflow(wrap)
+priv fn lite_call_method_hot(reg_chunks: Vec<RegChunk>, chunks: Vec<Chunk>, mut heap: Heap, mut regs: [NanVal], mut frames: Vec<RegFrame>, mut chunk_hot_calls: [u32], chunk_tier2_ids: [i32], mut call_depth: u32, mut st: LiteState, cfg: LiteConfig, d: RegOpData) fails { LiteSlow, LiteExit } {
+    if lite_call_method_mono(reg_chunks, chunks, heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, d)? { return }
+    lite_call_method_r(reg_chunks, chunks, mut heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, d)?
+}
+
+@inline(always) @overflow(wrap)
+priv fn exec_reg_lite_loop(reg_chunks: Vec<RegChunk>, chunks: Vec<Chunk>, mut heap: Heap, mut regs: [NanVal], mut frames: Vec<RegFrame>, mut chunk_hot_calls: [u32], chunk_tier2_ids: [i32], mut call_depth: u32, mut st: LiteState, cfg: LiteConfig) fails { LiteSlow, LiteExit } {
+    let cur_cid = st.cid
+    let cur_rc = reg_chunks[cur_cid]
+    while st.pc < st.ops_len {
+        if st.cid != cur_cid { cur_cid = st.cid; cur_rc = reg_chunks[cur_cid] }
+        st.ins += 1u64
+        let op_pc = st.pc; st.op_pc = op_pc
+        let tag = cur_rc.op_tags[op_pc]
+        let d = cur_rc.op_data[op_pc]
+        st.pc = op_pc + 1u64
+        match tag {
+            0u8 => regs[st.bp + d.a.to_u64()] = cur_rc.consts[d.b.to_u64()]
+            1u8 => regs[st.bp + d.a.to_u64()] = NanVal.from_smi(d.imm0)
+            2u8 => regs[st.bp + d.a.to_u64()] = NAN_UNDEF
+            3u8 => regs[st.bp + d.a.to_u64()] = NAN_NULL
+            4u8 => regs[st.bp + d.a.to_u64()] = NanVal.from_bool(d.imm0 != 0i32)
+            5u8 => regs[st.bp + d.a.to_u64()] = NAN_UNINIT
+            6u8 => regs[st.bp + d.a.to_u64()] = regs[st.bp + d.b.to_u64()]
+            7u8 => lite_check_init(regs[st.bp + d.a.to_u64()])?
+            8u8 => st.result_slot = regs[st.bp + d.a.to_u64()]
+            9u8 => regs[st.bp + d.a.to_u64()] = st.result_slot
+            10u8 => regs[st.bp + d.a.to_u64()] = lite_add_rr(mut heap, regs[st.bp + d.b.to_u64()], regs[st.bp + d.c.to_u64()])?
+            11u8 => regs[st.bp + d.a.to_u64()] = lite_add_ri(mut heap, regs[st.bp + d.b.to_u64()], d.imm0)?
+            12u8 => regs[st.bp + d.a.to_u64()] = lite_add_i32_rr(regs[st.bp + d.b.to_u64()], regs[st.bp + d.c.to_u64()])?
+            13u8 => regs[st.bp + d.a.to_u64()] = lite_add_i32_ri(regs[st.bp + d.b.to_u64()], d.imm0)?
+            14u8 => regs[st.bp + d.a.to_u64()] = lite_mul_add_i32_ri(regs[st.bp + d.b.to_u64()], d.imm0, d.imm1)?
+            15u8 => regs[st.bp + d.a.to_u64()] = lite_sub_rr(regs[st.bp + d.b.to_u64()], regs[st.bp + d.c.to_u64()])?
+            16u8 => regs[st.bp + d.a.to_u64()] = lite_sub_ri(regs[st.bp + d.b.to_u64()], d.imm0)?
+            17u8 => regs[st.bp + d.a.to_u64()] = lite_mul_rr(regs[st.bp + d.b.to_u64()], regs[st.bp + d.c.to_u64()])?
+            18u8 => regs[st.bp + d.a.to_u64()] = lite_mul_ri(regs[st.bp + d.b.to_u64()], d.imm0)?
+            19u8 => regs[st.bp + d.a.to_u64()] = lite_div_rr(regs[st.bp + d.b.to_u64()], regs[st.bp + d.c.to_u64()])?
+            20u8 => regs[st.bp + d.a.to_u64()] = lite_rem_rr(regs[st.bp + d.b.to_u64()], regs[st.bp + d.c.to_u64()])?
+            21u8 => regs[st.bp + d.a.to_u64()] = lite_bit_and_rr(regs[st.bp + d.b.to_u64()], regs[st.bp + d.c.to_u64()])?
+            22u8 => regs[st.bp + d.a.to_u64()] = lite_bit_and_ri(regs[st.bp + d.b.to_u64()], d.imm0)?
+            23u8 => regs[st.bp + d.a.to_u64()] = lite_bit_or_rr(regs[st.bp + d.b.to_u64()], regs[st.bp + d.c.to_u64()])?
+            24u8 => regs[st.bp + d.a.to_u64()] = lite_bit_or_ri(regs[st.bp + d.b.to_u64()], d.imm0)?
+            25u8 => regs[st.bp + d.a.to_u64()] = lite_bit_xor_rr(regs[st.bp + d.b.to_u64()], regs[st.bp + d.c.to_u64()])?
+            26u8 => regs[st.bp + d.a.to_u64()] = lite_shl_rr(regs[st.bp + d.b.to_u64()], regs[st.bp + d.c.to_u64()])?
+            27u8 => regs[st.bp + d.a.to_u64()] = lite_shr_rr(regs[st.bp + d.b.to_u64()], regs[st.bp + d.c.to_u64()])?
+            28u8 => regs[st.bp + d.a.to_u64()] = lite_ushr_rr(regs[st.bp + d.b.to_u64()], regs[st.bp + d.c.to_u64()])?
+            29u8 => regs[st.bp + d.a.to_u64()] = lite_ushr_ri(regs[st.bp + d.b.to_u64()], d.imm0)?
+            30u8 => regs[st.bp + d.a.to_u64()] = lite_neg_r(regs[st.bp + d.b.to_u64()])?
+            31u8 => regs[st.bp + d.a.to_u64()] = NanVal.from_bool(!nan_is_truthy(regs[st.bp + d.b.to_u64()], heap))
+            32u8 => regs[st.bp + d.a.to_u64()] = lite_bit_not_r(regs[st.bp + d.b.to_u64()])?
+            33u8 => regs[st.bp + d.a.to_u64()] = lite_lt_rr(regs[st.bp + d.b.to_u64()], regs[st.bp + d.c.to_u64()])?
+            34u8 => regs[st.bp + d.a.to_u64()] = lite_le_rr(regs[st.bp + d.b.to_u64()], regs[st.bp + d.c.to_u64()])?
+            35u8 => regs[st.bp + d.a.to_u64()] = lite_gt_rr(regs[st.bp + d.b.to_u64()], regs[st.bp + d.c.to_u64()])?
+            36u8 => regs[st.bp + d.a.to_u64()] = lite_ge_rr(regs[st.bp + d.b.to_u64()], regs[st.bp + d.c.to_u64()])?
+            37u8 => regs[st.bp + d.a.to_u64()] = NanVal.from_bool(nan_strict_eq(regs[st.bp + d.b.to_u64()], regs[st.bp + d.c.to_u64()], heap))
+            38u8 => regs[st.bp + d.a.to_u64()] = NanVal.from_bool(!nan_strict_eq(regs[st.bp + d.b.to_u64()], regs[st.bp + d.c.to_u64()], heap))
+            41u8 => lite_jump(mut st, chunk_tier2_ids, cfg, d.imm0.to_u64())?
+            42u8 => lite_jump_cond(mut st, heap, cfg, regs[st.bp + d.a.to_u64()], d.imm0.to_u64(), false)?
+            43u8 => lite_jump_cond(mut st, heap, cfg, regs[st.bp + d.a.to_u64()], d.imm0.to_u64(), true)?
+            44u8 => lite_lt_ri_jump_false(mut st, regs[st.bp + d.a.to_u64()], d.imm0, d.imm1.to_u64())?
+            45u8 => lite_le_ri_jump_false(mut st, regs[st.bp + d.a.to_u64()], d.imm0, d.imm1.to_u64())?
+            46u8 => lite_lt_rr_jump_false(mut st, regs[st.bp + d.a.to_u64()], regs[st.bp + d.b.to_u64()], d.imm0.to_u64())?
+            47u8 => lite_strict_eq_ri_jump_false(mut st, regs[st.bp + d.a.to_u64()], d.imm0, d.imm1.to_u64())
+            48u8 => lite_inc_r_jump(cur_rc, chunks, mut heap, mut regs, chunk_tier2_ids, mut st, cfg, d)?
+            49u8 => lite_inc_r_lt_ri_jump(cur_rc, mut heap, mut regs, chunk_tier2_ids, mut st, cfg, d)?
+            50u8 => lite_inc_r_lt_rr_jump(cur_rc, mut heap, mut regs, chunk_tier2_ids, mut st, cfg, d)?
+            51u8 => lite_guard_loop_hoist(mut st, regs[st.bp + d.a.to_u64()], d.imm0.to_u64())
+            52u8 => lite_guard_var_mut(cur_rc, d.b.to_u64(), heap, st.cur_env)?
+            53u8 => regs[st.bp + d.a.to_u64()] = lite_inc_r(regs[st.bp + d.a.to_u64()])?
+            54u8 => regs[st.bp + d.a.to_u64()] = lite_dec_r(regs[st.bp + d.a.to_u64()])?
+            55u8 => regs[st.bp + d.a.to_u64()] = lite_get_var(cur_rc, chunks, st.cid, heap, st.cur_env, cfg.global_env, d.b, d.c.to_u64())?
+            56u8 => lite_set_var(cur_rc, mut heap, mut st, regs[st.bp + d.b.to_u64()], d.c.to_u64(), d.imm0 != 0i32)?
+            62u8 => lite_push_env(mut heap, mut st, cfg.has_realms)?
+            63u8 => lite_pop_env(heap, mut st, cfg.has_realms)?
+            66u8 => lite_get_prop_hot(cur_rc, chunks, mut heap, mut regs, d, cfg, mut st)?
+            67u8 => lite_set_prop_hot(cur_rc, mut heap, mut regs, d, mut st)?
+            68u8 => lite_set_prop_init(cur_rc, mut heap, regs[st.bp + d.a.to_u64()], regs[st.bp + d.c.to_u64()], d.d.to_u64(), mut st.ic_hits)?
+            69u8 => lite_get_elem_hot(mut heap, mut regs, st.bp, d, cfg.regexp_result_shape)?
+            70u8 => lite_set_elem_hot(mut heap, mut regs, st.bp, d)?
+            71u8 => regs[st.bp + d.a.to_u64()] = lite_new_object(mut heap, cfg.has_realms)?
+            72u8 => regs[st.bp + d.a.to_u64()] = lite_new_array(mut heap, regs, st.bp, d, cfg.has_realms)?
+            77u8 => lite_call_r(reg_chunks, chunks, heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, d)?
+            78u8 => lite_call_bound_r(reg_chunks, chunks, mut heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, d)?
+            79u8 => lite_call_var_r(reg_chunks, chunks, mut heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, d)?
+            80u8 => lite_call_var1_sub_ri(reg_chunks, chunks, heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, d)?
+            81u8 => lite_call_method_hot(reg_chunks, chunks, mut heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg, d)?
+            83u8 => lite_add_return_r(reg_chunks, mut regs, mut frames, mut call_depth, cfg.has_realms, mut st, d)?
+            84u8 => lite_return(reg_chunks, mut regs, mut frames, mut call_depth, cfg.has_realms, mut st, regs[st.bp + d.a.to_u64()])?
+            85u8 => lite_return(reg_chunks, mut regs, mut frames, mut call_depth, cfg.has_realms, mut st, NAN_UNDEF)?
+            // Explicit exhaustive arms covering every remaining u8 value (0..255, NO `_` wildcard!)
+            39u8 | 40u8 | 57u8 | 58u8 | 59u8 | 60u8 | 61u8 | 64u8 | 65u8 | 73u8 | 74u8 | 75u8 | 76u8 | 82u8
+            | 86u8 | 87u8 | 88u8 | 89u8 | 90u8 | 91u8 | 92u8 | 93u8 | 94u8 | 95u8 | 96u8 | 97u8 | 98u8 | 99u8 | 100u8 | 101u8 | 102u8 | 103u8 | 104u8 | 105u8
+            | 106u8 | 107u8 | 108u8 | 109u8 | 110u8 | 111u8 | 112u8 | 113u8 | 114u8 | 115u8 | 116u8 | 117u8 | 118u8 | 119u8 | 120u8 | 121u8 | 122u8 | 123u8 | 124u8 | 125u8
+            | 126u8 | 127u8 | 128u8 | 129u8 | 130u8 | 131u8 | 132u8 | 133u8 | 134u8 | 135u8 | 136u8 | 137u8 | 138u8 | 139u8 | 140u8 | 141u8 | 142u8 | 143u8 | 144u8 | 145u8
+            | 146u8 | 147u8 | 148u8 | 149u8 | 150u8 | 151u8 | 152u8 | 153u8 | 154u8 | 155u8 | 156u8 | 157u8 | 158u8 | 159u8 | 160u8 | 161u8 | 162u8 | 163u8 | 164u8 | 165u8
+            | 166u8 | 167u8 | 168u8 | 169u8 | 170u8 | 171u8 | 172u8 | 173u8 | 174u8 | 175u8 | 176u8 | 177u8 | 178u8 | 179u8 | 180u8 | 181u8 | 182u8 | 183u8 | 184u8 | 185u8
+            | 186u8 | 187u8 | 188u8 | 189u8 | 190u8 | 191u8 | 192u8 | 193u8 | 194u8 | 195u8 | 196u8 | 197u8 | 198u8 | 199u8 | 200u8 | 201u8 | 202u8 | 203u8 | 204u8 | 205u8
+            | 206u8 | 207u8 | 208u8 | 209u8 | 210u8 | 211u8 | 212u8 | 213u8 | 214u8 | 215u8 | 216u8 | 217u8 | 218u8 | 219u8 | 220u8 | 221u8 | 222u8 | 223u8 | 224u8 | 225u8
+            | 226u8 | 227u8 | 228u8 | 229u8 | 230u8 | 231u8 | 232u8 | 233u8 | 234u8 | 235u8 | 236u8 | 237u8 | 238u8 | 239u8 | 240u8 | 241u8 | 242u8 | 243u8 | 244u8 | 245u8
+            | 246u8 | 247u8 | 248u8 | 249u8 | 250u8 | 251u8 | 252u8 | 253u8 | 254u8 | 255u8 => fail LiteSlow {}
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn exec_reg_lite(
+    reg_chunks: Vec<RegChunk>,
+    chunks: Vec<Chunk>,
+    mut heap: Heap,
+    mut regs: [NanVal],
+    mut frames: Vec<RegFrame>,
+    mut chunk_hot_calls: [u32],
+    chunk_tier2_ids: [i32],
+    mut call_depth: u32,
+    mut st: LiteState,
+    cfg: LiteConfig,
+) -> LiteYield {
+    st.op_pc = st.pc
+    st.ops_len = reg_chunks[st.cid].op_tags.len()
+    st.ic_hits = 0u64
+    exec_reg_lite_loop(reg_chunks, chunks, mut heap, mut regs, mut frames, mut chunk_hot_calls, chunk_tier2_ids, mut call_depth, mut st, cfg) catch {
+        LiteSlow {} => { st.pc = st.op_pc; return .SlowOp }
+        LiteExit.Returned(rv) => return .Returned(rv)
+        LiteExit.FuelExhausted => return .FuelExhausted
+        LiteExit.GrowRegs(need) => { st.pc = st.op_pc; return .GrowRegs(need) }
+        LiteExit.Tier2Call { callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env } => {
+            return .Tier2Call { callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env }
+        }
+        LiteExit.Tier2Loop { header_pc, backedge_pc, exit_pc } => {
+            st.pc = header_pc
+            return .Tier2Loop { header_pc, backedge_pc, exit_pc }
+        }
+    }
+    .Returned(NAN_UNDEF)
+}

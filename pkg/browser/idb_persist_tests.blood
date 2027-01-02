@@ -1,0 +1,310 @@
+namespace browser
+
+priv fn drain_live_idb_ticks(mut s: State, start_ms: u64) needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    for step in 0..40u64 { if !s.active_tab_has_pending_work() { break }; let _ = s.tick_active_tab_live(start_ms + (step + 1u64) * 10u64) }
+}
+
+priv fn drain_offline_idb_ticks(mut s: State, start_ms: u64) {
+    for step in 0..40u64 { if !s.active_tab_has_pending_work() { break }; let _ = s.tick_active_tab(start_ms + (step + 1u64) * 10u64) }
+}
+
+priv fn run_live_idb_session(idb_path: str, url: web_cap.Url, script: str, ts: u64) -> State needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    let s = State.new_headless(860.0, true)
+    s.set_idb_store_path(idb_path)
+    s.policy.set(url.origin(), .Scripting, .Allow)
+    s.policy.set(url.origin(), .LocalStorage, .Allow)
+    s.commit_page_live(url, "<!doctype html><html><body><div id=\"out\">pending</div><script>$script</script></body></html>", true, ts)
+    drain_live_idb_ticks(mut s, ts)
+    s
+}
+
+priv fn bytes_lex_lt(a: [u8], b: [u8]) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n { if a[i] != b[i] { return a[i] < b[i] } }
+    a.len() < b.len()
+}
+
+test "w4 idb key binary codec preserves IndexedDB type and value ordering" {
+    let keys: Vec<web_runtime.IdbKey> = [
+        .Number(-100.5), .Number(-1.0), .Number(0.0), .Number(1.0), .Number(42.25),
+        .Date(1000.0), .Date(2000.0),
+        .Str(""), .Str("alpha"), .Str("alpha\0beta"), .Str("beta"),
+        .Binary([0x00u8, 0x01u8]), .Binary([0x00u8, 0xFFu8]),
+        .Array([.Number(1.0), .Str("a")]), .Array([.Number(1.0), .Str("b")]),
+    ]
+    let encoded: Vec<Vec<u8>> = []
+    for k in keys {
+        let blob = encode_idb_key(k)
+        let .Some(dk) = decode_idb_key(blob.view_of()) else { assert false; return }
+        assert encode_idb_key(dk) == blob
+        encoded.push(move blob)
+    }
+    for i in 0..(encoded.len() - 1u64) { assert bytes_lex_lt(encoded[i].view_of(), encoded[i + 1u64].view_of()) }
+    if decode_idb_key(web_storage.IdbStore.encode_auto_key(77u64).view_of()) is .Some(.Number(n)) { assert n == 77.0 } else { assert false }
+}
+
+test "w4 Browser IndexedDB persists across reload and fresh Browser instance with strict origin isolation" {
+    provide { std.sys.Host, web_cap.Net.Offline } {
+        let td = std.r#test.TempDir.with_prefix("vixen-browser-idb-w4")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let idb_path = std.path.join(td.path(), "profile.idb.sqlite")
+        let origin_a_write = web_cap.Url.parse("https://notes.example.test/write")?
+        let origin_a_read = web_cap.Url.parse("https://notes.example.test/read")?
+        let origin_b_probe = web_cap.Url.parse("https://other.example.test/probe")?
+
+        let s1 = run_live_idb_session(idb_path, origin_a_write, """
+            const req = indexedDB.open("notes_db", 1);
+            req.onupgradeneeded = (e) => {
+                const st = e.target.result.createObjectStore("notes", { keyPath: "id", autoIncrement: true });
+                st.createIndex("by_title", "title", { unique: true });
+                st.createIndex("by_tag", "tags", { multiEntry: true });
+                st.add({ title: "Alpha", body: "first", tags: ["work", "urgent"] });
+                st.add({ title: "Beta", body: "second", tags: ["home"] });
+            };
+            req.onsuccess = (e) => { document.getElementById("out").textContent = "written:" + e.target.result.version; };
+        """, 100u64)
+        assert s1.tabs[0].doc.dump_text().contains("written:1") && s1.flush_all_idb_to_disk()
+
+        let s2 = run_live_idb_session(idb_path, origin_a_read, """
+            let upgraded = false;
+            const req = indexedDB.open("notes_db", 1);
+            req.onupgradeneeded = () => { upgraded = true; };
+            req.onsuccess = (e) => {
+                const tx = e.target.result.transaction("notes", "readwrite");
+                const st = tx.objectStore("notes");
+                const byTitle = st.index("by_title").get("Alpha");
+                const byTag = st.index("by_tag").getAll("work");
+                const addReq = st.add({ title: "Gamma", body: "third", tags: ["work"] });
+                tx.oncomplete = () => {
+                    document.getElementById("out").textContent =
+                        "u=" + upgraded + "|alpha=" + (byTitle.result ? byTitle.result.body : "missing")
+                        + "|tag=" + (byTag.result ? byTag.result.length : -1) + "|next=" + addReq.result;
+                };
+            };
+        """, 200u64)
+        assert s2.tabs[0].doc.dump_text().contains("u=false|alpha=first|tag=1|next=3")
+
+        let s3 = run_live_idb_session(idb_path, origin_b_probe, """
+            let upgraded = false;
+            const req = indexedDB.open("notes_db", 1);
+            req.onupgradeneeded = (e) => {
+                upgraded = true;
+                e.target.result.createObjectStore("notes", { keyPath: "id", autoIncrement: true })
+                    .add({ title: "OtherOriginOnly", body: "isolated" });
+            };
+            req.onsuccess = (e) => {
+                const tx = e.target.result.transaction("notes", "readonly");
+                const allReq = tx.objectStore("notes").getAll();
+                tx.oncomplete = () => { document.getElementById("out").textContent = "u=" + upgraded + "|titles=" + allReq.result.map((r) => r.title).join(","); };
+            };
+        """, 300u64)
+        assert s3.tabs[0].doc.dump_text().contains("u=true|titles=OtherOriginOnly")
+
+        let s4 = run_live_idb_session(idb_path, origin_a_read, """
+            const req = indexedDB.open("notes_db", 1);
+            req.onsuccess = (e) => {
+                const tx = e.target.result.transaction("notes", "readonly");
+                const allReq = tx.objectStore("notes").getAll();
+                tx.oncomplete = () => { document.getElementById("out").textContent = "a=" + allReq.result.map((r) => r.title).join(","); };
+            };
+        """, 400u64)
+        assert s4.tabs[0].doc.dump_text().contains("a=Alpha,Beta,Gamma")
+    }
+}
+
+test "w4 Browser IndexedDB headless in-memory fallback and explicit IdbStore sync" {
+    provide { std.sys.Host } {
+        let u1 = web_cap.Url.parse("https://mem.example.test/page1")?
+        let u2 = web_cap.Url.parse("https://mem.example.test/page2")?
+        let s = State.new_headless(800.0, true)
+        assert s.idb_store_path.is_none() && !s.flush_all_idb_to_disk() && !s.hydrate_origin_idb_from_disk(u1.origin())
+        s.policy.set(u1.origin(), .Scripting, .Allow); s.policy.set(u1.origin(), .LocalStorage, .Allow)
+        s.commit_page(u1, """
+            <!doctype html><html><body><div id="out">x</div><script>
+            const r = indexedDB.open("kv", 1);
+            r.onupgradeneeded = (e) => { e.target.result.createObjectStore("items").put("hello-idb", "greeting"); };
+            r.onsuccess = () => { document.getElementById("out").textContent = "ok"; };
+            </script></body></html>
+        """, true, 10u64)
+        drain_offline_idb_ticks(mut s, 10u64)
+        assert s.tabs[0].doc.dump_text().contains("ok")
+
+        let mem_store = web_storage.IdbStore.open_memory()?
+        defer web_storage.IdbStore.close(move mem_store)
+        s.flush_all_idb_to_store(mut mem_store)?
+
+        let fresh = State.new_headless(800.0, true)
+        fresh.policy.set(u2.origin(), .Scripting, .Allow); fresh.policy.set(u2.origin(), .LocalStorage, .Allow)
+        fresh.hydrate_origin_idb_from_store(mut mem_store, u2.origin())?
+        fresh.commit_page(u2, """
+            <!doctype html><html><body><div id="out">x</div><script>
+            const r = indexedDB.open("kv", 1);
+            r.onsuccess = (e) => {
+                const tx = e.target.result.transaction("items", "readonly");
+                const g = tx.objectStore("items").get("greeting");
+                tx.oncomplete = () => { document.getElementById("out").textContent = "got:" + g.result; };
+            };
+            </script></body></html>
+        """, true, 20u64)
+        drain_offline_idb_ticks(mut fresh, 20u64)
+        assert fresh.tabs[0].doc.dump_text().contains("got:hello-idb")
+    }
+}
+
+priv fn pbt_idb_str(mut t: std.Tape) -> str {
+    match t.pick(10u64) {
+        0u64 => "",
+        1u64 => "a",
+        2u64 => "alpha",
+        3u64 => "alpha\0beta",
+        4u64 => "nul\0\0end",
+        5u64 => "é",
+        6u64 => "🦀",
+        7u64 => "a\0b\0c",
+        _ => t.utf8(32u64),
+    }
+}
+
+priv fn pbt_idb_number(mut t: std.Tape) -> f64 {
+    match t.pick(10u64) {
+        0u64 => 0.0,
+        1u64 => -0.0,
+        2u64 => std.f64.from_bits(1u64),
+        3u64 => std.f64.from_bits(0x8000_0000_0000_0001u64),
+        4u64 => -100.5,
+        5u64 => 1.0,
+        6u64 => 42.25,
+        7u64 => std.f64.from_bits(0x7FF0_0000_0000_0000u64),
+        8u64 => std.f64.from_bits(0xFFF0_0000_0000_0000u64),
+        _ => t.int_span(-1_000_000, 1_000_000).to_f64() / 8.0,
+    }
+}
+
+priv fn pbt_idb_key(mut t: std.Tape, depth: u32) -> web_runtime.IdbKey {
+    if depth >= 3u32 { return .Number(pbt_idb_number(mut t)) }
+    match t.pick(7u64) {
+        0u64 => .Number(pbt_idb_number(mut t)),
+        1u64 => .Date(pbt_idb_number(mut t)),
+        2u64 => .Str(pbt_idb_str(mut t)),
+        3u64 => .Str(""),
+        4u64 => {
+            let pick = t.pick(4u64)
+            if pick == 3u64 { .Binary(t.bytes(16u64)) }
+            else {
+                let bs: Vec<u8> = []
+                if pick == 1u64 { bs.push(0u8) }
+                else if pick == 2u64 { bs.push(0u8); bs.push(0xFFu8); bs.push(0u8); bs.push(0x00u8) }
+                .Binary(move bs)
+            }
+        }
+        5u64 => {
+            let n = t.uint_span(0u64, 3u64)
+            let items: Vec<web_runtime.IdbKey> = Vec.with_capacity(n)
+            for _ in 0..n { items.push(pbt_idb_key(mut t, depth + 1u32)) }
+            .Array(move items)
+        }
+        _ => {
+            let bins = t.bytes(8u64)
+            .Binary(move bins)
+        }
+    }
+}
+
+priv fn pbt_idb_bytes_cmp(a: [u8], b: [u8]) -> i32 {
+    let n = std.num.min(a.len, b.len)
+    for i in 0..n {
+        if a[i] != b[i] { return if a[i] < b[i] { -1i32 } else { 1i32 } }
+    }
+    if a.len < b.len { -1i32 } else if a.len > b.len { 1i32 } else { 0i32 }
+}
+
+priv fn pbt_idb_key_trial(mut t: std.Tape, mut reach: verify.ReachTracker) -> bool {
+    let k1 = pbt_idb_key(mut t, 0u32)
+    let k2 = pbt_idb_key(mut t, 0u32)
+    let b1 = encode_idb_key(k1)
+    let b2 = encode_idb_key(k2)
+    let .Some(dk1) = decode_idb_key(b1.view_of()) else { let _ = reach.always("key_roundtrip", false); return false }
+    let rt_ok = cmp_idb_key(dk1, k1) == 0i32 && encode_idb_key(dk1) == b1
+    let _ = reach.always("key_roundtrip", rt_ok)
+    if !rt_ok { return false }
+    let cmp = cmp_idb_key(k1, k2)
+    let cmp_sign = if cmp < 0i32 { -1i32 } else if cmp > 0i32 { 1i32 } else { 0i32 }
+    let lex = pbt_idb_bytes_cmp(b1.view_of(), b2.view_of())
+    let order_ok = lex == cmp_sign
+    let _ = reach.always("key_ordering_matches_bytes", order_ok)
+    order_ok
+}
+
+test "verify.property IndexedDB key codec roundtrip and ordering matches cmp_idb_key" {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Always, "key_roundtrip")
+    reach.expect(.Always, "key_ordering_matches_bytes")
+    verify.property(name: "browser_idb_key_codec", seed: 6221u64, trials: 60u64) { mut t =>
+        pbt_idb_key_trial(mut t, mut reach)
+    }
+    reach.assert_all()
+}
+
+test "verify.property IndexedDB snapshot export/hydrate isolates live runtime mutations" {
+    let vm = web_runtime.WebRuntime.new()
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Always, "snapshot_isolated")
+    reach.expect(.Always, "snapshot_hydrate_roundtrip")
+    reach.expect(.Always, "snapshot_metadata_preserved")
+    verify.property(name: "browser_idb_snapshot_isolation", seed: 6222u64, trials: 24u64) { mut t =>
+        let origin = if t.bool() { "https://alpha.example" } else { "https://beta.example" }
+        let db_name = "db${t.uint_span(0u64, 5u64)}"
+        let store_name = "st${t.uint_span(0u64, 5u64)}"
+        let version = t.uint_span(1u64, 9u64)
+        let n_rec = t.uint_span(0u64, 4u64)
+        let records: Vec<web_runtime.IdbRecord> = Vec.with_capacity(n_rec)
+        for i in 0..n_rec {
+            let key = pbt_idb_key(mut t, 1u32)
+            records.push(web_runtime.IdbRecord { key, value: .Bool(t.bool()) })
+        }
+        let generator = t.uint_span(1u64, 100u64).to_i64()
+        vm.web.r3_idb.databases = [web_runtime.IdbDatabaseData {
+            name: db_name.clone(),
+            version,
+            stores: [web_runtime.IdbStoreData {
+                name: store_name.clone(),
+                key_path: .Single("id"),
+                auto_increment: t.bool(),
+                key_generator: generator,
+                records,
+                indexes: [],
+            }],
+        }]
+        let snap = export_vm_idb_snapshot(mut vm, origin)
+        let saved = snap.clone()
+        let meta_ok = snap.origin == origin && snap.databases.len() == 1u64
+            && snap.databases[0].name == db_name && snap.databases[0].version == version
+            && snap.databases[0].stores.len() == 1u64 && snap.databases[0].stores[0].name == store_name
+            && snap.databases[0].stores[0].records.len() == n_rec
+        let _ = reach.always("snapshot_metadata_preserved", meta_ok)
+        if !meta_ok { return false }
+        vm.web.r3_idb.databases[0].version = version + 1u64
+        vm.web.r3_idb.databases[0].stores[0].records = []
+        let snap2 = export_vm_idb_snapshot(mut vm, origin)
+        let isolated = snap == saved && snap2 != snap && snap2.databases[0].version == version + 1u64 && snap2.databases[0].stores[0].records.is_empty()
+        let _ = reach.always("snapshot_isolated", isolated)
+        if !isolated { return false }
+        hydrate_vm_idb_snapshot(mut vm, saved)
+        let restored = export_vm_idb_snapshot(mut vm, origin)
+        let roundtrip = restored == saved
+        let _ = reach.always("snapshot_hydrate_roundtrip", roundtrip)
+        roundtrip
+    }
+    reach.assert_all()
+}
+
+@tag("pbt")
+test "pbt browser IndexedDB key codec roundtrip and ordering" (seed: u64) {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Always, "key_roundtrip")
+    reach.expect(.Always, "key_ordering_matches_bytes")
+    verify.property(name: "browser_idb_key_codec_pbt", seed: seed + 9221u64, trials: 10u64, shrink_replays: 16u64) { mut t =>
+        pbt_idb_key_trial(mut t, mut reach)
+    }
+    reach.assert_all()
+}

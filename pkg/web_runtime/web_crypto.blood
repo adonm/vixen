@@ -1,0 +1,1472 @@
+namespace web_runtime
+
+// Sprint 12C: WebCrypto API (Crypto, SubtleCrypto, CryptoKey) — IDs 2400..2449
+// Sprint 13C reserved native IDs (2550..2999): KEM encapsulate/decapsulate
+
+priv fn init_web_crypto_apis(mut heap: web_js.Heap, global_env: web_js.EnvId, global_obj: web_js.ObjId, sym_tag: web_js.SymId) {
+    let (_, _, ck_proto) = webapi_idl_install_iface(mut heap, global_env, global_obj, sym_tag, "CryptoKey", NAT_CRYPTO_KEY_CTOR, 0, .None, "\0crypto_key_proto", false)
+    webapi_idl_bind_getters(mut heap, ck_proto, [("type", NAT_CRYPTO_KEY_TYPE_GET), ("extractable", NAT_CRYPTO_KEY_EXT_GET), ("algorithm", NAT_CRYPTO_KEY_ALG_GET), ("usages", NAT_CRYPTO_KEY_USAGES_GET)])
+    let (_, subtle_props, subtle_proto) = webapi_idl_install_iface(mut heap, global_env, global_obj, sym_tag, "SubtleCrypto", NAT_SUBTLE_CTOR, 0, .None, "\0subtle_proto", false)
+    webapi_idl_bind_methods(mut heap, subtle_proto, [
+        ("digest", NAT_SUBTLE_DIGEST, 2), ("generateKey", NAT_SUBTLE_GENERATE_KEY, 3), ("importKey", NAT_SUBTLE_IMPORT_KEY, 5),
+        ("exportKey", NAT_SUBTLE_EXPORT_KEY, 2), ("sign", NAT_SUBTLE_SIGN, 3), ("verify", NAT_SUBTLE_VERIFY, 4),
+        ("encrypt", NAT_SUBTLE_ENCRYPT, 3), ("decrypt", NAT_SUBTLE_DECRYPT, 3), ("deriveBits", NAT_SUBTLE_DERIVE_BITS, 2),
+        ("deriveKey", NAT_SUBTLE_DERIVE_KEY, 5), ("wrapKey", NAT_SUBTLE_WRAP_KEY, 4), ("unwrapKey", NAT_SUBTLE_UNWRAP_KEY, 7),
+        ("getPublicKey", NAT_SUBTLE_GET_PUBLIC_KEY, 2), ("encapsulateBits", NAT_SUBTLE_ENCAPSULATE_BITS, 2),
+        ("encapsulateKey", NAT_SUBTLE_ENCAPSULATE_KEY, 5), ("decapsulateBits", NAT_SUBTLE_DECAPSULATE_BITS, 3), ("decapsulateKey", NAT_SUBTLE_DECAPSULATE_KEY, 6),
+    ])
+    web_js.bind_builtin_method(mut heap, subtle_props, "supports", NAT_SUBTLE_SUPPORTS_STATIC, 2)
+    let (_, _, crypto_proto) = webapi_idl_install_iface(mut heap, global_env, global_obj, sym_tag, "Crypto", NAT_CRYPTO_CTOR, 0, .None, "\0crypto_proto", false)
+    webapi_idl_bind_methods(mut heap, crypto_proto, [("getRandomValues", NAT_CRYPTO_GET_RANDOM_VALUES, 1), ("randomUUID", NAT_CRYPTO_RANDOM_UUID, 0)])
+    web_js.bind_builtin_getter(mut heap, crypto_proto, "subtle", NAT_CRYPTO_SUBTLE_GET)
+    let subtle_inst = heap.alloc_object_with_proto(.Some(subtle_proto)); heap.set_prop(subtle_inst, "\0subtle_tag", .Bool(true))
+    let crypto_inst = heap.alloc_object_with_proto(.Some(crypto_proto))
+    heap.set_prop(crypto_inst, "\0crypto_tag", .Bool(true)); heap.set_prop(crypto_inst, "\0subtle_inst", .Object(subtle_inst))
+    heap.env_define(global_env, "crypto", .Object(crypto_inst)); heap.set_prop(global_obj, "crypto", .Object(crypto_inst))
+}
+
+/// Install host-provided entropy as the CSPRNG seed for this runtime. The key is
+/// derived with SHA-256 and drives a ChaCha20 counter stream; calling again reseeds.
+pub fn WebRuntime.seed_csprng(mut rt: WebRuntime, seed_bytes: [u8]) {
+    let digest: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(seed_bytes, mut digest)
+    heap_set_strs(mut rt.vm.heap, rt.vm.global_obj, [("\0csprng_key", std.enc.hex_str(digest)), ("\0csprng_ctr", "0")])
+}
+
+/// True when the host has installed an entropy seed and CSPRNG output is not using
+/// the pure-test deterministic fallback.
+pub fn WebRuntime.csprng_is_seeded(rt: WebRuntime) -> bool { rt.vm.heap.get_own_prop(rt.vm.global_obj, "\0csprng_key") is .Some(.Str(_)) }
+
+priv fn wc_begin_rng(vm: web_js.Vm) -> web_crypto.CryptoRng {
+    let key: [u8; 32] = [0u8; 32]; let seeded = false; let ctr: u64 = 0
+    if vm.heap.get_own_prop(vm.global_obj, "\0csprng_key") is .Some(.Str(ksid)) {
+        let ks = vm.heap.get_str(ksid)
+        if ks.len == 64u64 && ((try std.enc.hex_decode(ks, mut key)).ok() ?? 0u64) == 32u64 {
+            seeded = true
+            ctr = (try std.num.parse_u64(heap_own_str_or(vm.heap, vm.global_obj, "\0csprng_ctr", "0"))).ok() ?? 0u64
+        }
+    }
+    web_crypto.CryptoRng { seeded, key, ctr, perf_calls: vm.perf_calls, instructions: vm.instructions }
+}
+
+priv fn wc_commit_rng(mut vm: web_js.Vm, rng: web_crypto.CryptoRng) {
+    if rng.seeded { webapi_idl_set_str(mut vm, vm.global_obj, "\0csprng_ctr", "${rng.ctr}") } else { vm.perf_calls = rng.perf_calls }
+}
+
+priv fn wc_vm_random_vec(mut vm: web_js.Vm, n: u64) -> Vec<u8> { let rng = wc_begin_rng(vm); let out = rng.random_vec(n); wc_commit_rng(mut vm, rng); out }
+
+// WebIDL & Helper Utilities
+
+priv fn wc_dom_err(mut vm: web_js.Vm, mut web: WebState, name: str, msg: str) -> web_js.ExecError { web_dom_ex_err(mut vm, mut web, name, msg) }
+priv fn wc_type_err(mut vm: web_js.Vm, msg: str) -> web_js.ExecError { webapi_idl_type_error(mut vm, msg) }
+priv fn wc_require_args(mut vm: web_js.Vm, args: [web_js.Value], min: u64, msg: str) fails { web_js.ExecError } { if args.len < min { fail wc_type_err(mut vm, msg) } }
+priv fn wc_require_alg_obj(mut vm: web_js.Vm, alg_opt: Option<web_js.Value>, msg: str) -> web_js.Value fails { web_js.ExecError } { let .Some(o) = alg_opt else { fail wc_type_err(mut vm, msg) }; o }
+priv fn wc_require_nonempty_usages(mut vm: web_js.Vm, mut web: WebState, usages: [str], msg: str) fails { web_js.ExecError } { if usages.len == 0 { fail wc_dom_err(mut vm, mut web, "SyntaxError", msg) } }
+priv fn wc_require_ktype(mut vm: web_js.Vm, mut web: WebState, ktype: str, want: str, msg: str) fails { web_js.ExecError } { if ktype != want { fail wc_dom_err(mut vm, mut web, "InvalidAccessError", msg) } }
+priv fn wc_jwk_set_b64(mut vm: web_js.Vm, jwk: web_js.ObjId, k: str, data: [u8]) { webapi_idl_set_str(mut vm, jwk, k, web_crypto.wc_b64url_encode(data)) }
+priv fn wc_ab_val(mut vm: web_js.Vm, move bytes: Vec<u8>) -> web_js.Value { .ArrayBuffer(vm.heap.alloc_array_buffer_with(move bytes)) }
+
+priv fn wc_jwk_new(mut vm: web_js.Vm, kty: str, alg: str, move usages_vals: Vec<web_js.Value>) -> web_js.ObjId {
+    let jwk = vm.heap.alloc_object()
+    webapi_idl_set_str(mut vm, jwk, "kty", kty)
+    if !alg.is_empty() { webapi_idl_set_str(mut vm, jwk, "alg", alg) }
+    vm.heap.set_prop(jwk, "key_ops", .Array(vm.heap.alloc_array_with(move usages_vals))); vm.heap.set_prop(jwk, "ext", .Bool(true))
+    jwk
+}
+
+priv fn wc_canonical_alg_name(name: str) -> Option<str> {
+    match (try CryptoAlgorithm.parse_name(name)) {
+        .Ok(a) => .Some(a.name()),
+        .Err(_) => .None,
+    }
+}
+
+priv fn wc_is_aes_alg(a: str) -> bool { match a { "AES-CBC" | "AES-CTR" | "AES-GCM" | "AES-KW" | "AES-OCB" => true, _ => false } }
+priv fn wc_is_okp_alg(a: str) -> bool { a == "Ed25519" || a == "X25519" || a == "Ed448" || a == "X448" }
+priv fn wc_is_rsa_alg(a: str) -> bool { a == "RSASSA-PKCS1-v1_5" || a == "RSA-PSS" || a == "RSA-OAEP" }
+priv fn wc_is_argon2_alg(a: str) -> bool { a == "Argon2d" || a == "Argon2i" || a == "Argon2id" }
+priv fn wc_is_valid_key_format(fmt: str) -> bool { match fmt { "raw" | "raw-secret" | "raw-public" | "raw-private" | "raw-seed" | "jwk" | "pkcs8" | "spki" => true, _ => false } }
+
+priv fn wc_is_shared_buf(vm: web_js.Vm, _web: WebState, bid: web_js.BufferId) -> bool {
+    let bidx = bid.raw.to_u64()
+    if bidx >= vm.heap.array_buffers.len() { return false }
+    if vm.heap.array_buffers[bidx].is_shared { return true }
+    if heap_own_obj(vm.heap, vm.global_obj, "\0sab_proto") is .Some(sp) && vm.heap.array_buffers[bidx].custom_proto is .Some(cp) { return cp.raw == sp.raw }
+    false
+}
+
+priv fn wc_extract_buffer_source(mut vm: web_js.Vm, mut web: WebState, val: web_js.Value) -> Vec<u8> fails { web_js.ExecError } {
+    match val {
+        .ArrayBuffer(bid) => {
+            if wc_is_shared_buf(vm, web, bid) { fail wc_type_err(mut vm, "SharedArrayBuffer is not a valid BufferSource") }
+            let bidx = bid.raw.to_u64()
+            if bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx].alive && !vm.heap.array_buffers[bidx].detached { vm.heap.array_buffers[bidx].bytes.clone() } else { [] }
+        }
+        .Uint8Array(uid) => {
+            let uidx = uid.raw.to_u64()
+            if uidx >= vm.heap.uint8_arrays.len() || !vm.heap.uint8_arrays[uidx].alive { return [] }
+            if wc_is_shared_buf(vm, web, vm.heap.uint8_arrays[uidx].buffer) { fail wc_type_err(mut vm, "SharedArrayBuffer view is not a valid BufferSource") }
+            s12_extract_buffer_source_bytes(vm, web, val) ?? []
+        }
+        .Object(oid) => {
+            if vm.heap.obj_data_view(oid) is .Some(dvid) {
+                let dvidx = dvid.raw.to_u64()
+                if dvidx < vm.heap.data_views.len() && vm.heap.data_views[dvidx].alive {
+                    if wc_is_shared_buf(vm, web, vm.heap.data_views[dvidx].buffer) { fail wc_type_err(mut vm, "SharedArrayBuffer DataView is not a valid BufferSource") }
+                    return s12_extract_buffer_source_bytes(vm, web, val) ?? []
+                }
+            }
+            fail wc_type_err(mut vm, "Expected BufferSource")
+        }
+        _ => fail wc_type_err(mut vm, "Expected BufferSource")
+    }
+}
+
+priv fn wc_enforce_range(mut vm: web_js.Vm, mut web: WebState, val: web_js.Value, hi: f64, msg: str, mut dom: web_html.Arena) -> u64 needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let n = dom_to_number_vm(mut vm, mut web, mut dom, val)?
+    if std.f64.is_nan(n) || !std.f64.is_finite(n) { fail wc_type_err(mut vm, "Value is not a finite number") }
+    let t = std.f64.trunc(n)
+    if t < 0.0 || t > hi { fail wc_type_err(mut vm, msg) }
+    t.to_u64()
+}
+
+priv fn wc_enforce_range_u32(mut vm: web_js.Vm, mut web: WebState, val: web_js.Value, mut dom: web_html.Arena) -> u64 needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    wc_enforce_range(mut vm, mut web, val, 4294967295.0, "Value out of unsigned long range", mut dom)?
+}
+
+priv fn wc_enforce_range_u8(mut vm: web_js.Vm, mut web: WebState, val: web_js.Value, mut dom: web_html.Arena) -> u64 needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    wc_enforce_range(mut vm, mut web, val, 255.0, "Value out of octet range", mut dom)?
+}
+
+priv fn wc_get_alg_name(mut vm: web_js.Vm, mut web: WebState, alg_val: web_js.Value, mut dom: web_html.Arena) -> (str, Option<web_js.Value>) needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let (raw, obj_opt): (str, Option<web_js.Value>) = if alg_val is .Str(sid) { (vm.heap.get_str(sid), .None) }
+    else if alg_val is .Object(_) || alg_val is .Function(_) || alg_val is .Proxy(_) {
+        let nv = dom_get_member(mut vm, mut web, mut dom, alg_val, "name")?
+        if nv is .Undefined { fail wc_type_err(mut vm, "Algorithm identifier missing required 'name' member") }
+        (dom_to_string_vm(mut vm, mut web, mut dom, nv)?, .Some(alg_val))
+    } else { fail wc_type_err(mut vm, "Algorithm identifier must be a string or object") }
+    let .Some(canon) = wc_canonical_alg_name(raw) else { fail wc_dom_err(mut vm, mut web, "NotSupportedError", "Unrecognized algorithm name: $raw") }
+    (canon, obj_opt)
+}
+
+priv fn wc_get_hash_name(mut vm: web_js.Vm, mut web: WebState, alg_obj: web_js.Value, mut dom: web_html.Arena) -> str needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let hv = dom_get_member(mut vm, mut web, mut dom, alg_obj, "hash")?
+    if hv is .Undefined { fail wc_type_err(mut vm, "Missing required 'hash' member") }
+    let (hname, _) = wc_get_alg_name(mut vm, mut web, hv, mut dom)?
+    if hname != "SHA-1" && hname != "SHA-256" && hname != "SHA-384" && hname != "SHA-512" { fail wc_dom_err(mut vm, mut web, "NotSupportedError", "Unsupported hash algorithm: $hname") }
+    hname
+}
+
+priv fn wc_collect_iterable(mut vm: web_js.Vm, mut web: WebState, val: web_js.Value, mut dom: web_html.Arena) -> Vec<web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if val is .Array(aid) {
+        let n = vm.heap.array_len(aid); let out: Vec<web_js.Value> = Vec.with_capacity(n)
+        for i in 0..n { out.push(vm.heap.array_get(aid, i)) }; return out
+    }
+    let sym_iter = vm.sym_iterator
+    let iter_fn = dom_get_member_sym(mut vm, mut web, mut dom, val, sym_iter)?
+    if !(iter_fn is .Function(_)) && !web_js.is_callable_proxy(vm, iter_fn) { fail wc_type_err(mut vm, "Value is not iterable") }
+    let iter = dom_invoke_value(mut vm, mut web, mut dom, iter_fn, val, [])?; let out: Vec<web_js.Value> = []
+    for _ in 0..10000 {
+        let next_fn = dom_get_member(mut vm, mut web, mut dom, iter, "next")?
+        let step = dom_invoke_value(mut vm, mut web, mut dom, next_fn, iter, [])?
+        if dom_get_member(mut vm, mut web, mut dom, step, "done")?.is_truthy(vm.heap) { break }
+        out.push(dom_get_member(mut vm, mut web, mut dom, step, "value")?)
+    }
+    out
+}
+
+priv fn wc_read_usages(mut vm: web_js.Vm, mut web: WebState, val: web_js.Value, mut dom: web_html.Arena) -> Vec<str> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let valid = ["encrypt", "decrypt", "sign", "verify", "deriveKey", "deriveBits", "wrapKey", "unwrapKey", "encapsulateKey", "encapsulateBits", "decapsulateKey", "decapsulateBits"]
+    let out: Vec<str> = []
+    for item in wc_collect_iterable(mut vm, mut web, val, mut dom)? {
+        let s = dom_to_string_vm(mut vm, mut web, mut dom, item)?
+        if !wc_usage_allowed(s, valid) { fail wc_type_err(mut vm, "Invalid KeyUsage value: '$s'") }
+        if !out.contains(s) { out.push(s) }
+    }
+    out
+}
+
+priv fn wc_usage_allowed(u: str, allowed: [str]) -> bool { for a in allowed { if a == u { return true } }; false }
+priv fn wc_validate_usages(mut vm: web_js.Vm, mut web: WebState, usages: [str], allowed: [str]) fails { web_js.ExecError } { for u in usages { if !wc_usage_allowed(u, allowed) { fail wc_dom_err(mut vm, mut web, "SyntaxError", "Cannot create a key using the specified key usages") } } }
+priv fn wc_filter_usages(usages: [str], allowed: [str]) -> Vec<str> { let out: Vec<str> = []; for u in usages { if wc_usage_allowed(u, allowed) { out.push(u.clone()) } }; out }
+
+priv fn wc_require_crypto_key(mut vm: web_js.Vm, val: web_js.Value) -> web_js.ObjId fails { web_js.ExecError } {
+    if val is .Object(oid) && heap_own_bool(vm.heap, oid, "\0ck_tag", false) { return oid }
+    fail wc_type_err(mut vm, "Expected CryptoKey")
+}
+
+priv fn wc_key_has_usage(vm: web_js.Vm, key_oid: web_js.ObjId, usage: str) -> bool {
+    if vm.heap.get_own_prop(key_oid, "\0ck_usages_arr") is .Some(.Array(aid)) {
+        for i in 0..vm.heap.array_len(aid) { if vm.heap.array_get(aid, i) is .Str(sid) && vm.heap.get_str(sid) == usage { return true } }
+    }
+    false
+}
+
+priv fn wc_require_key_for_op(mut vm: web_js.Vm, mut web: WebState, key_oid: web_js.ObjId, alg_name: str, usage: str) fails { web_js.ExecError } {
+    if heap_own_str(vm.heap, key_oid, "\0ck_alg_name") != alg_name || !wc_key_has_usage(vm, key_oid, usage) {
+        fail wc_dom_err(mut vm, mut web, "InvalidAccessError", "Key does not match algorithm or lacks '$usage' usage")
+    }
+}
+
+priv fn wc_key_bytes(vm: web_js.Vm, key_oid: web_js.ObjId, prop: str) -> Vec<u8> {
+    if vm.heap.get_own_prop(key_oid, prop) is .Some(.ArrayBuffer(bid)) {
+        let bidx = bid.raw.to_u64()
+        if bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx].alive { return vm.heap.array_buffers[bidx].bytes.clone() }
+    }
+    []
+}
+
+priv fn wc_key_rsa_mat(vm: web_js.Vm, key_oid: web_js.ObjId) -> web_crypto.RsaKeyMat {
+    web_crypto.RsaKeyMat {
+        n: wc_key_bytes(vm, key_oid, "\0ck_rsa_n"), e: wc_key_bytes(vm, key_oid, "\0ck_rsa_e"),
+        d: wc_key_bytes(vm, key_oid, "\0ck_rsa_d"), p: wc_key_bytes(vm, key_oid, "\0ck_rsa_p"),
+        q: wc_key_bytes(vm, key_oid, "\0ck_rsa_q"), dp: wc_key_bytes(vm, key_oid, "\0ck_rsa_dp"),
+        dq: wc_key_bytes(vm, key_oid, "\0ck_rsa_dq"), qi: wc_key_bytes(vm, key_oid, "\0ck_rsa_qi"),
+    }
+}
+
+priv fn wc_set_rsa_mat(mut vm: web_js.Vm, key_oid: web_js.ObjId, k: web_crypto.RsaKeyMat) {
+    vm.heap.set_prop(key_oid, "\0ck_rsa_n", wc_ab_val(mut vm, k.n.clone())); vm.heap.set_prop(key_oid, "\0ck_rsa_e", wc_ab_val(mut vm, k.e.clone()))
+    if !k.d.is_empty() {
+        vm.heap.set_prop(key_oid, "\0ck_rsa_d", wc_ab_val(mut vm, k.d.clone())); vm.heap.set_prop(key_oid, "\0ck_rsa_p", wc_ab_val(mut vm, k.p.clone()))
+        vm.heap.set_prop(key_oid, "\0ck_rsa_q", wc_ab_val(mut vm, k.q.clone())); vm.heap.set_prop(key_oid, "\0ck_rsa_dp", wc_ab_val(mut vm, k.dp.clone()))
+        vm.heap.set_prop(key_oid, "\0ck_rsa_dq", wc_ab_val(mut vm, k.dq.clone())); vm.heap.set_prop(key_oid, "\0ck_rsa_qi", wc_ab_val(mut vm, k.qi.clone()))
+    }
+}
+
+priv fn wc_alloc_crypto_key(mut vm: web_js.Vm, key_type: str, extractable: bool, alg_name: str, hash_name: str, curve_name: str, bit_len: u64, rsa_pub_exp: Vec<u8>, usages: Vec<str>, raw_bytes: Vec<u8>, pub_bytes: Vec<u8>) -> web_js.ObjId {
+    let oid = vm.heap.alloc_object_with_proto(heap_own_obj(vm.heap, vm.global_obj, "\0crypto_key_proto"))
+    vm.heap.set_prop(oid, "\0ck_tag", .Bool(true)); vm.heap.set_prop(oid, "\0ck_ext", .Bool(extractable)); vm.heap.set_prop(oid, "\0ck_bits", .Number(bit_len.to_f64()))
+    heap_set_strs(mut vm.heap, oid, [("\0ck_type", key_type.clone()), ("\0ck_alg_name", alg_name.clone())])
+    if !hash_name.is_empty() { webapi_idl_set_str(mut vm, oid, "\0ck_hash", hash_name) }
+    if !curve_name.is_empty() { webapi_idl_set_str(mut vm, oid, "\0ck_curve", curve_name) }
+    if !raw_bytes.is_empty() { vm.heap.set_prop(oid, "\0ck_raw", wc_ab_val(mut vm, raw_bytes.clone())) }
+    if !pub_bytes.is_empty() { vm.heap.set_prop(oid, "\0ck_pub", wc_ab_val(mut vm, pub_bytes.clone())) }
+    let alg_oid = vm.heap.alloc_object(); webapi_idl_set_str(mut vm, alg_oid, "name", alg_name)
+    if wc_is_aes_alg(alg_name) || alg_name == "KMAC128" || alg_name == "KMAC256" { vm.heap.set_prop(alg_oid, "length", .Number(bit_len.to_f64())) }
+    else if alg_name == "HMAC" {
+        let hobj = vm.heap.alloc_object(); webapi_idl_set_str(mut vm, hobj, "name", hash_name)
+        vm.heap.set_prop(alg_oid, "hash", .Object(hobj)); vm.heap.set_prop(alg_oid, "length", .Number(bit_len.to_f64()))
+    } else if alg_name == "ECDSA" || alg_name == "ECDH" { webapi_idl_set_str(mut vm, alg_oid, "namedCurve", curve_name) }
+    else if wc_is_rsa_alg(alg_name) {
+        vm.heap.set_prop(alg_oid, "modulusLength", .Number(bit_len.to_f64()))
+        let pe_len = rsa_pub_exp.len(); let pe_bid = vm.heap.alloc_array_buffer_with(rsa_pub_exp.clone())
+        vm.heap.set_prop(alg_oid, "publicExponent", .Uint8Array(vm.heap.alloc_uint8_array(pe_bid, 0, pe_len)))
+        let hobj = vm.heap.alloc_object(); webapi_idl_set_str(mut vm, hobj, "name", hash_name); vm.heap.set_prop(alg_oid, "hash", .Object(hobj))
+    }
+    vm.heap.set_prop(oid, "\0ck_alg_obj", .Object(alg_oid))
+    let uvals: Vec<web_js.Value> = []; for u in usages { uvals.push(webapi_idl_str_val(mut vm, u)) }
+    vm.heap.set_prop(oid, "\0ck_usages_arr", .Array(vm.heap.alloc_array_with(move uvals)))
+    oid
+}
+
+priv fn clone_crypto_key_for_sc(mut vm: web_js.Vm, mut _web: WebState, src_oid: web_js.ObjId) -> web_js.ObjId {
+    let alg_name = heap_own_str(vm.heap, src_oid, "\0ck_alg_name")
+    let usages: Vec<str> = []
+    if vm.heap.get_own_prop(src_oid, "\0ck_usages_arr") is .Some(.Array(aid)) {
+        for i in 0..vm.heap.array_len(aid) { if vm.heap.array_get(aid, i) is .Str(sid) { usages.push(vm.heap.get_str(sid)) } }
+    }
+    let cloned = wc_alloc_crypto_key(
+        mut vm, heap_own_str(vm.heap, src_oid, "\0ck_type"), heap_own_bool(vm.heap, src_oid, "\0ck_ext", false),
+        alg_name, heap_own_str(vm.heap, src_oid, "\0ck_hash"), heap_own_str(vm.heap, src_oid, "\0ck_curve"),
+        heap_own_num(vm.heap, src_oid, "\0ck_bits", 0.0).to_u64(), wc_key_bytes(vm, src_oid, "\0ck_rsa_e"),
+        usages, wc_key_bytes(vm, src_oid, "\0ck_raw"), wc_key_bytes(vm, src_oid, "\0ck_pub"),
+    )
+    if wc_is_rsa_alg(alg_name) { wc_set_rsa_mat(mut vm, cloned, wc_key_rsa_mat(vm, src_oid)) }
+    cloned
+}
+
+priv fn wc_map_math_err(mut vm: web_js.Vm, mut web: WebState, e: web_crypto.CryptoMathErr) -> web_js.ExecError {
+    match e { .InvalidInput(m) => wc_dom_err(mut vm, mut web, "DataError", m), .OperationFailed(m) => wc_dom_err(mut vm, mut web, "OperationError", m), .NotSupported(m) => wc_dom_err(mut vm, mut web, "NotSupportedError", m) }
+}
+
+priv fn wc_math_err_to_op(mut vm: web_js.Vm, mut web: WebState, e: web_crypto.CryptoMathErr) -> web_js.ExecError {
+    match e { .NotSupported(m) => wc_dom_err(mut vm, mut web, "NotSupportedError", m), .InvalidInput(m) | .OperationFailed(m) => wc_dom_err(mut vm, mut web, "OperationError", m) }
+}
+
+priv fn wc_make_key_pair(mut vm: web_js.Vm, pub_k: web_js.ObjId, priv_k: web_js.ObjId) -> web_js.Value {
+    let pair = vm.heap.alloc_object()
+    vm.heap.set_prop(pair, "publicKey", .Object(pub_k)); vm.heap.set_prop(pair, "privateKey", .Object(priv_k))
+    .Object(pair)
+}
+
+priv fn wc_pqc_public_from_seed(alg_name: str, seed: [u8]) -> Vec<u8> fails { web_crypto.CryptoMathErr } {
+    if web_crypto.pqc_is_ml_kem(alg_name) { let (ek, _) = web_crypto.mlkem_keygen_from_seed(alg_name, seed)?; return ek }
+    if web_crypto.pqc_is_hybrid_kem(alg_name) { return web_crypto.wc_hybrid_kem_public_from_seed(alg_name, seed)? }
+    web_crypto.wc_mldsa_public_from_seed(alg_name, seed)?
+}
+
+priv fn wc_pqc_validate_pub(alg_name: str, pub_bytes: [u8]) -> bool {
+    if web_crypto.pqc_is_ml_kem(alg_name) { web_crypto.mlkem_validate_ek(alg_name, pub_bytes) }
+    else if web_crypto.pqc_is_hybrid_kem(alg_name) { web_crypto.wc_hybrid_kem_validate_ek(alg_name, pub_bytes) }
+    else { pub_bytes.len == web_crypto.pqc_pub_byte_len(alg_name) }
+}
+
+priv fn wc_opt_buffer_member(mut vm: web_js.Vm, mut web: WebState, obj: web_js.Value, prop: str, mut dom: web_html.Arena) -> Vec<u8> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let v = dom_get_member(mut vm, mut web, mut dom, obj, prop)?
+    if v is .Undefined { [] } else { wc_extract_buffer_source(mut vm, mut web, v)? }
+}
+
+priv fn wc_opt_context_bytes(mut vm: web_js.Vm, mut web: WebState, alg_opt: Option<web_js.Value>, mut dom: web_html.Arena) -> Vec<u8> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if alg_opt is .Some(ao) { wc_opt_buffer_member(mut vm, mut web, ao, "context", mut dom)? } else { [] }
+}
+
+priv fn wc_opt_u32_member(mut vm: web_js.Vm, mut web: WebState, ao: web_js.Value, name: str, mut dom: web_html.Arena) -> Option<u64> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let v = dom_get_member(mut vm, mut web, mut dom, ao, name)?
+    if v is .Undefined { .None } else { .Some(wc_enforce_range_u32(mut vm, mut web, v, mut dom)?) }
+}
+
+priv fn wc_opt_u8_member(mut vm: web_js.Vm, mut web: WebState, ao: web_js.Value, name: str, mut dom: web_html.Arena) -> Option<u8> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let v = dom_get_member(mut vm, mut web, mut dom, ao, name)?
+    if v is .Undefined { .None } else { .Some(wc_enforce_range_u8(mut vm, mut web, v, mut dom)?.to_u8()) }
+}
+
+priv fn wc_opt_buf_len(mut vm: web_js.Vm, mut web: WebState, ao: web_js.Value, name: str, mut dom: web_html.Arena) -> Option<u64> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let v = dom_get_member(mut vm, mut web, mut dom, ao, name)?
+    if v is .Undefined { .None } else { .Some(wc_extract_buffer_source(mut vm, mut web, v)?.len()) }
+}
+
+priv fn wc_require_key_type(mut vm: web_js.Vm, mut web: WebState, key_oid: web_js.ObjId, expected: str, msg: str) fails { web_js.ExecError } {
+    wc_require_ktype(mut vm, mut web, heap_own_str(vm.heap, key_oid, "\0ck_type"), expected, msg)?
+}
+
+// --- digest ---
+priv fn wc_digest_xof(mut vm: web_js.Vm, mut web: WebState, alg_name: str, alg_opt: Option<web_js.Value>, data_val: web_js.Value, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let alg_obj = wc_require_alg_obj(mut vm, alg_opt, "$alg_name params must be an object")?
+    let bits: u64 = if alg_name == "cSHAKE128" || alg_name == "TurboSHAKE128" || alg_name == "KT128" { 128 } else { 256 }
+    let out_bits = wc_opt_u32_member(mut vm, mut web, alg_obj, "outputLength", mut dom)? ?? (bits * 2)
+    let fn_name = if alg_name.starts_with("cSHAKE") { wc_opt_buffer_member(mut vm, mut web, alg_obj, "functionName", mut dom)? } else { [] }
+    let custom = if alg_name.starts_with("TurboSHAKE") { [] } else { wc_opt_buffer_member(mut vm, mut web, alg_obj, "customization", mut dom)? }
+    let ds = if alg_name.starts_with("TurboSHAKE") { wc_opt_u8_member(mut vm, mut web, alg_obj, "domainSeparation", mut dom)? ?? 0x1Fu8 } else { 0x1Fu8 }
+    let data = wc_extract_buffer_source(mut vm, mut web, data_val)?
+    if out_bits % 8 != 0 { fail wc_dom_err(mut vm, mut web, "OperationError", "$alg_name outputLength must be a multiple of 8") }
+    let res = if alg_name.starts_with("cSHAKE") { web_crypto.wc_cshake(bits, data, fn_name, custom, out_bits / 8) }
+    else if alg_name.starts_with("TurboSHAKE") { web_crypto.wc_turboshake(bits, data, ds, out_bits / 8) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) } }
+    else { web_crypto.wc_kangarootwelve(bits, data, custom, out_bits / 8) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) } }
+    wc_ab_val(mut vm, move res)
+}
+
+priv fn wc_op_digest(mut vm: web_js.Vm, mut web: WebState, args: [web_js.Value], mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    wc_require_args(mut vm, args, 2, "SubtleCrypto.digest requires 2 arguments")?
+    let (alg_name, alg_opt) = wc_get_alg_name(mut vm, mut web, args[0], mut dom)?
+    match alg_name {
+        "cSHAKE128" | "cSHAKE256" | "TurboSHAKE128" | "TurboSHAKE256" | "KT128" | "KT256" => return wc_digest_xof(mut vm, mut web, alg_name, alg_opt, args[1], mut dom)?
+        _ => {}
+    }
+    let data = wc_extract_buffer_source(mut vm, mut web, args[1])?
+    wc_ab_val(mut vm, web_crypto.wc_digest(alg_name, data) catch { e => fail wc_map_math_err(mut vm, mut web, e) })
+}
+
+// --- generateKey ---
+priv fn wc_split_keypair_usages(mut vm: web_js.Vm, mut web: WebState, usages: [str], allowed: [str], priv_allowed: [str], pub_allowed: [str]) -> (Vec<str>, Vec<str>) fails { web_js.ExecError } {
+    wc_validate_usages(mut vm, mut web, usages, allowed)?
+    let priv_u = wc_filter_usages(usages, priv_allowed); let pub_u = wc_filter_usages(usages, pub_allowed)
+    wc_require_nonempty_usages(mut vm, mut web, priv_u, "Usages cannot be empty when creating a private key")?
+    (priv_u, pub_u)
+}
+
+priv fn wc_gen_secret(mut vm: web_js.Vm, mut web: WebState, alg_name: str, hash_name: str, bits: u64, nbytes: u64, allowed: [str], extractable: bool, usages: Vec<str>) -> web_js.Value fails { web_js.ExecError } {
+    wc_validate_usages(mut vm, mut web, usages, allowed)?
+    wc_require_nonempty_usages(mut vm, mut web, usages, "Usages cannot be empty when creating a key")?
+    let raw = wc_vm_random_vec(mut vm, nbytes)
+    .Object(wc_alloc_crypto_key(mut vm, "secret", extractable, alg_name, hash_name, "", bits, [], usages, raw, []))
+}
+
+priv fn wc_gen_rsa_key(mut vm: web_js.Vm, mut web: WebState, alg_name: str, alg_opt: Option<web_js.Value>, extractable: bool, usages: Vec<str>, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let alg_obj = wc_require_alg_obj(mut vm, alg_opt, "RsaHashedKeyGenParams must be an object")?
+    let ml_v = dom_get_member(mut vm, mut web, mut dom, alg_obj, "modulusLength")?
+    if ml_v is .Undefined { fail wc_type_err(mut vm, "Missing required 'modulusLength'") }
+    let mod_bits = wc_enforce_range_u32(mut vm, mut web, ml_v, mut dom)?
+    let pe_v = dom_get_member(mut vm, mut web, mut dom, alg_obj, "publicExponent")?
+    let pe_bytes = match pe_v {
+        .Uint8Array(uid) => {
+            let uidx = uid.raw.to_u64()
+            if uidx >= vm.heap.uint8_arrays.len() || vm.heap.uint8_arrays[uidx].kind != .Uint8 { fail wc_type_err(mut vm, "publicExponent must be a Uint8Array") }
+            wc_extract_buffer_source(mut vm, mut web, pe_v)?
+        }
+        _ => fail wc_type_err(mut vm, "publicExponent must be a Uint8Array")
+    }
+    let hash_name = wc_get_hash_name(mut vm, mut web, alg_obj, mut dom)?
+    let (allowed, priv_a, pub_a): (Vec<str>, Vec<str>, Vec<str>) = if alg_name == "RSA-OAEP" { (["encrypt", "decrypt", "wrapKey", "unwrapKey"], ["decrypt", "unwrapKey"], ["encrypt", "wrapKey"]) } else { (["sign", "verify"], ["sign"], ["verify"]) }
+    wc_validate_usages(mut vm, mut web, usages, allowed)?
+    let pe_bi = web_crypto.bi_from_be_bytes(pe_bytes)
+    if mod_bits < 256 || mod_bits > 16384 || mod_bits % 8 != 0 || (pe_bi != std.bigint.BigInt.from_u64(3) && pe_bi != std.bigint.BigInt.from_u64(65537)) {
+        fail wc_dom_err(mut vm, mut web, "OperationError", "Unsupported RSA key generation parameters")
+    }
+    let (priv_u, pub_u) = wc_split_keypair_usages(mut vm, mut web, usages, allowed, priv_a, pub_a)?
+    let rng = wc_begin_rng(vm); let rsa_res = try web_crypto.wc_rsa_generate_key(mut rng, mod_bits, pe_bytes); wc_commit_rng(mut vm, rng)
+    let mat = match rsa_res { .Ok(v) => v, .Err(e) => fail wc_map_math_err(mut vm, mut web, e) }
+    let pub_mat = web_crypto.RsaKeyMat { n: mat.n.clone(), e: mat.e.clone(), d: [], p: [], q: [], dp: [], dq: [], qi: [] }
+    let priv_k = wc_alloc_crypto_key(mut vm, "private", extractable, alg_name, hash_name, "", mod_bits, mat.e, priv_u, [], []); wc_set_rsa_mat(mut vm, priv_k, mat)
+    let pub_k = wc_alloc_crypto_key(mut vm, "public", true, alg_name, hash_name, "", mod_bits, pub_mat.e, pub_u, [], []); wc_set_rsa_mat(mut vm, pub_k, pub_mat)
+    wc_make_key_pair(mut vm, pub_k, priv_k)
+}
+
+priv fn wc_gen_asymmetric_key(mut vm: web_js.Vm, mut web: WebState, alg_name: str, alg_opt: Option<web_js.Value>, extractable: bool, usages: Vec<str>, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if wc_is_rsa_alg(alg_name) { return wc_gen_rsa_key(mut vm, mut web, alg_name, alg_opt, extractable, usages, mut dom)? }
+    if wc_is_okp_alg(alg_name) {
+        let is_ed = alg_name == "Ed25519" || alg_name == "Ed448"
+        let (priv_u, pub_u) = if is_ed { wc_split_keypair_usages(mut vm, mut web, usages, ["sign", "verify"], ["sign"], ["verify"])? } else { wc_split_keypair_usages(mut vm, mut web, usages, ["deriveKey", "deriveBits"], ["deriveKey", "deriveBits"], [])? }
+        let klen = web_crypto.okp_key_byte_len(alg_name); let seed = wc_vm_random_vec(mut vm, klen)
+        let pub_vec = web_crypto.der_okp_derive_public(alg_name, seed) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) }
+        return wc_make_key_pair(mut vm, wc_alloc_crypto_key(mut vm, "public", true, alg_name, "", "", klen * 8, [], pub_u, pub_vec, []), wc_alloc_crypto_key(mut vm, "private", extractable, alg_name, "", "", klen * 8, [], priv_u, seed, pub_vec))
+    }
+    if alg_name == "ECDSA" || alg_name == "ECDH" {
+        let alg_obj = wc_require_alg_obj(mut vm, alg_opt, "EcKeyGenParams must be an object")?
+        let cv = dom_get_member(mut vm, mut web, mut dom, alg_obj, "namedCurve")?
+        if cv is .Undefined { fail wc_type_err(mut vm, "Missing required 'namedCurve' member") }
+        let curve = dom_to_string_vm(mut vm, mut web, mut dom, cv)?
+        let (allowed, priv_a, pub_a): (Vec<str>, Vec<str>, Vec<str>) = if alg_name == "ECDSA" { (["sign", "verify"], ["sign"], ["verify"]) } else { (["deriveKey", "deriveBits"], ["deriveKey", "deriveBits"], []) }
+        wc_validate_usages(mut vm, mut web, usages, allowed)?
+        if curve != "P-256" && curve != "P-384" && curve != "P-521" { fail wc_dom_err(mut vm, mut web, "NotSupportedError", "Unsupported namedCurve: $curve") }
+        let (priv_u, pub_u) = wc_split_keypair_usages(mut vm, mut web, usages, allowed, priv_a, pub_a)?
+        let rng = wc_begin_rng(vm); let ec_res = try web_crypto.wc_ec_generate_keypair(mut rng, curve); wc_commit_rng(mut vm, rng)
+        let (priv_d, pub_raw) = match ec_res { .Ok(v) => v, .Err(e) => fail wc_map_math_err(mut vm, mut web, e) }
+        return wc_make_key_pair(mut vm, wc_alloc_crypto_key(mut vm, "public", true, alg_name, "", curve, 0, [], pub_u, pub_raw, []), wc_alloc_crypto_key(mut vm, "private", extractable, alg_name, "", curve, 0, [], priv_u, priv_d, pub_raw))
+    }
+    let (allowed, priv_a, pub_a): (Vec<str>, Vec<str>, Vec<str>) = if web_crypto.pqc_is_kem(alg_name) {
+        (["encapsulateBits", "encapsulateKey", "decapsulateBits", "decapsulateKey"], ["decapsulateBits", "decapsulateKey"], ["encapsulateBits", "encapsulateKey"])
+    } else { (["sign", "verify"], ["sign"], ["verify"]) }
+    let (priv_u, pub_u) = wc_split_keypair_usages(mut vm, mut web, usages, allowed, priv_a, pub_a)?
+    let seed = wc_vm_random_vec(mut vm, web_crypto.pqc_seed_byte_len(alg_name))
+    let pub_vec = wc_pqc_public_from_seed(alg_name, seed) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) }
+    wc_make_key_pair(mut vm, wc_alloc_crypto_key(mut vm, "public", true, alg_name, "", "", 0, [], pub_u, pub_vec, []), wc_alloc_crypto_key(mut vm, "private", extractable, alg_name, "", "", 0, [], priv_u, seed, pub_vec))
+}
+
+priv fn wc_op_generate_key(mut vm: web_js.Vm, mut web: WebState, args: [web_js.Value], mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    wc_require_args(mut vm, args, 3, "SubtleCrypto.generateKey requires 3 arguments")?
+    let (alg_name, alg_opt) = wc_get_alg_name(mut vm, mut web, args[0], mut dom)?
+    let extractable = args[1].is_truthy(vm.heap); let usages = wc_read_usages(mut vm, mut web, args[2], mut dom)?
+    if wc_is_aes_alg(alg_name) {
+        let alg_obj = wc_require_alg_obj(mut vm, alg_opt, "AesKeyGenParams must be an object")?
+        let lv = dom_get_member(mut vm, mut web, mut dom, alg_obj, "length")?
+        if lv is .Undefined { fail wc_type_err(mut vm, "Missing required 'length' member") }
+        let bits = wc_enforce_range_u32(mut vm, mut web, lv, mut dom)?
+        let allowed: Vec<str> = if alg_name == "AES-KW" { ["wrapKey", "unwrapKey"] } else { ["encrypt", "decrypt", "wrapKey", "unwrapKey"] }
+        wc_validate_usages(mut vm, mut web, usages, allowed)?
+        if bits != 128 && bits != 192 && bits != 256 { fail wc_dom_err(mut vm, mut web, "OperationError", "AES key length must be 128, 192, or 256 bits") }
+        return wc_gen_secret(mut vm, mut web, alg_name, "", bits, bits / 8, allowed, extractable, usages)?
+    }
+    if alg_name == "KMAC128" || alg_name == "KMAC256" {
+        let def_b: u64 = if alg_name == "KMAC128" { 128 } else { 256 }
+        let bits = if alg_opt is .Some(ao) { wc_opt_u32_member(mut vm, mut web, ao, "length", mut dom)? ?? def_b } else { def_b }
+        wc_validate_usages(mut vm, mut web, usages, ["sign", "verify"])?
+        if bits == 0 || bits % 8 != 0 { fail wc_dom_err(mut vm, mut web, "OperationError", "KMAC key length must be a positive multiple of 8") }
+        return wc_gen_secret(mut vm, mut web, alg_name, "", bits, bits / 8, ["sign", "verify"], extractable, usages)?
+    }
+    if alg_name == "ChaCha20-Poly1305" { return wc_gen_secret(mut vm, mut web, alg_name, "", 256, 32, ["encrypt", "decrypt", "wrapKey", "unwrapKey"], extractable, usages)? }
+    if alg_name == "HMAC" {
+        let alg_obj = wc_require_alg_obj(mut vm, alg_opt, "HmacKeyGenParams must be an object")?
+        let hash_name = wc_get_hash_name(mut vm, mut web, alg_obj, mut dom)?
+        let opt_l = wc_opt_u32_member(mut vm, mut web, alg_obj, "length", mut dom)?
+        let bits = opt_l ?? (web_crypto.wc_hash_block_len(hash_name) * 8)
+        wc_validate_usages(mut vm, mut web, usages, ["sign", "verify"])?
+        if opt_l is .Some(0) { fail wc_dom_err(mut vm, mut web, "OperationError", "HMAC key length must be > 0") }
+        return wc_gen_secret(mut vm, mut web, "HMAC", hash_name, bits, (bits + 7) / 8, ["sign", "verify"], extractable, usages)?
+    }
+    if wc_is_okp_alg(alg_name) || alg_name == "ECDSA" || alg_name == "ECDH" || wc_is_rsa_alg(alg_name) || web_crypto.pqc_is_kem(alg_name) || web_crypto.pqc_is_ml_dsa(alg_name) {
+        return wc_gen_asymmetric_key(mut vm, mut web, alg_name, alg_opt, extractable, usages, mut dom)?
+    }
+    fail wc_dom_err(mut vm, mut web, "NotSupportedError", "generateKey not supported for algorithm: $alg_name")
+}
+
+// --- JWK & importKey ---
+
+priv fn wc_jwk_hash_alg(h: str, sha1: str, pfx: str) -> str { match h { "SHA-1" => sha1, "SHA-256" => "${pfx}256", "SHA-384" => "${pfx}384", "SHA-512" => "${pfx}512", _ => "" } }
+
+priv fn wc_jwk_alg_for(alg_name: str, hash_name: str, bits: u64) -> str {
+    let ab = if bits == 128 { "A128" } else if bits == 192 { "A192" } else { "A256" }
+    match alg_name {
+        "AES-CBC" => "${ab}CBC", "AES-CTR" => "${ab}CTR", "AES-GCM" => "${ab}GCM", "AES-KW" => "${ab}KW", "AES-OCB" => "${ab}OCB"
+        "KMAC128" => "K128", "KMAC256" => "K256", "ChaCha20-Poly1305" => "C20P"
+        "HMAC" => wc_jwk_hash_alg(hash_name, "HS1", "HS"), "RSASSA-PKCS1-v1_5" => wc_jwk_hash_alg(hash_name, "RS1", "RS")
+        "RSA-PSS" => wc_jwk_hash_alg(hash_name, "PS1", "PS"), "RSA-OAEP" => wc_jwk_hash_alg(hash_name, "RSA-OAEP", "RSA-OAEP-")
+        _ => ""
+    }
+}
+
+priv fn wc_jwk_validate_common(mut vm: web_js.Vm, mut web: WebState, jwk: web_js.Value, expected_kty: str, expected_alg: str, expected_use: str, extractable: bool, usages: [str], mut dom: web_html.Arena) needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if !(jwk is .Object(_)) { fail wc_type_err(mut vm, "JWK keyData must be an object") }
+    let kty_v = dom_get_member(mut vm, mut web, mut dom, jwk, "kty")?
+    if kty_v is .Undefined || dom_to_string_vm(mut vm, mut web, mut dom, kty_v)? != expected_kty { fail wc_dom_err(mut vm, mut web, "DataError", "JWK 'kty' does not match expected '$expected_kty'") }
+    let alg_v = dom_get_member(mut vm, mut web, mut dom, jwk, "alg")?
+    if !(alg_v is .Undefined) && !expected_alg.is_empty() && dom_to_string_vm(mut vm, mut web, mut dom, alg_v)? != expected_alg { fail wc_dom_err(mut vm, mut web, "DataError", "JWK 'alg' mismatch") }
+    let use_v = dom_get_member(mut vm, mut web, mut dom, jwk, "use")?
+    if !(use_v is .Undefined) && !usages.is_empty() && !expected_use.is_empty() && dom_to_string_vm(mut vm, mut web, mut dom, use_v)? != expected_use { fail wc_dom_err(mut vm, mut web, "DataError", "JWK 'use' mismatch") }
+    let ext_v = dom_get_member(mut vm, mut web, mut dom, jwk, "ext")?
+    if !(ext_v is .Undefined) && !ext_v.is_truthy(vm.heap) && extractable { fail wc_dom_err(mut vm, mut web, "DataError", "JWK 'ext' is false but extractable is true") }
+    let ops_v = dom_get_member(mut vm, mut web, mut dom, jwk, "key_ops")?
+    if !(ops_v is .Undefined) {
+        let seen: Vec<str> = []
+        for ov in wc_collect_iterable(mut vm, mut web, ops_v, mut dom)? {
+            let s = dom_to_string_vm(mut vm, mut web, mut dom, ov)?
+            if seen.contains(s) { fail wc_dom_err(mut vm, mut web, "DataError", "Duplicate value in JWK 'key_ops'") }
+            seen.push(s)
+        }
+        for u in usages { if !seen.contains(u) { fail wc_dom_err(mut vm, mut web, "DataError", "Requested usage '$u' not present in JWK 'key_ops'") } }
+    }
+}
+
+priv fn wc_jwk_get_b64_opt(mut vm: web_js.Vm, mut web: WebState, jwk: web_js.Value, field: str, mut dom: web_html.Arena) -> Option<Vec<u8>> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let v = dom_get_member(mut vm, mut web, mut dom, jwk, field)?
+    if v is .Undefined { return .None }
+    let s = dom_to_string_vm(mut vm, mut web, mut dom, v)?
+    .Some(web_crypto.wc_b64url_decode(s) catch { e => fail wc_map_math_err(mut vm, mut web, e) })
+}
+
+priv fn wc_jwk_get_b64_req(mut vm: web_js.Vm, mut web: WebState, jwk: web_js.Value, field: str, mut dom: web_html.Arena) -> Vec<u8> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let .Some(b) = wc_jwk_get_b64_opt(mut vm, mut web, jwk, field, mut dom)? else { fail wc_dom_err(mut vm, mut web, "DataError", "Missing required JWK field '$field'") }
+    b
+}
+
+priv fn wc_import_secret_bytes(mut vm: web_js.Vm, mut web: WebState, fmt: str, key_data: web_js.Value, alg_name: str, jwk_alg: str, jwk_use: str, allow_raw: bool, extractable: bool, usages: [str], mut dom: web_html.Arena) -> Vec<u8> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if (allow_raw && fmt == "raw") || fmt == "raw-secret" { return wc_extract_buffer_source(mut vm, mut web, key_data)? }
+    if fmt == "jwk" {
+        wc_jwk_validate_common(mut vm, mut web, key_data, "oct", jwk_alg, jwk_use, extractable, usages, mut dom)?
+        return wc_jwk_get_b64_req(mut vm, mut web, key_data, "k", mut dom)?
+    }
+    fail wc_dom_err(mut vm, mut web, "NotSupportedError", "Unsupported format '$fmt' for $alg_name")
+}
+
+priv fn wc_import_mac_final_bits(mut vm: web_js.Vm, mut web: WebState, raw_bits: u64, opt_len: Option<u64>, label: str) -> u64 fails { web_js.ExecError } {
+    if raw_bits == 0 { fail wc_dom_err(mut vm, mut web, "DataError", "$label key data cannot be empty") }
+    match opt_len { .None => raw_bits, .Some(l) => { if l == 0 || l > raw_bits || l <= raw_bits - 8 { fail wc_dom_err(mut vm, mut web, "DataError", "$label length parameter out of valid range") }; l } }
+}
+
+priv fn wc_import_secret_key(mut vm: web_js.Vm, mut web: WebState, fmt: str, key_data: web_js.Value, alg_name: str, alg_opt: Option<web_js.Value>, extractable: bool, usages: Vec<str>, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if alg_name == "HKDF" || alg_name == "PBKDF2" || wc_is_argon2_alg(alg_name) {
+        if fmt != "raw-secret" && !(fmt == "raw" && (alg_name == "HKDF" || alg_name == "PBKDF2")) { fail wc_dom_err(mut vm, mut web, "NotSupportedError", "Format '$fmt' not supported for $alg_name") }
+        if extractable { fail wc_dom_err(mut vm, mut web, "SyntaxError", "$alg_name keys cannot be extractable") }
+        wc_validate_usages(mut vm, mut web, usages, ["deriveKey", "deriveBits"])?; wc_require_nonempty_usages(mut vm, mut web, usages, "Usages cannot be empty")?
+        let raw = wc_extract_buffer_source(mut vm, mut web, key_data)?
+        return .Object(wc_alloc_crypto_key(mut vm, "secret", false, alg_name, "", "", raw.len() * 8, [], usages, raw, []))
+    }
+    if wc_is_aes_alg(alg_name) {
+        let allowed: Vec<str> = if alg_name == "AES-KW" { ["wrapKey", "unwrapKey"] } else { ["encrypt", "decrypt", "wrapKey", "unwrapKey"] }
+        wc_validate_usages(mut vm, mut web, usages, allowed)?
+        let raw = if fmt == "jwk" {
+            let kb = wc_jwk_get_b64_req(mut vm, mut web, key_data, "k", mut dom)?
+            let ea = if kb.len() == 16 || kb.len() == 24 || kb.len() == 32 { wc_jwk_alg_for(alg_name, "", kb.len() * 8) } else { "" }
+            wc_jwk_validate_common(mut vm, mut web, key_data, "oct", ea, "enc", extractable, usages, mut dom)?; kb
+        } else { wc_import_secret_bytes(mut vm, mut web, fmt, key_data, alg_name, "", "enc", alg_name != "AES-OCB", extractable, usages, mut dom)? }
+        if raw.len() != 16 && raw.len() != 24 && raw.len() != 32 { fail wc_dom_err(mut vm, mut web, "DataError", "AES key data must be 128, 192, or 256 bits") }
+        wc_require_nonempty_usages(mut vm, mut web, usages, "Usages cannot be empty")?
+        return .Object(wc_alloc_crypto_key(mut vm, "secret", extractable, alg_name, "", "", raw.len() * 8, [], usages, raw, []))
+    }
+    if alg_name == "ChaCha20-Poly1305" {
+        wc_validate_usages(mut vm, mut web, usages, ["encrypt", "decrypt", "wrapKey", "unwrapKey"])?
+        let raw = wc_import_secret_bytes(mut vm, mut web, fmt, key_data, alg_name, "C20P", "enc", false, extractable, usages, mut dom)?
+        if raw.len() != 32 { fail wc_dom_err(mut vm, mut web, "DataError", "ChaCha20-Poly1305 key must be 256 bits") }
+        wc_require_nonempty_usages(mut vm, mut web, usages, "Usages cannot be empty")?
+        return .Object(wc_alloc_crypto_key(mut vm, "secret", extractable, alg_name, "", "", 256, [], usages, raw, []))
+    }
+    let is_hmac = alg_name == "HMAC"
+    let (hash_name, opt_len): (str, Option<u64>) = if is_hmac {
+        let ao = wc_require_alg_obj(mut vm, alg_opt, "HmacImportParams must be an object")?
+        (wc_get_hash_name(mut vm, mut web, ao, mut dom)?, wc_opt_u32_member(mut vm, mut web, ao, "length", mut dom)?)
+    } else { ("", if alg_opt is .Some(ao) { wc_opt_u32_member(mut vm, mut web, ao, "length", mut dom)? } else { .None }) }
+    wc_validate_usages(mut vm, mut web, usages, ["sign", "verify"])?
+    let jalg = if is_hmac { wc_jwk_alg_for("HMAC", hash_name, 0) } else if alg_name == "KMAC128" { "K128" } else { "K256" }
+    let raw = wc_import_secret_bytes(mut vm, mut web, fmt, key_data, alg_name, jalg, "sig", is_hmac, extractable, usages, mut dom)?
+    let final_bits = wc_import_mac_final_bits(mut vm, mut web, raw.len() * 8, opt_len, if is_hmac { "HMAC" } else { "KMAC" })?
+    wc_require_nonempty_usages(mut vm, mut web, usages, "Usages cannot be empty")?
+    .Object(wc_alloc_crypto_key(mut vm, "secret", extractable, alg_name, hash_name, "", final_bits, [], usages, raw, []))
+}
+
+priv fn wc_import_okp_jwk(mut vm: web_js.Vm, mut web: WebState, key_data: web_js.Value, alg_name: str, is_ed: bool, klen: u64, kbits: u64, priv_a: [str], pub_a: [str], extractable: bool, usages: Vec<str>, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let d_opt = wc_jwk_get_b64_opt(mut vm, mut web, key_data, "d", mut dom)?
+    wc_validate_usages(mut vm, mut web, usages, if d_opt.is_some() { priv_a } else { pub_a })?
+    let alg_v = dom_get_member(mut vm, mut web, mut dom, key_data, "alg")?
+    if !(alg_v is .Undefined) && is_ed { let astr = dom_to_string_vm(mut vm, mut web, mut dom, alg_v)?; if astr != alg_name && astr != "EdDSA" { fail wc_dom_err(mut vm, mut web, "DataError", "Invalid JWK alg for $alg_name") } }
+    wc_jwk_validate_common(mut vm, mut web, key_data, "OKP", "", if is_ed { "sig" } else { "enc" }, extractable, usages, mut dom)?
+    let crv_v = dom_get_member(mut vm, mut web, mut dom, key_data, "crv")?
+    if crv_v is .Undefined || dom_to_string_vm(mut vm, mut web, mut dom, crv_v)? != alg_name { fail wc_dom_err(mut vm, mut web, "DataError", "JWK 'crv' mismatch for $alg_name") }
+    let x_b = wc_jwk_get_b64_req(mut vm, mut web, key_data, "x", mut dom)?
+    if x_b.len() != klen { fail wc_dom_err(mut vm, mut web, "DataError", "JWK 'x' must be $klen bytes for $alg_name") }
+    if d_opt is .Some(d_b) {
+        if d_b.len() != klen { fail wc_dom_err(mut vm, mut web, "DataError", "JWK 'd' must be $klen bytes for $alg_name") }
+        let derived = web_crypto.der_okp_derive_public(alg_name, d_b) catch { e => fail wc_map_math_err(mut vm, mut web, e) }
+        if !std.crypto.ct_eq(derived, x_b) { fail wc_dom_err(mut vm, mut web, "DataError", "JWK 'x' does not match 'd'") }
+        wc_require_nonempty_usages(mut vm, mut web, usages, "Usages cannot be empty for private key")?
+        return .Object(wc_alloc_crypto_key(mut vm, "private", extractable, alg_name, "", "", kbits, [], usages, d_b, x_b))
+    }
+    .Object(wc_alloc_crypto_key(mut vm, "public", extractable, alg_name, "", "", kbits, [], usages, x_b, []))
+}
+
+priv fn wc_import_okp_key(mut vm: web_js.Vm, mut web: WebState, fmt: str, key_data: web_js.Value, alg_name: str, extractable: bool, usages: Vec<str>, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let is_ed = alg_name == "Ed25519" || alg_name == "Ed448"
+    let klen = web_crypto.okp_key_byte_len(alg_name); let kbits = klen * 8
+    let priv_a: Vec<str> = if is_ed { ["sign"] } else { ["deriveKey", "deriveBits"] }; let pub_a: Vec<str> = if is_ed { ["verify"] } else { [] }
+    if fmt == "raw" || fmt == "raw-public" || fmt == "spki" {
+        wc_validate_usages(mut vm, mut web, usages, pub_a)?
+        let buf = wc_extract_buffer_source(mut vm, mut web, key_data)?
+        let pub_b = if fmt == "spki" { web_crypto.der_decode_okp_spki(alg_name, buf) catch { e => fail wc_map_math_err(mut vm, mut web, e) } }
+            else { if buf.len() != klen { fail wc_dom_err(mut vm, mut web, "DataError", "$alg_name raw public key must be $klen bytes") }; buf }
+        return .Object(wc_alloc_crypto_key(mut vm, "public", extractable, alg_name, "", "", kbits, [], usages, pub_b, []))
+    }
+    if fmt == "pkcs8" {
+        wc_validate_usages(mut vm, mut web, usages, priv_a)?
+        let buf = wc_extract_buffer_source(mut vm, mut web, key_data)?
+        let seed = web_crypto.der_decode_okp_pkcs8(alg_name, buf) catch { e => fail wc_map_math_err(mut vm, mut web, e) }
+        wc_require_nonempty_usages(mut vm, mut web, usages, "Usages cannot be empty for private key")?
+        let pub_v = web_crypto.der_okp_derive_public(alg_name, seed) catch { e => fail wc_map_math_err(mut vm, mut web, e) }
+        return .Object(wc_alloc_crypto_key(mut vm, "private", extractable, alg_name, "", "", kbits, [], usages, seed, pub_v))
+    }
+    if fmt == "jwk" { return wc_import_okp_jwk(mut vm, mut web, key_data, alg_name, is_ed, klen, kbits, priv_a, pub_a, extractable, usages, mut dom)? }
+    fail wc_dom_err(mut vm, mut web, "NotSupportedError", "Unsupported format '$fmt' for $alg_name")
+}
+
+priv fn wc_import_ec_jwk(mut vm: web_js.Vm, mut web: WebState, key_data: web_js.Value, alg_name: str, curve: str, c: web_crypto.EcCurve, priv_a: [str], pub_a: [str], extractable: bool, usages: Vec<str>, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let d_opt = wc_jwk_get_b64_opt(mut vm, mut web, key_data, "d", mut dom)?
+    wc_validate_usages(mut vm, mut web, usages, if d_opt.is_some() { priv_a } else { pub_a })?
+    wc_jwk_validate_common(mut vm, mut web, key_data, "EC", "", if alg_name == "ECDSA" { "sig" } else { "enc" }, extractable, usages, mut dom)?
+    let crv_v = dom_get_member(mut vm, mut web, mut dom, key_data, "crv")?
+    if crv_v is .Undefined || dom_to_string_vm(mut vm, mut web, mut dom, crv_v)? != curve { fail wc_dom_err(mut vm, mut web, "DataError", "JWK 'crv' mismatch") }
+    let xb = wc_jwk_get_b64_req(mut vm, mut web, key_data, "x", mut dom)?; let yb = wc_jwk_get_b64_req(mut vm, mut web, key_data, "y", mut dom)?
+    if xb.len() != c.coord_bytes || yb.len() != c.coord_bytes { fail wc_dom_err(mut vm, mut web, "DataError", "Invalid EC JWK coordinate length") }
+    let pt = web_crypto.EcPoint { x: web_crypto.bi_from_be_bytes(xb), y: web_crypto.bi_from_be_bytes(yb), inf: false }
+    if !web_crypto.ec_point_on_curve(c, pt) { fail wc_dom_err(mut vm, mut web, "DataError", "EC JWK point is not on curve") }
+    let pub_raw = web_crypto.ec_point_encode_uncompressed(c, pt)
+    if d_opt is .Some(db) {
+        if db.len() != c.coord_bytes { fail wc_dom_err(mut vm, mut web, "DataError", "Invalid EC JWK 'd' length") }
+        let d_bi = web_crypto.bi_from_be_bytes(db)
+        if d_bi.is_zero() || d_bi >= c.n { fail wc_dom_err(mut vm, mut web, "DataError", "Invalid EC JWK 'd' value") }
+        let derived = web_crypto.ec_scalar_mul_g(c, d_bi)
+        if derived.x != pt.x || derived.y != pt.y { fail wc_dom_err(mut vm, mut web, "DataError", "EC JWK public coordinates do not match private scalar") }
+        wc_require_nonempty_usages(mut vm, mut web, usages, "Usages cannot be empty for private key")?
+        return .Object(wc_alloc_crypto_key(mut vm, "private", extractable, alg_name, "", curve, 0, [], usages, db, pub_raw))
+    }
+    .Object(wc_alloc_crypto_key(mut vm, "public", extractable, alg_name, "", curve, 0, [], usages, pub_raw, []))
+}
+
+priv fn wc_import_ec_key(mut vm: web_js.Vm, mut web: WebState, fmt: str, key_data: web_js.Value, alg_name: str, alg_opt: Option<web_js.Value>, extractable: bool, usages: Vec<str>, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let alg_obj = wc_require_alg_obj(mut vm, alg_opt, "EcKeyImportParams must be an object")?
+    let cv = dom_get_member(mut vm, mut web, mut dom, alg_obj, "namedCurve")?
+    if cv is .Undefined { fail wc_type_err(mut vm, "Missing required 'namedCurve'") }
+    let curve = dom_to_string_vm(mut vm, mut web, mut dom, cv)?
+    let c = web_crypto.ec_get_curve(curve) catch { e => fail wc_map_math_err(mut vm, mut web, e) }
+    let priv_a: Vec<str> = if alg_name == "ECDSA" { ["sign"] } else { ["deriveKey", "deriveBits"] }; let pub_a: Vec<str> = if alg_name == "ECDSA" { ["verify"] } else { [] }
+    if fmt == "raw" || fmt == "raw-public" || fmt == "spki" {
+        wc_validate_usages(mut vm, mut web, usages, pub_a)?
+        let buf = wc_extract_buffer_source(mut vm, mut web, key_data)?
+        let raw = if fmt == "spki" { web_crypto.der_decode_ec_spki(curve, buf) catch { e => fail wc_map_math_err(mut vm, mut web, e) } }
+            else { let pt = web_crypto.ec_point_decode_uncompressed(c, buf) catch { e => fail wc_map_math_err(mut vm, mut web, e) }; web_crypto.ec_point_encode_uncompressed(c, pt) }
+        return .Object(wc_alloc_crypto_key(mut vm, "public", extractable, alg_name, "", curve, 0, [], usages, raw, []))
+    }
+    if fmt == "pkcs8" {
+        wc_validate_usages(mut vm, mut web, usages, priv_a)?
+        let buf = wc_extract_buffer_source(mut vm, mut web, key_data)?
+        let (priv_d, pub_raw) = web_crypto.der_decode_ec_pkcs8(curve, buf) catch { e => fail wc_map_math_err(mut vm, mut web, e) }
+        wc_require_nonempty_usages(mut vm, mut web, usages, "Usages cannot be empty for private key")?
+        return .Object(wc_alloc_crypto_key(mut vm, "private", extractable, alg_name, "", curve, 0, [], usages, priv_d, pub_raw))
+    }
+    if fmt == "jwk" { return wc_import_ec_jwk(mut vm, mut web, key_data, alg_name, curve, c, priv_a, pub_a, extractable, usages, mut dom)? }
+    fail wc_dom_err(mut vm, mut web, "NotSupportedError", "Unsupported format '$fmt' for $alg_name")
+}
+
+priv fn wc_import_rsa_key(mut vm: web_js.Vm, mut web: WebState, fmt: str, key_data: web_js.Value, alg_name: str, alg_opt: Option<web_js.Value>, extractable: bool, usages: Vec<str>, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let hash_name = wc_get_hash_name(mut vm, mut web, wc_require_alg_obj(mut vm, alg_opt, "RsaHashedImportParams must be an object")?, mut dom)?
+    let (priv_a, pub_a, exp_use): (Vec<str>, Vec<str>, str) = if alg_name == "RSA-OAEP" { (["decrypt", "unwrapKey"], ["encrypt", "wrapKey"], "enc") } else { (["sign"], ["verify"], "sig") }
+    let (ktype, mat): (str, web_crypto.RsaKeyMat) = if fmt == "spki" || fmt == "pkcs8" {
+        let is_priv = fmt == "pkcs8"
+        wc_validate_usages(mut vm, mut web, usages, if is_priv { priv_a } else { pub_a })?
+        let der = wc_extract_buffer_source(mut vm, mut web, key_data)?
+        let m = if is_priv { web_crypto.der_decode_rsa_pkcs8(der) catch { e => fail wc_map_math_err(mut vm, mut web, e) } }
+            else { web_crypto.der_decode_rsa_spki(der) catch { e => fail wc_map_math_err(mut vm, mut web, e) } }
+        if is_priv { wc_require_nonempty_usages(mut vm, mut web, usages, "Usages cannot be empty for private key")? }
+        (if is_priv { "private" } else { "public" }, m)
+    } else if fmt == "jwk" {
+        let d_opt = wc_jwk_get_b64_opt(mut vm, mut web, key_data, "d", mut dom)?
+        wc_validate_usages(mut vm, mut web, usages, if d_opt.is_some() { priv_a } else { pub_a })?
+        wc_jwk_validate_common(mut vm, mut web, key_data, "RSA", wc_jwk_alg_for(alg_name, hash_name, 0), exp_use, extractable, usages, mut dom)?
+        let n_bi = web_crypto.bi_from_be_bytes(wc_jwk_get_b64_req(mut vm, mut web, key_data, "n", mut dom)?)
+        let e_bi = web_crypto.bi_from_be_bytes(wc_jwk_get_b64_req(mut vm, mut web, key_data, "e", mut dom)?)
+        if n_bi.bit_len() < 256 || e_bi < std.bigint.BigInt.from_u64(3) { fail wc_dom_err(mut vm, mut web, "DataError", "Invalid RSA JWK modulus or exponent") }
+        let n = web_crypto.bi_to_be_bytes_min(n_bi); let e = web_crypto.bi_to_be_bytes_min(e_bi)
+        if d_opt is .Some(d) {
+            let p = wc_jwk_get_b64_req(mut vm, mut web, key_data, "p", mut dom)?; let q = wc_jwk_get_b64_req(mut vm, mut web, key_data, "q", mut dom)?
+            let dp = wc_jwk_get_b64_req(mut vm, mut web, key_data, "dp", mut dom)?; let dq = wc_jwk_get_b64_req(mut vm, mut web, key_data, "dq", mut dom)?
+            let qi = wc_jwk_get_b64_req(mut vm, mut web, key_data, "qi", mut dom)?
+            wc_require_nonempty_usages(mut vm, mut web, usages, "Usages cannot be empty for private key")?
+            ("private", web_crypto.RsaKeyMat { n, e, d, p, q, dp, dq, qi })
+        } else { ("public", web_crypto.RsaKeyMat { n, e, d: [], p: [], q: [], dp: [], dq: [], qi: [] }) }
+    } else { fail wc_dom_err(mut vm, mut web, "NotSupportedError", "Unsupported format '$fmt' for $alg_name") }
+    let k = wc_alloc_crypto_key(mut vm, ktype, extractable, alg_name, hash_name, "", web_crypto.bi_from_be_bytes(mat.n).bit_len(), mat.e, usages, [], [])
+    wc_set_rsa_mat(mut vm, k, mat); .Object(k)
+}
+
+priv fn wc_import_pqc_jwk(mut vm: web_js.Vm, mut web: WebState, key_data: web_js.Value, alg_name: str, is_kem: bool, exp_seed_len: u64, priv_a: [str], pub_a: [str], extractable: bool, usages: Vec<str>, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let priv_opt = wc_jwk_get_b64_opt(mut vm, mut web, key_data, "priv", mut dom)?
+    wc_validate_usages(mut vm, mut web, usages, if priv_opt.is_some() { priv_a } else { pub_a })?
+    if dom_get_member(mut vm, mut web, mut dom, key_data, "alg")? is .Undefined { fail wc_dom_err(mut vm, mut web, "DataError", "AKP JWK missing required 'alg' field") }
+    wc_jwk_validate_common(mut vm, mut web, key_data, "AKP", alg_name, if is_kem { "enc" } else { "sig" }, extractable, usages, mut dom)?
+    let pub_b = wc_jwk_get_b64_req(mut vm, mut web, key_data, "pub", mut dom)?
+    if !wc_pqc_validate_pub(alg_name, pub_b) { fail wc_dom_err(mut vm, mut web, "DataError", "Invalid AKP JWK 'pub' field") }
+    if priv_opt is .Some(seed) {
+        if seed.len() != exp_seed_len { fail wc_dom_err(mut vm, mut web, "DataError", "Invalid AKP JWK 'priv' length") }
+        let derived = wc_pqc_public_from_seed(alg_name, seed) catch { e => fail wc_map_math_err(mut vm, mut web, e) }
+        if !std.crypto.ct_eq(derived, pub_b) { fail wc_dom_err(mut vm, mut web, "DataError", "AKP JWK 'pub' does not match 'priv'") }
+        wc_require_nonempty_usages(mut vm, mut web, usages, "Usages cannot be empty for private key")?
+        return .Object(wc_alloc_crypto_key(mut vm, "private", extractable, alg_name, "", "", 0, [], usages, seed, pub_b))
+    }
+    .Object(wc_alloc_crypto_key(mut vm, "public", extractable, alg_name, "", "", 0, [], usages, pub_b, []))
+}
+
+priv fn wc_import_pqc_pub(mut vm: web_js.Vm, mut web: WebState, fmt: str, key_data: web_js.Value, alg_name: str, is_hybrid: bool, extractable: bool, usages: Vec<str>, pub_a: Vec<str>) -> web_js.Value fails { web_js.ExecError } {
+    if fmt == "spki" && is_hybrid { fail wc_dom_err(mut vm, mut web, "NotSupportedError", "SPKI format not supported for $alg_name") }
+    wc_validate_usages(mut vm, mut web, usages, pub_a)?
+    let buf = wc_extract_buffer_source(mut vm, mut web, key_data)?
+    let raw = if fmt == "spki" {
+        let r = web_crypto.der_decode_pqc_spki(alg_name, buf) catch { e => fail wc_map_math_err(mut vm, mut web, e) }
+        if web_crypto.pqc_is_ml_kem(alg_name) && !web_crypto.mlkem_validate_ek(alg_name, r) { fail wc_dom_err(mut vm, mut web, "DataError", "Invalid $alg_name SPKI public key") }; r
+    } else {
+        if !wc_pqc_validate_pub(alg_name, buf) { fail wc_dom_err(mut vm, mut web, "DataError", "Invalid $alg_name public key data") }; buf
+    }
+    .Object(wc_alloc_crypto_key(mut vm, "public", extractable, alg_name, "", "", 0, [], usages, raw, []))
+}
+
+priv fn wc_import_pqc_priv(mut vm: web_js.Vm, mut web: WebState, fmt: str, key_data: web_js.Value, alg_name: str, is_hybrid: bool, exp_seed_len: u64, extractable: bool, usages: Vec<str>, priv_a: Vec<str>) -> web_js.Value fails { web_js.ExecError } {
+    if fmt == "pkcs8" && is_hybrid { fail wc_dom_err(mut vm, mut web, "NotSupportedError", "PKCS8 format not supported for $alg_name") }
+    wc_validate_usages(mut vm, mut web, usages, priv_a)?
+    let buf = wc_extract_buffer_source(mut vm, mut web, key_data)?
+    let seed = if fmt == "pkcs8" { web_crypto.der_decode_pqc_pkcs8(alg_name, buf) catch { e => fail wc_map_math_err(mut vm, mut web, e) } }
+        else { if buf.len() != exp_seed_len { fail wc_dom_err(mut vm, mut web, "DataError", "Invalid $alg_name seed length") }; buf }
+    wc_require_nonempty_usages(mut vm, mut web, usages, "Usages cannot be empty for private key")?
+    let pub_b = wc_pqc_public_from_seed(alg_name, seed) catch { e => fail wc_map_math_err(mut vm, mut web, e) }
+    .Object(wc_alloc_crypto_key(mut vm, "private", extractable, alg_name, "", "", 0, [], usages, seed, pub_b))
+}
+
+priv fn wc_import_pqc_key(mut vm: web_js.Vm, mut web: WebState, fmt: str, key_data: web_js.Value, alg_name: str, extractable: bool, usages: Vec<str>, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let is_kem = web_crypto.pqc_is_kem(alg_name); let is_hybrid = web_crypto.pqc_is_hybrid_kem(alg_name)
+    let priv_a: Vec<str> = if is_kem { ["decapsulateBits", "decapsulateKey"] } else { ["sign"] }
+    let pub_a: Vec<str> = if is_kem { ["encapsulateBits", "encapsulateKey"] } else { ["verify"] }
+    let exp_seed_len = web_crypto.pqc_seed_byte_len(alg_name)
+    match fmt {
+        "raw-public" | "spki" => wc_import_pqc_pub(mut vm, mut web, fmt, key_data, alg_name, is_hybrid, extractable, usages, pub_a)?
+        "raw-seed" | "pkcs8" => wc_import_pqc_priv(mut vm, mut web, fmt, key_data, alg_name, is_hybrid, exp_seed_len, extractable, usages, priv_a)?
+        "jwk" => wc_import_pqc_jwk(mut vm, mut web, key_data, alg_name, is_kem, exp_seed_len, priv_a, pub_a, extractable, usages, mut dom)?
+        _ => fail wc_dom_err(mut vm, mut web, "NotSupportedError", "Unsupported format '$fmt' for $alg_name")
+    }
+}
+
+priv fn wc_op_import_key(mut vm: web_js.Vm, mut web: WebState, args: [web_js.Value], mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    wc_require_args(mut vm, args, 5, "SubtleCrypto.importKey requires 5 arguments")?
+    let fmt = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    if !wc_is_valid_key_format(fmt) { fail wc_type_err(mut vm, "Invalid key format: '$fmt'") }
+    let key_data = args[1]; let (alg_name, alg_opt) = wc_get_alg_name(mut vm, mut web, args[2], mut dom)?
+    let extractable = args[3].is_truthy(vm.heap); let usages = wc_read_usages(mut vm, mut web, args[4], mut dom)?
+    if fmt == "jwk" && !(key_data is .Object(_)) { fail wc_type_err(mut vm, "JWK keyData must be an object") }
+    if alg_name == "HKDF" || alg_name == "PBKDF2" || wc_is_argon2_alg(alg_name) || wc_is_aes_alg(alg_name) || alg_name == "KMAC128" || alg_name == "KMAC256" || alg_name == "ChaCha20-Poly1305" || alg_name == "HMAC" {
+        return wc_import_secret_key(mut vm, mut web, fmt, key_data, alg_name, alg_opt, extractable, usages, mut dom)?
+    }
+    if wc_is_okp_alg(alg_name) { return wc_import_okp_key(mut vm, mut web, fmt, key_data, alg_name, extractable, usages, mut dom)? }
+    if alg_name == "ECDSA" || alg_name == "ECDH" { return wc_import_ec_key(mut vm, mut web, fmt, key_data, alg_name, alg_opt, extractable, usages, mut dom)? }
+    if wc_is_rsa_alg(alg_name) { return wc_import_rsa_key(mut vm, mut web, fmt, key_data, alg_name, alg_opt, extractable, usages, mut dom)? }
+    if web_crypto.pqc_is_kem(alg_name) || web_crypto.pqc_is_ml_dsa(alg_name) { return wc_import_pqc_key(mut vm, mut web, fmt, key_data, alg_name, extractable, usages, mut dom)? }
+    fail wc_dom_err(mut vm, mut web, "NotSupportedError", "importKey not supported for $alg_name")
+}
+
+// --- exportKey ---
+priv fn wc_export_okp_or_ec_der(mut vm: web_js.Vm, mut web: WebState, is_ec: bool, is_spki: bool, alg_name: str, curve: str, key_oid: web_js.ObjId, raw: Vec<u8>) -> web_js.Value fails { web_js.ExecError } {
+    let der = match (is_spki, is_ec) {
+        (true, true) => web_crypto.der_encode_ec_spki(curve, raw) catch { e => fail wc_map_math_err(mut vm, mut web, e) }
+        (true, false) => web_crypto.der_encode_okp_spki(alg_name, raw) catch { e => fail wc_map_math_err(mut vm, mut web, e) }
+        (false, true) => web_crypto.der_encode_ec_pkcs8(curve, raw, wc_key_bytes(vm, key_oid, "\0ck_pub")) catch { e => fail wc_map_math_err(mut vm, mut web, e) }
+        (false, false) => web_crypto.der_encode_okp_pkcs8(alg_name, raw) catch { e => fail wc_map_math_err(mut vm, mut web, e) }
+    }
+    wc_ab_val(mut vm, move der)
+}
+
+priv fn wc_export_okp_or_ec_jwk(mut vm: web_js.Vm, mut web: WebState, is_ec: bool, alg_name: str, curve: str, ktype: str, key_oid: web_js.ObjId, raw: Vec<u8>, move usages_vals: Vec<web_js.Value>) -> web_js.Value fails { web_js.ExecError } {
+    if is_ec {
+        let c = web_crypto.ec_get_curve(curve) catch { e => fail wc_map_math_err(mut vm, mut web, e) }
+        let pub_raw = if ktype == "private" { wc_key_bytes(vm, key_oid, "\0ck_pub") } else { raw.clone() }
+        let jwk = wc_jwk_new(mut vm, "EC", "", move usages_vals); webapi_idl_set_str(mut vm, jwk, "crv", curve)
+        wc_jwk_set_b64(mut vm, jwk, "x", pub_raw[1..1 + c.coord_bytes]); wc_jwk_set_b64(mut vm, jwk, "y", pub_raw[1 + c.coord_bytes..1 + 2 * c.coord_bytes])
+        if ktype == "private" { wc_jwk_set_b64(mut vm, jwk, "d", raw) }
+        return .Object(jwk)
+    }
+    let jwk = wc_jwk_new(mut vm, "OKP", if alg_name == "Ed25519" || alg_name == "Ed448" { alg_name } else { "" }, move usages_vals)
+    webapi_idl_set_str(mut vm, jwk, "crv", alg_name)
+    if ktype == "private" { wc_jwk_set_b64(mut vm, jwk, "x", wc_key_bytes(vm, key_oid, "\0ck_pub")); wc_jwk_set_b64(mut vm, jwk, "d", raw) } else { wc_jwk_set_b64(mut vm, jwk, "x", raw) }
+    .Object(jwk)
+}
+
+priv fn wc_export_okp_or_ec(mut vm: web_js.Vm, mut web: WebState, fmt: str, alg_name: str, curve: str, ktype: str, key_oid: web_js.ObjId, move usages_vals: Vec<web_js.Value>) -> web_js.Value fails { web_js.ExecError } {
+    let is_ec = alg_name == "ECDSA" || alg_name == "ECDH"
+    let raw = wc_key_bytes(vm, key_oid, "\0ck_raw")
+    match fmt {
+        "raw" | "raw-public" => { wc_require_ktype(mut vm, mut web, ktype, "public", "Cannot export private key as raw")?; wc_ab_val(mut vm, move raw) }
+        "spki" => { wc_require_ktype(mut vm, mut web, ktype, "public", "Cannot export private key as spki")?; wc_export_okp_or_ec_der(mut vm, mut web, is_ec, true, alg_name, curve, key_oid, raw)? }
+        "pkcs8" => { wc_require_ktype(mut vm, mut web, ktype, "private", "Cannot export public key as pkcs8")?; wc_export_okp_or_ec_der(mut vm, mut web, is_ec, false, alg_name, curve, key_oid, raw)? }
+        "jwk" => wc_export_okp_or_ec_jwk(mut vm, mut web, is_ec, alg_name, curve, ktype, key_oid, raw, move usages_vals)?
+        _ => fail wc_dom_err(mut vm, mut web, "NotSupportedError", "Unsupported export format '$fmt'")
+    }
+}
+
+priv fn wc_export_rsa_or_pqc(mut vm: web_js.Vm, mut web: WebState, fmt: str, alg_name: str, hash_name: str, bits: u64, ktype: str, key_oid: web_js.ObjId, move usages_vals: Vec<web_js.Value>) -> web_js.Value fails { web_js.ExecError } {
+    if wc_is_rsa_alg(alg_name) {
+        let mat = wc_key_rsa_mat(vm, key_oid)
+        return match fmt {
+            "spki" => { wc_require_ktype(mut vm, mut web, ktype, "public", "Cannot export private RSA key as spki")?; wc_ab_val(mut vm, web_crypto.der_encode_rsa_spki(mat)) }
+            "pkcs8" => { wc_require_ktype(mut vm, mut web, ktype, "private", "Cannot export public RSA key as pkcs8")?; wc_ab_val(mut vm, web_crypto.der_encode_rsa_pkcs8(mat)) }
+            "jwk" => {
+                let jwk = wc_jwk_new(mut vm, "RSA", wc_jwk_alg_for(alg_name, hash_name, bits), move usages_vals)
+                wc_jwk_set_b64(mut vm, jwk, "n", mat.n); wc_jwk_set_b64(mut vm, jwk, "e", mat.e)
+                if ktype == "private" {
+                    for (k, v) in [("d", mat.d), ("p", mat.p), ("q", mat.q), ("dp", mat.dp), ("dq", mat.dq), ("qi", mat.qi)] { wc_jwk_set_b64(mut vm, jwk, k, v) }
+                }
+                .Object(jwk)
+            }
+            _ => fail wc_dom_err(mut vm, mut web, "NotSupportedError", "Unsupported RSA export format '$fmt'")
+        }
+    }
+    let is_hybrid = web_crypto.pqc_is_hybrid_kem(alg_name); let raw = wc_key_bytes(vm, key_oid, "\0ck_raw")
+    match fmt {
+        "raw-public" => { wc_require_ktype(mut vm, mut web, ktype, "public", "Cannot export private key as raw-public")?; wc_ab_val(mut vm, move raw) }
+        "raw-seed" => { wc_require_ktype(mut vm, mut web, ktype, "private", "Cannot export public key as raw-seed")?; wc_ab_val(mut vm, move raw) }
+        "spki" => {
+            if is_hybrid { fail wc_dom_err(mut vm, mut web, "NotSupportedError", "SPKI format not supported for $alg_name") }
+            wc_require_ktype(mut vm, mut web, ktype, "public", "Cannot export private key as spki")?
+            wc_ab_val(mut vm, web_crypto.der_encode_pqc_spki(alg_name, raw) catch { e => fail wc_map_math_err(mut vm, mut web, e) })
+        }
+        "pkcs8" => {
+            if is_hybrid { fail wc_dom_err(mut vm, mut web, "NotSupportedError", "PKCS8 format not supported for $alg_name") }
+            wc_require_ktype(mut vm, mut web, ktype, "private", "Cannot export public key as pkcs8")?
+            wc_ab_val(mut vm, web_crypto.der_encode_pqc_pkcs8(alg_name, raw) catch { e => fail wc_map_math_err(mut vm, mut web, e) })
+        }
+        "jwk" => {
+            let jwk = wc_jwk_new(mut vm, "AKP", alg_name, move usages_vals)
+            if ktype == "private" { wc_jwk_set_b64(mut vm, jwk, "pub", wc_key_bytes(vm, key_oid, "\0ck_pub")); wc_jwk_set_b64(mut vm, jwk, "priv", raw) } else { wc_jwk_set_b64(mut vm, jwk, "pub", raw) }
+            .Object(jwk)
+        }
+        _ => fail wc_dom_err(mut vm, mut web, "NotSupportedError", "Unsupported export format '$fmt' for $alg_name")
+    }
+}
+
+priv fn wc_op_export_key_impl(mut vm: web_js.Vm, mut web: WebState, fmt: str, key_oid: web_js.ObjId) -> web_js.Value fails { web_js.ExecError } {
+    if !wc_is_valid_key_format(fmt) { fail wc_type_err(mut vm, "Invalid key format: '$fmt'") }
+    let alg_name = heap_own_str(vm.heap, key_oid, "\0ck_alg_name")
+    if alg_name == "HKDF" || alg_name == "PBKDF2" || wc_is_argon2_alg(alg_name) { fail wc_dom_err(mut vm, mut web, "NotSupportedError", "$alg_name keys cannot be exported") }
+    if !heap_own_bool(vm.heap, key_oid, "\0ck_ext", false) { fail wc_dom_err(mut vm, mut web, "InvalidAccessError", "Key is not extractable") }
+    let ktype = heap_own_str(vm.heap, key_oid, "\0ck_type"); let hash_name = heap_own_str(vm.heap, key_oid, "\0ck_hash")
+    let curve = heap_own_str(vm.heap, key_oid, "\0ck_curve"); let bits = heap_own_num(vm.heap, key_oid, "\0ck_bits", 0.0).to_u64()
+    let usages_vals: Vec<web_js.Value> = []
+    if vm.heap.get_own_prop(key_oid, "\0ck_usages_arr") is .Some(.Array(aid)) { for i in 0..vm.heap.array_len(aid) { usages_vals.push(vm.heap.array_get(aid, i)) } }
+    if ktype == "secret" {
+        let raw = wc_key_bytes(vm, key_oid, "\0ck_raw")
+        if fmt == "raw" || fmt == "raw-secret" {
+            if fmt == "raw" && (alg_name == "ChaCha20-Poly1305" || alg_name == "AES-OCB" || alg_name == "KMAC128" || alg_name == "KMAC256") { fail wc_dom_err(mut vm, mut web, "NotSupportedError", "Use raw-secret for $alg_name") }
+            return wc_ab_val(mut vm, move raw)
+        }
+        if fmt == "jwk" { let jwk = wc_jwk_new(mut vm, "oct", wc_jwk_alg_for(alg_name, hash_name, bits), move usages_vals); wc_jwk_set_b64(mut vm, jwk, "k", raw); return .Object(jwk) }
+        fail wc_dom_err(mut vm, mut web, "NotSupportedError", "Format '$fmt' not supported for secret key")
+    }
+    if wc_is_okp_alg(alg_name) || alg_name == "ECDSA" || alg_name == "ECDH" { return wc_export_okp_or_ec(mut vm, mut web, fmt, alg_name, curve, ktype, key_oid, move usages_vals)? }
+    if wc_is_rsa_alg(alg_name) || web_crypto.pqc_is_kem(alg_name) || web_crypto.pqc_is_ml_dsa(alg_name) { return wc_export_rsa_or_pqc(mut vm, mut web, fmt, alg_name, hash_name, bits, ktype, key_oid, move usages_vals)? }
+    fail wc_dom_err(mut vm, mut web, "NotSupportedError", "exportKey not supported for $alg_name")
+}
+
+// --- sign & verify ---
+priv fn wc_compute_kmac(mut vm: web_js.Vm, mut web: WebState, alg_name: str, alg_opt: Option<web_js.Value>, key_oid: web_js.ObjId, data: [u8], mut dom: web_html.Arena) -> Vec<u8> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let alg_obj = wc_require_alg_obj(mut vm, alg_opt, "KmacParams must be an object")?
+    let out_bits = wc_opt_u32_member(mut vm, mut web, alg_obj, "outputLength", mut dom)? ?? (if alg_name == "KMAC128" { 256 } else { 512 })
+    if out_bits % 8 != 0 { fail wc_dom_err(mut vm, mut web, "OperationError", "KMAC outputLength must be a multiple of 8") }
+    let custom = wc_opt_buffer_member(mut vm, mut web, alg_obj, "customization", mut dom)?
+    web_crypto.wc_kmac(if alg_name == "KMAC128" { 128 } else { 256 }, wc_key_bytes(vm, key_oid, "\0ck_raw"), data, custom, out_bits)
+}
+
+priv fn wc_extract_rsa_pss_params(mut vm: web_js.Vm, mut web: WebState, alg_opt: Option<web_js.Value>, key_oid: web_js.ObjId, mut dom: web_html.Arena) -> (u64, str, web_crypto.RsaKeyMat) needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let alg_obj = wc_require_alg_obj(mut vm, alg_opt, "RsaPssParams must be an object")?
+    let sl_v = dom_get_member(mut vm, mut web, mut dom, alg_obj, "saltLength")?
+    if sl_v is .Undefined { fail wc_type_err(mut vm, "Missing required 'saltLength'") }
+    (wc_enforce_range_u32(mut vm, mut web, sl_v, mut dom)?, heap_own_str(vm.heap, key_oid, "\0ck_hash"), wc_key_rsa_mat(vm, key_oid))
+}
+
+priv fn wc_read_mldsa_ctx(mut vm: web_js.Vm, mut web: WebState, alg_name: str, alg_opt: Option<web_js.Value>, mut dom: web_html.Arena) -> Vec<u8> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let ctx = wc_opt_context_bytes(mut vm, mut web, alg_opt, mut dom)?
+    if ctx.len() > 255 { fail wc_dom_err(mut vm, mut web, "OperationError", "$alg_name context exceeds 255 bytes") }
+    ctx
+}
+
+priv fn wc_op_sign(mut vm: web_js.Vm, mut web: WebState, args: [web_js.Value], mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    wc_require_args(mut vm, args, 3, "SubtleCrypto.sign requires 3 arguments")?
+    let (alg_name, alg_opt) = wc_get_alg_name(mut vm, mut web, args[0], mut dom)?
+    let key_oid = wc_require_crypto_key(mut vm, args[1])?; let data = wc_extract_buffer_source(mut vm, mut web, args[2])?
+    wc_require_key_for_op(mut vm, mut web, key_oid, alg_name, "sign")?
+    if alg_name == "HMAC" { return wc_ab_val(mut vm, web_crypto.wc_hmac(heap_own_str(vm.heap, key_oid, "\0ck_hash"), wc_key_bytes(vm, key_oid, "\0ck_raw"), data) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) }) }
+    if alg_name == "KMAC128" || alg_name == "KMAC256" { return wc_ab_val(mut vm, wc_compute_kmac(mut vm, mut web, alg_name, alg_opt, key_oid, data, mut dom)?) }
+    wc_require_key_type(mut vm, mut web, key_oid, "private", "$alg_name sign requires a private key")?
+    if alg_name == "Ed25519" { return wc_ab_val(mut vm, web_crypto.wc_slice_vec(std.crypto.ed25519_sign_slice(wc_key_bytes(vm, key_oid, "\0ck_raw"), data), 0, 64)) }
+    if alg_name == "Ed448" {
+        let ctx = wc_opt_context_bytes(mut vm, mut web, alg_opt, mut dom)?
+        return wc_ab_val(mut vm, web_crypto.wc_ed448_sign(wc_key_bytes(vm, key_oid, "\0ck_raw"), ctx, data) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) })
+    }
+    if web_crypto.pqc_is_ml_dsa(alg_name) {
+        let ctx = wc_read_mldsa_ctx(mut vm, mut web, alg_name, alg_opt, mut dom)?
+        let rng = wc_begin_rng(vm); let res = try web_crypto.wc_mldsa_sign(mut rng, alg_name, wc_key_bytes(vm, key_oid, "\0ck_raw"), ctx, data); wc_commit_rng(mut vm, rng)
+        let bytes = match res { .Ok(v) => v, .Err(e) => fail wc_math_err_to_op(mut vm, mut web, e) }
+        return wc_ab_val(mut vm, move bytes)
+    }
+    if alg_name == "ECDSA" {
+        let hash_name = wc_get_hash_name(mut vm, mut web, wc_require_alg_obj(mut vm, alg_opt, "EcdsaParams must be an object")?, mut dom)?
+        let rng = wc_begin_rng(vm); let res = try web_crypto.wc_ecdsa_sign(mut rng, heap_own_str(vm.heap, key_oid, "\0ck_curve"), hash_name, wc_key_bytes(vm, key_oid, "\0ck_raw"), data); wc_commit_rng(mut vm, rng)
+        let bytes = match res { .Ok(v) => v, .Err(e) => fail wc_math_err_to_op(mut vm, mut web, e) }
+        return wc_ab_val(mut vm, move bytes)
+    }
+    if alg_name == "RSASSA-PKCS1-v1_5" { return wc_ab_val(mut vm, web_crypto.wc_rsa_pkcs1_sign(wc_key_rsa_mat(vm, key_oid), heap_own_str(vm.heap, key_oid, "\0ck_hash"), data) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) }) }
+    if alg_name == "RSA-PSS" {
+        let (salt_len, hash_name, mat) = wc_extract_rsa_pss_params(mut vm, mut web, alg_opt, key_oid, mut dom)?
+        let rng = wc_begin_rng(vm); let res = try web_crypto.wc_rsa_pss_sign(mut rng, mat, hash_name, salt_len, data); wc_commit_rng(mut vm, rng)
+        let bytes = match res { .Ok(v) => v, .Err(e) => fail wc_math_err_to_op(mut vm, mut web, e) }
+        return wc_ab_val(mut vm, move bytes)
+    }
+    fail wc_dom_err(mut vm, mut web, "NotSupportedError", "sign not supported for $alg_name")
+}
+
+priv fn wc_op_verify(mut vm: web_js.Vm, mut web: WebState, args: [web_js.Value], mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    wc_require_args(mut vm, args, 4, "SubtleCrypto.verify requires 4 arguments")?
+    let (alg_name, alg_opt) = wc_get_alg_name(mut vm, mut web, args[0], mut dom)?
+    let key_oid = wc_require_crypto_key(mut vm, args[1])?; let sig = wc_extract_buffer_source(mut vm, mut web, args[2])?; let data = wc_extract_buffer_source(mut vm, mut web, args[3])?
+    wc_require_key_for_op(mut vm, mut web, key_oid, alg_name, "verify")?
+    if alg_name == "HMAC" { return .Bool(std.crypto.ct_eq(sig, web_crypto.wc_hmac(heap_own_str(vm.heap, key_oid, "\0ck_hash"), wc_key_bytes(vm, key_oid, "\0ck_raw"), data) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) })) }
+    if alg_name == "KMAC128" || alg_name == "KMAC256" { return .Bool(std.crypto.ct_eq(sig, wc_compute_kmac(mut vm, mut web, alg_name, alg_opt, key_oid, data, mut dom)?)) }
+    wc_require_key_type(mut vm, mut web, key_oid, "public", "$alg_name verify requires a public key")?
+    if alg_name == "Ed25519" {
+        if sig.len() != 64 { return .Bool(false) }
+        let pub_b = wc_key_bytes(vm, key_oid, "\0ck_raw"); let parr: [u8; 32] = [0u8; 32]; for i in 0..32 { parr[i] = pub_b[i] }
+        return .Bool(std.crypto.ed25519_verify_bytes(parr, data, sig) == std.crypto.SignatureCheck.Valid || web_crypto.wc_ed25519_verify_cofactorless(pub_b, data, sig))
+    }
+    if alg_name == "Ed448" {
+        let ctx = wc_opt_context_bytes(mut vm, mut web, alg_opt, mut dom)?
+        return .Bool(web_crypto.wc_ed448_verify(wc_key_bytes(vm, key_oid, "\0ck_raw"), ctx, data, sig) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) })
+    }
+    if web_crypto.pqc_is_ml_dsa(alg_name) {
+        let ctx = wc_read_mldsa_ctx(mut vm, mut web, alg_name, alg_opt, mut dom)?
+        return .Bool(web_crypto.wc_mldsa_verify(alg_name, wc_key_bytes(vm, key_oid, "\0ck_raw"), ctx, data, sig) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) })
+    }
+    if alg_name == "ECDSA" {
+        let hash_name = wc_get_hash_name(mut vm, mut web, wc_require_alg_obj(mut vm, alg_opt, "EcdsaParams must be an object")?, mut dom)?
+        return .Bool((try web_crypto.wc_ecdsa_verify(heap_own_str(vm.heap, key_oid, "\0ck_curve"), hash_name, wc_key_bytes(vm, key_oid, "\0ck_raw"), sig, data)).ok() ?? false)
+    }
+    if alg_name == "RSASSA-PKCS1-v1_5" { return .Bool(web_crypto.wc_rsa_pkcs1_verify(wc_key_rsa_mat(vm, key_oid), heap_own_str(vm.heap, key_oid, "\0ck_hash"), sig, data)) }
+    if alg_name == "RSA-PSS" {
+        let (salt_len, hash_name, mat) = wc_extract_rsa_pss_params(mut vm, mut web, alg_opt, key_oid, mut dom)?
+        return .Bool(web_crypto.wc_rsa_pss_verify(mat, hash_name, salt_len, sig, data))
+    }
+    fail wc_dom_err(mut vm, mut web, "NotSupportedError", "verify not supported for $alg_name")
+}
+
+// --- encrypt & decrypt (also used by wrapKey / unwrapKey) ---
+priv fn wc_crypt_resolve_data_and_key(mut vm: web_js.Vm, mut web: WebState, data_val: Option<web_js.Value>, data_raw: [u8], key_oid: web_js.ObjId, alg_name: str, req_usage: str) -> Vec<u8> fails { web_js.ExecError } {
+    let data: Vec<u8> = match data_val {
+        .Some(dv) => wc_extract_buffer_source(mut vm, mut web, dv)?
+        .None => { let v: Vec<u8> = Vec.with_capacity(data_raw.len); for i in 0..data_raw.len { v.push(data_raw[i]) }; v }
+    }
+    wc_require_key_for_op(mut vm, mut web, key_oid, alg_name, req_usage)?
+    data
+}
+
+priv fn wc_crypt_aes_aead(mut vm: web_js.Vm, mut web: WebState, is_gcm: bool, is_encrypt: bool, req_usage: str, alg_name: str, alg_opt: Option<web_js.Value>, key_oid: web_js.ObjId, data_val: Option<web_js.Value>, data_raw: [u8], mut dom: web_html.Arena) -> Vec<u8> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let alg_obj = wc_require_alg_obj(mut vm, alg_opt, if is_gcm { "AesGcmParams must be an object" } else { "AeadParams must be an object" })?
+    let iv_val = dom_get_member(mut vm, mut web, mut dom, alg_obj, "iv")?
+    let iv = wc_extract_buffer_source(mut vm, mut web, iv_val)?
+    let aad = wc_opt_buffer_member(mut vm, mut web, alg_obj, "additionalData", mut dom)?
+    let tag_bits = (wc_opt_u8_member(mut vm, mut web, alg_obj, "tagLength", mut dom)? ?? 128u8).to_u64()
+    let data = wc_crypt_resolve_data_and_key(mut vm, mut web, data_val, data_raw, key_oid, alg_name, req_usage)?
+    let raw = wc_key_bytes(vm, key_oid, "\0ck_raw")
+    if is_gcm {
+        if is_encrypt { web_crypto.wc_aes_gcm_encrypt(raw, iv, aad, data, tag_bits) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) } }
+        else { web_crypto.wc_aes_gcm_decrypt(raw, iv, aad, data, tag_bits) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) } }
+    } else if is_encrypt { web_crypto.wc_aes_ocb_encrypt(raw, iv, aad, data, tag_bits) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) } }
+    else { web_crypto.wc_aes_ocb_decrypt(raw, iv, aad, data, tag_bits) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) } }
+}
+
+priv fn wc_crypt_chacha20(mut vm: web_js.Vm, mut web: WebState, is_encrypt: bool, req_usage: str, alg_opt: Option<web_js.Value>, key_oid: web_js.ObjId, data_val: Option<web_js.Value>, data_raw: [u8], mut dom: web_html.Arena) -> Vec<u8> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let alg_obj = wc_require_alg_obj(mut vm, alg_opt, "AeadParams must be an object")?
+    let iv_val = dom_get_member(mut vm, mut web, mut dom, alg_obj, "iv")?
+    let iv = wc_extract_buffer_source(mut vm, mut web, iv_val)?
+    let aad = wc_opt_buffer_member(mut vm, mut web, alg_obj, "additionalData", mut dom)?
+    let data = wc_crypt_resolve_data_and_key(mut vm, mut web, data_val, data_raw, key_oid, "ChaCha20-Poly1305", req_usage)?
+    if iv.len() != 12 { fail wc_dom_err(mut vm, mut web, "OperationError", "ChaCha20-Poly1305 IV must be 12 bytes") }
+    let raw = wc_key_bytes(vm, key_oid, "\0ck_raw"); let karr: [u8; 32] = [0u8; 32]; let narr: [u8; 12] = [0u8; 12]
+    for i in 0..32 { karr[i] = raw[i] }; for i in 0..12 { narr[i] = iv[i] }
+    if is_encrypt {
+        let out_b = std.bytes.Bytes.with_capacity(data.len() + 16)
+        std.crypto.chacha20_poly1305_seal(karr, narr, aad, data, mut out_b) catch { _ => fail wc_dom_err(mut vm, mut web, "OperationError", "ChaCha20-Poly1305 seal failed") }
+        return std.bytes.Bytes.into_vec(move out_b)
+    }
+    let out_b = std.bytes.Bytes.with_capacity(if data.len() >= 16 { data.len() - 16 } else { 0 })
+    std.crypto.chacha20_poly1305_open(karr, narr, aad, data, mut out_b) catch { _ => fail wc_dom_err(mut vm, mut web, "OperationError", "ChaCha20-Poly1305 authentication failed") }
+    std.bytes.Bytes.into_vec(move out_b)
+}
+
+priv fn wc_crypt_aes_cbc(mut vm: web_js.Vm, mut web: WebState, is_encrypt: bool, req_usage: str, alg_opt: Option<web_js.Value>, key_oid: web_js.ObjId, data_val: Option<web_js.Value>, data_raw: [u8], mut dom: web_html.Arena) -> Vec<u8> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let ao = wc_require_alg_obj(mut vm, alg_opt, "AesCbcParams must be an object")?
+    let iv_v = dom_get_member(mut vm, mut web, mut dom, ao, "iv")?
+    let iv = wc_extract_buffer_source(mut vm, mut web, iv_v)?
+    let data = wc_crypt_resolve_data_and_key(mut vm, mut web, data_val, data_raw, key_oid, "AES-CBC", req_usage)?
+    let raw = wc_key_bytes(vm, key_oid, "\0ck_raw")
+    if is_encrypt { web_crypto.wc_aes_cbc_encrypt(raw, iv, data) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) } }
+    else { web_crypto.wc_aes_cbc_decrypt(raw, iv, data) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) } }
+}
+
+priv fn wc_crypt_aes_ctr(mut vm: web_js.Vm, mut web: WebState, req_usage: str, alg_opt: Option<web_js.Value>, key_oid: web_js.ObjId, data_val: Option<web_js.Value>, data_raw: [u8], mut dom: web_html.Arena) -> Vec<u8> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let ao = wc_require_alg_obj(mut vm, alg_opt, "AesCtrParams must be an object")?
+    let ctr_v = dom_get_member(mut vm, mut web, mut dom, ao, "counter")?
+    let ctr = wc_extract_buffer_source(mut vm, mut web, ctr_v)?
+    let lv = dom_get_member(mut vm, mut web, mut dom, ao, "length")?; if lv is .Undefined { fail wc_type_err(mut vm, "Missing required AES-CTR 'length'") }
+    let len_bits = wc_enforce_range_u8(mut vm, mut web, lv, mut dom)?
+    let data = wc_crypt_resolve_data_and_key(mut vm, mut web, data_val, data_raw, key_oid, "AES-CTR", req_usage)?
+    web_crypto.wc_aes_ctr_crypt(wc_key_bytes(vm, key_oid, "\0ck_raw"), ctr, len_bits, data) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) }
+}
+
+priv fn wc_crypt_rsa_oaep(mut vm: web_js.Vm, mut web: WebState, is_encrypt: bool, req_usage: str, alg_opt: Option<web_js.Value>, key_oid: web_js.ObjId, data_val: Option<web_js.Value>, data_raw: [u8], mut dom: web_html.Arena) -> Vec<u8> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let label: Vec<u8> = if alg_opt is .Some(ao) { wc_opt_buffer_member(mut vm, mut web, ao, "label", mut dom)? } else { [] }
+    let data = wc_crypt_resolve_data_and_key(mut vm, mut web, data_val, data_raw, key_oid, "RSA-OAEP", req_usage)?
+    let hash_name = heap_own_str(vm.heap, key_oid, "\0ck_hash"); let mat = wc_key_rsa_mat(vm, key_oid)
+    if is_encrypt {
+        wc_require_key_type(mut vm, mut web, key_oid, "public", "RSA-OAEP encrypt requires a public key")?
+        let rng = wc_begin_rng(vm); let res = try web_crypto.wc_rsa_oaep_encrypt(mut rng, mat, hash_name, label, data); wc_commit_rng(mut vm, rng)
+        return match res { .Ok(v) => v, .Err(e) => fail wc_math_err_to_op(mut vm, mut web, e) }
+    }
+    wc_require_key_type(mut vm, mut web, key_oid, "private", "RSA-OAEP decrypt requires a private key")?
+    web_crypto.wc_rsa_oaep_decrypt(mat, hash_name, label, data) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) }
+}
+
+priv fn wc_crypt_impl_val(mut vm: web_js.Vm, mut web: WebState, is_encrypt: bool, req_usage: str, alg_val: web_js.Value, key_oid: web_js.ObjId, data_val: Option<web_js.Value>, data_raw: [u8], mut dom: web_html.Arena) -> Vec<u8> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let (alg_name, alg_opt) = wc_get_alg_name(mut vm, mut web, alg_val, mut dom)?
+    match alg_name {
+        "AES-CBC" => wc_crypt_aes_cbc(mut vm, mut web, is_encrypt, req_usage, alg_opt, key_oid, data_val, data_raw, mut dom)?
+        "AES-CTR" => wc_crypt_aes_ctr(mut vm, mut web, req_usage, alg_opt, key_oid, data_val, data_raw, mut dom)?
+        "AES-GCM" | "AES-OCB" => wc_crypt_aes_aead(mut vm, mut web, alg_name == "AES-GCM", is_encrypt, req_usage, alg_name, alg_opt, key_oid, data_val, data_raw, mut dom)?
+        "AES-KW" => {
+            if req_usage != "wrapKey" && req_usage != "unwrapKey" { fail wc_dom_err(mut vm, mut web, "NotSupportedError", "AES-KW only supports wrapKey/unwrapKey") }
+            let data = wc_crypt_resolve_data_and_key(mut vm, mut web, data_val, data_raw, key_oid, "AES-KW", req_usage)?
+            let raw = wc_key_bytes(vm, key_oid, "\0ck_raw")
+            if is_encrypt { web_crypto.wc_aes_kw_wrap(raw, data) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) } }
+            else { web_crypto.wc_aes_kw_unwrap(raw, data) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) } }
+        }
+        "ChaCha20-Poly1305" => wc_crypt_chacha20(mut vm, mut web, is_encrypt, req_usage, alg_opt, key_oid, data_val, data_raw, mut dom)?
+        "RSA-OAEP" => wc_crypt_rsa_oaep(mut vm, mut web, is_encrypt, req_usage, alg_opt, key_oid, data_val, data_raw, mut dom)?
+        _ => fail wc_dom_err(mut vm, mut web, "NotSupportedError", "Operation not supported for $alg_name")
+    }
+}
+
+// --- deriveBits, deriveKey, wrapKey, unwrapKey, getPublicKey, KEM ---
+priv fn wc_derive_kdf(mut vm: web_js.Vm, mut web: WebState, alg_name: str, alg_opt: Option<web_js.Value>, key_oid: web_js.ObjId, length_opt: Option<u64>, mut dom: web_html.Arena) -> Vec<u8> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let raw = wc_key_bytes(vm, key_oid, "\0ck_raw")
+    if wc_is_argon2_alg(alg_name) {
+        let ao = wc_require_alg_obj(mut vm, alg_opt, "Argon2Params must be an object")?
+        let nonce_v = dom_get_member(mut vm, mut web, mut dom, ao, "nonce")?
+        let nonce = wc_extract_buffer_source(mut vm, mut web, nonce_v)?
+        let p_v = dom_get_member(mut vm, mut web, mut dom, ao, "parallelism")?
+        let p = wc_enforce_range_u32(mut vm, mut web, p_v, mut dom)?.to_u32()
+        let m_v = dom_get_member(mut vm, mut web, mut dom, ao, "memory")?
+        let m = wc_enforce_range_u32(mut vm, mut web, m_v, mut dom)?.to_u32()
+        let t_v = dom_get_member(mut vm, mut web, mut dom, ao, "passes")?
+        let t = wc_enforce_range_u32(mut vm, mut web, t_v, mut dom)?.to_u32()
+        let secret = wc_opt_buffer_member(mut vm, mut web, ao, "secretValue", mut dom)?; let ad = wc_opt_buffer_member(mut vm, mut web, ao, "associatedData", mut dom)?
+        let .Some(bits) = length_opt else { fail wc_dom_err(mut vm, mut web, "OperationError", "Argon2 requires a non-null length") }
+        if bits == 0 || bits % 8 != 0 || bits / 8 < 4 { fail wc_dom_err(mut vm, mut web, "OperationError", "Invalid Argon2 output length") }
+        let variant = if alg_name == "Argon2d" { std.crypto.Argon2Variant.Argon2d } else if alg_name == "Argon2i" { std.crypto.Argon2Variant.Argon2i } else { std.crypto.Argon2Variant.Argon2id }
+        return std.crypto.argon2(raw, nonce, secret, ad, std.crypto.Argon2Params { mem_kib: m, iterations: t, parallelism: p, variant }, bits / 8) catch { _ => fail wc_dom_err(mut vm, mut web, "OperationError", "Argon2 derivation failed") }
+    }
+    let ao = wc_require_alg_obj(mut vm, alg_opt, if alg_name == "HKDF" { "HkdfParams must be an object" } else { "Pbkdf2Params must be an object" })?
+    let hash_name = wc_get_hash_name(mut vm, mut web, ao, mut dom)?
+    let salt_v = dom_get_member(mut vm, mut web, mut dom, ao, "salt")?
+    let salt = wc_extract_buffer_source(mut vm, mut web, salt_v)?
+    if alg_name == "HKDF" {
+        let info_v = dom_get_member(mut vm, mut web, mut dom, ao, "info")?
+        let info = wc_extract_buffer_source(mut vm, mut web, info_v)?
+        let .Some(bits) = length_opt else { fail wc_dom_err(mut vm, mut web, "OperationError", "HKDF requires a non-null length") }
+        if bits % 8 != 0 { fail wc_dom_err(mut vm, mut web, "OperationError", "HKDF length must be a multiple of 8") }
+        return web_crypto.wc_hkdf_derive(hash_name, raw, salt, info, bits / 8) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) }
+    }
+    let iv = dom_get_member(mut vm, mut web, mut dom, ao, "iterations")?; if iv is .Undefined { fail wc_type_err(mut vm, "Missing required PBKDF2 'iterations'") }
+    let iterations = wc_enforce_range_u32(mut vm, mut web, iv, mut dom)?
+    let .Some(bits) = length_opt else { fail wc_dom_err(mut vm, mut web, "OperationError", "PBKDF2 requires a non-null length") }
+    if bits % 8 != 0 { fail wc_dom_err(mut vm, mut web, "OperationError", "PBKDF2 length must be a multiple of 8") }
+    web_crypto.wc_pbkdf2_derive(hash_name, raw, salt, iterations.to_u32(), bits / 8) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) }
+}
+
+priv fn wc_derive_dh(mut vm: web_js.Vm, mut web: WebState, alg_name: str, alg_opt: Option<web_js.Value>, key_oid: web_js.ObjId, length_opt: Option<u64>, mut dom: web_html.Arena) -> Vec<u8> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    wc_require_key_type(mut vm, mut web, key_oid, "private", "$alg_name deriveBits requires a private key")?
+    let peer_oid = wc_require_crypto_key(mut vm, dom_get_member(mut vm, mut web, mut dom, wc_require_alg_obj(mut vm, alg_opt, "EcdhKeyDeriveParams must be an object")?, "public")?)?
+    if heap_own_str(vm.heap, peer_oid, "\0ck_alg_name") != alg_name || heap_own_str(vm.heap, peer_oid, "\0ck_type") != "public" {
+        fail wc_dom_err(mut vm, mut web, "InvalidAccessError", "$alg_name public parameter must be a matching public CryptoKey")
+    }
+    let priv_b = wc_key_bytes(vm, key_oid, "\0ck_raw"); let peer_b = wc_key_bytes(vm, peer_oid, "\0ck_raw")
+    let secret = if alg_name == "X25519" {
+        let karr: [u8; 32] = [0u8; 32]; let parr: [u8; 32] = [0u8; 32]; for i in 0..32 { karr[i] = priv_b[i]; parr[i] = peer_b[i] }
+        web_crypto.wc_slice_vec(std.crypto.x25519_shared(karr, parr) catch { _ => fail wc_dom_err(mut vm, mut web, "OperationError", "X25519 shared secret is all-zero") }, 0, 32)
+    } else if alg_name == "X448" {
+        let s = web_crypto.wc_x448(priv_b, peer_b) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) }
+        if (for b in s { if b != 0u8 { break false } } else { true }) { fail wc_dom_err(mut vm, mut web, "OperationError", "X448 shared secret is all-zero") }
+        s
+    } else {
+        let curve = heap_own_str(vm.heap, key_oid, "\0ck_curve")
+        if heap_own_str(vm.heap, peer_oid, "\0ck_curve") != curve { fail wc_dom_err(mut vm, mut web, "InvalidAccessError", "ECDH public key curve mismatch") }
+        web_crypto.wc_ecdh_derive(curve, priv_b, peer_b) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) }
+    }
+    let .Some(bits) = length_opt else { return secret }
+    if bits == 0 { return [] }
+    if bits > secret.len() * 8 { fail wc_dom_err(mut vm, mut web, "OperationError", "Requested derived length exceeds secret length") }
+    let nbytes = (bits + 7) / 8; let out = web_crypto.wc_slice_vec(secret, 0, nbytes)
+    let rem = bits % 8; if rem != 0 { out[nbytes - 1] = out[nbytes - 1] & (0xFFu8 << (8u8 - rem.to_u8())) }
+    out
+}
+
+priv fn wc_derive_bits_impl(mut vm: web_js.Vm, mut web: WebState, alg_val: web_js.Value, key_oid: web_js.ObjId, length_opt: Option<u64>, req_usage: str, mut dom: web_html.Arena) -> Vec<u8> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let (alg_name, alg_opt) = wc_get_alg_name(mut vm, mut web, alg_val, mut dom)?
+    wc_require_key_for_op(mut vm, mut web, key_oid, alg_name, req_usage)?
+    if alg_name == "HKDF" || alg_name == "PBKDF2" || wc_is_argon2_alg(alg_name) { return wc_derive_kdf(mut vm, mut web, alg_name, alg_opt, key_oid, length_opt, mut dom)? }
+    if alg_name == "X25519" || alg_name == "X448" || alg_name == "ECDH" { return wc_derive_dh(mut vm, mut web, alg_name, alg_opt, key_oid, length_opt, mut dom)? }
+    fail wc_dom_err(mut vm, mut web, "NotSupportedError", "deriveBits not supported for $alg_name")
+}
+
+priv fn wc_op_derive_key(mut vm: web_js.Vm, mut web: WebState, args: [web_js.Value], mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    wc_require_args(mut vm, args, 5, "SubtleCrypto.deriveKey requires 5 arguments")?
+    let base_oid = wc_require_crypto_key(mut vm, args[1])?; let (dk_name, dk_opt) = wc_get_alg_name(mut vm, mut web, args[2], mut dom)?
+    let extractable = args[3].is_truthy(vm.heap); let _ = wc_read_usages(mut vm, mut web, args[4], mut dom)?
+    let key_len_opt: Option<u64> = if wc_is_aes_alg(dk_name) {
+        let dobj = wc_require_alg_obj(mut vm, dk_opt, "AesDerivedKeyParams must be an object")?
+        let lv = dom_get_member(mut vm, mut web, mut dom, dobj, "length")?
+        let bits = wc_enforce_range_u32(mut vm, mut web, lv, mut dom)?
+        if bits != 128 && bits != 192 && bits != 256 { fail wc_dom_err(mut vm, mut web, "OperationError", "Invalid AES derived key length") }
+        .Some(bits)
+    } else if dk_name == "ChaCha20-Poly1305" { .Some(256) } else if dk_name == "KMAC128" || dk_name == "KMAC256" {
+        let def_b: u64 = if dk_name == "KMAC128" { 128 } else { 256 }
+        let bits = if dk_opt is .Some(dobj) { wc_opt_u32_member(mut vm, mut web, dobj, "length", mut dom)? ?? def_b } else { def_b }
+        if bits == 0 { fail wc_dom_err(mut vm, mut web, "OperationError", "KMAC derived key length must be > 0") }; .Some(bits)
+    } else if dk_name == "HMAC" {
+        let dobj = wc_require_alg_obj(mut vm, dk_opt, "HmacImportParams must be an object")?
+        let bits = wc_opt_u32_member(mut vm, mut web, dobj, "length", mut dom)? ?? (web_crypto.wc_hash_block_len(wc_get_hash_name(mut vm, mut web, dobj, mut dom)?) * 8)
+        if bits == 0 { fail wc_dom_err(mut vm, mut web, "OperationError", "HMAC derived key length must be > 0") }; .Some(bits)
+    } else if dk_name == "HKDF" || dk_name == "PBKDF2" { .None } else { fail wc_dom_err(mut vm, mut web, "NotSupportedError", "deriveKey target algorithm not supported: $dk_name") }
+    let derived = wc_derive_bits_impl(mut vm, mut web, args[0], base_oid, key_len_opt, "deriveKey", mut dom)?
+    let raw_fmt = if dk_name == "ChaCha20-Poly1305" || dk_name == "AES-OCB" || dk_name == "KMAC128" || dk_name == "KMAC256" { "raw-secret" } else { "raw" }
+    wc_op_import_key(mut vm, mut web, [webapi_idl_str_val(mut vm, raw_fmt), wc_ab_val(mut vm, move derived), args[2], .Bool(extractable), args[4]], mut dom)?
+}
+
+priv fn wc_op_wrap_or_unwrap(mut vm: web_js.Vm, mut web: WebState, args: [web_js.Value], is_wrap: bool, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    wc_require_args(mut vm, args, if is_wrap { 4 } else { 7 }, if is_wrap { "SubtleCrypto.wrapKey requires 4 arguments" } else { "SubtleCrypto.unwrapKey requires 7 arguments" })?
+    let fmt = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    if is_wrap {
+        let key_oid = wc_require_crypto_key(mut vm, args[1])?; let wrap_oid = wc_require_crypto_key(mut vm, args[2])?
+        let (wa_name, _) = wc_get_alg_name(mut vm, mut web, args[3], mut dom)?
+        wc_require_key_for_op(mut vm, mut web, wrap_oid, wa_name, "wrapKey")?
+        let exported = wc_op_export_key_impl(mut vm, mut web, fmt, key_oid)?
+        let plain: Vec<u8> = if fmt == "jwk" {
+            let js = ""; let so: Vec<web_js.ObjId> = []; let sa: Vec<web_js.ArrId> = []
+            web_js.json_stringify_val(exported, mut vm.heap, mut js, mut so, mut sa)?; std.bytes.of_str(js)
+        } else { wc_extract_buffer_source(mut vm, mut web, exported)? }
+        return wc_ab_val(mut vm, wc_crypt_impl_val(mut vm, mut web, true, "wrapKey", args[3], wrap_oid, .None, plain, mut dom)?)
+    }
+    let wrapped = wc_extract_buffer_source(mut vm, mut web, args[1])?; let unwrap_oid = wc_require_crypto_key(mut vm, args[2])?
+    let plain = wc_crypt_impl_val(mut vm, mut web, false, "unwrapKey", args[3], unwrap_oid, .None, wrapped, mut dom)?
+    let kd: web_js.Value = if fmt == "jwk" {
+        let s = std.text.from_utf8(plain) catch { _ => fail wc_dom_err(mut vm, mut web, "DataError", "Unwrapped JWK is not valid UTF-8") }
+        web_js.json_parse(s, mut vm.heap) catch { _ => fail wc_dom_err(mut vm, mut web, "DataError", "Unwrapped JWK is not valid JSON") }
+    } else { wc_ab_val(mut vm, move plain) }
+    wc_op_import_key(mut vm, mut web, [args[0], kd, args[4], args[5], args[6]], mut dom)?
+}
+
+priv fn wc_op_get_public_key(mut vm: web_js.Vm, mut web: WebState, args: [web_js.Value], mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    wc_require_args(mut vm, args, 2, "SubtleCrypto.getPublicKey requires 2 arguments")?
+    let key_oid = wc_require_crypto_key(mut vm, args[0])?; let usages = wc_read_usages(mut vm, mut web, args[1], mut dom)?
+    let alg_name = heap_own_str(vm.heap, key_oid, "\0ck_alg_name")
+    if !wc_is_okp_alg(alg_name) && alg_name != "ECDSA" && alg_name != "ECDH" && !wc_is_rsa_alg(alg_name) && !web_crypto.pqc_is_kem(alg_name) && !web_crypto.pqc_is_ml_dsa(alg_name) {
+        fail wc_dom_err(mut vm, mut web, "NotSupportedError", "getPublicKey not supported for $alg_name")
+    }
+    wc_require_key_type(mut vm, mut web, key_oid, "private", "getPublicKey requires a private key")?
+    if wc_is_rsa_alg(alg_name) {
+        let rsa_pub_a: Vec<str> = if alg_name == "RSA-OAEP" { ["encrypt", "wrapKey"] } else { ["verify"] }
+        wc_validate_usages(mut vm, mut web, usages, rsa_pub_a)?
+        let mat = wc_key_rsa_mat(vm, key_oid); let pub_mat = web_crypto.RsaKeyMat { n: mat.n, e: mat.e, d: [], p: [], q: [], dp: [], dq: [], qi: [] }
+        let pk = wc_alloc_crypto_key(mut vm, "public", true, alg_name, heap_own_str(vm.heap, key_oid, "\0ck_hash"), "", heap_own_num(vm.heap, key_oid, "\0ck_bits", 0.0).to_u64(), pub_mat.e, usages, [], [])
+        wc_set_rsa_mat(mut vm, pk, pub_mat); return .Object(pk)
+    }
+    let pub_a: Vec<str> = if web_crypto.pqc_is_kem(alg_name) { ["encapsulateBits", "encapsulateKey"] } else if alg_name == "X25519" || alg_name == "X448" || alg_name == "ECDH" { [] } else { ["verify"] }
+    wc_validate_usages(mut vm, mut web, usages, pub_a)?
+    let curve = if alg_name == "ECDSA" || alg_name == "ECDH" { heap_own_str(vm.heap, key_oid, "\0ck_curve") } else { "" }
+    let kbits = if wc_is_okp_alg(alg_name) { web_crypto.okp_key_byte_len(alg_name) * 8 } else { 0 }
+    .Object(wc_alloc_crypto_key(mut vm, "public", true, alg_name, "", curve, kbits, [], usages, wc_key_bytes(vm, key_oid, "\0ck_pub"), []))
+}
+
+priv fn wc_op_kem(mut vm: web_js.Vm, mut web: WebState, args: [web_js.Value], is_encap: bool, as_key: bool, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let op_name = if is_encap { if as_key { "encapsulateKey" } else { "encapsulateBits" } } else { if as_key { "decapsulateKey" } else { "decapsulateBits" } }
+    let min_a: u64 = if is_encap { if as_key { 5 } else { 2 } } else { if as_key { 6 } else { 3 } }
+    wc_require_args(mut vm, args, min_a, "SubtleCrypto.$op_name requires $min_a arguments")?
+    let (alg_name, _) = wc_get_alg_name(mut vm, mut web, args[0], mut dom)?
+    if !web_crypto.pqc_is_kem(alg_name) { fail wc_dom_err(mut vm, mut web, "NotSupportedError", "$op_name not supported for $alg_name") }
+    let key_oid = wc_require_crypto_key(mut vm, args[1])?
+    let ct_in = if is_encap { [] } else { wc_extract_buffer_source(mut vm, mut web, args[2])? }
+    wc_require_key_for_op(mut vm, mut web, key_oid, alg_name, op_name)?
+    wc_require_key_type(mut vm, mut web, key_oid, if is_encap { "public" } else { "private" }, "Key cannot be used for $op_name")?
+    let kraw = wc_key_bytes(vm, key_oid, "\0ck_raw")
+    if is_encap {
+        let rng = wc_begin_rng(vm)
+        let enc_res = if web_crypto.pqc_is_ml_kem(alg_name) { try web_crypto.wc_mlkem_encapsulate(mut rng, alg_name, kraw) } else { try web_crypto.wc_hybrid_kem_encapsulate(mut rng, alg_name, kraw) }
+        wc_commit_rng(mut vm, rng)
+        let (ct, ss) = match enc_res { .Ok(v) => v, .Err(e) => fail wc_math_err_to_op(mut vm, mut web, e) }
+        let sk_v = if as_key { wc_op_import_key(mut vm, mut web, [webapi_idl_str_val(mut vm, "raw-secret"), wc_ab_val(mut vm, move ss), args[2], args[3], args[4]], mut dom)? } else { wc_ab_val(mut vm, move ss) }
+        let res = vm.heap.alloc_object(); vm.heap.set_prop(res, "ciphertext", wc_ab_val(mut vm, move ct)); vm.heap.set_prop(res, "sharedKey", sk_v)
+        return .Object(res)
+    }
+    let ss = if web_crypto.pqc_is_ml_kem(alg_name) { web_crypto.wc_mlkem_decapsulate(alg_name, kraw, ct_in) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) } }
+        else { web_crypto.wc_hybrid_kem_decapsulate(alg_name, kraw, ct_in) catch { e => fail wc_math_err_to_op(mut vm, mut web, e) } }
+    if as_key { wc_op_import_key(mut vm, mut web, [webapi_idl_str_val(mut vm, "raw-secret"), wc_ab_val(mut vm, move ss), args[3], args[4], args[5]], mut dom)? } else { wc_ab_val(mut vm, move ss) }
+}
+
+// --- SubtleCrypto.supports() ---
+priv fn wc_supports_is_exportable(a: str) -> bool {
+    wc_is_aes_alg(a) || a == "ChaCha20-Poly1305" || a == "HMAC" || a == "KMAC128" || a == "KMAC256" || a == "ECDSA" || a == "ECDH" || wc_is_okp_alg(a) || wc_is_rsa_alg(a) || web_crypto.pqc_is_kem(a) || web_crypto.pqc_is_ml_dsa(a)
+}
+
+priv fn wc_supports_check_opt_hash(mut vm: web_js.Vm, mut web: WebState, ao: web_js.Value, mut dom: web_html.Arena) needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if !(dom_get_member(mut vm, mut web, mut dom, ao, "hash")? is .Undefined) { let _ = wc_get_hash_name(mut vm, mut web, ao, mut dom)? }
+}
+
+priv fn wc_supports_check_opt_curve(mut vm: web_js.Vm, mut web: WebState, alg_opt: Option<web_js.Value>, mut dom: web_html.Arena) -> bool needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let .Some(ao) = alg_opt else { return true }
+    let cv = dom_get_member(mut vm, mut web, mut dom, ao, "namedCurve")?
+    if cv is .Undefined { return true }
+    let cs = dom_to_string_vm(mut vm, mut web, mut dom, cv)?; cs == "P-256" || cs == "P-384" || cs == "P-521"
+}
+
+priv fn wc_supports_derived_key_bits(mut vm: web_js.Vm, mut web: WebState, dk_val: web_js.Value, mut dom: web_html.Arena) -> Option<u64> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let (dk_name, dk_opt) = wc_get_alg_name(mut vm, mut web, dk_val, mut dom)?
+    if wc_is_aes_alg(dk_name) {
+        let b = if dk_opt is .Some(dobj) { wc_opt_u32_member(mut vm, mut web, dobj, "length", mut dom)? ?? 128 } else { 128 }
+        return if b == 128 || b == 192 || b == 256 { .Some(b) } else { .None }
+    }
+    if dk_name == "ChaCha20-Poly1305" { return .Some(256) }
+    if dk_name == "KMAC128" || dk_name == "KMAC256" {
+        let def_b: u64 = if dk_name == "KMAC128" { 128 } else { 256 }
+        let b = if dk_opt is .Some(dobj) { wc_opt_u32_member(mut vm, mut web, dobj, "length", mut dom)? ?? def_b } else { def_b }
+        return if b == 0 { .None } else { .Some(b) }
+    }
+    if dk_name == "HMAC" {
+        let .Some(dobj) = dk_opt else { return .Some(web_crypto.wc_hash_block_len("SHA-256") * 8) }
+        let hname = if dom_get_member(mut vm, mut web, mut dom, dobj, "hash")? is .Undefined { "SHA-256" } else { wc_get_hash_name(mut vm, mut web, dobj, mut dom)? }
+        let bits = wc_opt_u32_member(mut vm, mut web, dobj, "length", mut dom)? ?? (web_crypto.wc_hash_block_len(hname) * 8)
+        return if bits == 0 { .None } else { .Some(bits) }
+    }
+    if dk_name == "HKDF" || dk_name == "PBKDF2" { .Some(0) } else { .None }
+}
+
+priv fn wc_supports_digest_or_sign(mut vm: web_js.Vm, mut web: WebState, op: str, alg_name: str, alg_opt: Option<web_js.Value>, mut dom: web_html.Arena) -> bool needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if op == "digest" {
+        return match alg_name {
+            "SHA-1" | "SHA-256" | "SHA-384" | "SHA-512" | "SHA3-256" | "SHA3-384" | "SHA3-512" => true
+            "cSHAKE128" | "cSHAKE256" | "KT128" | "KT256" => match alg_opt { .Some(ao) => (wc_opt_u32_member(mut vm, mut web, ao, "outputLength", mut dom)? ?? 0) % 8 == 0, .None => true }
+            "TurboSHAKE128" | "TurboSHAKE256" => {
+                let .Some(ao) = alg_opt else { return true }
+                if (wc_opt_u32_member(mut vm, mut web, ao, "outputLength", mut dom)? ?? 0) % 8 != 0 { return false }
+                match wc_opt_u8_member(mut vm, mut web, ao, "domainSeparation", mut dom)? { .Some(ds) => ds >= 0x01 && ds <= 0x7F, .None => true }
+            }
+            _ => false
+        }
+    }
+    if alg_name == "ECDSA" { if alg_opt is .Some(ao) { wc_supports_check_opt_hash(mut vm, mut web, ao, mut dom)? }; return true }
+    if alg_name == "KMAC128" || alg_name == "KMAC256" { return match alg_opt { .Some(ao) => (wc_opt_u32_member(mut vm, mut web, ao, "outputLength", mut dom)? ?? 0) % 8 == 0, .None => true } }
+    if alg_name == "Ed448" || web_crypto.pqc_is_ml_dsa(alg_name) { return wc_opt_context_bytes(mut vm, mut web, alg_opt, mut dom)?.len() <= 255 }
+    alg_name == "HMAC" || alg_name == "Ed25519" || alg_name == "RSASSA-PKCS1-v1_5" || alg_name == "RSA-PSS"
+}
+
+priv fn wc_supports_import_key(mut vm: web_js.Vm, mut web: WebState, alg_name: str, alg_opt: Option<web_js.Value>, mut dom: web_html.Arena) -> bool needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if alg_name == "HMAC" { if alg_opt is .Some(ao) { wc_supports_check_opt_hash(mut vm, mut web, ao, mut dom)?; return (wc_opt_u32_member(mut vm, mut web, ao, "length", mut dom)? ?? 1) != 0 }; return true }
+    if alg_name == "KMAC128" || alg_name == "KMAC256" { return match alg_opt { .Some(ao) => (wc_opt_u32_member(mut vm, mut web, ao, "length", mut dom)? ?? 1) != 0, .None => true } }
+    if wc_is_rsa_alg(alg_name) { if alg_opt is .Some(ao) { wc_supports_check_opt_hash(mut vm, mut web, ao, mut dom)? }; return true }
+    if alg_name == "ECDSA" || alg_name == "ECDH" { return wc_supports_check_opt_curve(mut vm, mut web, alg_opt, mut dom)? }
+    wc_is_aes_alg(alg_name) || alg_name == "HKDF" || alg_name == "PBKDF2" || wc_is_okp_alg(alg_name) || alg_name == "ChaCha20-Poly1305" || wc_is_argon2_alg(alg_name) || web_crypto.pqc_is_kem(alg_name) || web_crypto.pqc_is_ml_dsa(alg_name)
+}
+
+priv fn wc_supports_generate_key(mut vm: web_js.Vm, mut web: WebState, alg_name: str, alg_opt: Option<web_js.Value>, mut dom: web_html.Arena) -> bool needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if alg_name == "HMAC" { if alg_opt is .Some(ao) { wc_supports_check_opt_hash(mut vm, mut web, ao, mut dom)?; return (wc_opt_u32_member(mut vm, mut web, ao, "length", mut dom)? ?? 1) != 0 }; return true }
+    if alg_name == "ECDSA" || alg_name == "ECDH" { return wc_supports_check_opt_curve(mut vm, mut web, alg_opt, mut dom)? }
+    if wc_is_aes_alg(alg_name) { let b = if alg_opt is .Some(ao) { wc_opt_u32_member(mut vm, mut web, ao, "length", mut dom)? ?? 128 } else { 128 }; return b == 128 || b == 192 || b == 256 }
+    if alg_name == "KMAC128" || alg_name == "KMAC256" { return match alg_opt { .Some(ao) => match wc_opt_u32_member(mut vm, mut web, ao, "length", mut dom)? { .Some(b) => b > 0 && b % 8 == 0, .None => true }, .None => true } }
+    if wc_is_rsa_alg(alg_name) {
+        let .Some(ao) = alg_opt else { return true }
+        wc_supports_check_opt_hash(mut vm, mut web, ao, mut dom)?
+        if wc_opt_u32_member(mut vm, mut web, ao, "modulusLength", mut dom)? is .Some(mb) && (mb < 256 || mb > 16384 || mb % 8 != 0) { return false }
+        let pev = dom_get_member(mut vm, mut web, mut dom, ao, "publicExponent")?
+        if !(pev is .Undefined) { let pebi = web_crypto.bi_from_be_bytes(wc_extract_buffer_source(mut vm, mut web, pev)?); if pebi != std.bigint.BigInt.from_u64(3) && pebi != std.bigint.BigInt.from_u64(65537) { return false } }
+        return true
+    }
+    wc_is_okp_alg(alg_name) || alg_name == "ChaCha20-Poly1305" || web_crypto.pqc_is_kem(alg_name) || web_crypto.pqc_is_ml_dsa(alg_name)
+}
+
+priv fn wc_supports_crypt_params(mut vm: web_js.Vm, mut web: WebState, alg_name: str, ao: web_js.Value, mut dom: web_html.Arena) -> bool needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    match alg_name {
+        "AES-CBC" => (wc_opt_buf_len(mut vm, mut web, ao, "iv", mut dom)? ?? 16) == 16
+        "AES-CTR" => (wc_opt_buf_len(mut vm, mut web, ao, "counter", mut dom)? ?? 16) == 16 && { let l = wc_opt_u8_member(mut vm, mut web, ao, "length", mut dom)? ?? 64u8; l > 0u8 && l <= 128u8 }
+        "AES-GCM" => (wc_opt_buf_len(mut vm, mut web, ao, "iv", mut dom)? ?? 12) != 0 && (match wc_opt_u8_member(mut vm, mut web, ao, "tagLength", mut dom)? ?? 128u8 { 32u8 | 64u8 | 96u8 | 104u8 | 112u8 | 120u8 | 128u8 => true, _ => false })
+        "AES-OCB" => { let il = wc_opt_buf_len(mut vm, mut web, ao, "iv", mut dom)? ?? 12; let tb = wc_opt_u8_member(mut vm, mut web, ao, "tagLength", mut dom)? ?? 128u8; il > 0 && il <= 15 && (tb == 64u8 || tb == 96u8 || tb == 128u8) }
+        _ => (wc_opt_buf_len(mut vm, mut web, ao, "iv", mut dom)? ?? 12) == 12 && (wc_opt_u8_member(mut vm, mut web, ao, "tagLength", mut dom)? ?? 128u8) == 128u8
+    }
+}
+
+priv fn wc_supports_crypt(mut vm: web_js.Vm, mut web: WebState, op: str, alg_name: str, alg_opt: Option<web_js.Value>, args: [web_js.Value], mut dom: web_html.Arena) -> bool needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if (op == "wrapKey" || op == "unwrapKey") && args.len >= 3 && !(args[2] is .Undefined) {
+        let sub_op = if op == "wrapKey" { "exportKey" } else { "importKey" }
+        if !wc_op_supports_static_inner(mut vm, mut web, sub_op, [webapi_idl_str_val(mut vm, sub_op), args[2]], mut dom)? { return false }
+    }
+    if alg_name == "AES-KW" { return op == "wrapKey" || op == "unwrapKey" }
+    if alg_name == "RSA-OAEP" { return true }
+    if alg_name != "AES-CBC" && alg_name != "AES-CTR" && alg_name != "AES-GCM" && alg_name != "AES-OCB" && alg_name != "ChaCha20-Poly1305" { return false }
+    match alg_opt { .Some(ao) => wc_supports_crypt_params(mut vm, mut web, alg_name, ao, mut dom)?, .None => true }
+}
+
+priv fn wc_supports_derive_dh(mut vm: web_js.Vm, mut web: WebState, op: str, alg_name: str, alg_opt: Option<web_js.Value>, len_opt: Option<u64>, dk_opt: Option<u64>, mut dom: web_html.Arena) -> bool needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let max_b: u64 = if alg_name == "X25519" { 256 } else if alg_name == "X448" { 448 } else { 528 }
+    if alg_opt is .Some(ao) {
+        let pv = dom_get_member(mut vm, mut web, mut dom, ao, "public")?
+        if !(pv is .Undefined) {
+            let peer_oid = wc_require_crypto_key(mut vm, pv)?
+            if heap_own_str(vm.heap, peer_oid, " ck_type") != "public" || heap_own_str(vm.heap, peer_oid, " ck_alg_name") != alg_name { return false }
+            if alg_name == "ECDH" { max_b = match heap_own_str(vm.heap, peer_oid, " ck_curve") { "P-256" => 256, "P-384" => 384, "P-521" => 528, _ => return false } }
+        }
+    }
+    match (if op == "deriveBits" { len_opt } else { dk_opt }) { .Some(b) => b <= max_b, .None => true }
+}
+
+priv fn wc_supports_derive(mut vm: web_js.Vm, mut web: WebState, op: str, alg_name: str, alg_opt: Option<web_js.Value>, args: [web_js.Value], mut dom: web_html.Arena) -> bool needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let len_opt: Option<u64> = if op == "deriveBits" && args.len >= 3 && !(args[2] is .Undefined) && !(args[2] is .Null) { .Some(wc_enforce_range_u32(mut vm, mut web, args[2], mut dom)?) } else { .None }
+    let dk_opt: Option<u64> = if op == "deriveKey" && args.len >= 3 && !(args[2] is .Undefined) {
+        let .Some(b) = wc_supports_derived_key_bits(mut vm, mut web, args[2], mut dom)? else { return false }; .Some(b)
+    } else { .None }
+    if alg_name == "HKDF" {
+        let .Some(ao) = alg_opt else { return true }
+        let max_b = 255 * web_crypto.wc_hash_len(wc_get_hash_name(mut vm, mut web, ao, mut dom)?) * 8
+        return if op == "deriveBits" { match len_opt { .Some(b) => b % 8 == 0 && b <= max_b, .None => false } } else { match dk_opt { .Some(db) => db <= max_b, .None => true } }
+    }
+    if alg_name == "PBKDF2" {
+        let .Some(ao) = alg_opt else { return true }
+        let _ = wc_get_hash_name(mut vm, mut web, ao, mut dom)?
+        if (wc_opt_u32_member(mut vm, mut web, ao, "iterations", mut dom)? ?? 1) == 0 { return false }
+        return if op == "deriveBits" { match len_opt { .Some(b) => b % 8 == 0, .None => false } } else { true }
+    }
+    if alg_name == "ECDH" || alg_name == "X25519" || alg_name == "X448" { return wc_supports_derive_dh(mut vm, mut web, op, alg_name, alg_opt, len_opt, dk_opt, mut dom)? }
+    if wc_is_argon2_alg(alg_name) { return if op == "deriveBits" && alg_opt.is_some() { match len_opt { .Some(b) => b > 0 && b % 8 == 0 && b / 8 >= 4, .None => false } } else { true } }
+    false
+}
+
+priv fn wc_supports_kem_key(mut vm: web_js.Vm, mut web: WebState, alg_name: str, args: [web_js.Value], mut dom: web_html.Arena) -> bool needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if !web_crypto.pqc_is_kem(alg_name) { return false }
+    if args.len < 3 || args[2] is .Undefined { return true }
+    let (dk_name, dk_opt) = wc_get_alg_name(mut vm, mut web, args[2], mut dom)?
+    if !wc_is_aes_alg(dk_name) && dk_name != "ChaCha20-Poly1305" && dk_name != "HMAC" && dk_name != "KMAC128" && dk_name != "KMAC256" && dk_name != "HKDF" && dk_name != "PBKDF2" && !wc_is_argon2_alg(dk_name) { return false }
+    let .Some(dobj) = dk_opt else { return true }
+    if dk_name == "HMAC" { wc_supports_check_opt_hash(mut vm, mut web, dobj, mut dom)? }
+    if dk_name == "HMAC" || dk_name == "KMAC128" || dk_name == "KMAC256" || wc_is_aes_alg(dk_name) { return (wc_opt_u32_member(mut vm, mut web, dobj, "length", mut dom)? ?? 256) == 256 }
+    true
+}
+
+priv fn wc_op_supports_static_inner(mut vm: web_js.Vm, mut web: WebState, op: str, args: [web_js.Value], mut dom: web_html.Arena) -> bool needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let (alg_name, alg_opt) = wc_get_alg_name(mut vm, mut web, args[1], mut dom)?
+    match op {
+        "digest" | "sign" | "verify" => wc_supports_digest_or_sign(mut vm, mut web, op, alg_name, alg_opt, mut dom)?
+        "generateKey" => wc_supports_generate_key(mut vm, mut web, alg_name, alg_opt, mut dom)?
+        "importKey" => wc_supports_import_key(mut vm, mut web, alg_name, alg_opt, mut dom)?
+        "exportKey" => wc_supports_is_exportable(alg_name)
+        "encrypt" | "decrypt" | "wrapKey" | "unwrapKey" => wc_supports_crypt(mut vm, mut web, op, alg_name, alg_opt, args, mut dom)?
+        "deriveBits" | "deriveKey" => wc_supports_derive(mut vm, mut web, op, alg_name, alg_opt, args, mut dom)?
+        "encapsulateBits" | "decapsulateBits" => web_crypto.pqc_is_kem(alg_name)
+        "encapsulateKey" | "decapsulateKey" => wc_supports_kem_key(mut vm, mut web, alg_name, args, mut dom)?
+        "getPublicKey" => wc_is_okp_alg(alg_name) || alg_name == "ECDSA" || alg_name == "ECDH" || wc_is_rsa_alg(alg_name) || web_crypto.pqc_is_kem(alg_name) || web_crypto.pqc_is_ml_dsa(alg_name)
+        _ => false
+    }
+}
+
+// Native Dispatcher (2400..2449)
+
+priv fn wc_op_get_random_values(mut vm: web_js.Vm, mut web: WebState, args: [web_js.Value]) -> web_js.Value fails { web_js.ExecError } {
+    wc_require_args(mut vm, args, 1, "getRandomValues requires 1 argument")?
+    let .Uint8Array(uid) = args[0] else { fail wc_dom_err(mut vm, mut web, "TypeMismatchError", "getRandomValues requires an integer TypedArray") }
+    let uidx = uid.raw.to_u64()
+    if uidx >= vm.heap.uint8_arrays.len() || !vm.heap.uint8_arrays[uidx].alive { fail wc_dom_err(mut vm, mut web, "TypeMismatchError", "Invalid TypedArray") }
+    let u = vm.heap.uint8_arrays[uidx]
+    if u.kind == .Float16 || u.kind == .Float32 || u.kind == .Float64 { fail wc_dom_err(mut vm, mut web, "TypeMismatchError", "getRandomValues does not accept float TypedArrays") }
+    let bidx = u.buffer.raw.to_u64()
+    if bidx >= vm.heap.array_buffers.len() || !vm.heap.array_buffers[bidx].alive || vm.heap.array_buffers[bidx].detached { return args[0] }
+    let total = vm.heap.array_buffers[bidx].bytes.len(); let start = u.byte_offset
+    let byte_len = if u.is_auto_length { if total > start { total - start } else { 0u64 } } else { u.length * u.kind.byte_size() }
+    if byte_len > 65536 { fail wc_dom_err(mut vm, mut web, "QuotaExceededError", "The ArrayBufferView's byte length ($byte_len) exceeds 65536.") }
+    let end = std.num.min(start + byte_len, total)
+    if end > start { let rbytes = wc_vm_random_vec(mut vm, end - start); for i in 0..(end - start) { vm.heap.array_buffers[bidx].bytes[start + i] = rbytes[i] } }
+    args[0]
+}
+
+priv fn wc_op_random_uuid(mut vm: web_js.Vm) -> web_js.Value {
+    let bytes = wc_vm_random_vec(mut vm, 16)
+    bytes[6] = (bytes[6] & 0x0Fu8) | 0x40u8; bytes[8] = (bytes[8] & 0x3Fu8) | 0x80u8
+    let hex = "0123456789abcdef"; let out = std.bytes.Bytes.with_capacity(36)
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push_byte('-') }
+        let b = bytes[i]; out.push_byte(hex.byte(((b >> 4u8) & 0x0Fu8).to_u64())); out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+    }
+    webapi_idl_str_val(mut vm, out.to_str() ?? "")
+}
+
+priv fn wc_call_crypto_sync_native(mut vm: web_js.Vm, mut web: WebState, native_id: u32, receiver: web_js.Value, args: [web_js.Value], mut dom: web_html.Arena) -> Option<web_js.Value> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    match native_id {
+        NAT_CRYPTO_CTOR | NAT_SUBTLE_CTOR | NAT_CRYPTO_KEY_CTOR => fail wc_type_err(mut vm, "Illegal constructor")
+        NAT_CRYPTO_SUBTLE_GET => { if receiver is .Object(oid) && vm.heap.get_own_prop(oid, "\0subtle_inst") is .Some(sv) { .Some(sv) } else { fail wc_type_err(mut vm, "Illegal invocation") } }
+        NAT_CRYPTO_GET_RANDOM_VALUES => .Some(wc_op_get_random_values(mut vm, mut web, args)?)
+        NAT_CRYPTO_RANDOM_UUID => .Some(wc_op_random_uuid(mut vm))
+        NAT_CRYPTO_KEY_TYPE_GET => .Some(vm.heap.get_own_prop(wc_require_crypto_key(mut vm, receiver)?, "\0ck_type") ?? .Undefined)
+        NAT_CRYPTO_KEY_EXT_GET => .Some(vm.heap.get_own_prop(wc_require_crypto_key(mut vm, receiver)?, "\0ck_ext") ?? .Bool(false))
+        NAT_CRYPTO_KEY_ALG_GET => .Some(vm.heap.get_own_prop(wc_require_crypto_key(mut vm, receiver)?, "\0ck_alg_obj") ?? .Undefined)
+        NAT_CRYPTO_KEY_USAGES_GET => .Some(vm.heap.get_own_prop(wc_require_crypto_key(mut vm, receiver)?, "\0ck_usages_arr") ?? .Undefined)
+        NAT_SUBTLE_SUPPORTS_STATIC => {
+            wc_require_args(mut vm, args, 2, "SubtleCrypto.supports requires at least 2 arguments")?
+            let op = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+            let ok = wc_op_supports_static_inner(mut vm, mut web, op, args, mut dom) catch { web_js.ExecError.JsThrow(_) => false, web_js.ExecError.VmError(_) => false }
+            .Some(.Bool(ok))
+        }
+        _ => .None
+    }
+}
+
+priv fn wc_dispatch_subtle_op(mut vm: web_js.Vm, mut web: WebState, native_id: u32, args: [web_js.Value], mut dom: web_html.Arena) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    match native_id {
+        NAT_SUBTLE_DIGEST => .Some(wc_op_digest(mut vm, mut web, args, mut dom)?)
+        NAT_SUBTLE_GENERATE_KEY => .Some(wc_op_generate_key(mut vm, mut web, args, mut dom)?)
+        NAT_SUBTLE_IMPORT_KEY => .Some(wc_op_import_key(mut vm, mut web, args, mut dom)?)
+        NAT_SUBTLE_EXPORT_KEY => { wc_require_args(mut vm, args, 2, "SubtleCrypto.exportKey requires 2 arguments")?; let fmt = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?; let koid = wc_require_crypto_key(mut vm, args[1])?; .Some(wc_op_export_key_impl(mut vm, mut web, fmt, koid)?) }
+        NAT_SUBTLE_SIGN => .Some(wc_op_sign(mut vm, mut web, args, mut dom)?)
+        NAT_SUBTLE_VERIFY => .Some(wc_op_verify(mut vm, mut web, args, mut dom)?)
+        NAT_SUBTLE_ENCRYPT | NAT_SUBTLE_DECRYPT => {
+            let enc = native_id == NAT_SUBTLE_ENCRYPT; let u = if enc { "encrypt" } else { "decrypt" }
+            wc_require_args(mut vm, args, 3, "SubtleCrypto.$u requires 3 arguments")?
+            .Some(wc_ab_val(mut vm, wc_crypt_impl_val(mut vm, mut web, enc, u, args[0], wc_require_crypto_key(mut vm, args[1])?, .Some(args[2]), [], mut dom)?))
+        }
+        NAT_SUBTLE_DERIVE_BITS => {
+            wc_require_args(mut vm, args, 2, "SubtleCrypto.deriveBits requires at least 2 arguments")?
+            let len_opt: Option<u64> = if args.len < 3 || args[2] is .Undefined || args[2] is .Null { .None } else { .Some(wc_enforce_range_u32(mut vm, mut web, args[2], mut dom)?) }
+            .Some(wc_ab_val(mut vm, wc_derive_bits_impl(mut vm, mut web, args[0], wc_require_crypto_key(mut vm, args[1])?, len_opt, "deriveBits", mut dom)?))
+        }
+        NAT_SUBTLE_DERIVE_KEY => .Some(wc_op_derive_key(mut vm, mut web, args, mut dom)?)
+        NAT_SUBTLE_WRAP_KEY => .Some(wc_op_wrap_or_unwrap(mut vm, mut web, args, true, mut dom)?)
+        NAT_SUBTLE_UNWRAP_KEY => .Some(wc_op_wrap_or_unwrap(mut vm, mut web, args, false, mut dom)?)
+        NAT_SUBTLE_GET_PUBLIC_KEY => .Some(wc_op_get_public_key(mut vm, mut web, args, mut dom)?)
+        NAT_SUBTLE_ENCAPSULATE_BITS => .Some(wc_op_kem(mut vm, mut web, args, true, false, mut dom)?)
+        NAT_SUBTLE_ENCAPSULATE_KEY => .Some(wc_op_kem(mut vm, mut web, args, true, true, mut dom)?)
+        NAT_SUBTLE_DECAPSULATE_BITS => .Some(wc_op_kem(mut vm, mut web, args, false, false, mut dom)?)
+        NAT_SUBTLE_DECAPSULATE_KEY => .Some(wc_op_kem(mut vm, mut web, args, false, true, mut dom)?)
+        _ => .None
+    }
+}
+
+priv fn call_web_crypto_native(mut vm: web_js.Vm, mut web: WebState, _fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: [web_js.Value], mut dom: web_html.Arena, _has_dom: bool) -> Option<web_js.Value> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if wc_call_crypto_sync_native(mut vm, mut web, native_id, receiver, args, mut dom)? is .Some(val) { return .Some(val) }
+    match try wc_dispatch_subtle_op(mut vm, mut web, native_id, args, mut dom) {
+        .Ok(.None) => .None
+        .Ok(.Some(v)) => .Some(make_fulfilled_promise(mut vm, mut web, v))
+        .Err(web_js.ExecError.JsThrow(err)) => .Some(make_rejected_promise(mut vm, mut web, err))
+        .Err(_) => .Some(make_rejected_promise(mut vm, mut web, make_dom_exception(mut vm, mut web, "OperationError", "Crypto operation failed")))
+    }
+}

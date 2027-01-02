@@ -1,0 +1,316 @@
+namespace web_js
+priv struct FakeMem { pub bytes: Vec<u8>, pub max_pages: Option<u32>, pub js_buf: Option<(BufferId, u64)> = .None }
+priv struct FakeTable { pub elem: WasmValType, pub items: Vec<WasmVal>, pub max: Option<u32> }
+@derive(Copy)
+priv struct FakeGlobal { pub ty: WasmValType, pub mutable: bool, pub val: WasmVal }
+priv struct FakeWasmState { pub memories: Vec<FakeMem> = [], pub tables: Vec<FakeTable> = [], pub globals: Vec<FakeGlobal> = [], pub host_fns: Vec<Value> = [] }
+priv fn fake_is_valid_wasm(bytes: [u8]) -> bool {
+    bytes.len() >= 8
+        && bytes[0] == 0x00u8
+        && bytes[1] == 0x61u8
+        && bytes[2] == 0x73u8
+        && bytes[3] == 0x6Du8
+        && bytes[4] == 0x01u8
+        && bytes[5] == 0x00u8
+        && bytes[6] == 0x00u8
+        && bytes[7] == 0x00u8
+}
+priv layer FakeWasmBridge(state: view std.sync.Mutex<FakeWasmState>): WasmBridge {
+    fn wasm_validate(bytes: [u8]) -> bool {
+        fake_is_valid_wasm(bytes)
+    }
+    fn wasm_compile(bytes: [u8]) -> WasmCompiledModule fails { WasmBridgeError } {
+        if !fake_is_valid_wasm(bytes) {
+            fail .CompileError("bad magic header")
+        }
+        let mode: u8 = if bytes.len() > 8 { bytes[8] } else { 0u8 }
+        let imports: Vec<WasmImportDesc> = if mode == 1u8 {
+            [WasmImportDesc { module: "env", name: "cb", kind: .Function }]
+        } else {
+            []
+        }
+        let exports: Vec<WasmExportDesc> = [
+            WasmExportDesc { name: "add", kind: .Function, idx: 0u32 },
+            WasmExportDesc { name: "add64", kind: .Function, idx: 1u32 },
+            WasmExportDesc { name: "pair", kind: .Function, idx: 2u32 },
+            WasmExportDesc { name: "trap", kind: .Function, idx: 3u32 },
+        ]
+        WasmCompiledModule {
+            handle: WasmModuleHandle { raw: mode.to_u32() },
+            exports: move exports,
+            imports: move imports,
+        }
+    }
+    fn wasm_custom_sections(handle: WasmModuleHandle, section_name: str) -> Vec<Vec<u8>> fails { WasmBridgeError } {
+        let _ = handle
+        if section_name == "name" {
+            return [[0x41u8, 0x42u8, 0x43u8]]
+        }
+        []
+    }
+    fn wasm_instantiate(
+        mut vm: Vm,
+        mod_handle: WasmModuleHandle,
+        imports: Vec<WasmImportBinding>,
+    ) -> WasmInstantiated fails { WasmBridgeError } {
+        let _ = vm
+        let inst_res: Result<u32, WasmBridgeError> = state.with { mut st =>
+            if mod_handle.raw == 1u32 {
+                let found_fn: Option<Value> = .None
+                for imp in imports {
+                    if imp.module == "env" && imp.name == "cb" {
+                        if imp.val is .HostFunc(fv) {
+                            found_fn = .Some(fv)
+                        }
+                    }
+                }
+                let .Some(cb) = found_fn else {
+                    return .Err(.LinkError("missing env.cb"))
+                }
+                let id = st.host_fns.len().to_u32()
+                st.host_fns.push(cb)
+                .Ok(id + 1u32)
+            } else {
+                .Ok(0u32)
+            }
+        }
+        let inst_id = match move inst_res {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+        let exports: Vec<WasmExportBinding> = [
+            WasmExportBinding { name: "add", kind: .Function, handle: 0u32, param_types: [.I32, .I32], result_types: [.I32] },
+            WasmExportBinding { name: "add64", kind: .Function, handle: 1u32, param_types: [.I64, .I64], result_types: [.I64] },
+            WasmExportBinding { name: "pair", kind: .Function, handle: 2u32, param_types: [.I32], result_types: [.I32, .I32] },
+            WasmExportBinding { name: "trap", kind: .Function, handle: 3u32, param_types: [], result_types: [] },
+        ]
+        WasmInstantiated {
+            handle: WasmInstanceHandle { raw: inst_id },
+            exports: move exports,
+        }
+    }
+    fn wasm_call_export(
+        mut vm: Vm,
+        inst_handle: WasmInstanceHandle,
+        export_idx: u32,
+        args: Vec<WasmVal>,
+    ) -> Vec<WasmVal> fails { WasmBridgeError } {
+        if export_idx == 0u32 {
+            let .I32(a) = args[0] else { fail .RuntimeError("expected i32") }
+            let .I32(b) = args[1] else { fail .RuntimeError("expected i32") }
+            if inst_handle.raw > 0u32 {
+                let cb_fn = state.with { mut st => st.host_fns[(inst_handle.raw - 1u32).to_u64()] }
+                let js_res = provide { HostBridge.None } {
+                    try invoke_value(mut vm, cb_fn, .Undefined, [.Number(a.to_f64()), .Number(b.to_f64())])
+                }
+                match move js_res {
+                    .Ok(.Number(n)) => return [.I32(js_to_int32(n))]
+                    .Err(.JsThrow(thrown)) => fail .JsThrow(thrown)
+                    _ => fail .RuntimeError("host cb failed")
+                }
+            }
+            return [.I32(a + b)]
+        }
+        if export_idx == 1u32 {
+            let .I64(a) = args[0] else { fail .RuntimeError("expected i64") }
+            let .I64(b) = args[1] else { fail .RuntimeError("expected i64") }
+            return [.I64(a + b)]
+        }
+        if export_idx == 2u32 {
+            let .I32(x) = args[0] else { fail .RuntimeError("expected i32") }
+            return [.I32(x), .I32(x * 2i32)]
+        }
+        fail .RuntimeError("unreachable executed")
+    }
+    fn wasm_memory_new(initial: u32, maximum: Option<u32>) -> WasmMemoryHandle fails { WasmBridgeError } {
+        let id = state.with { mut st =>
+            let idx = st.memories.len().to_u32()
+            st.memories.push(FakeMem { bytes: Vec.zeroed_u8(initial.to_u64() * 65536u64), max_pages: maximum })
+            idx
+        }
+        WasmMemoryHandle { raw: id }
+    }
+    fn wasm_memory_byte_length(handle: WasmMemoryHandle) -> u64 fails { WasmBridgeError } {
+        state.with { mut st =>
+            let idx = handle.raw.to_u64()
+            match st.memories[idx].js_buf {
+                .Some((_, len)) => len
+                .None => st.memories[idx].bytes.len()
+            }
+        }
+    }
+    fn wasm_memory_grow(mut vm: Vm, handle: WasmMemoryHandle, delta: u32) -> u32 fails { WasmBridgeError } {
+        let idx = handle.raw.to_u64()
+        let js_buf = state.with { mut st => st.memories[idx].js_buf }
+        match js_buf {
+            .None => {
+                let res: Result<u32, WasmBridgeError> = state.with { mut st =>
+                    let cur_pages = (st.memories[idx].bytes.len() / 65536u64).to_u32()
+                    let next_pages = cur_pages + delta
+                    if st.memories[idx].max_pages is .Some(mx) && next_pages > mx {
+                        return .Err(.RangeError("memory grow exceeds maximum"))
+                    }
+                    st.memories[idx].bytes.resize_u8(next_pages.to_u64() * 65536u64, 0)
+                    .Ok(cur_pages)
+                }
+                match move res { .Ok(v) => v, .Err(e) => fail e }
+            }
+            .Some((old_bid, old_len)) => {
+                let old_bidx = old_bid.raw.to_u64()
+                let incoming = std.mem.replace(mut vm.heap.array_buffers[old_bidx].bytes, [])
+                let cur_pages = (old_len / 65536u64).to_u32()
+                let next_pages = cur_pages + delta
+                let max_ok = state.with { mut st =>
+                    !(st.memories[idx].max_pages is .Some(mx) && next_pages > mx)
+                }
+                if !max_ok {
+                    vm.heap.array_buffers[old_bidx].bytes = move incoming
+                    fail .RangeError("memory grow exceeds maximum")
+                }
+                let new_len = next_pages.to_u64() * 65536u64
+                incoming.resize_u8(new_len, 0)
+                vm.heap.array_buffers[old_bidx].detached = true
+                let new_bid = vm.heap.alloc_array_buffer_with(move incoming)
+                wasm_set_memory_buffer(mut vm, handle, new_bid)
+                state.with { mut st =>
+                    st.memories[idx].js_buf = .Some((new_bid, new_len))
+                }
+                cur_pages
+            }
+        }
+    }
+    fn wasm_memory_lend_buffer(mut vm: Vm, handle: WasmMemoryHandle) -> BufferId fails { WasmBridgeError } {
+        let idx = handle.raw.to_u64()
+        let existing = state.with { mut st => st.memories[idx].js_buf }
+        if existing is .Some((bid, _)) {
+            return bid
+        }
+        let bytes = state.with { mut st =>
+            std.mem.replace(mut st.memories[idx].bytes, [])
+        }
+        let blen = bytes.len()
+        let bid = vm.heap.alloc_array_buffer_with(move bytes)
+        state.with { mut st =>
+            st.memories[idx].js_buf = .Some((bid, blen))
+        }
+        bid
+    }
+    fn wasm_table_new(element: WasmValType, initial: u32, maximum: Option<u32>) -> WasmTableHandle fails { WasmBridgeError } {
+        let id = state.with { mut st =>
+            let idx = st.tables.len().to_u32()
+            let items: Vec<WasmVal> = []
+            for _ in 0..initial {
+                items.push(wasm_default_val(element))
+            }
+            st.tables.push(FakeTable { elem: element, items: move items, max: maximum })
+            idx
+        }
+        WasmTableHandle { raw: id }
+    }
+    fn wasm_table_length(handle: WasmTableHandle) -> u32 fails { WasmBridgeError } {
+        state.with { mut st => st.tables[handle.raw.to_u64()].items.len().to_u32() }
+    }
+    fn wasm_table_get(handle: WasmTableHandle, index: u32) -> WasmVal fails { WasmBridgeError } {
+        let res: Result<WasmVal, WasmBridgeError> = state.with { mut st =>
+            let tbl = st.tables[handle.raw.to_u64()]
+            if index.to_u64() >= tbl.items.len() {
+                return .Err(.RangeError("table index out of bounds"))
+            }
+            .Ok(tbl.items[index.to_u64()])
+        }
+        match move res { .Ok(v) => v, .Err(e) => fail e }
+    }
+    fn wasm_table_set(handle: WasmTableHandle, index: u32, val: WasmVal) fails { WasmBridgeError } {
+        let res: Result<(), WasmBridgeError> = state.with { mut st =>
+            let idx = handle.raw.to_u64()
+            if index.to_u64() >= st.tables[idx].items.len() {
+                return .Err(.RangeError("table index out of bounds"))
+            }
+            st.tables[idx].items[index.to_u64()] = val
+            .Ok(())
+        }
+        if res is .Err(e) { fail e }
+    }
+    fn wasm_table_grow(handle: WasmTableHandle, delta: u32, init_val: WasmVal) -> u32 fails { WasmBridgeError } {
+        let res: Result<u32, WasmBridgeError> = state.with { mut st =>
+            let idx = handle.raw.to_u64()
+            let prev = st.tables[idx].items.len().to_u32()
+            let next = prev + delta
+            if st.tables[idx].max is .Some(mx) && next > mx {
+                return .Err(.RangeError("table grow exceeds maximum"))
+            }
+            for _ in 0..delta {
+                st.tables[idx].items.push(init_val)
+            }
+            .Ok(prev)
+        }
+        match move res { .Ok(v) => v, .Err(e) => fail e }
+    }
+    fn wasm_global_new(val_type: WasmValType, mutable: bool, init_val: WasmVal) -> WasmGlobalHandle fails { WasmBridgeError } {
+        let id = state.with { mut st =>
+            let idx = st.globals.len().to_u32()
+            st.globals.push(FakeGlobal { ty: val_type, mutable, val: init_val })
+            idx
+        }
+        WasmGlobalHandle { raw: id }
+    }
+    fn wasm_global_get(handle: WasmGlobalHandle) -> WasmVal fails { WasmBridgeError } {
+        state.with { mut st => st.globals[handle.raw.to_u64()].val }
+    }
+    fn wasm_global_set(handle: WasmGlobalHandle, val: WasmVal) fails { WasmBridgeError } {
+        let res: Result<(), WasmBridgeError> = state.with { mut st =>
+            let idx = handle.raw.to_u64()
+            if !st.globals[idx].mutable {
+                return .Err(.TypeError("immutable global"))
+            }
+            st.globals[idx].val = val
+            .Ok(())
+        }
+        if res is .Err(e) { fail e }
+    }
+    fn wasm_func_binding(inst_handle: WasmInstanceHandle, func_idx: u32) -> WasmExportBinding fails { WasmBridgeError } {
+        let _ = inst_handle; let _ = func_idx
+        fail .LinkError("fake bridge has no function bindings")
+    }
+    fn wasm_collect_gc_roots(mut roots: Vec<Value>) {
+        state.with { st =>
+            for f in st.host_fns {
+                roots.push(f)
+            }
+        }
+    }
+    fn wasm_sync_gc(mut vm: Vm) { let _ = vm }
+}
+test "wasm error hierarchy, namespace tags, and constructor new-checks" {
+    let vm = Vm.new()
+    let res = vm.eval_standalone(
+        "const ce = new WebAssembly.CompileError(\"bad bytes\"); const le = WebAssembly.LinkError(\"missing imp\"); const re = new WebAssembly.RuntimeError(\"trap\", { cause: 42 }); const protoOk = (ce instanceof WebAssembly.CompileError)\n&& (ce instanceof Error)\n&& (le instanceof WebAssembly.LinkError)\n&& (le instanceof Error)\n&& (re instanceof WebAssembly.RuntimeError)\n&& (re instanceof Error)\n&& Object.getPrototypeOf(WebAssembly.CompileError) === Error\n&& Object.getPrototypeOf(WebAssembly.LinkError) === Error\n&& Object.getPrototypeOf(WebAssembly.RuntimeError) === Error\n&& ce.name === \"CompileError\" && ce.message === \"bad bytes\"\n&& le.name === \"LinkError\" && le.message === \"missing imp\"\n&& re.name === \"RuntimeError\" && re.cause === 42\n&& ce.toString() === \"CompileError: bad bytes\"\n&& Object.prototype.toString.call(WebAssembly) === \"[object WebAssembly]\"; let newChecks = 0; const ctors = [WebAssembly.Module, WebAssembly.Instance, WebAssembly.Memory, WebAssembly.Table, WebAssembly.Global]; for (let i = 0; i < ctors.length; i++) { try { ctors[i]({}); } catch (e) { if (e instanceof TypeError) newChecks++; } } protoOk + \"|\" + newChecks;"
+    )?
+    assert res.to_display(vm.heap) == "true|5"
+}
+test "wasm argument validation and WasmBridge.None fallback behavior" {
+    let vm = Vm.new()
+    let res = vm.eval_standalone(
+        "let errs = 0; try { WebAssembly.validate(123); } catch (e) { if (e instanceof TypeError) errs++; } try { WebAssembly.Module.exports({}); } catch (e) { if (e instanceof TypeError) errs++; } try { WebAssembly.Module.imports(null); } catch (e) { if (e instanceof TypeError) errs++; } try { WebAssembly.Module.customSections({}, \"name\"); } catch (e) { if (e instanceof TypeError) errs++; } try { new WebAssembly.Memory({ initial: 2, maximum: 1 }); } catch (e) { if (e instanceof RangeError) errs++; } try { new WebAssembly.Table({ element: \"bogus\", initial: 1 }); } catch (e) { if (e instanceof TypeError) errs++; } try { new WebAssembly.Global({ value: \"bogus\" }); } catch (e) { if (e instanceof TypeError) errs++; } const validBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]); const valNone = WebAssembly.validate(validBytes); let modErrOk = false; try { new WebAssembly.Module(validBytes); } catch (e) { modErrOk = e instanceof WebAssembly.CompileError; } let compRej = false; let instRej = false; WebAssembly.compile(validBytes).catch(e => { compRej = e instanceof WebAssembly.CompileError; }); WebAssembly.instantiate(validBytes).catch(e => { instRej = e instanceof WebAssembly.CompileError; }); errs + \"|\" + valNone + \"|\" + modErrOk + \"|\" + compRej + \"|\" + instRej;"
+    )?
+    let after = vm.eval_standalone("compRej + '|' + instRej")?
+    assert res.to_display(vm.heap) == "7|false|true|false|false"
+    assert after.to_display(vm.heap) == "true|true"
+}
+test "wasm JS API end-to-end with FakeWasmBridge layer" {
+    let st = std.sync.Mutex.new(FakeWasmState {})
+    defer { let _ = st.into_inner() }
+    let vm = Vm.new()
+    provide { FakeWasmBridge(st) } {
+        let r1 = vm.eval_with_wasm(
+            "const raw = new Uint8Array([0x99, 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]); const slice = raw.subarray(1); const dv = new DataView(raw.buffer, 1, 8); const vOk = WebAssembly.validate(slice) && WebAssembly.validate(dv) && !WebAssembly.validate(raw); const mod = new WebAssembly.Module(slice); const exps = WebAssembly.Module.exports(mod); const imps = WebAssembly.Module.imports(mod); const secs = WebAssembly.Module.customSections(mod, \"name\"); const secBytes = new Uint8Array(secs[0]); const introOk = exps.length === 4 && exps[0].name === \"add\" && exps[0].kind === \"function\"\n&& imps.length === 0 && secs.length === 1 && secBytes[0] === 0x41 && secBytes[2] === 0x43; const inst = new WebAssembly.Instance(mod); const sum = inst.exports.add(20, 22); const sum64 = inst.exports.add64(1000000000000n, 2345n); const pair = inst.exports.pair(7); let trapOk = false; try { inst.exports.trap(); } catch (e) { trapOk = e instanceof WebAssembly.RuntimeError; } const impBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01]); const impMod = new WebAssembly.Module(impBytes); let linkErrOk = false; try { new WebAssembly.Instance(impMod, {}); } catch (e) { linkErrOk = e instanceof WebAssembly.LinkError; } const impInst = new WebAssembly.Instance(impMod, { env: { cb: (a, b) => a * b + 1 } }); const cbRes = impInst.exports.add(6, 7); const mem = new WebAssembly.Memory({ initial: 1, maximum: 2 }); const sameBuf = mem.buffer === mem.buffer; let transferErr = false; try { mem.buffer.transfer(); } catch (e) { transferErr = e instanceof TypeError; } const u8 = new Uint8Array(mem.buffer); u8[0] = 77; const bufBeforeZeroGrow = mem.buffer; const prevZero = mem.grow(0); const zeroGrowOk = prevZero === 1 && bufBeforeZeroGrow.byteLength === 0\n&& mem.buffer !== bufBeforeZeroGrow && mem.buffer.byteLength === 65536\n&& new Uint8Array(mem.buffer)[0] === 77; const oldBuf = mem.buffer; const prevPages = mem.grow(1); const detachedOk = transferErr && zeroGrowOk\n&& oldBuf.byteLength === 0 && mem.buffer.byteLength === 131072\n&& new Uint8Array(mem.buffer)[0] === 77; const bufBeforeFail = mem.buffer; let growRangeOk = false; try { mem.grow(1); } catch (e) { growRangeOk = e instanceof RangeError; } growRangeOk = growRangeOk && mem.buffer === bufBeforeFail && new Uint8Array(mem.buffer)[0] === 77; const tbl = new WebAssembly.Table({ element: \"externref\", initial: 2, maximum: 3 }); const obj = { tag: \"hello\" }; tbl.set(1, obj); const prevLen = tbl.grow(1, obj); const tblOk = tbl.length === 3 && tbl.get(0) === null && tbl.get(1) === obj && tbl.get(2) === obj && prevLen === 2; const g1 = new WebAssembly.Global({ value: \"i32\", mutable: true }, 10); g1.value = 55; const g2 = new WebAssembly.Global({ value: \"i64\", mutable: false }, 99n); let immutErr = false; try { g2.value = 100n; } catch (e) { immutErr = e instanceof TypeError; } const globOk = g1.value === 55 && g1.valueOf() === 55 && g2.value === 99n && immutErr; let asyncRes = \"\"; WebAssembly.instantiate(slice).then(r => { asyncRes += \"bytes:\" + r.instance.exports.add(3, 4); return WebAssembly.instantiate(r.module); }).then(i2 => { asyncRes += \",mod:\" + i2.exports.add(8, 9); }); vOk + \"|\" + introOk + \"|\" + sum + \"|\" + sum64 + \"|\" + pair.join(\",\") + \"|\" + trapOk + \"|\" + linkErrOk + \"|\" + cbRes + \"|\" + sameBuf + \"|\" + prevPages + \"|\" + detachedOk + \"|\" + growRangeOk + \"|\" + tblOk + \"|\" + globOk;"
+        )?
+        assert r1.to_display(vm.heap) == "true|true|42|1000000002345|7,14|true|true|43|true|1|true|true|true|true"
+        let r2 = vm.eval_with_wasm("asyncRes")?
+        assert r2.to_display(vm.heap) == "bytes:7,mod:17"
+        let r3 = provide { HostBridge.None } {
+            vm.eval_with_host_and_wasm("WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0]))")?
+        }
+        assert r3.to_display(vm.heap) == "true"
+    }
+}

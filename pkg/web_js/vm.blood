@@ -1,0 +1,614 @@
+namespace web_js
+
+pub struct Report {
+    pub last_value: str = "undefined", pub console_logs: Vec<str> = [],
+    pub instructions: u64 = 0, pub gc_stats: GcStats = GcStats {}, pub errors: Vec<str> = [],
+}
+
+priv const MAX_CALL_DEPTH: u32 = 512
+
+@derive(Copy)
+priv enum Microtask {
+    Empty,
+    Callback(Value),
+    PromiseReactionJob { handler: Option<Value>, is_reject: bool, settled_val: Value, child: PromiseId },
+    ResumeAsync { frame_id: u32, value: Value, is_throw: bool },
+    ResumeAsyncGen { gid: GeneratorId, value: Value, is_throw: bool },
+    Host { kind: u32, payload: u32 },
+}
+
+pub fn Vm.enqueue_host_microtask(mut vm: Vm, kind: u32, payload: u32) {
+    microtask_ring_push(mut vm.microtasks, .Host { kind, payload })
+}
+
+pub fn Vm.enqueue_callback_microtask(mut vm: Vm, cb: Value) {
+    microtask_ring_push(mut vm.microtasks, .Callback(cb))
+}
+
+priv struct AsyncFrame {
+    alive: bool = true, chunk_id: u32, pc: u64,
+    stack: Vec<Value> = [], handlers: Vec<TryHandler> = [],
+    cur_env: EnvId, fn_env: EnvId, promise: PromiseId,
+    func: Option<FnId> = .None, receiver: Value = .Undefined,
+}
+
+@derive(Copy)
+pub struct ActiveTraceFrame {
+    pub cid: u32, pub pc: u32, pub is_reg: bool, pub is_native: bool,
+    pub is_constructor: bool, pub is_toplevel: bool, pub func: Option<FnId>, pub receiver: Value,
+}
+
+@derive(Copy)
+pub struct NextFrameMeta {
+    pub valid: bool = false, pub func: Option<FnId> = .None,
+    pub receiver: Value = .Undefined, pub is_constructor: bool = false,
+}
+
+pub struct CapturedFrame {
+    pub func_name: str, pub method_name: str, pub type_name: str, pub file_name: str, pub eval_origin: str,
+    pub line: u32, pub col: u32, pub is_native: bool, pub is_constructor: bool,
+    pub is_toplevel: bool, pub is_eval: bool, pub is_async: bool,
+    pub func: Option<FnId>, pub receiver: Value,
+}
+
+pub struct CapturedTrace {
+    pub alive: bool = false, pub owner: ObjId = ObjId { raw: 0 }, pub frames: Vec<CapturedFrame> = [],
+}
+
+@derive(Copy)
+priv struct CallFrame {
+    cid: u64, pc: u64, bp: u64, stack_base: u64,
+    cur_env: EnvId, fn_env: EnvId, result_slot: Value, prev_realm: Option<ObjId>,
+}
+
+priv enum RunOutcome {
+    Returned(Value),
+    Suspended { awaited: Value, pc: u64, stack: Vec<Value>, handlers: Vec<TryHandler>, cur_env: EnvId },
+    Yielded { value: Value, pc: u64, stack: Vec<Value>, handlers: Vec<TryHandler>, cur_env: EnvId },
+}
+
+@derive(Copy, Eq)
+priv enum ModuleKind { SourceText, Json, Bytes, Text, Source }
+
+@derive(Copy, Eq)
+priv enum ModuleStatus { Unlinked, Linking, Linked, Evaluating, EvaluatingAsync, Evaluated }
+
+priv enum ResolvedExport { Binding { mod_id: u32, local_name: str }, Namespace(u32), Source(u32), Ambiguous }
+
+priv struct IndirectBindingTarget { env: EnvId, name: str }
+
+priv struct ModuleRecord {
+    id: u32, specifier: str, cache_key: str,
+    kind: ModuleKind = .SourceText, status: ModuleStatus = .Unlinked,
+    chunk_id: u32 = 0, meta: ModuleMeta = ModuleMeta {},
+    mod_env: EnvId = EnvId { raw: 0 }, has_env: bool = false,
+    ns_oid: ObjId = ObjId { raw: 0 }, has_ns_oid: bool = false,
+    ns_proxy: Option<ProxyId> = .None, defer_ns_proxy: Option<ProxyId> = .None,
+    import_meta_oid: Option<ObjId> = .None,
+    has_tla: bool = false, async_eval: bool = false, async_eval_order: u64 = 0,
+    dfs_index: u32 = 0, dfs_ancestor_index: u32 = 0, cycle_root: u32 = 0,
+    pending_async_deps: u32 = 0, async_parent_modules: Vec<u32> = [],
+    eval_error: Option<Value> = .None, top_level_capability: Option<PromiseId> = .None,
+    synthetic_default: Value = .Undefined, module_source: Option<Value> = .None,
+    exported_names_sorted: Vec<str> = [], has_exported_names: bool = false,
+}
+
+pub struct Vm {
+    pub heap: Heap,
+    pub chunks: Vec<Chunk> = [], pub reg_chunks: Vec<RegChunk> = [], priv reg_compiled: Vec<u8> = [],
+    pub chunk_hot_calls: Vec<u32> = [], pub chunk_tier2_ids: Vec<i32> = [],
+    pub console_logs: Vec<str> = [],
+    pub instructions: u64 = 0, pub max_instructions: u64 = 20_000_000,
+    pub ic_hits: u64 = 0, pub ic_misses: u64 = 0,
+    pub epoch_ms: f64 = 1_766_448_000_000.0, pub tz_name: str = "UTC", pub tz_offset_minutes: i32 = 0,
+    pub modules: Map<str, ObjId> = Map.new(),
+    pub has_host: bool = false, pub has_lazy_globals: bool = false, pub has_exotic_arrays: bool = false,
+    priv module_sources: Map<str, str> = Map.new(), priv module_raw_bytes: Map<str, Vec<u8>> = Map.new(),
+    priv abstract_module_source_ctor: Option<FnId> = .None, priv abstract_module_source_proto: Option<ObjId> = .None,
+    priv module_records: Vec<ModuleRecord> = [], priv module_by_key: Map<str, u32> = Map.new(),
+    priv module_indirect_bindings: Map<u32, Map<str, IndirectBindingTarget>> = Map.new(),
+    priv module_async_eval_seq: u64 = 0,
+    pub realm_envs: Map<u32, EnvId> = Map.new(), priv realm_lex_envs: Map<u32, EnvId> = Map.new(),
+    priv realm_var_names: Map<u32, Set<str>> = Map.new(), pub realm_by_env: Map<u32, ObjId> = Map.new(),
+    pub realm_globals: Map<u32, ObjId> = Map.new(), pub current_realm_global: Option<ObjId> = .None,
+    priv current_priv_env: Option<EnvId> = .None,
+    pub ast: AstArena, pub global_env: EnvId, pub global_lex_env: EnvId,
+    pub call_depth: u32 = 0, pub call_depth_exceeded: bool = false, pub perf_calls: u64 = 0,
+    priv microtasks: MicrotaskRing = MicrotaskRing {}, priv performing_microtask_checkpoint: bool = false,
+    pub now_ms: u64 = 0, priv async_frames: Vec<AsyncFrame> = [],
+    priv spread_buf: Vec<Vec<Value>> = [], priv stack_pool: Vec<Vec<Value>> = [],
+    priv frame_pool: Vec<Vec<CallFrame>> = [], priv reg_pool: Vec<Vec<NanVal>> = [],
+    priv reg_frame_pool: Vec<Vec<RegFrame>> = [], priv args_pool: Vec<Vec<Value>> = [],
+    pub trace_frames: Vec<ActiveTraceFrame> = [], pub next_frame_meta: NextFrameMeta = NextFrameMeta {},
+    pub error_traces: Vec<CapturedTrace> = [], pub error_trace_free: Vec<u32> = [],
+    pub preparing_stack: bool = false, priv gc_active_roots: Vec<Value> = [],
+    priv cached_re_id: u32 = 4294967295u32, priv cached_re_steps: Vec<AsciiReStep> = [],
+    priv cached_re_anchored_s: bool = false, priv cached_re_anchored_e: bool = false,
+    priv cached_re_has_first: bool = false, priv cached_re_first_lo: u64 = 0u64,
+    priv cached_re_first_hi: u64 = 0u64, priv cached_re_num_caps: u8 = 0u8,
+    priv cached_cap1_str: str = "", priv cached_cap1_sid: StrId = StrId { raw: 0u32 },
+    priv cached_cap1_valid: bool = false,
+    pub host_extra_props: Map<HostKey, ObjId> = Map.new(),
+    priv host_roots: Vec<Option<Value>> = [], priv host_root_free: Vec<u32> = [],
+    pub global_obj: ObjId, pub console_obj: ObjId, priv math_obj: ObjId, priv object_obj: ObjId,
+    pub object_proto: ObjId, pub function_proto: ObjId, priv function_proto_fn: FnId,
+    priv throw_type_error_fn: FnId, priv async_function_proto: ObjId,
+    priv generator_fn_ctor: FnId, priv generator_function_proto: ObjId,
+    priv async_generator_fn_ctor: FnId, priv async_generator_function_proto: ObjId,
+    priv array_obj: ObjId, pub array_proto: ObjId, pub string_proto: ObjId,
+    pub number_proto: ObjId, pub boolean_proto: ObjId, pub symbol_proto: ObjId,
+    pub bigint_proto: ObjId, pub regexp_proto: ObjId, pub map_proto: ObjId, pub set_proto: ObjId,
+    priv weak_map_proto: ObjId, priv weak_set_proto: ObjId,
+    pub promise_ctor: FnId, pub promise_proto: ObjId, pub species_key: str = "",
+    pub array_buffer_proto: ObjId, pub data_view_proto: ObjId,
+    priv typed_array_ctor: FnId, pub typed_array_proto: ObjId,
+    priv int8_array_proto: ObjId, pub uint8_array_proto: ObjId, priv uint8_clamped_array_proto: ObjId,
+    priv int16_array_proto: ObjId, pub uint16_array_proto: ObjId,
+    priv int32_array_proto: ObjId, pub uint32_array_proto: ObjId,
+    priv float16_array_proto: ObjId, priv float32_array_proto: ObjId, priv float64_array_proto: ObjId,
+    priv bigint64_array_proto: ObjId, priv biguint64_array_proto: ObjId,
+    priv generator_proto: ObjId, priv async_generator_proto: ObjId,
+    priv iterator_ctor: FnId, priv iterator_proto: ObjId,
+    priv wrap_for_valid_iter_proto: ObjId, priv iterator_helper_proto: ObjId,
+    priv async_iterator_proto: ObjId, priv async_from_sync_iter_proto: ObjId,
+    priv array_iter_proto: ObjId, priv map_iter_proto: ObjId, priv set_iter_proto: ObjId,
+    priv string_iter_proto: ObjId, priv regexp_string_iter_proto: ObjId,
+    priv regexp_result_shape: ShapeId, priv reflect_obj: ObjId, priv json_obj: ObjId,
+    pub error_ctor: FnId = FnId { raw: 0u32 }, pub error_proto: ObjId,
+    pub call_site_proto: ObjId = ObjId { raw: 0u32 },
+    pub type_error_proto: ObjId, pub syntax_error_proto: ObjId, pub range_error_proto: ObjId,
+    pub reference_error_proto: ObjId, pub uri_error_proto: ObjId, pub eval_error_proto: ObjId,
+    pub aggregate_error_proto: ObjId, priv suppressed_error_proto: ObjId,
+    priv disposable_stack_proto: ObjId, priv async_disposable_stack_proto: ObjId,
+    priv weak_ref_proto: ObjId, priv finalization_registry_proto: ObjId,
+    pub date_proto: ObjId, pub intl_obj: ObjId, pub intl_dtf_proto: ObjId,
+    pub sym_iterator: SymId, pub sym_to_string_tag: SymId, pub sym_to_primitive: SymId,
+    pub sym_species: SymId, pub sym_has_instance: SymId, pub sym_unscopables: SymId,
+    pub sym_async_iterator: SymId, priv sym_match: SymId, priv sym_match_all: SymId,
+    priv sym_replace: SymId, priv sym_search: SymId, priv sym_split: SymId,
+    priv sym_is_concat_spreadable: SymId, pub sym_dispose: SymId, pub sym_async_dispose: SymId,
+    pub can_block: bool = true, pub annex_b: bool = true, pub sandbox: Option<SandboxState> = .None,
+}
+
+priv fn eval_chunk_named_raw(mut vm: Vm, source: str, source_name: str) -> Value needs { HostBridge } fails { Error } {
+    let chunk_id = if source_name.is_empty() {
+        compile_source(source, mut vm.ast, mut vm.chunks, mut vm.heap)?
+    } else {
+        compile_source_named(source, source_name, mut vm.ast, mut vm.chunks, mut vm.heap)?
+    }
+    let gle = vm.global_lex_env
+    let ge = vm.global_env
+    match try run_chunk(mut vm, chunk_id, gle, ge) {
+        .Ok(v) => v
+        .Err(.VmError(e)) => fail e
+        .Err(.JsThrow(thrown)) => fail Error.Runtime(format_uncaught(vm.heap, thrown))
+    }
+}
+
+priv fn eval_es_chunk_named_and_drain(mut vm: Vm, source: str, source_name: str) -> Value needs { HostBridge } fails { Error } {
+    let _ = vm.heap.delete_prop(vm.global_obj, "length")
+    let val = eval_chunk_named_raw(mut vm, source, source_name)?
+    drain_microtasks_es(mut vm)?
+    val
+}
+
+priv fn eval_es_chunk_and_drain(mut vm: Vm, source: str) -> Value needs { HostBridge } fails { Error } { eval_es_chunk_named_and_drain(mut vm, source, "")? }
+
+pub fn Vm.eval_standalone(mut vm: Vm, source: str) -> Value fails { Error } {
+    provide { HostBridge.None } { eval_es_chunk_named_and_drain(mut vm, source, "")? }
+}
+
+pub fn Vm.eval_standalone_named(mut vm: Vm, source: str, source_name: str) -> Value fails { Error } {
+    provide { HostBridge.None } { eval_es_chunk_named_and_drain(mut vm, source, source_name)? }
+}
+
+pub fn Vm.drain_microtasks_es(mut vm: Vm) -> () fails { Error } {
+    provide { HostBridge.None } { drain_microtasks_es(mut vm)? }
+}
+
+pub fn Vm.eval_with_host(mut vm: Vm, source: str) -> Value needs { HostBridge } fails { Error } {
+    vm.eval_with_host_named(source, "")?
+}
+
+pub fn Vm.eval_with_host_named(mut vm: Vm, source: str, source_name: str) -> Value needs { HostBridge } fails { Error } {
+    let val = eval_chunk_named_raw(mut vm, source, source_name)?
+    HostBridge.host_drain_event_loop(mut vm)?
+    val
+}
+
+pub fn Vm.eval_module_with_host(mut vm: Vm, specifier: str) -> ObjId needs { HostBridge } fails { Error } {
+    let ns = match try load_or_eval_module(mut vm, specifier) {
+        .Ok(oid) => oid
+        .Err(.VmError(e)) => fail e
+        .Err(.JsThrow(thrown)) => fail Error.Runtime(format_uncaught(vm.heap, thrown))
+    }
+    HostBridge.host_drain_event_loop(mut vm)?
+    ns
+}
+
+pub fn Vm.drain_microtasks_with_host(mut vm: Vm) -> () needs { HostBridge } fails { Error } { drain_microtasks_es(mut vm)? }
+pub fn eval(source: str) -> Value fails { Error } { let vm = Vm.new(); vm.eval_standalone(source)? }
+pub fn eval_str(source: str) -> str fails { Error } { let vm = Vm.new(); vm.eval_str(source)? }
+pub fn Vm.eval_str(mut vm: Vm, source: str) -> str fails { Error } { vm.eval_standalone(source)?.to_display(vm.heap) }
+pub fn Vm.eval_to_string(mut vm: Vm, source: str) -> str fails { Error } { vm.eval_str(source)? }
+
+pub fn Vm.set_global_str(mut vm: Vm, name: str, val: str) { let sid = vm.heap.alloc_str(val); vm.heap.env_define(vm.global_env, name, .Str(sid)) }
+pub fn Vm.set_global_f64(mut vm: Vm, name: str, val: f64) { vm.heap.env_define(vm.global_env, name, .Number(val)) }
+pub fn Vm.set_global_bool(mut vm: Vm, name: str, val: bool) { vm.heap.env_define(vm.global_env, name, .Bool(val)) }
+pub fn Vm.set_global_val(mut vm: Vm, name: str, val: Value) { vm.heap.env_define(vm.global_env, name, val) }
+pub fn Vm.get_global(vm: Vm, name: str) -> Value { vm.heap.env_get(vm.global_lex_env, name) ?? .Undefined }
+pub fn Vm.take_console(mut vm: Vm) -> Vec<str> { std.mem.take(mut vm.console_logs) }
+pub fn Vm.display(vm: Vm, val: Value) -> str { val.to_display(vm.heap) }
+pub fn Vm.collect_garbage(mut vm: Vm) -> GcStats { vm.collect_garbage_with_extra([], []) }
+
+pub fn Vm.collect_garbage_with_extra(mut vm: Vm, extra_roots: Vec<Value>, extra_envs: Vec<EnvId>) -> GcStats {
+    let roots: Vec<Value> = [
+        .Object(vm.global_obj), .Object(vm.console_obj), .Object(vm.math_obj), .Object(vm.reflect_obj),
+        .Object(vm.object_obj), .Object(vm.object_proto), .Object(vm.function_proto), .Function(vm.function_proto_fn),
+        .Object(vm.async_function_proto), .Function(vm.generator_fn_ctor), .Object(vm.generator_function_proto),
+        .Function(vm.async_generator_fn_ctor), .Object(vm.async_generator_function_proto), .Object(vm.array_obj),
+        .Object(vm.array_proto), .Object(vm.string_proto), .Object(vm.number_proto), .Object(vm.boolean_proto),
+        .Object(vm.symbol_proto), .Object(vm.bigint_proto), .Object(vm.regexp_proto), .Object(vm.map_proto),
+        .Object(vm.set_proto), .Object(vm.weak_map_proto), .Object(vm.weak_set_proto), .Function(vm.promise_ctor),
+        .Object(vm.promise_proto), .Object(vm.array_buffer_proto), .Object(vm.data_view_proto),
+        .Function(vm.typed_array_ctor), .Object(vm.typed_array_proto), .Object(vm.int8_array_proto),
+        .Object(vm.uint8_array_proto), .Object(vm.uint8_clamped_array_proto), .Object(vm.int16_array_proto),
+        .Object(vm.uint16_array_proto), .Object(vm.int32_array_proto), .Object(vm.uint32_array_proto),
+        .Object(vm.float16_array_proto), .Object(vm.float32_array_proto), .Object(vm.float64_array_proto),
+        .Object(vm.bigint64_array_proto), .Object(vm.biguint64_array_proto), .Object(vm.generator_proto),
+        .Object(vm.async_generator_proto), .Function(vm.iterator_ctor), .Object(vm.iterator_proto),
+        .Object(vm.wrap_for_valid_iter_proto), .Object(vm.iterator_helper_proto), .Object(vm.async_iterator_proto),
+        .Object(vm.async_from_sync_iter_proto), .Object(vm.array_iter_proto), .Object(vm.map_iter_proto),
+        .Object(vm.set_iter_proto), .Object(vm.string_iter_proto), .Object(vm.regexp_string_iter_proto),
+        .Object(vm.json_obj), .Function(vm.error_ctor), .Object(vm.error_proto), .Object(vm.call_site_proto),
+        .Object(vm.type_error_proto), .Object(vm.syntax_error_proto), .Object(vm.range_error_proto),
+        .Object(vm.reference_error_proto), .Object(vm.uri_error_proto), .Object(vm.eval_error_proto),
+        .Object(vm.aggregate_error_proto), .Object(vm.suppressed_error_proto), .Object(vm.disposable_stack_proto),
+        .Object(vm.async_disposable_stack_proto), .Object(vm.weak_ref_proto), .Object(vm.finalization_registry_proto),
+        .Function(vm.throw_type_error_fn), .Object(vm.date_proto), .Object(vm.intl_obj), .Object(vm.intl_dtf_proto),
+    ]
+    let env_roots: Vec<EnvId> = [vm.global_env, vm.global_lex_env]
+    collect_vm_module_and_realm_roots(vm, mut roots, mut env_roots)
+    collect_vm_queue_and_host_roots(vm, mut roots, mut env_roots)
+    for ch in vm.chunks { for cv in ch.consts { roots.push(cv) } }
+    for rch in vm.reg_chunks { for rcv in rch.consts { if rcv.is_gc_ref() { roots.push(rcv.to_value()) } } }
+    for er in extra_roots { roots.push(er) }
+    for ee in extra_envs { env_roots.push(ee) }
+    let stats = vm.heap.collect_garbage_with_envs(roots, env_roots)
+    sweep_dead_error_traces(mut vm)
+    stats
+}
+
+pub fn Vm.collect_garbage_with_host(mut vm: Vm) -> GcStats needs { HostBridge } {
+    let host_roots: Vec<Value> = []
+    HostBridge.host_collect_gc_roots(vm, mut host_roots)
+    vm.collect_garbage_with_extra(host_roots, [])
+}
+
+pub fn Vm.collect_minor_with_host(mut vm: Vm) -> u64 needs { HostBridge } {
+    let roots: Vec<Value> = [.Object(vm.global_obj)]
+    let env_roots: Vec<EnvId> = [vm.global_env, vm.global_lex_env]
+    collect_safepoint_shared_roots(vm, mut roots, mut env_roots)
+    vm.heap.collect_minor_nursery(roots, env_roots)
+}
+
+@cold
+priv fn collect_vm_module_and_realm_roots(vm: Vm, mut roots: Vec<Value>, mut env_roots: Vec<EnvId>) {
+    vm.modules.for_each { _, moid => roots.push(.Object(moid)) }
+    vm.realm_globals.for_each { _, rg => roots.push(.Object(rg)) }
+    vm.realm_envs.for_each { _, renv => env_roots.push(renv) }
+    vm.realm_lex_envs.for_each { _, renv => env_roots.push(renv) }
+    vm.realm_by_env.for_each { _, goid => roots.push(.Object(goid)) }
+    if vm.current_realm_global is .Some(cgoid) { roots.push(.Object(cgoid)) }
+    for mr in vm.module_records {
+        if mr.has_env { env_roots.push(mr.mod_env) }
+        if mr.has_ns_oid { roots.push(.Object(mr.ns_oid)) }
+        if mr.ns_proxy is .Some(pid) { roots.push(.Proxy(pid)) }
+        if mr.defer_ns_proxy is .Some(pid) { roots.push(.Proxy(pid)) }
+        if mr.import_meta_oid is .Some(imoid) { roots.push(.Object(imoid)) }
+        if mr.eval_error is .Some(ev) { roots.push(ev) }
+        if mr.top_level_capability is .Some(cap) { roots.push(.Promise(cap)) }
+        if mr.module_source is .Some(ms) { roots.push(ms) }
+        roots.push(mr.synthetic_default)
+    }
+    if vm.abstract_module_source_ctor is .Some(ams_c) { roots.push(.Function(ams_c)) }
+    if vm.abstract_module_source_proto is .Some(ams_p) { roots.push(.Object(ams_p)) }
+}
+
+@cold
+priv fn collect_vm_queue_and_host_roots(vm: Vm, mut roots: Vec<Value>, mut env_roots: Vec<EnvId>) {
+    for ar in vm.gc_active_roots { roots.push(ar) }
+    for hr in vm.host_roots { if hr is .Some(v) { roots.push(v) } }
+    vm.host_extra_props.for_each { _, ep => roots.push(.Object(ep)) }
+    for buf in vm.spread_buf { for v in buf { roots.push(v) } }
+    microtask_ring_collect_gc_roots(vm.microtasks, mut roots)
+    for f in vm.async_frames {
+        if f.alive {
+            roots.push(.Promise(f.promise))
+            env_roots.push(f.cur_env); env_roots.push(f.fn_env)
+            for v in f.stack { roots.push(v) }
+            for h in f.handlers { env_roots.push(h.env) }
+            if f.func is .Some(afid) { roots.push(.Function(afid)) }
+            roots.push(f.receiver)
+        }
+    }
+    for tf in vm.trace_frames {
+        if tf.func is .Some(tfid) { roots.push(.Function(tfid)) }
+        roots.push(tf.receiver)
+    }
+    if vm.next_frame_meta.valid {
+        if vm.next_frame_meta.func is .Some(nfid) { roots.push(.Function(nfid)) }
+        roots.push(vm.next_frame_meta.receiver)
+    }
+}
+
+@cold
+priv fn collect_safepoint_shared_roots(vm: Vm, mut roots: Vec<Value>, mut env_roots: Vec<EnvId>) needs { HostBridge } {
+    collect_vm_module_and_realm_roots(vm, mut roots, mut env_roots)
+    collect_vm_queue_and_host_roots(vm, mut roots, mut env_roots)
+    HostBridge.host_collect_gc_roots(vm, mut roots)
+}
+
+@cold
+priv fn run_safepoint_gc(mut vm: Vm, stack: Vec<Value>, frames: Vec<CallFrame>, handlers: Vec<TryHandler>, cur_env: EnvId, fn_env: EnvId, result_slot: Value) needs { HostBridge } {
+    let roots: Vec<Value> = Vec.with_capacity(stack.len() + frames.len() + 2)
+    for v in stack { roots.push(v) }
+    roots.push(result_slot)
+    for fr in frames { roots.push(fr.result_slot) }
+    let env_roots: Vec<EnvId> = Vec.with_capacity(frames.len() * 2 + handlers.len() + 2)
+    env_roots.push(cur_env); env_roots.push(fn_env)
+    for fr in frames { env_roots.push(fr.cur_env); env_roots.push(fr.fn_env) }
+    for h in handlers { env_roots.push(h.env) }
+    finish_safepoint_gc(mut vm, mut roots, mut env_roots)
+}
+
+@cold
+priv fn finish_safepoint_gc(mut vm: Vm, mut roots: Vec<Value>, mut env_roots: Vec<EnvId>) needs { HostBridge } {
+    if vm.heap.allocs_since_gc < vm.heap.next_full_gc_allocs {
+        collect_safepoint_shared_roots(vm, mut roots, mut env_roots)
+        let _ = vm.heap.collect_minor_nursery(roots, env_roots)
+    } else {
+        HostBridge.host_collect_gc_roots(vm, mut roots)
+        let _ = vm.collect_garbage_with_extra(roots, env_roots)
+        vm.heap.safepoint_gc_count += 1u64
+    }
+}
+
+pub fn format_uncaught(heap: Heap, thrown: Value) -> str {
+    if thrown is .Object(oid) {
+        let nm_v = heap.get_prop(oid, "name")
+        let msg_v = heap.get_prop(oid, "message")
+        if !(nm_v is .Undefined) && !(msg_v is .Undefined) {
+            return "${nm_v.to_display(heap)}: ${msg_v.to_display(heap)}"
+        }
+    }
+    "Uncaught ${thrown.to_display(heap)}"
+}
+
+pub fn Vm.register_module(mut vm: Vm, specifier: str, source: str) {
+    let _ = vm.modules.remove(specifier)
+    let _ = vm.module_by_key.remove(specifier)
+    let _ = vm.module_raw_bytes.remove(specifier)
+    vm.module_sources.insert(specifier.clone(), source.clone())
+}
+
+pub fn Vm.register_module_bytes(mut vm: Vm, specifier: str, bytes: Vec<u8>) { vm.module_raw_bytes.insert(specifier.clone(), bytes.clone()) }
+pub fn Vm.abstract_module_source(mut vm: Vm) -> Value { let (ctor, _) = ensure_abstract_module_source(mut vm); .Function(ctor) }
+pub fn Vm.register_module_source(mut vm: Vm, specifier: str, source_name: str) -> Value { register_module_source_record(mut vm, specifier, source_name) }
+pub fn Vm.alloc_html_dda(mut vm: Vm) -> Value {
+    let fid = vm.heap.alloc_native_fn_meta(NAT_ANNEX_B_HTML_DDA, "", 0, false)
+    vm.heap.functions[fid.raw.to_u64()].is_html_dda = true
+    .Function(fid)
+}
+pub fn Vm.create_realm(mut vm: Vm) -> ObjId { create_isolated_realm(mut vm).0 }
+
+priv fn realm_proto_or(vm: Vm, goid: ObjId, ctor: str, fallback: ObjId) -> ObjId {
+    match realm_intrinsic_proto_val(vm, .Some(goid), ctor, .Object(fallback)) { .Object(p) => p, _ => fallback }
+}
+
+pub fn box_primitive_object_in_realm(mut vm: Vm, v: Value, realm_global: Option<ObjId>) -> Value {
+    if realm_global is .Some(goid) {
+        let proto: Option<ObjId> = match v {
+            .Str(_) => .Some(realm_proto_or(vm, goid, "String", vm.string_proto))
+            .BigInt(_) => .Some(realm_proto_or(vm, goid, "BigInt", vm.bigint_proto))
+            .Symbol(_) => .Some(realm_proto_or(vm, goid, "Symbol", vm.symbol_proto))
+            _ => .None
+        }
+        if proto is .Some(p) {
+            let oid = vm.heap.alloc_object_with_proto(.Some(p))
+            vm.heap.set_prop(oid, "\0prim", v)
+            if v is .Str(sid) {
+                let units = vm.heap.utf16_units_of_str(sid)
+                vm.heap.set_prop(oid, "length", .Number(units.len().to_f64()))
+                vm.heap.set_prop_meta(oid, "length", PropMeta { writable: false, enumerable: false, configurable: false })
+            }
+            return .Object(oid)
+        }
+    }
+    box_primitive_object(mut vm, v)
+}
+
+pub fn Vm.has_pending_microtasks(vm: Vm) -> bool { !microtask_ring_is_empty(vm.microtasks) }
+pub fn Vm.set_timezone(mut vm: Vm, name: str, offset_minutes: i32) {
+    vm.tz_name = if name.is_empty() { "UTC" } else { name.clone() }
+    vm.tz_offset_minutes = offset_minutes
+}
+
+priv fn count_extra_live_objects(heap: Heap) -> u64 {
+    let n: u64 = 0
+    for b in heap.array_buffers { if b.alive { n += 1 } }
+    for u in heap.uint8_arrays { if u.alive { n += 1 } }
+    for wm in heap.weak_maps { if wm.alive { n += 1 } }
+    for ws in heap.weak_sets { if ws.alive { n += 1 } }
+    for g in heap.generators { if g.alive { n += 1 } }
+    n
+}
+
+pub fn Vm.snapshot_report(vm: Vm) -> Report {
+    let live_objs: u64 = 0; for o in vm.heap.objects { if o.alive { live_objs += 1 } }
+    let live_arrs: u64 = 0; for a in vm.heap.arrays { if a.alive { live_arrs += 1 } }
+    let live_fns: u64 = 0; for f in vm.heap.functions { if f.alive { live_fns += 1 } }
+    let live_envs: u64 = 0; for e in vm.heap.envs { if e.alive { live_envs += 1 } }
+    let live_maps: u64 = 0; for m in vm.heap.maps { if m.alive { live_maps += 1 } }
+    let live_sets: u64 = 0; for s in vm.heap.sets { if s.alive { live_sets += 1 } }
+    let live_promises: u64 = 0; for p in vm.heap.promises { if p.alive { live_promises += 1 } }
+    let live_regexps: u64 = 0; for r in vm.heap.regexps { if r.alive { live_regexps += 1 } }
+    let live_extra = count_extra_live_objects(vm.heap)
+    Report {
+        console_logs: vm.console_logs.clone(), instructions: vm.instructions,
+        gc_stats: GcStats {
+            strings: vm.heap.strings.len(),
+            live_objects: live_objs + live_arrs + live_maps + live_sets + live_promises + live_regexps + live_extra,
+            functions: live_fns, live_arrays: live_arrs, live_envs, live_maps, live_sets, live_promises, live_regexps,
+        },
+    }
+}
+
+priv fn realm_global_of_env(vm: Vm, env: EnvId) -> Option<ObjId> {
+    if vm.realm_by_env.is_empty() { return .None }
+    let cur = env
+    for _ in 0u32..256u32 {
+        let idx = cur.raw.to_u64()
+        if idx >= vm.heap.envs.len() || !vm.heap.envs[idx].alive { return .None }
+        if vm.heap.envs[idx].parent is .Some(p) { cur = p } else { return vm.realm_by_env.lookup(cur.raw) }
+    }
+    .None
+}
+
+pub fn fn_realm_global(vm: Vm, fid: FnId) -> Option<ObjId> {
+    if vm.realm_by_env.is_empty() { return .None }
+    let idx = fid.raw.to_u64()
+    if idx >= vm.heap.functions.len() || !vm.heap.functions[idx].alive { return .None }
+    if vm.heap.functions[idx].env is .Some(e) { return realm_global_of_env(vm, e) }
+    if vm.heap.functions[idx].bound_data is .Some(.Object(oid)) {
+        if vm.realm_envs.contains(oid.raw) { return .Some(oid) }
+        if vm.heap.get_own_prop(oid, "\0realm_global") is .Some(.Object(goid)) { return .Some(goid) }
+    }
+    if vm.heap.functions[idx].props is .Some(poid) && vm.heap.get_own_prop(poid, "\0realm_global") is .Some(.Object(goid)) {
+        return .Some(goid)
+    }
+    .None
+}
+
+pub fn realm_intrinsic_proto_val(vm: Vm, realm_global: Option<ObjId>, ctor_name: str, fallback: Value) -> Value {
+    if realm_global is .Some(goid) {
+        if vm.heap.get_own_prop(goid, "\0${ctor_name}Proto") is .Some(.Object(p)) { return .Object(p) }
+        if vm.heap.get_own_prop(goid, ctor_name) is .Some(.Function(cfid)) && realm_ctor_proto(vm, cfid) is .Some(poid) {
+            return .Object(poid)
+        }
+    }
+    fallback
+}
+
+priv fn init_js_error_obj(mut heap: Heap, proto: Option<ObjId>, kind: str, msg: str) -> ObjId {
+    let oid = heap.alloc_object_with_proto(proto)
+    heap.set_prop(oid, "\0is_error", .Bool(true))
+    heap.set_prop_meta(oid, "\0is_error", PropMeta { writable: false, enumerable: false, configurable: false })
+    let ks = heap.alloc_str(kind)
+    let ms = heap.alloc_str(msg)
+    let ne = PropMeta { writable: true, enumerable: false, configurable: true }
+    heap.set_prop(oid, "name", .Str(ks)); heap.set_prop_meta(oid, "name", ne)
+    heap.set_prop(oid, "message", .Str(ms)); heap.set_prop_meta(oid, "message", ne)
+    oid
+}
+
+pub fn new_realm_js_error(mut vm: Vm, realm_global: Option<ObjId>, kind: str, msg: str) -> Value {
+    if realm_intrinsic_proto_val(vm, realm_global, kind, .Undefined) is .Object(eproto) {
+        let oid = init_js_error_obj(mut vm.heap, .Some(eproto), kind, msg)
+        capture_error_stack_for_oid(mut vm, oid, .None)
+        return .Object(oid)
+    }
+    let ev = new_js_error(mut vm.heap, kind, msg)
+    if ev is .Object(oid) { capture_error_stack_for_oid(mut vm, oid, .None) }
+    ev
+}
+
+priv fn alloc_object_literal(mut vm: Vm) -> ObjId {
+    if vm.current_realm_global is .Some(rg) && vm.heap.get_own_prop(rg, "\0ObjectProto") is .Some(.Object(proto)) {
+        let oid = vm.heap.alloc_object_with_proto(.Some(proto))
+        vm.heap.set_prop(oid, "\0realm_global", .Object(rg))
+        return oid
+    }
+    vm.heap.alloc_object()
+}
+
+priv fn set_array_literal_realm(mut vm: Vm, array: ArrId) {
+    if vm.current_realm_global is .Some(rg) && vm.heap.get_own_prop(rg, "\0ArrayProto") is .Some(.Object(proto)) {
+        vm.heap.arrays[array.raw.to_u64()].custom_proto = .Some(proto)
+    }
+}
+
+priv fn make_bytecode_closure(mut vm: Vm, chunk: u32, env: EnvId) -> FnId {
+    let cidx = chunk.to_u64()
+    let name = vm.chunks[cidx].name.clone()
+    let is_async = vm.chunks[cidx].is_async
+    let is_generator = vm.chunks[cidx].is_generator
+    let is_arrow = vm.chunks[cidx].is_arrow
+    let is_method = vm.chunks[cidx].is_method
+    let fid = heap_alloc_closure_full(mut vm.heap, [], chunk, .Some(env), name, is_async, is_generator)
+    let idx = fid.raw.to_u64()
+    vm.heap.functions[idx].is_arrow = is_arrow
+    vm.heap.functions[idx].is_constructor = !is_arrow && !is_method && !is_async && !is_generator
+    vm.heap.functions[idx].arity = .Some(vm.chunks[cidx].arity ?? vm.chunks[cidx].params.len().to_u32())
+    if !is_async && !is_generator && vm.current_realm_global is .Some(rg)
+        && vm.heap.get_own_prop(rg, "\0FunctionProto") is .Some(proto)
+    {
+        vm.heap.functions[idx].fn_proto_override = .Some(proto)
+    }
+    fid
+}
+
+priv fn get_function_realm_global(mut vm: Vm, val: Value) -> Option<ObjId> fails { ExecError } {
+    let cur = val
+    for _ in 0u32..64u32 {
+        match cur {
+            .Function(fid) => {
+                let idx = fid.raw.to_u64()
+                if idx < vm.heap.functions.len() && vm.heap.functions[idx].alive
+                    && vm.heap.functions[idx].legacy_native_id() == NAT_BOUND_FN
+                    && vm.heap.functions[idx].bound_data is .Some(.Object(soid))
+                {
+                    cur = vm.heap.get_prop(soid, "fn"); continue
+                }
+                return fn_realm_global(vm, fid)
+            }
+            .Proxy(pid) => {
+                let pidx = pid.raw.to_u64()
+                if pidx >= vm.heap.proxies.len() || !vm.heap.proxies[pidx].alive || vm.heap.proxies[pidx].revoked {
+                    fail ExecError.JsThrow(new_realm_js_error(mut vm, vm.current_realm_global, "TypeError", "Cannot get function realm of revoked proxy"))
+                }
+                cur = vm.heap.proxies[pidx].target
+            }
+            _ => return vm.current_realm_global
+        }
+    }
+    vm.current_realm_global
+}
+
+pub fn get_prototype_from_constructor(mut vm: Vm, new_target: Value, default_ctor: str, fallback_proto: Value) -> Value needs { HostBridge } fails { ExecError } {
+    if vm.sandbox is .Some(_) { sandbox_check_hook(mut vm, true)? }
+    let proto_val = get_member(mut vm, new_target, "prototype")?
+    if is_js_object_like(proto_val) { return proto_val }
+    let r_global = get_function_realm_global(mut vm, new_target)?
+    realm_intrinsic_proto_val(vm, r_global, default_ctor, fallback_proto)
+}
+
+pub fn new_js_error(mut heap: Heap, kind: str, msg: str) -> Value {
+    let proto: Option<ObjId> = match kind {
+        "TypeError" => heap.type_err_proto, "SyntaxError" => heap.syntax_err_proto,
+        "RangeError" => heap.range_err_proto, "ReferenceError" => heap.ref_err_proto,
+        "URIError" => heap.uri_err_proto, "EvalError" => heap.eval_err_proto,
+        "AggregateError" => heap.agg_err_proto, "SuppressedError" => heap.suppressed_err_proto,
+        _ => heap.err_proto
+    }
+    .Object(init_js_error_obj(mut heap, if proto.is_some() { proto } else { heap.default_object_proto }, kind, msg))
+}
+
+priv fn tick(mut vm: Vm) -> () fails { ExecError } {
+    vm.instructions += 1
+    if vm.sandbox is .Some(_) { sandbox_check_hook(mut vm, false)? }
+    if vm.instructions > vm.max_instructions { fail ExecError.VmError(.FuelExhausted) }
+}
+
+priv fn alloc_dynamic_str(mut vm: Vm, move s: str) -> StrId { vm.heap.alloc_str_owned(move s) }
+priv fn alloc_dynamic_str_heap(mut h: Heap, move s: str) -> StrId { h.alloc_str_owned(move s) }

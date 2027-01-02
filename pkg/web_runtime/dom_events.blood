@@ -1,0 +1,1942 @@
+namespace web_runtime
+
+// DOM Events, EventTarget, Event Loop / Promises / Microtasks / Timers, Event Handler IDL Attrs, WebSocket & EventSource
+
+priv fn ev_flag(vm: web_js.Vm, oid: web_js.ObjId, key: str) -> bool { (vm.heap.get_own_prop(oid, key) ?? .Bool(false)).is_truthy(vm.heap) }
+priv fn ev_is_callable(vm: web_js.Vm, v: web_js.Value) -> bool { v is .Function(_) || web_js.is_callable_proxy(vm, v) }
+priv fn ev_sig_aborted(vm: web_js.Vm, sig: Option<web_js.ObjId>) -> bool { sig is .Some(s) && vm.heap.get_prop(s, "aborted").is_truthy(vm.heap) }
+priv fn ev_set_phase(mut vm: web_js.Vm, ev_oid: web_js.ObjId, cur: web_js.Value, phase: f64, passive: bool) {
+    vm.heap.set_prop(ev_oid, "currentTarget", cur); vm.heap.set_prop(ev_oid, "eventPhase", .Number(phase)); vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(passive))
+}
+priv fn ev_begin_obj_dispatch(mut vm: web_js.Vm, ev_oid: web_js.ObjId, target_oid: web_js.ObjId) {
+    vm.heap.set_prop(ev_oid, "\0dispatching", .Bool(true)); vm.heap.set_prop(ev_oid, "\0immediateStopped", .Bool(false))
+    vm.heap.set_prop(ev_oid, "target", .Object(target_oid)); vm.heap.set_prop(ev_oid, "srcElement", .Object(target_oid))
+    vm.heap.set_prop(ev_oid, "\0composedPath", .Array(vm.heap.alloc_array_with([.Object(target_oid)])))
+}
+priv fn ev_make_trusted(mut vm: web_js.Vm, mut web: WebState, ev_type: str, bubbles: bool, cancelable: bool, composed: bool) -> web_js.ObjId {
+    let oid = make_event_object(mut vm, mut web, ev_type, bubbles, cancelable, composed, false, .Undefined, true)
+    vm.heap.set_prop(oid, "isTrusted", .Bool(true)); vm.heap.set_prop(oid, "\0is_trusted", .Bool(true))
+    oid
+}
+priv fn ev_timer_earlier(a: TimerTask, b: TimerTask) -> bool { a.fire_at_ms < b.fire_at_ms || (a.fire_at_ms == b.fire_at_ms && a.order < b.order) }
+priv fn ev_drain_mt_errors(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, mut errors: Vec<str>) -> bool needs { web_js.HostBridge, WebHostSlot } {
+    if (try dom_drain_microtasks(mut vm, mut web, mut dom)) is .Err(e) { errors.push(e.message()); return e == .FuelExhausted }
+    false
+}
+priv fn ev_push_err(vm: web_js.Vm, err: web_js.ExecError, mut errors: Vec<str>) -> bool {
+    match err {
+        .VmError(e) => { errors.push(e.message()); e == .FuelExhausted }
+        .JsThrow(thrown) => { errors.push(format_thrown_with_stack(vm, thrown)); false }
+    }
+}
+priv fn ev_ref_nid_prop(vm: web_js.Vm, web: WebState, ev_oid: web_js.ObjId, prop: str) -> Option<web_html.NodeId> {
+    if vm.heap.has_prop(ev_oid, prop) { js_value_to_dom_node(vm, web, vm.heap.get_prop(ev_oid, prop)) } else { .None }
+}
+priv fn ev_retarget_rel(vm: web_js.Vm, web: WebState, dom: web_html.Arena, orig_rel_nid: Option<web_html.NodeId>, node: web_html.NodeId, cmp_target: web_html.NodeId, orig_target: web_html.NodeId) -> (bool, Option<web_js.Value>) {
+    match orig_rel_nid {
+        .Some(rn) => { let rr = s12_retarget_against(vm, web, dom, rn, node); if rr == cmp_target && rn != orig_target { (true, .None) } else { (false, .Some(dom_node_to_js_value(vm, web, rr))) } }
+        .None => (false, .None)
+    }
+}
+priv fn ev_ctor_type_init(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, args: Vec<web_js.Value>, ctor: str) -> (str, web_js.Value) needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if args.is_empty() { fail webapi_idl_type_error(mut vm, "Failed to construct '$ctor': 1 argument required") }
+    let ev_type = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    (ev_type, if args.len() >= 2 && web_js.is_js_object_like(args[1]) { args[1] } else { .Undefined })
+}
+priv fn ev_require_slot_id(mut vm: web_js.Vm, receiver: web_js.Value, key: str, iface: str) -> (web_js.ObjId, u32) fails { web_js.ExecError } {
+    let oid = webapi_require_obj(mut vm, receiver, "Illegal invocation on $iface")?
+    let .Some(.Number(id_n)) = vm.heap.get_own_prop(oid, key) else { fail webapi_idl_type_error(mut vm, "Illegal invocation on $iface") }
+    (oid, id_n.to_u32())
+}
+
+priv fn s20_find_nearest_vp_snap(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, html_nid: web_html.NodeId, rules: Vec<css.CssRawRule>, max_v: f64, cur_v: f64, is_y: bool) -> Option<f64> {
+    let best: Option<f64> = .None; let best_dist = 1.0e18
+    for cur in dom_collect_descendants(dom, html_nid, 511) {
+        if cur.index() >= dom.nodes.len() || !(dom.nodes[cur.index()].kind is .Element(_)) { continue }
+        let ssa = std.text.ascii_lower_str((css.css_collect_element_cascaded_map(dom, cur, .None, rules).lookup("scroll-snap-align") ?? "none").trim())
+        if !(ssa.contains("start") || ssa.contains("center") || ssa.contains("end")) { continue }
+        let m = dom_compute_element_metrics_mut(mut vm, mut web, dom, cur)
+        let cand = std.f64.round(if is_y { m.y.to_f64() } else { m.x.to_f64() })
+        let cl = if cand < 0.0 { 0.0 } else if max_v > 0.0 && cand > max_v { max_v } else { cand }
+        let dist = std.f64.abs(cl - cur_v)
+        if dist < best_dist { best_dist = dist; best = .Some(cl) }
+    }
+    best
+}
+
+priv fn s20_sync_viewport_scroll_snap_and_events(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena) {
+    let last_sx = heap_own_num(vm.heap, vm.global_obj, "\0s20_last_vp_sx", 0.0)
+    let last_sy = heap_own_num(vm.heap, vm.global_obj, "\0s20_last_vp_sy", 0.0)
+    if web.scroll_x == last_sx && web.scroll_y == last_sy { return }
+    if css.dom_find_first_tag_in(dom, web_html.ROOT_NODE, "html") is .Some(html_nid) {
+        if vm.host_extra_props.lookup(dom_node_property_key(html_nid.raw)) is .Some(ep_chk) && heap_own_bool(vm.heap, ep_chk, "\0smooth_pending", false) {
+            vm.heap.set_prop(vm.global_obj, "\0s20_last_vp_sx", .Number(web.scroll_x)); vm.heap.set_prop(vm.global_obj, "\0s20_last_vp_sy", .Number(web.scroll_y))
+            return
+        }
+        let (snap_x, snap_y) = geom_mandatory_snap_axes(vm, web, dom, html_nid)
+        if snap_x || snap_y {
+            let rules = collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE)
+            let hm = dom_compute_element_metrics_mut(mut vm, mut web, dom, html_nid); let snapped = false
+            if snap_y && web.scroll_y != last_sy {
+                if s20_find_nearest_vp_snap(mut vm, mut web, dom, html_nid, rules, std.f64.max(0.0, hm.scroll_height.to_f64() - web.viewport_height), web.scroll_y, true) is .Some(sy) && sy != web.scroll_y { web.scroll_y = sy; snapped = true }
+            }
+            if snap_x && web.scroll_x != last_sx {
+                if s20_find_nearest_vp_snap(mut vm, mut web, dom, html_nid, rules, std.f64.max(0.0, hm.scroll_width.to_f64() - web.viewport_width), web.scroll_x, false) is .Some(sx) && sx != web.scroll_x { web.scroll_x = sx; snapped = true }
+            }
+            if snapped { phase12_sync_win_scroll(mut vm, web); dom.scroll_states.insert(html_nid.raw, (web.scroll_x, web.scroll_y, 0.0, 0.0)); web.dom_mutation_epoch += 1 }
+        }
+    }
+    vm.heap.set_prop(vm.global_obj, "\0s20_last_vp_sx", .Number(web.scroll_x)); vm.heap.set_prop(vm.global_obj, "\0s20_last_vp_sy", .Number(web.scroll_y))
+    if web.scroll_x != last_sx || web.scroll_y != last_sy { s13_queue_scroll_event(mut vm, mut web, web_html.ROOT_NODE) }
+}
+
+priv fn prune_cancelled_timers(mut vm: web_js.Vm, mut web: WebState) { let i: u64 = 0; while i < web.timers.len() { if web.timers[i].cancelled { let _ = web.timers.try_remove(i) } else { i += 1 } } }
+priv fn prune_cancelled_raf(mut vm: web_js.Vm, mut web: WebState) { let i: u64 = 0; while i < web.raf_tasks.len() { if web.raf_tasks[i].cancelled { let _ = web.raf_tasks.try_remove(i) } else { i += 1 } } }
+
+priv fn run_timer_task_fetch(mut vm: web_js.Vm, mut web: WebState, cb: web_js.Value, code_opt: Option<str>, task_args: Vec<web_js.Value>, nesting_level: u32, owner_iframe_raw: Option<u32>, owner_global: Option<web_js.ObjId>, mut dom: web_html.Arena, has_dom: bool) -> Result<(), web_js.Error> needs { Fetch, web_js.HostBridge, WebHostSlot } {
+    if has_dom && owner_iframe_raw is .Some(if_raw) {
+        if !dom_is_document_node(vm, web, dom, dom_get_root_node(vm, web, dom, web_html.NodeId { raw: if_raw }, true)) { return .Ok(()) }
+    }
+    let prev_nest = web.timer_nesting_level; web.timer_nesting_level = nesting_level
+    let res: Result<web_js.Value, web_js.ExecError> = if code_opt is .Some(src) {
+        let eval_cur = match owner_global { .Some(g) => vm.realm_envs.lookup(g.raw) ?? vm.global_env, .None => vm.global_lex_env }
+        let eval_fn = match owner_global { .Some(g) => vm.realm_envs.lookup(g.raw) ?? vm.global_env, .None => vm.global_env }
+        try dom_js_eval_in_env(mut vm, mut web, mut dom, webapi_idl_str_val(mut vm, src), eval_cur, eval_fn, false, [])
+    } else {
+        try dom_invoke_value(mut vm, mut web, mut dom, cb, .Object(owner_global ?? vm.global_obj), task_args)
+    }
+    web.timer_nesting_level = prev_nest
+    match move res {
+        .Ok(_) => .Ok(())
+        .Err(.VmError(e)) => .Err(e)
+        .Err(.JsThrow(thrown)) => {
+            let tg = if cb is .Function(cfid) { web_js.fn_realm_global(vm, cfid) ?? (owner_global ?? vm.global_obj) } else { owner_global ?? vm.global_obj }
+            report_uncaught_error_in_realm(mut vm, mut web, tg, thrown, mut dom, has_dom)
+            .Ok(())
+        }
+    }
+}
+
+priv fn ev_find_next_drain_timer(web: WebState) -> Option<u64> {
+    let best_to: Option<u64> = .None
+    for i in 0..web.timers.len() {
+        if web.timers[i].cancelled || web.timers[i].interval_ms.is_some() { continue }
+        if best_to is .None || ev_timer_earlier(web.timers[i], web.timers[best_to ?? i]) { best_to = .Some(i) }
+    }
+    let .Some(bto) = best_to else { return .None }
+    let best_idx: u64 = bto
+    for i in 0..web.timers.len() {
+        if web.timers[i].cancelled || web.timers[i].interval_ms.is_none() || web.timers[i].fire_count >= 64 { continue }
+        if ev_timer_earlier(web.timers[i], web.timers[bto]) && ev_timer_earlier(web.timers[i], web.timers[best_idx]) { best_idx = i }
+    }
+    .Some(best_idx)
+}
+
+priv fn ev_drain_idle_dom_step(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool) -> bool needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.Error } {
+    prune_cancelled_timers(mut vm, mut web)
+    if !has_dom { return false }
+    if !web.load_dispatched {
+        let prev_tlen = web.timers.len()
+        s14_schedule_initial_style_loads(mut vm, mut web, dom)
+        if web.timers.len() > prev_tlen { return true }
+        if s14_needs_pre_load_transition_sync(vm, web) { s13_animation_frame_step(mut vm, mut web, dom); dom_drain_microtasks(mut vm, mut web, mut dom)?; return true }
+    }
+    if web.test_rendered_fired { return false }
+    let doc_el: Option<web_html.NodeId> = for cid in dom.children_ids(web_html.ROOT_NODE) { if dom.nodes[cid.index()].kind is .Element(_) { break .Some(cid) } } else { .None }
+    let .Some(de) = doc_el else { return false }
+    if !parse_class_tokens(dom.get_element_attr(de, "class") ?? "").contains("reftest-wait") { return false }
+    if !(for l in web.dom_listeners { if l.event_type == "TestRendered" { break true } } else { false }) { return false }
+    web.test_rendered_fired = true
+    let ev_oid = make_event_object(mut vm, mut web, "TestRendered", true, false, false, false, .Undefined, true)
+    match try dom_dispatch_event(mut vm, mut web, de, [.Object(ev_oid)], mut dom, true) {
+        .Ok(_) => {}
+        .Err(.VmError(e)) => fail e
+        .Err(.JsThrow(thrown)) => fail web_js.Error.Runtime(format_thrown_with_stack(vm, thrown))
+    }
+    dom_drain_microtasks(mut vm, mut web, mut dom)?
+    true
+}
+
+priv fn ev_take_timer_task(mut web: WebState, idx: u64, now_ms: u64, is_drain: bool) -> (web_js.Value, Option<str>, Vec<web_js.Value>, u32, Option<u32>, Option<web_js.ObjId>) {
+    let out = (web.timers[idx].callback, web.timers[idx].code.clone(), web.timers[idx].args.clone(), web.timers[idx].nesting_level, web.timers[idx].owner_iframe_raw, web.timers[idx].owner_global)
+    let interval_ms = web.timers[idx].interval_ms
+    let cur_nest = web.timers[idx].nesting_level
+    match interval_ms {
+        .Some(iv) => {
+            if is_drain { web.timers[idx].fire_count += 1 }
+            let next_nest = cur_nest + 1
+            let step = if is_drain { if next_nest > 5 && iv < 4 { 4u64 } else { iv } } else { std.num.max(iv, 1u64) }
+            web.timers[idx].nesting_level = next_nest; web.timers[idx].fire_at_ms = now_ms + step
+            web.timers[idx].order = web.timer_seq; web.timer_seq += 1
+        }
+        .None => { let _ = web.timers.try_remove(idx) }
+    }
+    out
+}
+
+priv fn drain_event_loop(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.Error } {
+    dom_drain_microtasks(mut vm, mut web, mut dom)?
+    loop {
+        let .Some(idx) = ev_find_next_drain_timer(web) else { if ev_drain_idle_dom_step(mut vm, mut web, mut dom, has_dom)? { continue }; break }
+        vm.instructions += 1
+        if vm.instructions > vm.max_instructions { fail web_js.Error.FuelExhausted }
+        if has_dom && web.timers[idx].delay_ms > 0 {
+            if web_has_pending_raf(web) { break }
+            if !web.resize_observers.is_empty() {
+                match try s12_update_resize_observers(mut vm, mut web, mut dom, true) {
+                    .Ok(_) => {}
+                    .Err(.VmError(e)) => fail e
+                    .Err(.JsThrow(thrown)) => fail web_js.Error.Runtime(format_thrown_with_stack(vm, thrown))
+                }
+                dom_drain_microtasks(mut vm, mut web, mut dom)?
+                if idx >= web.timers.len() || web.timers[idx].cancelled { continue }
+            }
+        }
+        if web.timers[idx].fire_at_ms > vm.now_ms { vm.now_ms = web.timers[idx].fire_at_ms }
+        let (cb, code_opt, task_args, nest, owner_if, owner_g) = ev_take_timer_task(mut web, idx, vm.now_ms, true)
+        run_timer_task_fetch(mut vm, mut web, cb, code_opt, task_args, nest, owner_if, owner_g, mut dom, has_dom)?
+        dom_drain_microtasks(mut vm, mut web, mut dom)?
+        if has_dom { css_sync_transitions_all(mut vm, mut web, dom); s16_sync_subroot_transitions(mut vm, mut web, dom) }
+    }
+}
+
+priv fn tick_fire_due_timers(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, now_ms: u64, mut errors: Vec<str>) -> u64 needs { Fetch, web_js.HostBridge, WebHostSlot } {
+    let fired_timers: u64 = 0; let tick_seq_limit = web.timer_seq
+    while vm.instructions <= vm.max_instructions {
+        let best_idx: Option<u64> = .None
+        for i in 0..web.timers.len() {
+            if web.timers[i].cancelled || web.timers[i].fire_at_ms > now_ms || web.timers[i].order >= tick_seq_limit { continue }
+            if best_idx is .None || ev_timer_earlier(web.timers[i], web.timers[best_idx ?? i]) { best_idx = .Some(i) }
+        }
+        let .Some(idx) = best_idx else { break }
+        vm.instructions += 1
+        if vm.instructions > vm.max_instructions { errors.push(web_js.Error.FuelExhausted.message()); break }
+        let (cb, code_opt, task_args, nest, owner_if, owner_g) = ev_take_timer_task(mut web, idx, now_ms, false)
+        fired_timers += 1
+        if run_timer_task_fetch(mut vm, mut web, cb, code_opt, task_args, nest, owner_if, owner_g, mut dom, true) is .Err(e) {
+            errors.push(e.message()); if e == .FuelExhausted { break }
+        }
+        if ev_drain_mt_errors(mut vm, mut web, mut dom, mut errors) { break }
+        css_sync_transitions_all(mut vm, mut web, dom); s16_sync_subroot_transitions(mut vm, mut web, dom); s13_sync_css_animations_lifecycle(mut vm, mut web, dom)
+    }
+    prune_cancelled_timers(mut vm, mut web)
+    fired_timers
+}
+
+priv fn tick_find_due_anim_end_timer(vm: web_js.Vm, web: WebState, now_ms: u64) -> Option<u64> {
+    let ev_idx: Option<u64> = .None
+    for i in 0..web.timers.len() {
+        if web.timers[i].cancelled || web.timers[i].delay_ms != 0 || web.timers[i].fire_at_ms > now_ms { continue }
+        let .Function(cfid) = web.timers[i].callback else { continue }
+        if fn_host_native_id(vm.heap.functions[cfid.raw.to_u64()]) != NAT_TRANS_END_TIMER { continue }
+        if ev_idx is .None || web.timers[i].order < web.timers[ev_idx ?? i].order { ev_idx = .Some(i) }
+    }
+    ev_idx
+}
+
+priv fn tick_fire_anim_events(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, now_ms: u64, mut errors: Vec<str>) needs { Fetch, web_js.HostBridge, WebHostSlot } {
+    if vm.instructions > vm.max_instructions { return }
+    s16_sync_subroot_transitions(mut vm, mut web, dom); s13_animation_frame_step(mut vm, mut web, dom)
+    let anim_ev_guard: u64 = 0
+    while vm.instructions <= vm.max_instructions && anim_ev_guard < 256 {
+        let .Some(ei) = tick_find_due_anim_end_timer(vm, web, now_ms) else { break }
+        anim_ev_guard += 1
+        let (cb_e, code_e, args_e, nest_e, oif_e, og_e) = ev_take_timer_task(mut web, ei, now_ms, false)
+        if run_timer_task_fetch(mut vm, mut web, cb_e, code_e, args_e, nest_e, oif_e, og_e, mut dom, true) is .Err(e) { errors.push(e.message()); if e == .FuelExhausted { break } }
+        if ev_drain_mt_errors(mut vm, mut web, mut dom, mut errors) { break }
+    }
+    if vm.has_pending_microtasks() && vm.instructions <= vm.max_instructions { let _ = ev_drain_mt_errors(mut vm, mut web, mut dom, mut errors) }
+}
+
+priv fn tick_focus_fixup(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, mut errors: Vec<str>) needs { Fetch, web_js.HostBridge, WebHostSlot } {
+    if vm.instructions > vm.max_instructions { return }
+    let .Some(af) = web.active_el_nid else { return }
+    let act_nid = web_html.NodeId { raw: af }
+    if act_nid.index() >= dom.nodes.len() { return }
+    let act_rules = collect_document_css_rules_for_root(vm, web, dom, dom_get_root_node(vm, web, dom, act_nid, true))
+    if !s16_is_node_unfocusable_for_fixup(vm, web, dom, act_nid, act_rules) { return }
+    if (try s13_blur_element(mut vm, mut web, mut dom, act_nid, true)) is .Err(e) { let _ = ev_push_err(vm, e, mut errors) }
+    let _ = ev_drain_mt_errors(mut vm, mut web, mut dom, mut errors)
+}
+
+priv fn tick_fire_raf_batch(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, now_ms: u64, mut errors: Vec<str>) -> u64 needs { web_js.HostBridge, WebHostSlot } {
+    if web.raf_tasks.is_empty() || vm.instructions > vm.max_instructions { prune_cancelled_raf(mut vm, mut web); return 0 }
+    let fired_raf: u64 = 0; let snap_len = web.raf_tasks.len(); let ts_val = web_js.Value.Number(now_ms.to_f64())
+    for i in 0..snap_len {
+        if web.raf_tasks[i].cancelled { continue }
+        vm.instructions += 1
+        if vm.instructions > vm.max_instructions { errors.push(web_js.Error.FuelExhausted.message()); break }
+        let cb = web.raf_tasks[i].callback; fired_raf += 1
+        let prev_rg = vm.current_realm_global; let cb_rg = s14_value_realm_global(vm, web, cb)
+        if cb_rg != vm.global_obj { vm.current_realm_global = .Some(cb_rg) }
+        let res = try dom_invoke_value(mut vm, mut web, mut dom, cb, .Undefined, [ts_val])
+        vm.current_realm_global = prev_rg
+        if res is .Err(e) && ev_push_err(vm, e, mut errors) { break }
+        if ev_drain_mt_errors(mut vm, mut web, mut dom, mut errors) { break }
+    }
+    let next_raf: Vec<RafTask> = []
+    for j in snap_len..web.raf_tasks.len() { if !web.raf_tasks[j].cancelled { next_raf.push(web.raf_tasks[j]) } }
+    web.raf_tasks = move next_raf
+    css_sync_transitions_all(mut vm, mut web, dom)
+    fired_raf
+}
+
+priv fn tick_compute_next_delay(vm: web_js.Vm, web: WebState, now_ms: u64, pending_work: bool) -> u64 {
+    if !pending_work || vm.has_pending_microtasks() { return 0 }
+    let best: Option<u64> = .None
+    for t in web.timers {
+        if t.cancelled { continue }
+        let rem = if t.fire_at_ms > now_ms { t.fire_at_ms - now_ms } else { 0u64 }
+        best = .Some(match best { .None => rem, .Some(cur) => std.num.min(cur, rem) })
+    }
+    if (for r in web.raf_tasks { if !r.cancelled { break true } } else { false }) { best = .Some(match best { .None => 16u64, .Some(cur) => std.num.min(cur, 16u64) }) }
+    best ?? 16u64
+}
+
+priv fn tick_event_loop_fetch(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, now_ms: u64) -> TickReport needs { Fetch, web_js.HostBridge, WebHostSlot } {
+    let start_dom_epoch = web.dom_mutation_epoch; let start_canvas_epoch = web.canvas_mutation_epoch; let errors: Vec<str> = []
+    vm.now_ms = now_ms
+    s14_clamp_scrolled_elements(mut vm, mut web, dom)
+    match try s14_blur_if_display_none(mut vm, mut web, mut dom) {
+        .Ok(_) => {}
+        .Err(.JsThrow(thrown)) => { let go = vm.global_obj; report_uncaught_error_in_realm(mut vm, mut web, go, thrown, mut dom, true) }
+        .Err(.VmError(e)) => errors.push(e.message())
+    }
+    if vm.has_pending_microtasks() && vm.instructions <= vm.max_instructions { let _ = ev_drain_mt_errors(mut vm, mut web, mut dom, mut errors) }
+    let fired_timers = tick_fire_due_timers(mut vm, mut web, mut dom, now_ms, mut errors)
+    tick_fire_anim_events(mut vm, mut web, mut dom, now_ms, mut errors)
+    tick_focus_fixup(mut vm, mut web, mut dom, mut errors)
+    let fired_raf = tick_fire_raf_batch(mut vm, mut web, mut dom, now_ms, mut errors)
+    if vm.instructions <= vm.max_instructions {
+        if (try s14_process_autofocus(mut vm, mut web, mut dom, true)) is .Err(e) { let _ = ev_push_err(vm, e, mut errors) }
+        if (try s12_run_observers_step(mut vm, mut web, mut dom, true)) is .Err(e) { let _ = ev_push_err(vm, e, mut errors) }
+    }
+    if vm.has_pending_microtasks() && vm.instructions <= vm.max_instructions { let _ = ev_drain_mt_errors(mut vm, mut web, mut dom, mut errors) }
+    let pending_work = web_has_pending_work(vm, web)
+    TickReport {
+        fired_timers, fired_raf, dom_mutated: web.dom_mutation_epoch != start_dom_epoch,
+        canvas_mutated: web.canvas_mutation_epoch != start_canvas_epoch, pending_work,
+        next_delay_ms: tick_compute_next_delay(vm, web, now_ms, pending_work), errors,
+    }
+}
+
+@derive(Copy)
+priv struct ListenerOpts {
+    capture: bool = false
+    once: bool = false
+    passive: bool = false
+    signal_oid: Option<web_js.ObjId> = .None
+}
+
+priv fn parse_listener_opts_vm(mut vm: web_js.Vm, mut web: WebState, args: Vec<web_js.Value>, for_add: bool, default_passive: bool, mut dom: web_html.Arena) -> ListenerOpts needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if args.len() < 3 { return ListenerOpts { passive: default_passive } }
+    match args[2] {
+        .Object(_) | .Proxy(_) | .Function(_) => {
+            let cap = dom_get_member(mut vm, mut web, mut dom, args[2], "capture")?.is_truthy(vm.heap)
+            if !for_add { return ListenerOpts { capture: cap } }
+            let once = dom_get_member(mut vm, mut web, mut dom, args[2], "once")?.is_truthy(vm.heap)
+            let passive_v = dom_get_member(mut vm, mut web, mut dom, args[2], "passive")?
+            let passive = if passive_v is .Undefined { default_passive } else { passive_v.is_truthy(vm.heap) }
+            let sig_v = dom_get_member(mut vm, mut web, mut dom, args[2], "signal")?
+            let sig: Option<web_js.ObjId> = if sig_v is .Undefined { .None }
+                else if sig_v is .Object(soid) && vm.heap.get_proto(soid) == .Some(web.abort_signal_proto) { .Some(soid) }
+                else { fail webapi_idl_type_error(mut vm, "Failed to read the 'signal' property from 'AddEventListenerOptions': Failed to convert value to 'AbortSignal'.") }
+            ListenerOpts { capture: cap, once, passive, signal_oid: sig }
+        }
+        v => ListenerOpts { capture: v.is_truthy(vm.heap), passive: default_passive }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum EventListenerKind { Callable, EventListenerObject, ScriptNode }
+
+priv fn parse_event_listener(v: web_js.Value) -> Option<EventListenerKind> {
+    if v is .Function(_) { return .Some(.Callable) }
+    if v is .Object(_) || v is .Proxy(_) { return .Some(.EventListenerObject) }
+    if is_dom_node(v) { return .Some(.ScriptNode) }
+    .None
+}
+
+priv fn report_uncaught_event_error(mut vm: web_js.Vm, mut web: WebState, thrown: web_js.Value, mut dom: web_html.Arena, has_dom: bool) needs { Fetch, web_js.HostBridge, WebHostSlot } {
+    let go = vm.global_obj; report_uncaught_error_in_realm(mut vm, mut web, go, thrown, mut dom, has_dom)
+}
+
+priv fn parse_ascii_u32(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 9 { return .None }
+    let acc: u64 = 0
+    for i in 0..s.len() { let b = s.byte(i); if b < 48u8 || b > 57u8 { return .None }; acc = acc * 10u64 + (b - 48u8).to_u64() }
+    .Some(acc.to_u32())
+}
+
+priv fn rfind_colon(s: str, end_excl: u64) -> Option<u64> {
+    let b: [u8] = s
+    std.bytes.rfind_byte(b[0..end_excl], 58u8)
+}
+
+priv fn parse_location_triple(loc: str) -> (str, u32, u32) {
+    let trimmed = loc.trim()
+    if trimmed.is_empty() || trimmed == "native" || trimmed == "<anonymous>" { return ("", 0u32, 0u32) }
+    let .Some(c2) = rfind_colon(trimmed, trimmed.len()) else { return (trimmed, 0u32, 0u32) }
+    let .Some(n2) = parse_ascii_u32(trimmed[c2 + 1..trimmed.len()]) else { return (trimmed, 0u32, 0u32) }
+    if rfind_colon(trimmed, c2) is .Some(c1) {
+        if parse_ascii_u32(trimmed[c1 + 1..c2]) is .Some(n1) {
+            let fname = trimmed[0..c1].clone()
+            return (if fname == "<anonymous>" || fname == "native" { "" } else { fname }, n1, n2)
+        }
+    }
+    let fname = trimmed[0..c2].clone()
+    (if fname == "<anonymous>" || fname == "native" { "" } else { fname }, n2, 0u32)
+}
+
+priv fn extract_error_top_frame(vm: web_js.Vm, thrown: web_js.Value, formatted: str) -> (str, u32, u32) {
+    if thrown is .Object(oid) && vm.heap.get_own_prop(oid, "\0stack_trace") is .Some(.Number(n)) && !std.f64.is_nan(n) && n >= 0.0 {
+        let idx = n.to_u32().to_u64()
+        if idx < vm.error_traces.len() && vm.error_traces[idx].alive {
+            let frames = vm.error_traces[idx].frames
+            for fr in frames { if !fr.is_native && (!fr.file_name.is_empty() || fr.line > 0u32) { return (fr.file_name.clone(), fr.line, fr.col) } }
+            if !frames.is_empty() { return (frames[0].file_name.clone(), frames[0].line, frames[0].col) }
+        }
+    }
+    for line in formatted.lines() {
+        let t = line.trim(); if !t.starts_with("at ") { continue }
+        let rest = t[3..t.len()].trim()
+        let loc = if rest.ends_with(")") && (try rest.find("(")) is .Ok(lp) { rest[lp + 1..rest.len() - 1].clone() }
+            else if rest.starts_with("async ") { rest[6..rest.len()].trim() } else { rest }
+        let (fname, ln, cn) = parse_location_triple(loc)
+        if !fname.is_empty() || ln > 0u32 { return (fname, ln, cn) }
+    }
+    ("", 0u32, 0u32)
+}
+
+priv fn report_uncaught_error_in_realm(mut vm: web_js.Vm, mut web: WebState, target_global: web_js.ObjId, thrown: web_js.Value, mut dom: web_html.Arena, has_dom: bool) needs { Fetch, web_js.HostBridge, WebHostSlot } {
+    if web_js.to_boolean_value(vm, vm.heap.get_own_prop(target_global, "\0reporting_error") ?? .Bool(false)) { return }
+    vm.heap.set_prop(target_global, "\0reporting_error", .Bool(true))
+    let msg_str = format_thrown_with_stack(vm, thrown)
+    let (fname_str, lineno_u32, colno_u32) = extract_error_top_frame(vm, thrown, msg_str)
+    let ev_oid = make_event_object(mut vm, mut web, "error", false, true, false, false, .Undefined, true)
+    if heap_own_obj(vm.heap, vm.global_obj, "\0error_event_proto") is .Some(eep) { vm.heap.set_proto(ev_oid, .Some(eep)) }
+    vm.heap.set_prop(ev_oid, "error", thrown); heap_set_strs(mut vm.heap, ev_oid, [("message", msg_str), ("filename", fname_str)])
+    vm.heap.set_prop(ev_oid, "lineno", .Number(lineno_u32.to_f64())); vm.heap.set_prop(ev_oid, "colno", .Number(colno_u32.to_f64()))
+    match try obj_dispatch_event(mut vm, mut web, target_global, [.Object(ev_oid)], mut dom, has_dom) { .Ok(_) | .Err(_) => () }
+    vm.heap.set_prop(target_global, "\0reporting_error", .Bool(false))
+}
+
+priv fn s16_make_realm_type_error(mut vm: web_js.Vm, realm_global: web_js.ObjId, msg: str) -> web_js.Value {
+    let proto_opt: Option<web_js.ObjId> = match web_js.realm_intrinsic_proto_val(vm, .Some(realm_global), "TypeError", .Object(vm.type_error_proto)) { .Object(p) => .Some(p), _ => .Some(vm.type_error_proto) }
+    let oid = vm.heap.alloc_object_with_proto(proto_opt)
+    vm.heap.set_prop(oid, "\0is_error", .Bool(true))
+    vm.heap.set_prop_meta(oid, "\0is_error", web_js.PropMeta { writable: false, enumerable: false, configurable: false })
+    webapi_idl_set_str(mut vm, oid, "message", msg)
+    vm.heap.set_prop_meta(oid, "message", web_js.PropMeta { writable: true, enumerable: false, configurable: true })
+    .Object(oid)
+}
+
+priv fn s16_is_revoked_proxy(vm: web_js.Vm, val: web_js.Value) -> bool {
+    val is .Proxy(pid) && pid.raw.to_u64() < vm.heap.proxies.len() && vm.heap.proxies[pid.raw.to_u64()].revoked
+}
+
+priv fn ev_call_listener_raw(mut vm: web_js.Vm, mut web: WebState, cb: web_js.Value, this_val: web_js.Value, ev_val: web_js.Value, mut dom: web_html.Arena, realm_opt: Option<web_js.ObjId>) -> Result<web_js.Value, web_js.ExecError> needs { web_js.HostBridge, WebHostSlot } {
+    if realm_opt is .Some(rg) && s16_is_revoked_proxy(vm, cb) { return .Err(.JsThrow(s16_make_realm_type_error(mut vm, rg, "Cannot perform operation on a revoked Proxy"))) }
+    if ev_is_callable(vm, cb) { return try dom_invoke_value(mut vm, mut web, mut dom, cb, this_val, [ev_val]) }
+    if !(cb is .Object(_) || cb is .Proxy(_) || is_dom_node(cb)) { return .Ok(.Undefined) }
+    match try dom_get_member(mut vm, mut web, mut dom, cb, "handleEvent") {
+        .Err(e) => .Err(e)
+        .Ok(hfn) => {
+            if realm_opt is .Some(rg) {
+                if s16_is_revoked_proxy(vm, hfn) { return .Err(.JsThrow(s16_make_realm_type_error(mut vm, rg, "Cannot perform operation on a revoked Proxy"))) }
+                if !s14_is_callback_fully_active(vm, web, hfn) { return .Ok(.Undefined) }
+            }
+            if ev_is_callable(vm, hfn) { try dom_invoke_value(mut vm, mut web, mut dom, hfn, cb, [ev_val]) }
+            else {
+                let err = match realm_opt { .Some(rg) => s16_make_realm_type_error(mut vm, rg, "EventListener.handleEvent is not a function"), .None => web_js.new_js_error(mut vm.heap, "TypeError", "EventListener.handleEvent is not a function") }
+                .Err(.JsThrow(err))
+            }
+        }
+    }
+}
+
+priv fn invoke_event_listener(mut vm: web_js.Vm, mut web: WebState, cb: web_js.Value, this_val: web_js.Value, ev_val: web_js.Value, mut dom: web_html.Arena, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if !s14_is_callback_fully_active(vm, web, cb) { return }
+    let cb_realm = s14_value_realm_global(vm, web, cb)
+    match ev_call_listener_raw(mut vm, mut web, cb, this_val, ev_val, mut dom, .Some(cb_realm)) {
+        .Ok(_) => {}
+        .Err(.JsThrow(thrown)) => report_uncaught_error_in_realm(mut vm, mut web, cb_realm, thrown, mut dom, has_dom)
+        .Err(.VmError(e)) => fail web_js.ExecError.VmError(e)
+    }
+}
+
+priv fn ev_parse_listener_args(mut vm: web_js.Vm, mut web: WebState, args: Vec<web_js.Value>, is_add: bool, def_pass_cand: bool, mut dom: web_html.Arena) -> Option<(str, web_js.Value, ListenerOpts)> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if args.len() < 2 { return .None }
+    let ev_type = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?; let cb = args[1]
+    let opts = parse_listener_opts_vm(mut vm, mut web, args, is_add, is_add && def_pass_cand && s13_is_default_passive_event(ev_type), mut dom)?
+    if is_add && (parse_event_listener(cb).is_none() || ev_sig_aborted(vm, opts.signal_oid)) { return .None }
+    .Some((move ev_type, cb, opts))
+}
+priv fn dom_add_event_listener(mut vm: web_js.Vm, mut web: WebState, target: web_html.NodeId, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> () needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let .Some((ev_type, cb, opts)) = ev_parse_listener_args(mut vm, mut web, args, true, has_dom && s13_is_default_passive_node(vm, web, dom, target), mut dom)? else { return }
+    for l in web.dom_listeners { if l.target == target && l.event_type == ev_type && l.capture == opts.capture && l.callback.strict_eq(cb, vm.heap) { return } }
+    let is_anim = css.anim_is_event_type(ev_type)
+    web.dom_listeners.push(DomListener { target, event_type: move ev_type, callback: cb, capture: opts.capture, once: opts.once, passive: opts.passive, signal_oid: opts.signal_oid })
+    dom_sync_anim_listeners_if_needed(mut vm, mut web, dom, has_dom, is_anim)
+}
+priv fn dom_remove_event_listener(mut vm: web_js.Vm, mut web: WebState, target: web_html.NodeId, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> () needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if ev_parse_listener_args(mut vm, mut web, args, false, false, mut dom)? is .Some((ev_type, cb, opts)) { dom_remove_exact_listener(mut vm, mut web, target, ev_type, cb, opts.capture) }
+}
+priv fn obj_add_event_listener(mut vm: web_js.Vm, mut web: WebState, target_oid: web_js.ObjId, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> () needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let dp = target_oid.raw == vm.global_obj.raw || is_js_document_obj(vm, web, target_oid).is_some() || vm.heap.get_own_prop(target_oid, "\0owner_iframe_raw").is_some()
+    let .Some((ev_type, cb, opts)) = ev_parse_listener_args(mut vm, mut web, args, true, dp, mut dom)? else { return }
+    let list = web.obj_listeners.remove(target_oid.raw) ?? []
+    for l in list { if l.event_type == ev_type && l.capture == opts.capture && l.callback.strict_eq(cb, vm.heap) { web.obj_listeners.insert(target_oid.raw, move list); return } }
+    let is_anim = css.anim_is_event_type(ev_type)
+    list.push(ObjEventListener { event_type: move ev_type, callback: cb, capture: opts.capture, once: opts.once, passive: opts.passive, signal_oid: opts.signal_oid })
+    web.obj_listeners.insert(target_oid.raw, move list); dom_sync_anim_listeners_if_needed(mut vm, mut web, dom, has_dom, is_anim)
+}
+priv fn obj_remove_event_listener(mut vm: web_js.Vm, mut web: WebState, target_oid: web_js.ObjId, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> () needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let .Some((ev_type, cb, opts)) = ev_parse_listener_args(mut vm, mut web, args, false, false, mut dom)? else { return }
+    let .Some(list) = web.obj_listeners.remove(target_oid.raw) else { return }
+    for i in 0..list.len() { if list[i].event_type == ev_type && list[i].capture == opts.capture && list[i].callback.strict_eq(cb, vm.heap) { let _ = list.try_remove(i); break } }
+    web.obj_listeners.insert(target_oid.raw, move list)
+}
+
+priv fn dom_listener_still_active(vm: web_js.Vm, web: WebState, target: web_html.NodeId, ev_type: str, cb: web_js.Value, capture: bool) -> bool {
+    for l in web.dom_listeners {
+        if l.target == target && l.event_type == ev_type && l.capture == capture && l.callback.strict_eq(cb, vm.heap) { return !ev_sig_aborted(vm, l.signal_oid) }
+    }
+    false
+}
+
+priv fn dom_remove_exact_listener(mut vm: web_js.Vm, mut web: WebState, target: web_html.NodeId, ev_type: str, cb: web_js.Value, capture: bool) {
+    for i in 0..web.dom_listeners.len() {
+        let l = web.dom_listeners[i]
+        if l.target == target && l.event_type == ev_type && l.capture == capture && l.callback.strict_eq(cb, vm.heap) { let _ = web.dom_listeners.try_remove(i); return }
+    }
+}
+
+priv fn collect_matching_listeners_info(vm: web_js.Vm, web: WebState, node: web_html.NodeId, ev_type: str, want_capture: bool) -> Vec<(web_js.Value, bool, bool)> {
+    let out: Vec<(web_js.Value, bool, bool)> = []
+    for l in web.dom_listeners {
+        if l.target == node && l.event_type == ev_type && l.capture == want_capture && !ev_sig_aborted(vm, l.signal_oid) { out.push((l.callback, l.once, l.passive)) }
+    }
+    out
+}
+
+priv fn make_event_object(mut vm: web_js.Vm, mut web: WebState, ev_type: str, bubbles: bool, cancelable: bool, composed: bool, is_custom: bool, detail: web_js.Value, initialized: bool) -> web_js.ObjId {
+    let ev_oid = vm.heap.alloc_object_with_proto(.Some(if is_custom { web.custom_event_proto } else { web.event_proto }))
+    vm.heap.set_prop(ev_oid, "\0is_event", .Bool(true)); vm.heap.set_prop(ev_oid, "\0initialized", .Bool(initialized))
+    vm.heap.set_prop(ev_oid, "\0dispatching", .Bool(false)); vm.heap.set_prop(ev_oid, "\0stopProp", .Bool(false))
+    vm.heap.set_prop(ev_oid, "\0immediateStopped", .Bool(false)); vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(false))
+    vm.heap.set_prop(ev_oid, "\0composedPath", .Array(vm.heap.alloc_array()))
+    webapi_idl_set_str(mut vm, ev_oid, "type", ev_type)
+    for (k, b) in [("bubbles", bubbles), ("cancelable", cancelable), ("composed", composed), ("defaultPrevented", false)] { vm.heap.set_prop(ev_oid, k, .Bool(b)) }
+    for k in ["target", "srcElement", "currentTarget"] { vm.heap.set_prop(ev_oid, k, .Null) }
+    vm.heap.set_prop(ev_oid, "eventPhase", .Number(0.0))
+    s13_install_is_trusted_accessor(mut vm, mut web, ev_oid, false)
+    let ts_origin = match vm.current_realm_global { .Some(rg) => heap_own_num(vm.heap, rg, "\0time_origin_ms", 0.0), .None => 0.0 }
+    vm.heap.set_prop(ev_oid, "\0event_timestamp", .Number(std.f64.max(0.0, s12_now_ms(mut vm, mut web) - ts_origin)))
+    if is_custom { vm.heap.set_prop(ev_oid, "detail", detail) }
+    ev_oid
+}
+
+priv fn construct_event(mut vm: web_js.Vm, mut web: WebState, args: Vec<web_js.Value>, is_custom: bool, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let ctor_name = if is_custom { "CustomEvent" } else { "Event" }
+    if args.is_empty() { fail webapi_idl_type_error(mut vm, "Failed to construct '$ctor_name': 1 argument required, but only 0 present") }
+    let ev_type = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    let bubbles = false; let cancelable = false; let composed = false; let detail: web_js.Value = .Null
+    if args.len() >= 2 && !(args[1] is .Undefined) && !(args[1] is .Null) {
+        if !(args[1] is .Object(_) || args[1] is .Proxy(_) || args[1] is .Function(_)) { fail webapi_idl_type_error(mut vm, "EventInit must be an object") }
+        bubbles = dom_get_member(mut vm, mut web, mut dom, args[1], "bubbles")?.is_truthy(vm.heap)
+        cancelable = dom_get_member(mut vm, mut web, mut dom, args[1], "cancelable")?.is_truthy(vm.heap)
+        composed = dom_get_member(mut vm, mut web, mut dom, args[1], "composed")?.is_truthy(vm.heap)
+        if is_custom { let d = dom_get_member(mut vm, mut web, mut dom, args[1], "detail")?; if !(d is .Undefined) { detail = d } }
+    }
+    .Object(make_event_object(mut vm, mut web, ev_type, bubbles, cancelable, composed, is_custom, detail, true))
+}
+
+priv fn validate_dispatch_event_arg(mut vm: web_js.Vm, mut web: WebState, args: Vec<web_js.Value>) -> web_js.ObjId fails { web_js.ExecError } {
+    if args.is_empty() { fail webapi_idl_type_error(mut vm, "dispatchEvent requires 1 argument") }
+    let ev_oid = webapi_require_obj(mut vm, args[0], "Failed to execute 'dispatchEvent': parameter 1 is not of type 'Event'.")?
+    if heap_own_bool(vm.heap, ev_oid, "\0is_event", false) {
+        if !(vm.heap.get_own_prop(ev_oid, "\0initialized") ?? .Bool(true)).is_truthy(vm.heap) { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "The event provided is uninitialized.") }
+        if ev_flag(vm, ev_oid, "\0dispatching") { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "The event is already being dispatched.") }
+    } else if !vm.heap.has_prop(ev_oid, "type") { fail webapi_idl_type_error(mut vm, "Failed to execute 'dispatchEvent': parameter 1 is not of type 'Event'.") }
+    let cur_ev_proto = vm.heap.get_proto(ev_oid)
+    if cur_ev_proto.is_none() || cur_ev_proto == .Some(vm.object_proto) { vm.heap.set_proto(ev_oid, .Some(web.event_proto)) }
+    ev_oid
+}
+
+priv fn obj_dispatch_window_load_pre(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    web.load_dispatched = true
+    if !has_dom { return }
+    if vm.heap.get_own_prop(vm.global_obj, "\0deferred_fetch_iframes") is .Some(.Array(daid)) {
+        let dlen = vm.heap.array_len(daid)
+        let _ = vm.heap.delete_prop(vm.global_obj, "\0deferred_fetch_iframes")
+        for di in 0..dlen {
+            let .Number(nf) = vm.heap.array_get(daid, di) else { continue }
+            let if_nid = web_html.NodeId { raw: nf.to_u32() }
+            if if_nid.index() < dom.nodes.len() && dom.tag_of(if_nid) == .Some("iframe") && dom_is_shadow_connected(vm, web, dom, if_nid) {
+                let ep_d = ce_ensure_extra_props(mut vm, mut web, if_nid)
+                if !heap_own_bool(vm.heap, ep_d, "\0iframe_load_fired", false) { s12_schedule_iframe_load(mut vm, mut web, mut dom, if_nid, false) }
+            }
+        }
+    }
+    match try s14_process_autofocus(mut vm, mut web, mut dom, true) {
+        .Ok(_) => {}
+        .Err(.JsThrow(thrown)) => { let go = vm.global_obj; report_uncaught_error_in_realm(mut vm, mut web, go, thrown, mut dom, true) }
+        .Err(.VmError(e)) => fail web_js.ExecError.VmError(e)
+    }
+    if dom.nodes.len() >= 150 { let _ = dom_ensure_layout_box_cache(mut vm, mut web, dom) }
+}
+
+priv fn obj_dispatch_event(mut vm: web_js.Vm, mut web: WebState, target_oid: web_js.ObjId, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let ev_oid = validate_dispatch_event_arg(mut vm, mut web, args)?
+    let ev_type = vm.heap.get_prop(ev_oid, "type").to_display(vm.heap)
+    if target_oid == vm.global_obj && ev_type == "load" { obj_dispatch_window_load_pre(mut vm, mut web, mut dom, has_dom)? }
+    ev_begin_obj_dispatch(mut vm, ev_oid, target_oid)
+    let target_active = s14_is_target_obj_fully_active(vm, web, target_oid)
+    let is_win_target = target_oid == vm.global_obj || vm.heap.get_own_prop(target_oid, "\0owner_iframe_raw").is_some()
+    for want_cap in [true, false] {
+        if !target_active || ev_flag(vm, ev_oid, "\0stopProp") { break }
+        for (cb, once, passive) in ev_snapshot_obj_listeners(vm, web, target_oid, ev_type, want_cap) {
+            if ev_flag(vm, ev_oid, "\0immediateStopped") { break }
+            if !ev_check_and_consume_obj_listener(vm, mut web, target_oid, ev_type, want_cap, cb, once) || !s14_is_target_obj_fully_active(vm, web, target_oid) { continue }
+            ev_set_phase(mut vm, ev_oid, .Object(target_oid), 2.0, passive)
+            let cb_realm = s14_value_realm_global(vm, web, cb)
+            let prev_cb_ev = vm.heap.get_own_prop(cb_realm, "event")
+            vm.heap.set_prop(cb_realm, "event", .Object(ev_oid))
+            let l_res = try invoke_event_listener(mut vm, mut web, cb, .Object(target_oid), .Object(ev_oid), mut dom, has_dom)
+            s12_evh_restore_realm_event(mut vm, cb_realm, prev_cb_ev)
+            vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(false))
+            if l_res is .Err(e) { fail e }
+        }
+        if !want_cap && is_win_target && s14_is_target_obj_fully_active(vm, web, target_oid) && !ev_flag(vm, ev_oid, "\0immediateStopped") {
+            s12_dispatch_evh_on_window(mut vm, mut web, target_oid, ev_oid, ev_type, 2.0, mut dom, has_dom)?
+        }
+    }
+    reset_event_dispatch_state(mut vm, ev_oid)
+    if has_dom && target_oid.raw == vm.global_obj.raw && ev_type == "load" { css_sync_transitions_all(mut vm, mut web, dom) }
+    .Bool(!vm.heap.get_prop(ev_oid, "defaultPrevented").is_truthy(vm.heap))
+}
+
+priv fn invoke_obj_listeners_phase(mut vm: web_js.Vm, mut web: WebState, target_oid: web_js.ObjId, ev_oid: web_js.ObjId, ev_type: str, want_cap: bool, phase: f64, mut dom: web_html.Arena, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    for (cb, once, passive) in ev_snapshot_obj_listeners(vm, web, target_oid, ev_type, want_cap) {
+        if ev_flag(vm, ev_oid, "\0immediateStopped") { break }
+        if !ev_check_and_consume_obj_listener(vm, mut web, target_oid, ev_type, want_cap, cb, once) { continue }
+        ev_set_phase(mut vm, ev_oid, .Object(target_oid), phase, passive)
+        invoke_event_listener(mut vm, mut web, cb, .Object(target_oid), .Object(ev_oid), mut dom, has_dom)?
+        vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(false))
+    }
+}
+
+priv fn dom_dispatch_iframe_load_pre(mut vm: web_js.Vm, mut web: WebState, target: web_html.NodeId, mut dom: web_html.Arena, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let ep_if = ce_ensure_extra_props(mut vm, mut web, target)
+    vm.heap.set_prop(ep_if, "\0iframe_load_fired", .Bool(true))
+    let raw_if_src = (dom.get_element_attr(target, "src") ?? "").trim()
+    if !raw_if_src.is_empty() && dom.get_element_attr(target, "srcdoc").is_none() {
+        if std.text.ascii_lower_str(raw_if_src) != "about:blank" {
+            if web.iframe_docs.lookup(target.raw) is .Some(cur_d_oid) && heap_own_bool(vm.heap, cur_d_oid, "\0iframe_is_initial_about_blank", false) {
+                if web.iframe_wins.lookup(target.raw) is .Some(w_oid) {
+                    let cur_url = heap_own_str_or(vm.heap, cur_d_oid, "URL", raw_if_src)
+                    let cur_ct = s13_infer_content_type_from_url(raw_if_src) ?? heap_own_str_or(vm.heap, cur_d_oid, "contentType", "text/html")
+                    let old_d_nid_opt = is_js_document_obj(vm, web, cur_d_oid)
+                    let (new_d_oid, new_d_nid) = dom_replace_iframe_document(mut vm, mut web, mut dom, target, w_oid, cur_url, cur_ct.ends_with("xml"), cur_ct)
+                    if old_d_nid_opt is .Some(old_d_nid) {
+                        for mk in dom.children_ids(old_d_nid) {
+                            let _ = dom.remove_child(old_d_nid, mk); dom.append_child(new_d_nid, mk)
+                            for sn in dom_preorder_subtree(dom, mk) { web.node_owner_doc.insert(sn.raw, new_d_oid) }
+                        }
+                    }
+                    web.dom_mutation_epoch += 1
+                }
+            }
+        }
+        if s13_infer_content_type_from_url(raw_if_src) is .Some(inferred_ct) {
+            if web.iframe_docs.lookup(target.raw) is .Some(d_oid) { webapi_idl_set_str(mut vm, d_oid, "contentType", inferred_ct) }
+        }
+    }
+    dom_parse_iframe_srcdoc_if_needed(mut vm, mut web, mut dom, target, has_dom)?
+    iframe_execute_pending_scripts(mut vm, mut web, mut dom, target, has_dom)
+}
+
+priv fn dom_dispatch_click_pre(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, path_entries: Vec<EventPathEntry>, ev_oid: web_js.ObjId, ev_type: str, bubbles: bool, has_dom: bool) -> (Option<web_html.NodeId>, bool, Option<web_html.NodeId>, bool) {
+    if !has_dom || ev_type != "click" || !s12_is_mouse_event_obj(vm, ev_oid) { return (.None, false, .None, false) }
+    let click_act_target: Option<web_html.NodeId> = match s12_find_click_activation_target(dom, path_entries, bubbles) {
+        .Some(an) => .Some(an)
+        .None => {
+            let limit = if bubbles { path_entries.len() } else { std.num.min(1, path_entries.len()) }
+            for pi in 0..limit {
+                let pn = path_entries[pi].node
+                if vm.host_extra_props.lookup(dom_node_property_key(pn.raw)) is .Some(pep) && heap_own_obj(vm.heap, pep, "\0ce_submit_behavior").is_some()
+                    && ce_el_state(dom, pn) == 2 && s12_ei_is_form_associated(vm, web, dom, pn) { break .Some(pn) }
+            } else { .None }
+        }
+    }
+    let .Some(anid) = click_act_target else { return (.None, false, .None, false) }
+    if anid.index() >= dom.nodes.len() { return (click_act_target, false, .None, false) }
+    let .Element(ael) = dom.nodes[anid.index()].kind else { return (click_act_target, false, .None, false) }
+    if std.text.ascii_lower_str(ael.tag) != "input" { return (click_act_target, false, .None, false) }
+    let it = std.text.ascii_lower_str(ael.attr("type") ?? "text")
+    if it == "checkbox" {
+        let cur_c = html_input_get_checked(vm, web, dom, anid)
+        let ep_cb = ce_ensure_extra_props(mut vm, mut web, anid)
+        let pre_indet = if heap_own_bool(vm.heap, ep_cb, "\0indeterminate_dirty", false) { ev_flag(vm, ep_cb, "\0indeterminate_val") }
+            else { dom.get_element_attr(anid, "defaultindeterminate").is_some() }
+        vm.heap.set_prop(ep_cb, "\0indeterminate_pre_click", .Bool(pre_indet))
+        html_input_set_checked(mut vm, mut web, mut dom, anid, !cur_c)
+        vm.heap.set_prop(ep_cb, "\0indeterminate_dirty", .Bool(true)); vm.heap.set_prop(ep_cb, "\0indeterminate_val", .Bool(false))
+        return (click_act_target, cur_c, .None, true)
+    }
+    if it == "radio" {
+        let cur_c = html_input_get_checked(vm, web, dom, anid)
+        if !cur_c {
+            let prev_radio = s13_find_other_checked_radio(vm, web, dom, anid)
+            html_input_set_checked(mut vm, mut web, mut dom, anid, true)
+            return (click_act_target, cur_c, prev_radio, true)
+        }
+        return (click_act_target, cur_c, .None, false)
+    }
+    (click_act_target, false, .None, false)
+}
+
+priv fn dom_dispatch_eff_type(vm: web_js.Vm, web: WebState, dom: web_html.Arena, node: web_html.NodeId, ev_type: str, is_trusted_ev: bool) -> str {
+    if !is_trusted_ev { return ev_type.clone() }
+    let .Some(leg_t) = s14_legacy_event_type(ev_type) else { return ev_type.clone() }
+    let has_unpref = !collect_matching_listeners_info(vm, web, node, ev_type, true).is_empty()
+        || !collect_matching_listeners_info(vm, web, node, ev_type, false).is_empty()
+        || s12_node_has_evh(vm, web, dom, node, "on${std.text.ascii_lower_str(ev_type)}")
+    if has_unpref { ev_type.clone() } else { leg_t }
+}
+
+priv fn dom_invoke_node_cbs(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, node: web_html.NodeId, node_val: web_js.Value, entry_target: web_html.NodeId, eff_t_val: web_js.Value, ev_oid: web_js.ObjId, eff_ev_type: str, want_cap: bool, phase: f64, is_mouse_ev: bool, has_rel: bool, eff_rel_val: Option<web_js.Value>, orig_src_nid: Option<web_html.NodeId>, orig_sub_nid: Option<web_html.NodeId>, cbs: Vec<(web_js.Value, bool, bool)>, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    for (cb, once, passive) in cbs {
+        if ev_flag(vm, ev_oid, "\0immediateStopped") { break }
+        if !dom_listener_still_active(vm, web, node, eff_ev_type, cb, want_cap) || !s14_is_target_node_fully_active(vm, web, dom, node) { continue }
+        if once { dom_remove_exact_listener(mut vm, mut web, node, eff_ev_type, cb, want_cap) }
+        ev_setup_node_dispatch_props(mut vm, mut web, dom, ev_oid, node, entry_target, eff_t_val, is_mouse_ev, has_rel, eff_rel_val, orig_src_nid, orig_sub_nid)
+        ev_set_phase(mut vm, ev_oid, node_val, phase, passive)
+        invoke_event_listener(mut vm, mut web, cb, node_val, .Object(ev_oid), mut dom, has_dom)?
+        vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(false))
+    }
+}
+
+priv fn dom_dispatch_capture_phase(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, target: web_html.NodeId, ev_oid: web_js.ObjId, ev_type: str, path_entries: Vec<EventPathEntry>, include_window: bool, is_mouse_ev: bool, has_rel: bool, orig_rel_nid: Option<web_html.NodeId>, orig_src_nid: Option<web_html.NodeId>, orig_sub_nid: Option<web_html.NodeId>, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if include_window && !ev_flag(vm, ev_oid, "\0stopProp") {
+        let win_go = ev_prepare_window_dispatch(mut vm, mut web, dom, ev_oid, path_entries, include_window, has_rel, orig_rel_nid, orig_src_nid, orig_sub_nid)
+        invoke_obj_listeners_phase(mut vm, mut web, win_go, ev_oid, ev_type, true, 1.0, mut dom, has_dom)?
+    }
+    if path_entries.len() <= 1 { return }
+    loop (i: u64 = path_entries.len()) {
+        if i <= 1 { break }
+        let idx = i - 1
+        if ev_flag(vm, ev_oid, "\0stopProp") { break }
+        let entry = path_entries[idx]; let node = entry.node
+        let (skip_rel, eff_rel_val) = ev_retarget_rel(vm, web, dom, orig_rel_nid, node, entry.target, target)
+        if skip_rel { continue(idx) }
+        let cbs = collect_matching_listeners_info(vm, web, node, ev_type, true)
+        if !cbs.is_empty() { vm.heap.set_prop(ev_oid, "\0composedPath", .Array(s12_build_composed_path_for(mut vm, mut web, dom, path_entries, include_window, .Some(node)))) }
+        let node_val = dom_node_to_js_value(vm, web, node); let eff_t_val = dom_node_to_js_value(vm, web, entry.target)
+        dom_invoke_node_cbs(mut vm, mut web, mut dom, node, node_val, entry.target, eff_t_val, ev_oid, ev_type, true, if node == entry.target { 2.0 } else { 1.0 }, is_mouse_ev, has_rel, eff_rel_val, orig_src_nid, orig_sub_nid, cbs, has_dom)?
+        continue(idx)
+    }
+}
+
+priv fn dom_dispatch_target_phase(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, target: web_html.NodeId, target_val: web_js.Value, ev_oid: web_js.ObjId, ev_type: str, path_entries: Vec<EventPathEntry>, include_window: bool, is_trusted_ev: bool, has_rel: bool, orig_rel_nid: Option<web_html.NodeId>, orig_src_nid: Option<web_html.NodeId>, orig_sub_nid: Option<web_html.NodeId>, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    vm.heap.set_prop(ev_oid, "\0composedPath", .Array(s12_build_composed_path_for(mut vm, mut web, dom, path_entries, include_window, .Some(target))))
+    let (skip_rel, target_rel_val) = ev_retarget_rel(vm, web, dom, orig_rel_nid, target, target, target)
+    if skip_rel { return }
+    if !s14_is_target_node_fully_active(vm, web, dom, target) { return }
+    let eff_ev_type = dom_dispatch_eff_type(vm, web, dom, target, ev_type, is_trusted_ev)
+    let skip_untrusted_if = ev_type == "load" && target.index() < dom.nodes.len() && dom.tag_of(target) == .Some("iframe") && !is_trusted_ev
+    for want_cap in [true, false] {
+        if ev_flag(vm, ev_oid, "\0stopProp") { break }
+        let cbs = collect_matching_listeners_info(vm, web, target, eff_ev_type, want_cap)
+        if eff_ev_type != ev_type && (!cbs.is_empty() || (!want_cap && s12_node_has_evh(vm, web, dom, target, "on${std.text.ascii_lower_str(eff_ev_type)}"))) {
+            webapi_idl_set_str(mut vm, ev_oid, "type", eff_ev_type)
+        }
+        dom_invoke_node_cbs(mut vm, mut web, mut dom, target, target_val, target, target_val, ev_oid, eff_ev_type, want_cap, 2.0, false, has_rel, target_rel_val, orig_src_nid, orig_sub_nid, cbs, has_dom)?
+        if !want_cap && !skip_untrusted_if && !ev_flag(vm, ev_oid, "\0immediateStopped") {
+            ev_setup_node_dispatch_props(mut vm, mut web, dom, ev_oid, target, target, target_val, false, has_rel, target_rel_val, orig_src_nid, orig_sub_nid)
+            s12_dispatch_evh_on_node(mut vm, mut web, target, target_val, ev_oid, eff_ev_type, 2.0, mut dom, has_dom)?
+        }
+        if eff_ev_type != ev_type { webapi_idl_set_str(mut vm, ev_oid, "type", ev_type) }
+    }
+}
+
+priv fn dom_dispatch_bubble_node(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, target: web_html.NodeId, entry: EventPathEntry, ev_oid: web_js.ObjId, ev_type: str, path_entries: Vec<EventPathEntry>, include_window: bool, is_mouse_ev: bool, is_trusted_ev: bool, has_rel: bool, orig_rel_nid: Option<web_html.NodeId>, orig_src_nid: Option<web_html.NodeId>, orig_sub_nid: Option<web_html.NodeId>, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let node = entry.node
+    let (skip_rel, eff_rel_val) = ev_retarget_rel(vm, web, dom, orig_rel_nid, node, entry.target, target)
+    if skip_rel { return }
+    let b_eff_type = dom_dispatch_eff_type(vm, web, dom, node, ev_type, is_trusted_ev)
+    let cbs = collect_matching_listeners_info(vm, web, node, b_eff_type, false)
+    if b_eff_type != ev_type && (!cbs.is_empty() || s12_node_has_evh(vm, web, dom, node, "on${std.text.ascii_lower_str(b_eff_type)}")) {
+        webapi_idl_set_str(mut vm, ev_oid, "type", b_eff_type)
+    }
+    if !cbs.is_empty() { vm.heap.set_prop(ev_oid, "\0composedPath", .Array(s12_build_composed_path_for(mut vm, mut web, dom, path_entries, include_window, .Some(node)))) }
+    let node_val = dom_node_to_js_value(vm, web, node); let eff_t_val = dom_node_to_js_value(vm, web, entry.target)
+    let phase = if node == entry.target { 2.0 } else { 3.0 }
+    dom_invoke_node_cbs(mut vm, mut web, mut dom, node, node_val, entry.target, eff_t_val, ev_oid, b_eff_type, false, phase, is_mouse_ev, has_rel, eff_rel_val, orig_src_nid, orig_sub_nid, cbs, has_dom)?
+    if !ev_flag(vm, ev_oid, "\0immediateStopped") {
+        ev_setup_node_dispatch_props(mut vm, mut web, dom, ev_oid, node, entry.target, eff_t_val, is_mouse_ev, has_rel, eff_rel_val, orig_src_nid, orig_sub_nid)
+        s12_dispatch_evh_on_node(mut vm, mut web, node, node_val, ev_oid, b_eff_type, phase, mut dom, has_dom)?
+    }
+    if b_eff_type != ev_type { webapi_idl_set_str(mut vm, ev_oid, "type", ev_type) }
+}
+
+priv fn dom_dispatch_bubble_phase(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, target: web_html.NodeId, ev_oid: web_js.ObjId, ev_type: str, bubbles: bool, path_entries: Vec<EventPathEntry>, include_window: bool, is_mouse_ev: bool, is_trusted_ev: bool, has_rel: bool, orig_rel_nid: Option<web_html.NodeId>, orig_src_nid: Option<web_html.NodeId>, orig_sub_nid: Option<web_html.NodeId>, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    for i in 1..path_entries.len() {
+        if ev_flag(vm, ev_oid, "\0stopProp") { break }
+        let entry = path_entries[i]
+        if !bubbles && entry.node != entry.target { continue }
+        if (ev_type == "submit" || ev_type == "reset") && entry.node != entry.target && dom.tag_of(entry.node) == .Some("form") {
+            vm.heap.set_prop(ev_oid, "\0stopProp", .Bool(true)); break
+        }
+        dom_dispatch_bubble_node(mut vm, mut web, mut dom, target, entry, ev_oid, ev_type, path_entries, include_window, is_mouse_ev, is_trusted_ev, has_rel, orig_rel_nid, orig_src_nid, orig_sub_nid, has_dom)?
+    }
+    if bubbles && include_window && !ev_flag(vm, ev_oid, "\0stopProp") {
+        let win_go = ev_prepare_window_dispatch(mut vm, mut web, dom, ev_oid, path_entries, include_window, has_rel, orig_rel_nid, orig_src_nid, orig_sub_nid)
+        invoke_obj_listeners_phase(mut vm, mut web, win_go, ev_oid, ev_type, false, 3.0, mut dom, has_dom)?
+        if !ev_flag(vm, ev_oid, "\0immediateStopped") { s12_dispatch_evh_on_window(mut vm, mut web, win_go, ev_oid, ev_type, 3.0, mut dom, has_dom)? }
+    }
+}
+
+priv fn dom_dispatch_cleanup_state(mut vm: web_js.Vm, web: WebState, dom: web_html.Arena, target: web_html.NodeId, ev_oid: web_js.ObjId, path_entries: Vec<EventPathEntry>, path_had_shadow_target: bool, prev_win_event: Option<web_js.Value>, orig_rel_nid: Option<web_html.NodeId>, orig_src_nid: Option<web_html.NodeId>) {
+    s12_evh_restore_realm_event(mut vm, vm.global_obj, prev_win_event)
+    let ref_node = if !path_entries.is_empty() { path_entries[path_entries.len() - 1].node } else { target }
+    if path_had_shadow_target {
+        vm.heap.set_prop(ev_oid, "target", .Null); vm.heap.set_prop(ev_oid, "srcElement", .Null)
+        if orig_rel_nid.is_some() { vm.heap.set_prop(ev_oid, "relatedTarget", .Null) }
+    } else {
+        if !path_entries.is_empty() {
+            let final_t = dom_node_to_js_value(vm, web, path_entries[path_entries.len() - 1].target)
+            vm.heap.set_prop(ev_oid, "target", final_t); vm.heap.set_prop(ev_oid, "srcElement", final_t)
+        }
+        if orig_rel_nid is .Some(rn) { vm.heap.set_prop(ev_oid, "relatedTarget", dom_node_to_js_value(vm, web, s12_retarget_against(vm, web, dom, rn, ref_node))) }
+    }
+    if orig_src_nid is .Some(sn) { vm.heap.set_prop(ev_oid, "source", dom_node_to_js_value(vm, web, s12_retarget_against(vm, web, dom, sn, ref_node))) }
+    reset_event_dispatch_state(mut vm, ev_oid)
+}
+
+priv fn w4_ptr_ensure_map(mut vm: web_js.Vm, key: str) -> web_js.ObjId {
+    if heap_own_obj(vm.heap, vm.global_obj, key) is .Some(oid) { return oid }
+    let oid = vm.heap.alloc_object(); vm.heap.set_prop(vm.global_obj, key, .Object(oid)); oid
+}
+priv fn w4_ptr_is_boundary_type(t: str) -> bool { r3_str_in(t, ["pointerover", "pointerout", "pointerenter", "pointerleave"]) }
+priv fn w4_ptr_map_get_nid(vm: web_js.Vm, map_oid: web_js.ObjId, key: str) -> Option<web_html.NodeId> {
+    if vm.heap.get_own_prop(map_oid, key) is .Some(.Number(nf)) { .Some(web_html.NodeId { raw: nf.to_u32() }) } else { .None }
+}
+
+priv fn w4_ptr_make_synth_ev(mut vm: web_js.Vm, mut web: WebState, ev_type: str, src_oid: Option<web_js.ObjId>, bubbles: bool, cancelable: bool, composed: bool, rel_target: web_js.Value) -> web_js.ObjId {
+    let oid = ev_make_trusted(mut vm, mut web, ev_type, bubbles, cancelable, composed)
+    if s12_proto_of(vm, "PointerEvent") is .Some(pp) { vm.heap.set_proto(oid, .Some(pp)) }
+    vm.heap.set_prop(oid, "\0is_mouse_event", .Bool(true)); vm.heap.set_prop(oid, "\0ptr_internal", .Bool(true)); vm.heap.set_prop(oid, "relatedTarget", rel_target)
+    if src_oid is .Some(so) {
+        for k in ["pointerId", "pointerType", "width", "height", "pressure", "tangentialPressure", "tiltX", "tiltY", "twist", "altitudeAngle", "azimuthAngle", "isPrimary", "persistentDeviceId", "screenX", "screenY", "clientX", "clientY", "ctrlKey", "shiftKey", "altKey", "metaKey", "buttons", "view"] {
+            if vm.heap.has_prop(so, k) { let pv = vm.heap.get_prop(so, k); vm.heap.set_prop(oid, k, pv) }
+        }
+        vm.heap.set_prop(oid, "button", .Number(0.0)); vm.heap.set_prop(oid, "detail", .Number(0.0))
+    } else {
+        webapi_idl_set_str(mut vm, oid, "pointerType", "mouse")
+        vm.heap.set_prop(oid, "isPrimary", .Bool(true)); vm.heap.set_prop(oid, "view", .Null)
+        let ptr_nums: Vec<(str, f64)> = [("pointerId", 1.0), ("width", 1.0), ("height", 1.0), ("altitudeAngle", std.f64.PI / 2.0)]
+        for (k, v) in ptr_nums { vm.heap.set_prop(oid, k, .Number(v)) }
+        for k in ["pressure", "tangentialPressure", "tiltX", "tiltY", "twist", "azimuthAngle", "persistentDeviceId", "screenX", "screenY", "clientX", "clientY", "offsetX", "offsetY", "pageX", "pageY", "button", "buttons", "detail"] { vm.heap.set_prop(oid, k, .Number(0.0)) }
+        for k in ["ctrlKey", "shiftKey", "altKey", "metaKey"] { vm.heap.set_prop(oid, k, .Bool(false)) }
+    }
+    oid
+}
+
+priv fn w4_ptr_ancestors(dom: web_html.Arena, nid: web_html.NodeId) -> Vec<web_html.NodeId> {
+    let out: Vec<web_html.NodeId> = []
+    for cn in geom_dom_ancestors(dom, nid, true, 256) { if dom.nodes[cn.index()].kind is .Element(_) { out.push(cn) } }
+    out
+}
+
+priv fn w4_ptr_emit_leave(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, prev_n: web_html.NodeId, prev_chain: Vec<web_html.NodeId>, next_chain: Vec<web_html.NodeId>, next_val: web_js.Value, src_oid: Option<web_js.ObjId>, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let out_ev = w4_ptr_make_synth_ev(mut vm, mut web, "pointerout", src_oid, true, true, true, next_val)
+    let _ = dom_dispatch_event(mut vm, mut web, prev_n, [.Object(out_ev)], mut dom, has_dom)?
+    for pn in prev_chain {
+        if !next_chain.contains(pn) && dom_is_shadow_connected(vm, web, dom, pn) {
+            let lv_ev = w4_ptr_make_synth_ev(mut vm, mut web, "pointerleave", src_oid, false, false, false, next_val)
+            let _ = dom_dispatch_event(mut vm, mut web, pn, [.Object(lv_ev)], mut dom, has_dom)?
+        }
+    }
+}
+
+priv fn w4_ptr_transition_hover(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, prev_opt: Option<web_html.NodeId>, next_opt: Option<web_html.NodeId>, src_oid: Option<web_js.ObjId>, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if prev_opt == next_opt { return }
+    let prev_chain = match prev_opt { .Some(p) => w4_ptr_ancestors(dom, p), .None => [] }
+    let next_chain = match next_opt { .Some(n) => w4_ptr_ancestors(dom, n), .None => [] }
+    let next_val: web_js.Value = match next_opt { .Some(n) => dom_node_value(n), .None => .Null }
+    let prev_val: web_js.Value = match prev_opt { .Some(p) => dom_node_value(p), .None => .Null }
+    if prev_opt is .Some(p) && p.index() < dom.nodes.len() && dom_is_shadow_connected(vm, web, dom, p) {
+        w4_ptr_emit_leave(mut vm, mut web, mut dom, p, prev_chain, next_chain, next_val, src_oid, has_dom)?
+    }
+    if next_opt is .Some(n) && n.index() < dom.nodes.len() && dom_is_shadow_connected(vm, web, dom, n) {
+        let ov_ev = w4_ptr_make_synth_ev(mut vm, mut web, "pointerover", src_oid, true, true, true, prev_val)
+        let _ = dom_dispatch_event(mut vm, mut web, n, [.Object(ov_ev)], mut dom, has_dom)?
+        let ni = next_chain.len()
+        while ni > 0 {
+            ni -= 1; let nn = next_chain[ni]
+            if !prev_chain.contains(nn) && dom_is_shadow_connected(vm, web, dom, nn) {
+                let en_ev = w4_ptr_make_synth_ev(mut vm, mut web, "pointerenter", src_oid, false, false, false, prev_val)
+                let _ = dom_dispatch_event(mut vm, mut web, nn, [.Object(en_ev)], mut dom, has_dom)?
+            }
+        }
+    }
+}
+
+priv fn w4_ptr_read_valid_pending(mut vm: web_js.Vm, web: WebState, dom: web_html.Arena, pend_map: web_js.ObjId, pkey: str) -> Option<web_html.NodeId> {
+    let pend = w4_ptr_map_get_nid(vm, pend_map, pkey)
+    if pend is .Some(pn) && (pn.index() >= dom.nodes.len() || !dom_is_shadow_connected(vm, web, dom, pn)) {
+        let _ = vm.heap.delete_prop(pend_map, pkey); return .None
+    }
+    pend
+}
+
+priv fn w4_ptr_process_pending_capture(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, pkey: str, src_oid: Option<web_js.ObjId>, hit_target: Option<web_html.NodeId>, has_dom: bool) -> Option<web_html.NodeId> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let pend_map = w4_ptr_ensure_map(mut vm, "\0ptr_pending"); let cap_map = w4_ptr_ensure_map(mut vm, "\0ptr_captured"); let over_map = w4_ptr_ensure_map(mut vm, "\0ptr_over")
+    let active_opt = w4_ptr_map_get_nid(vm, cap_map, pkey)
+    let pending_opt = w4_ptr_read_valid_pending(mut vm, web, dom, pend_map, pkey)
+    if active_opt != pending_opt {
+        if active_opt is .Some(old_n) {
+            let _ = vm.heap.delete_prop(cap_map, pkey)
+            let lost_target = if old_n.index() < dom.nodes.len() && dom_is_shadow_connected(vm, web, dom, old_n) { old_n } else { web_html.ROOT_NODE }
+            let lost_ev = w4_ptr_make_synth_ev(mut vm, mut web, "lostpointercapture", src_oid, true, false, true, .Null)
+            let _ = dom_dispatch_event(mut vm, mut web, lost_target, [.Object(lost_ev)], mut dom, has_dom)?
+        }
+        pending_opt = w4_ptr_read_valid_pending(mut vm, web, dom, pend_map, pkey)
+        if pending_opt is .Some(new_n) {
+            let cur_over = w4_ptr_map_get_nid(vm, over_map, pkey)
+            if cur_over != .Some(new_n) { w4_ptr_transition_hover(mut vm, mut web, mut dom, cur_over, .Some(new_n), src_oid, has_dom)?; vm.heap.set_prop(over_map, pkey, .Number(new_n.raw.to_f64())) }
+            vm.heap.set_prop(cap_map, pkey, .Number(new_n.raw.to_f64()))
+            let got_ev = w4_ptr_make_synth_ev(mut vm, mut web, "gotpointercapture", src_oid, true, false, true, .Null)
+            let _ = dom_dispatch_event(mut vm, mut web, new_n, [.Object(got_ev)], mut dom, has_dom)?
+        } else if active_opt is .Some(old_n2) && hit_target is .Some(ht) && ht != old_n2 {
+            let cur_over2 = w4_ptr_map_get_nid(vm, over_map, pkey)
+            w4_ptr_transition_hover(mut vm, mut web, mut dom, cur_over2, .Some(ht), src_oid, has_dom)?
+            vm.heap.set_prop(over_map, pkey, .Number(ht.raw.to_f64()))
+        }
+    }
+    w4_ptr_map_get_nid(vm, cap_map, pkey)
+}
+
+priv fn w4_ptr_capture_api(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, name: str, receiver: web_js.Value, args: Vec<web_js.Value>) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let nid = dom_require_node(mut vm, web, receiver)?
+    let pid_f = if args.is_empty() { 0.0 } else { dom_to_number_vm(mut vm, mut web, mut dom, args[0])? }
+    let pkey = "p_${if std.f64.is_finite(pid_f) { pid_f.to_i64() } else { 0i64 }}"
+    let act_map = w4_ptr_ensure_map(mut vm, "\0ptr_active"); let pend_map = w4_ptr_ensure_map(mut vm, "\0ptr_pending")
+    if name == "hasPointerCapture" { return .Bool(w4_ptr_map_get_nid(vm, pend_map, pkey) == .Some(nid)) }
+    let active_btns_opt = vm.heap.get_own_prop(act_map, pkey)
+    let is_active = match active_btns_opt { .Some(.Number(b)) => b >= 0.0, _ => false }
+    if !is_active { fail web_dom_ex_err(mut vm, mut web, "NotFoundError", "No active pointer with the given id is found.") }
+    if name == "releasePointerCapture" {
+        if w4_ptr_map_get_nid(vm, pend_map, pkey) == .Some(nid) { let _ = vm.heap.delete_prop(pend_map, pkey) }
+        return .Undefined
+    }
+    if nid.index() >= dom.nodes.len() || !dom_is_shadow_connected(vm, web, dom, nid) { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "Target element is not connected.") }
+    if vm.heap.get_own_prop(vm.global_obj, "\0ptr_lock_el") is .Some(.Number(lnf)) {
+        let ln = web_html.NodeId { raw: lnf.to_u32() }
+        if ln.index() < dom.nodes.len() && dom_is_shadow_connected(vm, web, dom, ln) { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "Cannot set pointer capture while pointer is locked.") }
+    }
+    if match active_btns_opt { .Some(.Number(b)) => b > 0.0, _ => false } { vm.heap.set_prop(pend_map, pkey, .Number(nid.raw.to_f64())) }
+    .Undefined
+}
+
+priv fn w4_ptr_lock_api(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, name: str, receiver: web_js.Value, has_dom: bool) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if name == "exitPointerLock" {
+        let had = vm.heap.get_own_prop(vm.global_obj, "\0ptr_lock_el") is .Some(.Number(_))
+        for k in ["\0ptr_lock_el", "\0ptr_lock_cx", "\0ptr_lock_cy", "\0ptr_lock_sx", "\0ptr_lock_sy"] { let _ = vm.heap.delete_prop(vm.global_obj, k) }
+        if had { let _ = dom_dispatch_event(mut vm, mut web, web_html.ROOT_NODE, [.Object(make_event_object(mut vm, mut web, "pointerlockchange", true, false, false, false, .Undefined, true))], mut dom, has_dom)? }
+        return .Undefined
+    }
+    let nid = dom_require_node(mut vm, web, receiver)?
+    if nid.index() >= dom.nodes.len() || !dom_is_shadow_connected(vm, web, dom, nid) {
+        let _ = dom_dispatch_event(mut vm, mut web, web_html.ROOT_NODE, [.Object(make_event_object(mut vm, mut web, "pointerlockerror", true, false, false, false, .Undefined, true))], mut dom, has_dom)?; return .Undefined
+    }
+    vm.heap.set_prop(vm.global_obj, "\0ptr_lock_el", .Number(nid.raw.to_f64()))
+    for (sk, dk) in [("\0ptr_last_cx", "\0ptr_lock_cx"), ("\0ptr_last_cy", "\0ptr_lock_cy"), ("\0ptr_last_sx", "\0ptr_lock_sx"), ("\0ptr_last_sy", "\0ptr_lock_sy")] {
+        if vm.heap.get_own_prop(vm.global_obj, sk) is .Some(v) { vm.heap.set_prop(vm.global_obj, dk, v) }
+    }
+    let pend_map = w4_ptr_ensure_map(mut vm, "\0ptr_pending"); let cap_map = w4_ptr_ensure_map(mut vm, "\0ptr_captured")
+    for pk in vm.heap.object_keys(pend_map) { let _ = vm.heap.delete_prop(pend_map, pk) }
+    for pk in vm.heap.object_keys(cap_map) {
+        let _ = vm.heap.delete_prop(pend_map, pk)
+        let _ = w4_ptr_process_pending_capture(mut vm, mut web, mut dom, pk, .None, .None, has_dom)?
+    }
+    let ev = make_event_object(mut vm, mut web, "pointerlockchange", true, false, false, false, .Undefined, true)
+    let _ = dom_dispatch_event(mut vm, mut web, web_html.ROOT_NODE, [.Object(ev)], mut dom, has_dom)?
+    .Undefined
+}
+
+priv fn w4_ptr_on_node_disconnected(mut vm: web_js.Vm, dom: web_html.Arena, victim: web_html.NodeId) {
+    let .Some(pend_map) = heap_own_obj(vm.heap, vm.global_obj, "\0ptr_pending") else { return }
+    let to_del: Vec<str> = []
+    for k in vm.heap.object_keys(pend_map) {
+        if w4_ptr_map_get_nid(vm, pend_map, k) is .Some(pn) && (pn == victim || dom_is_ancestor_or_self(dom, victim, pn)) { to_del.push(k.clone()) }
+    }
+    for k in to_del { let _ = vm.heap.delete_prop(pend_map, k) }
+}
+
+priv fn w4_find_accesskey_target(dom: web_html.Arena, root: web_html.NodeId, key_lw: str) -> Option<web_html.NodeId> {
+    for cur in dom_preorder_subtree(dom, root) {
+        if dom.get_element_attr(cur, "accesskey") is .Some(ak) && std.text.ascii_lower_str(ak.trim()) == key_lw { return .Some(cur) }
+    }
+    .None
+}
+
+priv fn w4_ptr_ensure_coalesced(mut vm: web_js.Vm, ev_oid: web_js.ObjId) {
+    let need = match vm.heap.get_own_prop(ev_oid, "\0coalesced_events") { .Some(.Array(aid)) => vm.heap.array_len(aid) == 0, _ => true }
+    if need { vm.heap.set_prop(ev_oid, "\0coalesced_events", .Array(vm.heap.alloc_array_with([.Object(ev_oid)]))) }
+}
+
+priv fn w4_ptr_should_suppress_non_ptr(vm: web_js.Vm, dom: web_html.Arena, ev_oid: web_js.ObjId, target_in: web_html.NodeId, ev_type_in: str) -> bool {
+    if ev_type_in == "keypress" && vm.heap.get_prop(ev_oid, "view") is .Object(_) {
+        return vm.heap.get_prop(ev_oid, "ctrlKey").is_truthy(vm.heap) || vm.heap.get_prop(ev_oid, "metaKey").is_truthy(vm.heap)
+    }
+    if ev_type_in == "click" && s13_is_disabled_form_control(dom, target_in) { return vm.heap.get_own_prop(ev_oid, "pointerId") is .Some(.Number(p)) && p >= 1.0 }
+    if r3_str_in(ev_type_in, ["mouseover", "mouseout", "mouseenter", "mouseleave"]) {
+        if heap_own_obj(vm.heap, vm.global_obj, "\0ptr_captured") is .Some(cm) { return w4_ptr_map_get_nid(vm, cm, "p_1") is .Some(cap_m) && cap_m != target_in }
+    }
+    false
+}
+
+priv fn w4_ptr_apply_lock_if_active(mut vm: web_js.Vm, web: WebState, dom: web_html.Arena, ev_oid: web_js.ObjId, ev_type: str, pid: i64) -> Option<(bool, web_html.NodeId)> {
+    let .Some(.Number(lnf)) = vm.heap.get_own_prop(vm.global_obj, "\0ptr_lock_el") else { return .None }
+    let ln = web_html.NodeId { raw: lnf.to_u32() }
+    if ln.index() >= dom.nodes.len() || !dom_is_shadow_connected(vm, web, dom, ln) { return .None }
+    if w4_ptr_is_boundary_type(ev_type) { return .Some((true, ln)) }
+    for (pk, ek) in [("\0ptr_lock_cx", "clientX"), ("\0ptr_lock_cy", "clientY"), ("\0ptr_lock_sx", "screenX"), ("\0ptr_lock_sy", "screenY")] {
+        if vm.heap.get_own_prop(vm.global_obj, pk) is .Some(v) { vm.heap.set_prop(ev_oid, ek, v) }
+    }
+    if ev_type == "pointermove" && pid >= 1 { w4_ptr_ensure_coalesced(mut vm, ev_oid) }
+    .Some((false, ln))
+}
+
+priv fn w4_ptr_track_over_state(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, over_map: web_js.ObjId, pkey: str, ev_oid: web_js.ObjId, ev_type: str, target_in: web_html.NodeId, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if ev_type == "pointerout" { let _ = vm.heap.delete_prop(over_map, pkey); return }
+    if ev_type == "pointerover" {
+        if vm.heap.get_prop(ev_oid, "relatedTarget") is .Null {
+            if w4_ptr_map_get_nid(vm, over_map, pkey) is .Some(prev_ov) && prev_ov != target_in && prev_ov.index() < dom.nodes.len() && dom_is_shadow_connected(vm, web, dom, prev_ov) {
+                w4_ptr_emit_leave(mut vm, mut web, mut dom, prev_ov, w4_ptr_ancestors(dom, prev_ov), w4_ptr_ancestors(dom, target_in), dom_node_value(target_in), .Some(ev_oid), has_dom)?
+                vm.heap.set_prop(ev_oid, "relatedTarget", dom_node_value(prev_ov))
+            }
+        }
+        vm.heap.set_prop(over_map, pkey, .Number(target_in.raw.to_f64())); return
+    }
+    if ev_type == "pointermove" || ev_type == "pointerdown" { vm.heap.set_prop(over_map, pkey, .Number(target_in.raw.to_f64())) }
+}
+
+priv fn w4_ptr_maybe_dispatch_rawupdate(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, ev_oid: web_js.ObjId, eff_target: web_html.NodeId, has_dom: bool) -> web_html.NodeId needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if vm.heap.get_prop(web.location_obj, "protocol").to_display(vm.heap) != "https:" && !vm.heap.get_prop(web.location_obj, "href").to_display(vm.heap).contains(".https.") { return eff_target }
+    w4_ptr_ensure_coalesced(mut vm, ev_oid)
+    let anc_before = w4_ptr_ancestors(dom, eff_target)
+    let raw_ev = w4_ptr_make_synth_ev(mut vm, mut web, "pointerrawupdate", .Some(ev_oid), true, false, true, .Null)
+    w4_ptr_ensure_coalesced(mut vm, raw_ev)
+    let _ = dom_dispatch_event(mut vm, mut web, eff_target, [.Object(raw_ev)], mut dom, has_dom)?
+    if eff_target.index() >= dom.nodes.len() || dom_is_shadow_connected(vm, web, dom, eff_target) { return eff_target }
+    for ai in 1..anc_before.len() {
+        let par_n = anc_before[ai]
+        if par_n.index() < dom.nodes.len() && dom_is_shadow_connected(vm, web, dom, par_n) {
+            let ov_p = w4_ptr_make_synth_ev(mut vm, mut web, "pointerover", .Some(ev_oid), true, true, true, .Null)
+            let _ = dom_dispatch_event(mut vm, mut web, par_n, [.Object(ov_p)], mut dom, has_dom)?
+            return par_n
+        }
+    }
+    eff_target
+}
+
+priv fn w4_ptr_pre_dispatch(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, ev_oid: web_js.ObjId, target_in: web_html.NodeId, ev_type_in: str, has_dom: bool) -> (bool, web_html.NodeId, str, Option<str>) needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if !has_dom || ev_flag(vm, ev_oid, "\0ptr_internal") { return (false, target_in, ev_type_in.clone(), .None) }
+    if w4_ptr_should_suppress_non_ptr(vm, dom, ev_oid, target_in, ev_type_in) { return (true, target_in, ev_type_in.clone(), .None) }
+    if !r3_str_in(ev_type_in, ["pointerdown", "pointermove", "pointerup", "pointercancel", "pointerover", "pointerout", "pointerenter", "pointerleave", "pointerrawupdate"]) { return (false, target_in, ev_type_in.clone(), .None) }
+    let pid_f = vm.heap.get_prop(ev_oid, "pointerId").to_number(vm.heap)
+    let pid = if std.f64.is_finite(pid_f) { pid_f.to_i64() } else { 0i64 }
+    let pkey = "p_$pid"
+    let btns_f = vm.heap.get_prop(ev_oid, "buttons").to_number(vm.heap)
+    let btns = if std.f64.is_finite(btns_f) { btns_f } else { 0.0 }
+    let act_map = w4_ptr_ensure_map(mut vm, "\0ptr_active")
+    let prev_btns = heap_own_num(vm.heap, act_map, pkey, -1.0)
+    let ev_type = ev_type_in.clone()
+    if pid >= 1 && ((ev_type == "pointerdown" && prev_btns > 0.0 && btns > 0.0 && btns != prev_btns) || (ev_type == "pointerup" && btns > 0.0)) {
+        ev_type = "pointermove"; webapi_idl_set_str(mut vm, ev_oid, "type", "pointermove")
+    }
+    let act_val = if ev_type == "pointerdown" { if btns > 0.0 { btns } else { 1.0 } } else if ev_type == "pointerup" || ev_type == "pointercancel" { 0.0 } else { btns }
+    vm.heap.set_prop(act_map, pkey, .Number(act_val))
+    let over_map = w4_ptr_ensure_map(mut vm, "\0ptr_over")
+    if w4_ptr_apply_lock_if_active(mut vm, web, dom, ev_oid, ev_type, pid) is .Some((sup, ln)) { return (sup, ln, ev_type, .Some(pkey)) }
+    if pid >= 1 {
+        for (ek, pk) in [("clientX", "\0ptr_last_cx"), ("clientY", "\0ptr_last_cy"), ("screenX", "\0ptr_last_sx"), ("screenY", "\0ptr_last_sy")] {
+            if vm.heap.has_prop(ev_oid, ek) { vm.heap.set_prop(vm.global_obj, pk, vm.heap.get_prop(ev_oid, ek)) }
+        }
+    }
+    let eff_target = match w4_ptr_process_pending_capture(mut vm, mut web, mut dom, pkey, .Some(ev_oid), .Some(target_in), has_dom)? {
+        .Some(cap_n) => { if w4_ptr_is_boundary_type(ev_type) { return (true, cap_n, ev_type, .Some(pkey)) }; cap_n }
+        .None => { w4_ptr_track_over_state(mut vm, mut web, mut dom, over_map, pkey, ev_oid, ev_type, target_in, has_dom)?; target_in }
+    }
+    let final_target = if ev_type == "pointermove" && pid >= 1 { w4_ptr_maybe_dispatch_rawupdate(mut vm, mut web, mut dom, ev_oid, eff_target, has_dom)? } else { eff_target }
+    (false, final_target, ev_type, .Some(pkey))
+}
+
+priv fn w4_is_implicit_submit_blocking_input(dom: web_html.Arena, nid: web_html.NodeId) -> bool {
+    if dom.tag_of(nid) != .Some("input") { return false }
+    r3_str_in(std.text.ascii_lower_str((dom.get_element_attr(nid, "type") ?? "text").trim()), ["text", "search", "url", "tel", "email", "password", "number"])
+}
+
+priv fn w4_try_implicit_form_submit(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, inp_nid: web_html.NodeId, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let .Some(form_nid) = s13_find_form_owner_raw(vm, web, dom, inp_nid) else { return }
+    if !dom_is_shadow_connected(vm, web, dom, form_nid) { return }
+    let def_btn: Option<web_html.NodeId> = .None; let blocking_count: u32 = 0
+    for cur in dom_preorder_subtree(dom, dom_get_root_node(vm, web, dom, form_nid, false)) {
+        if cur.index() >= dom.nodes.len() || s13_find_form_owner_raw(vm, web, dom, cur) != .Some(form_nid) { continue }
+        if def_btn.is_none() && s20_is_submit_button_for_form(vm, web, dom, cur) { def_btn = .Some(cur) }
+        if w4_is_implicit_submit_blocking_input(dom, cur) { blocking_count += 1 }
+    }
+    let (can_sub, no_val, sub_val): (bool, bool, web_js.Value) = match def_btn {
+        .Some(btn) => if s13_is_disabled_form_control(dom, btn) { (false, false, .Null) }
+            else { (true, dom.get_element_attr(form_nid, "novalidate").is_some() || dom.get_element_attr(btn, "formnovalidate").is_some(), dom_node_value(btn)) }
+        .None => if w4_is_implicit_submit_blocking_input(dom, inp_nid) && blocking_count <= 1 { (true, dom.get_element_attr(form_nid, "novalidate").is_some(), .Null) } else { (false, false, .Null) }
+    }
+    if !can_sub || (!no_val && !s20_validate_form_controls(mut vm, mut web, mut dom, form_nid, has_dom)?) { return }
+    let sub_ev = ev_make_trusted(mut vm, mut web, "submit", true, true, false)
+    if s12_proto_of(vm, "SubmitEvent") is .Some(sp) { vm.heap.set_proto(sub_ev, .Some(sp)) }
+    vm.heap.set_prop(sub_ev, "submitter", sub_val)
+    let _ = dom_dispatch_event(mut vm, mut web, form_nid, [.Object(sub_ev)], mut dom, has_dom)?
+}
+
+priv fn w4_textarea_move_vert(val: str, vlen: u64, pos: u64, down: bool) -> u64 {
+    let units = web_js.utf16_units_of_str(val)
+    let ls = pos; while ls > 0 && units[ls - 1] != 10u16 { ls -= 1 }
+    let col = pos - ls
+    if down {
+        let le = pos; while le < vlen && units[le] != 10u16 { le += 1 }
+        if le >= vlen { return vlen }
+        let nls = le + 1; let nle = nls; while nle < vlen && units[nle] != 10u16 { nle += 1 }
+        return std.num.min(nls + col, nle)
+    }
+    if ls == 0 { return 0u64 }
+    let ple = ls - 1; let pls = ple; while pls > 0 && units[pls - 1] != 10u16 { pls -= 1 }
+    std.num.min(pls + col, ple)
+}
+
+priv fn w4_text_control_arrow_key(mut vm: web_js.Vm, ep: web_js.ObjId, val: str, vlen: u64, is_ta: bool, kstr: str, shift: bool, ss: u64, se: u64) {
+    let dir = heap_own_str_or(vm.heap, ep, "\0sel_dir", "none")
+    let (ns, ne): (u64, u64) = if kstr == "ArrowRight" {
+        let nxt = if se < vlen { se + 1 } else { vlen }
+        if shift { (ss, nxt) } else { let p = if ss < se { se } else { nxt }; (p, p) }
+    } else if kstr == "ArrowLeft" {
+        let prev = if ss > 0 { ss - 1 } else { 0 }
+        if shift { if se > ss && dir != "backward" { (ss, se - 1) } else { (prev, se) } } else { let p = if ss < se { ss } else { prev }; (p, p) }
+    } else if kstr == "ArrowDown" {
+        let p = if is_ta { w4_textarea_move_vert(val, vlen, se, true) } else { vlen }
+        if shift { (ss, p) } else { (p, p) }
+    } else {
+        let p = if is_ta { w4_textarea_move_vert(val, vlen, ss, false) } else { 0u64 }
+        if shift { (p, se) } else { (p, p) }
+    }
+    vm.heap.set_prop(ep, "\0sel_start", .Number(ns.to_f64())); vm.heap.set_prop(ep, "\0sel_end", .Number(ne.to_f64()))
+    if shift && kstr == "ArrowLeft" && ns < ss { webapi_idl_set_str(mut vm, ep, "\0sel_dir", "backward") }
+    else if shift && kstr == "ArrowRight" { webapi_idl_set_str(mut vm, ep, "\0sel_dir", "forward") }
+}
+
+priv fn w4_handle_control_keydown(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, nid: web_html.NodeId, kstr: str, shift: bool, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let tag = dom.tag_of(nid) ?? ""
+    if tag == "select" && (kstr == "ArrowDown" || kstr == "ArrowUp") && !s13_is_disabled_form_control(dom, nid) {
+        let opts = s14_select_option_nodes(dom, nid); let sel_opts = r3_select_selected_option_nodes(vm, web, dom, nid)
+        let cur_idx: i64 = if sel_opts.is_empty() { -1i64 } else { for i in 0..opts.len() { if opts[i] == sel_opts[0] { break i.to_i64() } } else { -1i64 } }
+        let step: i64 = if kstr == "ArrowDown" { 1i64 } else { -1i64 }
+        let next_idx = cur_idx + step
+        while next_idx >= 0 && next_idx.to_u64() < opts.len() && s16_option_is_disabled(dom, opts[next_idx.to_u64()]) { next_idx += step }
+        if next_idx >= 0 && next_idx.to_u64() < opts.len() && next_idx != cur_idx {
+            let _ = s14_opt_coll_set(mut vm, mut web, mut dom, nid, "selectedIndex", .Number(next_idx.to_f64()))?
+            let in_ev = ev_make_trusted(mut vm, mut web, "input", true, false, true)
+            let _ = dom_dispatch_event(mut vm, mut web, nid, [.Object(in_ev)], mut dom, has_dom)?
+            let ch_ev = ev_make_trusted(mut vm, mut web, "change", true, false, false)
+            let _ = dom_dispatch_event(mut vm, mut web, nid, [.Object(ch_ev)], mut dom, has_dom)?
+        }
+        return
+    }
+    if tag != "input" && tag != "textarea" { return }
+    let val = dom_input_current_value_vm(vm, web, dom, nid); let vlen = web_js.utf16_units_of_str(val).len()
+    let ep = ce_ensure_extra_props(mut vm, mut web, nid)
+    let ss = match vm.heap.get_own_prop(ep, "\0sel_start") { .Some(.Number(f)) => std.num.min(f.to_u64(), vlen), _ => 0u64 }
+    let se = match vm.heap.get_own_prop(ep, "\0sel_end") { .Some(.Number(f)) => std.num.min(f.to_u64(), vlen), _ => ss }
+    if kstr == "Backspace" && ss < se && dom.get_element_attr(nid, "readonly").is_none() && !s13_is_disabled_form_control(dom, nid) {
+        let _ = w4_delete_in_text_control(mut vm, mut web, mut dom, nid, tag, false)?; return
+    }
+    if r3_str_in(kstr, ["ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp"]) { w4_text_control_arrow_key(mut vm, ep, val, vlen, tag == "textarea", kstr, shift, ss, se) }
+}
+
+priv fn w4_ptr_post_dispatch(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, ev_oid: web_js.ObjId, orig_hit: web_html.NodeId, ev_type: str, pkey_opt: Option<str>, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if !has_dom { return }
+    if ev_type == "keydown" && !vm.heap.get_prop(ev_oid, "defaultPrevented").is_truthy(vm.heap) {
+        let kstr = vm.heap.get_prop(ev_oid, "key").to_display(vm.heap)
+        let alt = vm.heap.get_prop(ev_oid, "altKey").is_truthy(vm.heap); let shift = vm.heap.get_prop(ev_oid, "shiftKey").is_truthy(vm.heap); let ctrl = vm.heap.get_prop(ev_oid, "ctrlKey").is_truthy(vm.heap)
+        if (alt && shift) || (ctrl && alt) {
+            if kstr.len() == 1 && w4_find_accesskey_target(dom, web_html.ROOT_NODE, std.text.ascii_lower_str(kstr)) is .Some(ak_el) && !s13_is_disabled_form_control(dom, ak_el) {
+                let cev = w4_ptr_make_synth_ev(mut vm, mut web, "click", .None, true, true, true, .Null)
+                vm.heap.set_prop(cev, "pointerId", .Number(-1.0)); webapi_idl_set_str(mut vm, cev, "pointerType", ""); vm.heap.set_prop(cev, "isPrimary", .Bool(false))
+                let _ = dom_dispatch_event(mut vm, mut web, ak_el, [.Object(cev)], mut dom, has_dom)?
+            }
+        } else if kstr == "Enter" && dom.tag_of(orig_hit) == .Some("input") && !s13_is_disabled_form_control(dom, orig_hit) {
+            w4_try_implicit_form_submit(mut vm, mut web, mut dom, orig_hit, has_dom)?
+        } else { w4_handle_control_keydown(mut vm, mut web, mut dom, orig_hit, kstr, shift, has_dom)? }
+    }
+    let .Some(pkey) = pkey_opt else { return }
+    if ev_type != "pointerup" && ev_type != "pointercancel" { return }
+    let pend_map = w4_ptr_ensure_map(mut vm, "\0ptr_pending"); let _ = vm.heap.delete_prop(pend_map, pkey)
+    let _ = w4_ptr_process_pending_capture(mut vm, mut web, mut dom, pkey, .Some(ev_oid), if ev_type == "pointerup" { .Some(orig_hit) } else { .None }, has_dom)?
+    if ev_type == "pointercancel" || vm.heap.get_prop(ev_oid, "pointerType").to_display(vm.heap) != "mouse" {
+        let act_map = w4_ptr_ensure_map(mut vm, "\0ptr_active"); let _ = vm.heap.delete_prop(act_map, pkey)
+    }
+}
+
+priv fn dom_build_and_trim_event_path(vm: web_js.Vm, web: WebState, dom: web_html.Arena, target: web_html.NodeId, composed: bool, has_dom: bool, orig_rel_nid: Option<web_html.NodeId>) -> (Vec<EventPathEntry>, bool, bool) {
+    let path_entries = s12_build_event_path(vm, web, dom, target, composed, has_dom)
+    let truncated_by_rel = false
+    if orig_rel_nid is .Some(rn) {
+        for pi in 0..path_entries.len() {
+            let pe = path_entries[pi]
+            if s12_retarget_against(vm, web, dom, rn, pe.node) == pe.target && (rn != target || pe.target != target) { path_entries.truncate(pi); truncated_by_rel = true; break }
+        }
+    }
+    let path_had_shadow_target = if !path_entries.is_empty() {
+        let last_e = path_entries[path_entries.len() - 1]
+        dom_is_shadow_root_in(vm, web, dom, dom_get_root_node(vm, web, dom, last_e.target, false))
+            || (orig_rel_nid is .Some(rn) && dom_is_shadow_root_in(vm, web, dom, dom_get_root_node(vm, web, dom, s12_retarget_against(vm, web, dom, rn, last_e.node), false)))
+    } else { false }
+    (move path_entries, truncated_by_rel, path_had_shadow_target)
+}
+
+priv fn dom_dispatch_event(mut vm: web_js.Vm, mut web: WebState, target_in: web_html.NodeId, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let ev_oid = validate_dispatch_event_arg(mut vm, mut web, args)?
+    let init_ev_type = vm.heap.get_prop(ev_oid, "type").to_display(vm.heap)
+    let (ptr_suppress, target, ev_type_raw, ptr_pkey) = w4_ptr_pre_dispatch(mut vm, mut web, mut dom, ev_oid, target_in, init_ev_type, has_dom)?
+    let ev_type = ev_type_raw.clone()
+    if ptr_suppress { return .Bool(true) }
+    let is_trusted_ev = ev_flag(vm, ev_oid, "\0is_trusted")
+    if has_dom && ev_type == "load" && target.index() < dom.nodes.len() && dom.tag_of(target) == .Some("iframe") {
+        if !is_trusted_ev { let t_ep = ce_ensure_extra_props(mut vm, mut web, target); if heap_own_bool(vm.heap, t_ep, "\0iframe_load_fired", false) { return .Bool(true) } }
+        dom_dispatch_iframe_load_pre(mut vm, mut web, target, mut dom, has_dom)?
+    }
+    let bubbles = if vm.heap.has_prop(ev_oid, "bubbles") { vm.heap.get_prop(ev_oid, "bubbles").is_truthy(vm.heap) } else { !ev_flag(vm, ev_oid, "\0is_event") }
+    let target_val = dom_node_to_js_value(vm, web, target)
+    vm.heap.set_prop(ev_oid, "\0dispatching", .Bool(true)); vm.heap.set_prop(ev_oid, "\0immediateStopped", .Bool(false))
+    vm.heap.set_prop(ev_oid, "target", target_val); vm.heap.set_prop(ev_oid, "srcElement", target_val)
+    let has_rel = vm.heap.has_prop(ev_oid, "relatedTarget")
+    let orig_rel_nid: Option<web_html.NodeId> = match ev_ref_nid_prop(vm, web, ev_oid, "relatedTarget") {
+        .Some(rn) => .Some(rn)
+        .None => if !has_rel && vm.heap.get_own_prop(ev_oid, "\0internal_rel_nid") is .Some(.Number(irf)) { .Some(web_html.NodeId { raw: irf.to_u32() }) } else { .None }
+    }
+    let orig_src_nid = ev_ref_nid_prop(vm, web, ev_oid, "source")
+    let orig_sub_nid = ev_ref_nid_prop(vm, web, ev_oid, "submitter")
+    let (path_entries, truncated_by_rel, path_had_shadow_target) = dom_build_and_trim_event_path(vm, web, dom, target, vm.heap.get_prop(ev_oid, "composed").is_truthy(vm.heap), has_dom, orig_rel_nid)
+    let prev_win_event = vm.heap.get_own_prop(vm.global_obj, "event")
+    let include_window = !truncated_by_rel && !path_entries.is_empty() && path_entries[path_entries.len() - 1].node == web_html.ROOT_NODE && ev_type != "load"
+    vm.heap.set_prop(ev_oid, "\0composedPath", .Array(s12_build_composed_path_for(mut vm, mut web, dom, path_entries, include_window, .Some(target))))
+    let is_mouse_ev = has_dom && s12_is_mouse_event_obj(vm, ev_oid)
+    if is_mouse_ev && !(ev_type == "click" && heap_own_num(vm.heap, ev_oid, "pointerId", 0.0) < 0.0) { s20_set_mouse_offset_coords(mut vm, mut web, dom, ev_oid, target) }
+    let (click_act_target, act_prev_checked, act_prev_radio, act_did_toggle) = dom_dispatch_click_pre(mut vm, mut web, mut dom, path_entries, ev_oid, ev_type, bubbles, has_dom)
+    dom_dispatch_capture_phase(mut vm, mut web, mut dom, target, ev_oid, ev_type, path_entries, include_window, is_mouse_ev, has_rel, orig_rel_nid, orig_src_nid, orig_sub_nid, has_dom)?
+    dom_dispatch_target_phase(mut vm, mut web, mut dom, target, target_val, ev_oid, ev_type, path_entries, include_window, is_trusted_ev, has_rel, orig_rel_nid, orig_src_nid, orig_sub_nid, has_dom)?
+    dom_dispatch_bubble_phase(mut vm, mut web, mut dom, target, ev_oid, ev_type, bubbles, path_entries, include_window, is_mouse_ev, is_trusted_ev, has_rel, orig_rel_nid, orig_src_nid, orig_sub_nid, has_dom)?
+    if vm.call_depth == 0 && vm.has_pending_microtasks() { if (try dom_drain_microtasks(mut vm, mut web, mut dom)) is .Err(e) { fail web_js.ExecError.VmError(e) } }
+    dom_dispatch_cleanup_state(mut vm, web, dom, target, ev_oid, path_entries, path_had_shadow_target, prev_win_event, orig_rel_nid, orig_src_nid)
+    if click_act_target is .Some(anid) { s13_post_click_activation(mut vm, mut web, mut dom, anid, target, ev_oid, act_prev_checked, act_prev_radio, act_did_toggle, has_dom)? }
+    else if has_dom && ev_type == "click" && s12_is_mouse_event_obj(vm, ev_oid) && !vm.heap.get_prop(ev_oid, "defaultPrevented").is_truthy(vm.heap) {
+        let da_ev = make_event_object(mut vm, mut web, "DOMActivate", true, true, true, false, .Undefined, true)
+        let _ = dom_dispatch_event(mut vm, mut web, target, [.Object(da_ev)], mut dom, has_dom)?
+    }
+    w4_ptr_post_dispatch(mut vm, mut web, mut dom, ev_oid, target_in, ev_type, ptr_pkey, has_dom)?
+    .Bool(!vm.heap.get_prop(ev_oid, "defaultPrevented").is_truthy(vm.heap))
+}
+
+priv fn invoke_user_event_listener(mut vm: web_js.Vm, mut web: WebState, cb: web_js.Value, this_val: web_js.Value, ev_val: web_js.Value, mut dom: web_html.Arena, mut errors: Vec<str>) -> bool needs { web_js.HostBridge, WebHostSlot } {
+    match ev_call_listener_raw(mut vm, mut web, cb, this_val, ev_val, mut dom, .None) { .Ok(_) => false, .Err(e) => ev_push_err(vm, e, mut errors) }
+}
+
+priv fn invoke_user_obj_listeners_phase(mut vm: web_js.Vm, mut web: WebState, target_oid: web_js.ObjId, ev_oid: web_js.ObjId, ev_type: str, want_cap: bool, phase: f64, mut dom: web_html.Arena, mut listeners_invoked: u64, mut errors: Vec<str>) -> bool needs { web_js.HostBridge, WebHostSlot } {
+    for (cb, once, passive) in ev_snapshot_obj_listeners(vm, web, target_oid, ev_type, want_cap) {
+        if ev_flag(vm, ev_oid, "\0immediateStopped") { break }
+        if !ev_check_and_consume_obj_listener(vm, mut web, target_oid, ev_type, want_cap, cb, once) { continue }
+        ev_set_phase(mut vm, ev_oid, .Object(target_oid), phase, passive); listeners_invoked += 1
+        let stop_fuel = invoke_user_event_listener(mut vm, mut web, cb, .Object(target_oid), .Object(ev_oid), mut dom, mut errors)
+        vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(false))
+        if stop_fuel { return true }
+    }
+    false
+}
+
+priv fn invoke_inline_event_handler(mut vm: web_js.Vm, mut web: WebState, node: web_html.NodeId, node_val: web_js.Value, ev_oid: web_js.ObjId, attr_name: str, phase: f64, mut dom: web_html.Arena, mut listeners_invoked: u64, mut errors: Vec<str>) -> bool needs { web_js.HostBridge, WebHostSlot } {
+    if node.index() >= dom.nodes.len() { return false }
+    let handler_fn: Option<web_js.Value> = if vm.host_extra_props.lookup(dom_node_property_key(node.raw)) is .Some(ep) && vm.heap.get_own_prop(ep, attr_name) is .Some(pv) {
+        if ev_is_callable(vm, pv) { .Some(pv) } else if pv is .Null || pv is .Undefined { return false } else { .None }
+    } else { .None }
+    let fn_val = match handler_fn {
+        .Some(v) => v
+        .None => {
+            let .Some(raw_code) = dom.get_element_attr(node, attr_name) else { return false }
+            if raw_code.trim().is_empty() { return false }
+            let cid = match try web_js.compile_source("(function(event) {\n$raw_code\n})", mut vm.ast, mut vm.chunks, mut vm.heap) {
+                .Ok(c) => c, .Err(e) => { errors.push(e.message()); return false }
+            }
+            let ge = vm.global_env
+            match try dom_run_chunk(mut vm, mut web, mut dom, cid, ge, ge) {
+                .Ok(v) => v, .Err(.JsThrow(t)) => { errors.push(format_thrown_with_stack(vm, t)); return false }, .Err(.VmError(e)) => { errors.push(e.message()); return e == .FuelExhausted }
+            }
+        }
+    }
+    ev_set_phase(mut vm, ev_oid, node_val, phase, false); listeners_invoked += 1
+    match try dom_invoke_value(mut vm, mut web, mut dom, fn_val, node_val, [.Object(ev_oid)]) {
+        .Ok(.Bool(false)) => { if vm.heap.get_prop(ev_oid, "cancelable").is_truthy(vm.heap) { vm.heap.set_prop(ev_oid, "defaultPrevented", .Bool(true)) }; false }
+        .Ok(_) => false
+        .Err(.JsThrow(t)) => { errors.push(format_thrown_with_stack(vm, t)); false }
+        .Err(.VmError(e)) => { errors.push(e.message()); e == .FuelExhausted }
+    }
+}
+
+priv fn invoke_user_node_listeners_phase(mut vm: web_js.Vm, mut web: WebState, node: web_html.NodeId, node_val: web_js.Value, ev_oid: web_js.ObjId, event_type: str, capture: bool, phase: f64, mut dom: web_html.Arena, mut listeners_invoked: u64, mut errors: Vec<str>) -> bool needs { web_js.HostBridge, WebHostSlot } {
+    for (cb, once, passive) in collect_matching_listeners_info(vm, web, node, event_type, capture) {
+        if ev_flag(vm, ev_oid, "\0immediateStopped") { break }
+        if !dom_listener_still_active(vm, web, node, event_type, cb, capture) { continue }
+        if once { dom_remove_exact_listener(mut vm, mut web, node, event_type, cb, capture) }
+        ev_set_phase(mut vm, ev_oid, node_val, phase, passive); listeners_invoked += 1
+        let stop_fuel = invoke_user_event_listener(mut vm, mut web, cb, node_val, .Object(ev_oid), mut dom, mut errors)
+        vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(false))
+        if stop_fuel { return true }
+    }
+    false
+}
+
+priv fn ev_user_dispatch_phases(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, path: Vec<web_html.NodeId>, target_id: web_html.NodeId, target_val: web_js.Value, include_window: bool, ev_oid: web_js.ObjId, event_type: str, inline_attr: str, mut listeners_invoked: u64, mut errors: Vec<str>) -> bool needs { web_js.HostBridge, WebHostSlot } {
+    let wg = vm.global_obj
+    let stop = include_window && !ev_flag(vm, ev_oid, "\0stopProp") && invoke_user_obj_listeners_phase(mut vm, mut web, wg, ev_oid, event_type, true, 1.0, mut dom, mut listeners_invoked, mut errors)
+    loop (i: u64 = path.len()) {
+        if i <= 1 || stop || ev_flag(vm, ev_oid, "\0stopProp") { break }
+        let idx = i - 1; let node = path[idx]
+        stop = invoke_user_node_listeners_phase(mut vm, mut web, node, dom_node_to_js_value(vm, web, node), ev_oid, event_type, true, 1.0, mut dom, mut listeners_invoked, mut errors)
+        continue(idx)
+    }
+    if !stop && !ev_flag(vm, ev_oid, "\0stopProp") {
+        stop = invoke_user_node_listeners_phase(mut vm, mut web, target_id, target_val, ev_oid, event_type, true, 2.0, mut dom, mut listeners_invoked, mut errors)
+        if !stop && !ev_flag(vm, ev_oid, "\0immediateStopped") { stop = invoke_inline_event_handler(mut vm, mut web, target_id, target_val, ev_oid, inline_attr, 2.0, mut dom, mut listeners_invoked, mut errors) }
+        if !stop && !ev_flag(vm, ev_oid, "\0immediateStopped") { stop = invoke_user_node_listeners_phase(mut vm, mut web, target_id, target_val, ev_oid, event_type, false, 2.0, mut dom, mut listeners_invoked, mut errors) }
+    }
+    for i in 1..path.len() {
+        if stop || ev_flag(vm, ev_oid, "\0stopProp") { break }
+        let node = path[i]; let nv = dom_node_to_js_value(vm, web, node)
+        if !ev_flag(vm, ev_oid, "\0immediateStopped") { stop = invoke_inline_event_handler(mut vm, mut web, node, nv, ev_oid, inline_attr, 3.0, mut dom, mut listeners_invoked, mut errors) }
+        if !stop { stop = invoke_user_node_listeners_phase(mut vm, mut web, node, nv, ev_oid, event_type, false, 3.0, mut dom, mut listeners_invoked, mut errors) }
+    }
+    if !stop && include_window && !ev_flag(vm, ev_oid, "\0stopProp") { stop = invoke_user_obj_listeners_phase(mut vm, mut web, wg, ev_oid, event_type, false, 3.0, mut dom, mut listeners_invoked, mut errors) }
+    stop
+}
+
+priv fn dispatch_user_event_fetch(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, target_id: web_html.NodeId, event_type: str, key: str, value: str) -> EventReport needs { web_js.HostBridge, WebHostSlot } {
+    if target_id.index() >= dom.nodes.len() { return EventReport {} }
+    let start_dom_epoch = web.dom_mutation_epoch; let start_canvas_epoch = web.canvas_mutation_epoch
+    let listeners_invoked: u64 = 0; let errors: Vec<str> = []
+    if (event_type == "input" || event_type == "change") && dom.tag_of(target_id) is .Some(tag) && (!value.is_empty() || tag == "input" || tag == "textarea" || tag == "select") {
+        dom_attrs_set_simple(mut vm, mut web, mut dom, target_id, "value", value)
+    }
+    let ev_oid = make_event_object(mut vm, mut web, event_type, true, true, true, false, .Undefined, true)
+    webapi_idl_set_str(mut vm, ev_oid, "key", key); vm.heap.set_prop(ev_oid, "\0is_trusted", .Bool(true))
+    let target_val = dom_node_to_js_value(vm, web, target_id)
+    vm.heap.set_prop(ev_oid, "\0dispatching", .Bool(true)); vm.heap.set_prop(ev_oid, "\0immediateStopped", .Bool(false))
+    vm.heap.set_prop(ev_oid, "target", target_val); vm.heap.set_prop(ev_oid, "srcElement", target_val)
+    let path: Vec<web_html.NodeId> = []; let cur: Option<web_html.NodeId> = .Some(target_id); let g: u32 = 0
+    while cur is .Some(id) && g < 512 { path.push(id); cur = if id.index() < dom.nodes.len() { dom.nodes[id.index()].parent } else { .None }; g += 1 }
+    let include_window = !path.is_empty() && path[path.len() - 1] == web_html.ROOT_NODE && event_type != "load"
+    let path_vals: Vec<web_js.Value> = Vec.with_capacity(path.len() + 1)
+    for p in path { path_vals.push(dom_node_to_js_value(vm, web, p)) }
+    if include_window { path_vals.push(.Object(vm.global_obj)) }
+    vm.heap.set_prop(ev_oid, "\0composedPath", .Array(vm.heap.alloc_array_with(move path_vals)))
+    let fuel_stopped = ev_user_dispatch_phases(mut vm, mut web, mut dom, path, target_id, target_val, include_window, ev_oid, event_type, std.text.ascii_lower_str("on$event_type"), mut listeners_invoked, mut errors)
+    ev_finish_dispatch_report(mut vm, mut web, mut dom, ev_oid, fuel_stopped, listeners_invoked, start_dom_epoch, start_canvas_epoch, move errors)
+}
+
+// --- MessageEvent, CloseEvent, WebSocket, & EventSource (SSE) ---
+
+priv fn origin_from_url(vm: web_js.Vm, web: WebState, raw_url: str) -> str {
+    if (try raw_url.find("://")) is .Ok(sep) {
+        let end = sep + 3
+        while end < raw_url.len() { let b = raw_url.byte(end); if b == '/' || b == '?' || b == '#' { break }; end += 1 }
+        let ov: view str = raw_url[0..end]; return ov.to_owned()
+    }
+    vm.heap.get_prop(web.location_obj, "origin").to_display(vm.heap)
+}
+
+priv fn make_message_event_object(mut vm: web_js.Vm, mut web: WebState, ev_type: str, data: web_js.Value, origin: str, last_event_id: str, is_trusted: bool) -> web_js.ObjId {
+    let ev_oid = make_event_object(mut vm, mut web, ev_type, false, false, false, false, .Undefined, true)
+    vm.heap.set_proto(ev_oid, .Some(web.message_event_proto))
+    vm.heap.set_prop(ev_oid, "data", data); heap_set_strs(mut vm.heap, ev_oid, [("origin", origin.clone()), ("lastEventId", last_event_id.clone())])
+    vm.heap.set_prop(ev_oid, "source", .Null); vm.heap.set_prop(ev_oid, "ports", .Array(vm.heap.alloc_array())); vm.heap.set_prop(ev_oid, "\0is_trusted", .Bool(is_trusted))
+    ev_oid
+}
+
+priv fn make_close_event_object(mut vm: web_js.Vm, mut web: WebState, code: f64, reason: str, was_clean: bool, is_trusted: bool) -> web_js.ObjId {
+    let ev_oid = make_event_object(mut vm, mut web, "close", false, false, false, false, .Undefined, true)
+    vm.heap.set_proto(ev_oid, .Some(web.close_event_proto))
+    vm.heap.set_prop(ev_oid, "\0ce_code", .Number(code)); webapi_idl_set_str(mut vm, ev_oid, "\0ce_reason", reason)
+    vm.heap.set_prop(ev_oid, "\0ce_was_clean", .Bool(was_clean)); vm.heap.set_prop(ev_oid, "\0is_trusted", .Bool(is_trusted))
+    ev_oid
+}
+
+priv fn construct_message_event(mut vm: web_js.Vm, mut web: WebState, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let (ev_type, init) = ev_ctor_type_init(mut vm, mut web, mut dom, args, "MessageEvent")?
+    let data = s12_dict_opt(mut vm, mut web, init, "data", mut dom)? ?? .Null
+    let origin = s12_dict_str(mut vm, mut web, init, "origin", mut dom, "")?
+    let last_id = s12_dict_str(mut vm, mut web, init, "lastEventId", mut dom, "")?
+    .Object(make_message_event_object(mut vm, mut web, ev_type, data, origin, last_id, false))
+}
+
+priv fn construct_close_event(mut vm: web_js.Vm, mut web: WebState, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let (ev_type, init) = ev_ctor_type_init(mut vm, mut web, mut dom, args, "CloseEvent")?
+    let code = s12_dict_f64(mut vm, mut web, init, "code", mut dom, 0.0)?
+    let reason = s12_dict_str(mut vm, mut web, init, "reason", mut dom, "")?
+    let was_clean = s12_dict_bool(mut vm, mut web, init, "wasClean", mut dom, false)?
+    let ev_oid = make_close_event_object(mut vm, mut web, code, reason, was_clean, false)
+    webapi_idl_set_str(mut vm, ev_oid, "type", ev_type); .Object(ev_oid)
+}
+
+priv fn construct_websocket(mut vm: web_js.Vm, mut web: WebState, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if args.is_empty() { fail webapi_idl_type_error(mut vm, "Failed to construct 'WebSocket': 1 argument required") }
+    let url_s = webapi_idl_to_usv(mut vm, mut web, mut dom, args[0])?
+    let url = r3_ws_parse_url(mut vm, mut web, dom, has_dom, url_s)?
+    let _ = r3_ws_validate_protocols(mut vm, mut web, mut dom, args)?
+    let id = web.next_ws_id; web.next_ws_id += 1
+    let oid = vm.heap.alloc_object_with_proto(.Some(web.websocket_proto))
+    vm.heap.set_prop(oid, "\0ws_id", .Number(id.to_f64()))
+    vm.heap.set_prop_meta(oid, "\0ws_id", web_js.PropMeta { writable: false, enumerable: false, configurable: false })
+    web.web_sockets.push(WebSocketEntry { id, obj_id: oid, url, ready_state: 0, sent_messages: [] })
+    .Object(oid)
+}
+
+priv fn ws_find_index(vm: web_js.Vm, web: WebState, ws_id: u32) -> Option<u64> { for i in 0..web.web_sockets.len() { if web.web_sockets[i].id == ws_id { return .Some(i) } }; .None }
+priv fn es_find_index(vm: web_js.Vm, web: WebState, es_id: u32) -> Option<u64> { for i in 0..web.event_sources.len() { if web.event_sources[i].id == es_id { return .Some(i) } }; .None }
+
+priv fn ws_send(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let (_, ws_id) = ev_require_slot_id(mut vm, receiver, "\0ws_id", "WebSocket")?
+    if args.is_empty() { fail webapi_idl_type_error(mut vm, "Failed to execute 'send' on 'WebSocket': 1 argument required") }
+    let .Some(idx) = ws_find_index(vm, web, ws_id) else { return .Undefined }
+    let st = web.web_sockets[idx].ready_state
+    if st == 0 { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.") }
+    if st == 1 { let msg = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?; web.web_sockets[idx].sent_messages.push(move msg) }
+    .Undefined
+}
+
+priv fn ws_close(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let (oid, ws_id) = ev_require_slot_id(mut vm, receiver, "\0ws_id", "WebSocket")?
+    let code = if !args.is_empty() && !(args[0] is .Undefined) {
+        let clamped = r3_clamp_u16(dom_to_number_vm(mut vm, mut web, mut dom, args[0])?)
+        if clamped != 1000 && (clamped < 3000 || clamped > 4999) { fail web_dom_ex_err(mut vm, mut web, "InvalidAccessError", "The close code must be either 1000, or between 3000 and 4999.") }
+        clamped.to_f64()
+    } else { 1000.0 }
+    let reason = if args.len() >= 2 && !(args[1] is .Undefined) {
+        let r = webapi_idl_to_usv(mut vm, mut web, mut dom, args[1])?
+        if r.len() > 123 { fail web_dom_ex_err(mut vm, mut web, "SyntaxError", "The close reason must not be greater than 123 UTF-8 bytes.") }
+        r
+    } else { "" }
+    let .Some(idx) = ws_find_index(vm, web, ws_id) else { return .Undefined }
+    let st = web.web_sockets[idx].ready_state
+    if st == 2 || st == 3 { return .Undefined }
+    if st == 0 { web.web_sockets[idx].ready_state = 2; r3_ws_schedule_close(mut vm, mut web, ws_id); return .Undefined }
+    web.web_sockets[idx].ready_state = 3
+    let ev_oid = make_close_event_object(mut vm, mut web, code, reason, true, true)
+    ev_begin_obj_dispatch(mut vm, ev_oid, oid)
+    invoke_obj_listeners_phase(mut vm, mut web, oid, ev_oid, "close", true, 2.0, mut dom, has_dom)?
+    if !ev_flag(vm, ev_oid, "\0immediateStopped") {
+        let onclose = r3_get_event_handler_val(vm.heap, oid, "close")
+        if ev_is_callable(vm, onclose) { ev_set_phase(mut vm, ev_oid, .Object(oid), 2.0, false); let _ = dom_invoke_value(mut vm, mut web, mut dom, onclose, .Object(oid), [.Object(ev_oid)])? }
+    }
+    if !ev_flag(vm, ev_oid, "\0immediateStopped") { invoke_obj_listeners_phase(mut vm, mut web, oid, ev_oid, "close", false, 2.0, mut dom, has_dom)? }
+    reset_event_dispatch_state(mut vm, ev_oid)
+    .Undefined
+}
+
+priv fn construct_event_source(mut vm: web_js.Vm, mut web: WebState, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if args.is_empty() { fail webapi_idl_type_error(mut vm, "Failed to construct 'EventSource': 1 argument required") }
+    let raw_url = webapi_idl_to_usv(mut vm, mut web, mut dom, args[0])?
+    let (url, scheme_ok) = r3_es_parse_url(mut vm, mut web, dom, has_dom, raw_url)?
+    let with_creds = if args.len() >= 2 && web_js.is_js_object_like(args[1]) { dom_get_member(mut vm, mut web, mut dom, args[1], "withCredentials")?.is_truthy(vm.heap) } else { false }
+    let id = web.next_es_id; web.next_es_id += 1
+    let oid = vm.heap.alloc_object_with_proto(.Some(web.event_source_proto))
+    vm.heap.set_prop(oid, "\0es_id", .Number(id.to_f64()))
+    vm.heap.set_prop_meta(oid, "\0es_id", web_js.PropMeta { writable: false, enumerable: false, configurable: false })
+    web.event_sources.push(EventSourceEntry { id, obj_id: oid, url, ready_state: 0, with_credentials: with_creds })
+    if !scheme_ok { r3_es_schedule_network_error(mut vm, mut web, id) }
+    .Object(oid)
+}
+
+priv fn es_close(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+    let (_, es_id) = ev_require_slot_id(mut vm, receiver, "\0es_id", "EventSource")?
+    if es_find_index(vm, web, es_id) is .Some(idx) { web.event_sources[idx].ready_state = 2 }
+    .Undefined
+}
+
+priv fn dispatch_target_event_fetch(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, target_oid: web_js.ObjId, ev_oid: web_js.ObjId, ev_type: str) -> EventReport needs { web_js.HostBridge, WebHostSlot } {
+    let start_dom_epoch = web.dom_mutation_epoch; let start_canvas_epoch = web.canvas_mutation_epoch
+    let listeners_invoked: u64 = 0; let errors: Vec<str> = []
+    ev_begin_obj_dispatch(mut vm, ev_oid, target_oid)
+    let fuel_stopped = invoke_user_obj_listeners_phase(mut vm, mut web, target_oid, ev_oid, ev_type, true, 2.0, mut dom, mut listeners_invoked, mut errors)
+    if !fuel_stopped && !ev_flag(vm, ev_oid, "\0immediateStopped") {
+        let handler = r3_get_event_handler_val(vm.heap, target_oid, ev_type)
+        if ev_is_callable(vm, handler) {
+            ev_set_phase(mut vm, ev_oid, .Object(target_oid), 2.0, false); listeners_invoked += 1
+            fuel_stopped = invoke_user_event_listener(mut vm, mut web, handler, .Object(target_oid), .Object(ev_oid), mut dom, mut errors)
+        }
+    }
+    if !fuel_stopped && !ev_flag(vm, ev_oid, "\0immediateStopped") {
+        fuel_stopped = invoke_user_obj_listeners_phase(mut vm, mut web, target_oid, ev_oid, ev_type, false, 2.0, mut dom, mut listeners_invoked, mut errors)
+    }
+    ev_finish_dispatch_report(mut vm, mut web, mut dom, ev_oid, fuel_stopped, listeners_invoked, start_dom_epoch, start_canvas_epoch, move errors)
+}
+
+priv fn ws_open_fetch(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, ws_id: u32) -> EventReport needs { web_js.HostBridge, WebHostSlot } {
+    let .Some(idx) = ws_find_index(vm, web, ws_id) else { return EventReport {} }
+    if web.web_sockets[idx].ready_state == 3 { return EventReport {} }
+    let target_oid = web.web_sockets[idx].obj_id; web.web_sockets[idx].ready_state = 1
+    let ev_oid = ev_make_trusted(mut vm, mut web, "open", false, false, false)
+    dispatch_target_event_fetch(mut vm, mut web, mut dom, target_oid, ev_oid, "open")
+}
+
+priv fn ws_deliver_message_fetch(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, ws_id: u32, data: str) -> EventReport needs { web_js.HostBridge, WebHostSlot } {
+    let .Some(idx) = ws_find_index(vm, web, ws_id) else { return EventReport {} }
+    if web.web_sockets[idx].ready_state != 1 { return EventReport {} }
+    let target_oid = web.web_sockets[idx].obj_id; let origin = origin_from_url(vm, web, web.web_sockets[idx].url)
+    let ev_oid = make_message_event_object(mut vm, mut web, "message", webapi_idl_str_val(mut vm, data), origin, "", true)
+    dispatch_target_event_fetch(mut vm, mut web, mut dom, target_oid, ev_oid, "message")
+}
+
+priv fn sse_deliver_event_fetch(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, es_id: u32, event_type: str, data: str, last_event_id: str) -> EventReport needs { web_js.HostBridge, WebHostSlot } {
+    let .Some(idx) = es_find_index(vm, web, es_id) else { return EventReport {} }
+    if web.event_sources[idx].ready_state == 2 { return EventReport {} }
+    let target_oid = web.event_sources[idx].obj_id
+    if web.event_sources[idx].ready_state == 0 { web.event_sources[idx].ready_state = 1 }
+    let eff_type = if event_type.is_empty() { "message" } else { event_type.clone() }
+    let ev_oid = if eff_type == "open" || eff_type == "error" { ev_make_trusted(mut vm, mut web, eff_type, false, false, false) }
+        else { make_message_event_object(mut vm, mut web, eff_type, webapi_idl_str_val(mut vm, data), origin_from_url(vm, web, web.event_sources[idx].url), last_event_id, true) }
+    dispatch_target_event_fetch(mut vm, mut web, mut dom, target_oid, ev_oid, eff_type)
+}
+
+priv fn construct_message_channel(mut vm: web_js.Vm, mut web: WebState) -> web_js.Value {
+    let p1 = vm.heap.alloc_object_with_proto(.Some(web.message_port_proto))
+    let p2 = vm.heap.alloc_object_with_proto(.Some(web.message_port_proto))
+    let meta = web_js.PropMeta { writable: true, enumerable: false, configurable: false }
+    for (a, b) in [(p1, p2), (p2, p1)] {
+        vm.heap.set_prop(a, "\0peer", .Object(b)); vm.heap.set_prop_meta(a, "\0peer", meta)
+        vm.heap.set_prop(a, "\0closed", .Bool(false)); vm.heap.set_prop_meta(a, "\0closed", meta)
+        vm.heap.set_prop(a, "onmessage", .Null)
+    }
+    let ch = vm.heap.alloc_object_with_proto(.Some(web.message_channel_proto))
+    vm.heap.set_prop(ch, "port1", .Object(p1)); vm.heap.set_prop(ch, "port2", .Object(p2))
+    .Object(ch)
+}
+
+priv fn enqueue_message_dispatch_timer(mut vm: web_js.Vm, mut web: WebState, target_oid: web_js.ObjId, ev_oid: web_js.ObjId) {
+    let holder = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.set_prop(holder, "\0target", .Object(target_oid)); vm.heap.set_prop(holder, "\0event", .Object(ev_oid))
+    let _ = web_queue_timer(mut web, vm.heap.alloc_bound_native_fn(NAT_DISPATCH_MSG_TIMER, "", .Some(.Object(holder))), 0, vm.now_ms)
+}
+
+priv fn call_phase12_native(mut vm: web_js.Vm, mut web: WebState, fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> Option<web_js.Value> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if phase12_dispatch_msg_and_rects(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)? is .Some(v) { return .Some(v) }
+    if phase12_dispatch_scroll(mut vm, mut web, native_id, receiver, args, mut dom, has_dom)? is .Some(v) { return .Some(v) }
+    phase12_dispatch_stylesheet(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)?
+}
+
+priv fn s12_dict_opt(mut vm: web_js.Vm, mut web: WebState, init_val: web_js.Value, key: str, mut dom: web_html.Arena) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if init_val is .Undefined || init_val is .Null { return .None }
+    let v = dom_get_member(mut vm, mut web, mut dom, init_val, key)?
+    if v is .Undefined { .None } else { .Some(v) }
+}
+
+priv fn s12_construct_event_sub(mut vm: web_js.Vm, mut web: WebState, native_id: u32, ctor_name: str, args: Vec<web_js.Value>, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let iface = s12_event_iface_name(native_id, ctor_name)
+    webapi_idl_require_args(mut vm, args, 1, "Failed to construct '$iface'")?
+    let ev_type = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    let init_val: web_js.Value = if args.len() >= 2 { args[1] } else { .Undefined }
+    if !(init_val is .Undefined || init_val is .Null || init_val is .Object(_) || init_val is .Proxy(_) || init_val is .Function(_)) {
+        fail webapi_idl_type_error(mut vm, "$iface init dictionary must be an object")
+    }
+    let bubbles = s12_dict_bool(mut vm, mut web, init_val, "bubbles", mut dom, false)?
+    let cancelable = s12_dict_bool(mut vm, mut web, init_val, "cancelable", mut dom, false)?
+    let composed = s12_dict_bool(mut vm, mut web, init_val, "composed", mut dom, false)?
+    let ev_oid = make_event_object(mut vm, mut web, ev_type, bubbles, cancelable, composed, false, .Undefined, true)
+    if s12_proto_of(vm, iface) is .Some(p) { vm.heap.set_proto(ev_oid, .Some(p)) }
+    s12_init_ev_all(mut vm, mut web, mut dom, native_id, iface, init_val, ev_oid)?
+    .Object(ev_oid)
+}
+
+priv fn s12_create_event_by_iface(mut vm: web_js.Vm, mut web: WebState, iface: str) -> web_js.Value fails { web_js.ExecError } {
+    let is_custom = iface == "customevent"
+    let found_proto: Option<str> = for (k, p) in [
+        ("uievent", "UIEvent"), ("uievents", "UIEvent"), ("mouseevent", "MouseEvent"), ("mouseevents", "MouseEvent"),
+        ("keyboardevent", "KeyboardEvent"), ("focusevent", "FocusEvent"), ("compositionevent", "CompositionEvent"),
+        ("textevent", "TextEvent"), ("dragevent", "DragEvent"), ("beforeunloadevent", "BeforeUnloadEvent"),
+        ("hashchangeevent", "HashChangeEvent"), ("storageevent", "StorageEvent"), ("customevent", ""),
+        ("event", ""), ("events", ""), ("htmlevents", ""), ("svgevents", ""), ("messageevent", ""), ("devicemotionevent", ""), ("deviceorientationevent", ""),
+    ] { if k == iface { break Option.Some(p.clone()) } } else { .None }
+    let .Some(proto_name) = found_proto else { fail web_dom_ex_err(mut vm, mut web, "NotSupportedError", "The provided event type ('$iface') is invalid.") }
+    let ev_oid = make_event_object(mut vm, mut web, "", false, false, false, is_custom, .Null, false)
+    if !proto_name.is_empty() { if s12_proto_of(vm, proto_name) is .Some(p) { vm.heap.set_proto(ev_oid, .Some(p)) } }
+    if r3_str_in(proto_name, ["UIEvent", "MouseEvent", "KeyboardEvent", "FocusEvent", "CompositionEvent", "TextEvent", "DragEvent"]) {
+        vm.heap.set_prop(ev_oid, "view", .Null); vm.heap.set_prop(ev_oid, "detail", .Number(0.0))
+    }
+    if proto_name == "TextEvent" { webapi_idl_set_str(mut vm, ev_oid, "data", "") }
+    if proto_name == "MouseEvent" || proto_name == "DragEvent" {
+        for k in ["screenX", "screenY", "clientX", "clientY", "button", "buttons"] { vm.heap.set_prop(ev_oid, k, .Number(0.0)) }
+        for k in ["ctrlKey", "shiftKey", "altKey", "metaKey"] { vm.heap.set_prop(ev_oid, k, .Bool(false)) }
+        vm.heap.set_prop(ev_oid, "relatedTarget", .Null)
+    }
+    .Object(ev_oid)
+}
+
+priv fn s12_is_window_forwarded_evh(name: str) -> bool {
+    r3_str_in(name, [
+        "onblur", "onerror", "onfocus", "onload", "onresize", "onscroll", "onafterprint", "onbeforeprint", "onbeforeunload",
+        "onhashchange", "onlanguagechange", "onmessage", "onmessageerror", "onoffline", "ononline", "onpagehide", "onpageshow",
+        "onpopstate", "onrejectionhandled", "onstorage", "onunhandledrejection", "onunload",
+    ])
+}
+
+priv fn s12_evh_compile_code_in(mut vm: web_js.Vm, mut web: WebState, attr_name: str, raw_code: str, ge: web_js.EnvId, mut dom: web_html.Arena) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } {
+    let wrapped = if attr_name == "onerror" { "(function(event, source, lineno, colno, error) {\n$raw_code\n})" } else { "(function(event) {\n$raw_code\n})" }
+    let .Ok(cid) = try web_js.compile_source(wrapped, mut vm.ast, mut vm.chunks, mut vm.heap) else { return .None }
+    match try dom_run_chunk(mut vm, mut web, mut dom, cid, ge, ge) { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+priv fn s12_evh_on_attr_mutated(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, attr_name_raw: str, new_val: Option<str>) {
+    let attr_lw = std.text.ascii_lower_str(attr_name_raw)
+    if !attr_lw.starts_with("on") || attr_lw.len() < 4 { return }
+    let is_body_or_fs = nid.index() < dom.nodes.len() && match dom.nodes[nid.index()].kind {
+        .Element(el) => { let t = std.text.ascii_lower_str(el.tag); (t == "body" || t == "frameset") && (el.r#namespace.is_empty() || el.r#namespace == "http://www.w3.org/1999/xhtml") }
+        _ => false
+    }
+    let store_oid = if is_body_or_fs && s12_is_window_forwarded_evh(attr_lw) {
+        heap_own_obj(vm.heap, dom_owner_doc_oid(vm, web, nid), "\0default_view") ?? vm.global_obj
+    } else { ce_ensure_extra_props(mut vm, mut web, nid) }
+    match new_val {
+        .Some(code) => { webapi_idl_set_str(mut vm, store_oid, "\0evh_src_$attr_lw", code); let _ = vm.heap.delete_prop(store_oid, "\0evh_fn_$attr_lw") }
+        .None => { let _ = vm.heap.delete_prop(store_oid, "\0evh_src_$attr_lw"); let _ = vm.heap.delete_prop(store_oid, "\0evh_fn_$attr_lw") }
+    }
+}
+
+priv fn s12_evh_resolve_store(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value, fwd_win: bool) -> Option<web_js.ObjId> {
+    if receiver is .Object(oid) && (oid.raw == vm.global_obj.raw || vm.heap.get_own_prop(oid, "\0owner_iframe_raw").is_some() || is_js_document_obj(vm, web, oid).is_some()) { return .Some(oid) }
+    if js_value_to_dom_node(vm, web, receiver) is .Some(nid) {
+        if fwd_win { return .Some(heap_own_obj(vm.heap, dom_owner_doc_oid(vm, web, nid), "\0default_view") ?? vm.global_obj) }
+        return .Some(ce_ensure_extra_props(mut vm, mut web, nid))
+    }
+    if receiver is .Object(oid) { .Some(oid) } else { .None }
+}
+
+priv fn s12_evh_get_handler_for_target(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, store_oid: web_js.ObjId, nid_opt: Option<web_html.NodeId>, attr_name: str, has_dom: bool) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } {
+    let fn_key = "\0evh_fn_$attr_name"
+    if vm.heap.get_own_prop(store_oid, fn_key) is .Some(v) { return if ev_is_callable(vm, v) { .Some(v) } else { .None } }
+    let realm_env = vm.realm_envs.lookup(store_oid.raw) ?? vm.global_env
+    let code_opt: Option<str> = if vm.heap.get_own_prop(store_oid, "\0evh_src_$attr_name") is .Some(.Str(sid)) { .Some(vm.heap.get_str(sid).clone()) }
+        else if has_dom && nid_opt is .Some(nid) && nid.index() < dom.nodes.len() { dom.get_element_attr(nid, attr_name) } else { .None }
+    if code_opt is .Some(code) && s12_evh_compile_code_in(mut vm, mut web, attr_name, code, realm_env, mut dom) is .Some(fn_v) {
+        vm.heap.set_prop(store_oid, fn_key, fn_v); return .Some(fn_v)
+    }
+    .None
+}
+
+priv fn s12_evh_invoke_common(mut vm: web_js.Vm, mut web: WebState, hval: web_js.Value, this_val: web_js.Value, ev_oid: web_js.ObjId, ev_args: Vec<web_js.Value>, phase: f64, is_win_error: bool, set_realm_ev: bool, mut dom: web_html.Arena, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if !s14_is_callback_fully_active(vm, web, hval) || ev_flag(vm, ev_oid, "\0immediateStopped") { return }
+    ev_set_phase(mut vm, ev_oid, this_val, phase, false)
+    let h_realm = s14_value_realm_global(vm, web, hval)
+    let prev_h_ev: Option<web_js.Value> = if set_realm_ev { let p = vm.heap.get_own_prop(h_realm, "event"); vm.heap.set_prop(h_realm, "event", .Object(ev_oid)); p } else { .None }
+    let call_res = try dom_invoke_value(mut vm, mut web, mut dom, hval, this_val, ev_args)
+    match move call_res {
+        .Ok(r) => if (if is_win_error { r is .Bool(true) } else { r is .Bool(false) }) && vm.heap.get_prop(ev_oid, "cancelable").is_truthy(vm.heap) { vm.heap.set_prop(ev_oid, "defaultPrevented", .Bool(true)) }
+        .Err(.JsThrow(thrown)) => report_uncaught_error_in_realm(mut vm, mut web, h_realm, thrown, mut dom, has_dom)
+        .Err(.VmError(e)) => { if set_realm_ev { s12_evh_restore_realm_event(mut vm, h_realm, prev_h_ev) }; fail web_js.ExecError.VmError(e) }
+    }
+    if set_realm_ev { s12_evh_restore_realm_event(mut vm, h_realm, prev_h_ev) }
+}
+
+priv fn s12_dispatch_evh_on_node(mut vm: web_js.Vm, mut web: WebState, node: web_html.NodeId, node_val: web_js.Value, ev_oid: web_js.ObjId, ev_type: str, phase: f64, mut dom: web_html.Arena, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if !has_dom || node.index() >= dom.nodes.len() { return }
+    let attr_name = "on${std.text.ascii_lower_str(ev_type)}"
+    let nt = dom_node_type(vm, web, dom, node)
+    if nt != 1 && nt != 9 { return }
+    let store_oid = if nt == 9 { if node_val is .Object(d) { d } else { web.document_obj } } else {
+        let is_body_or_fs = match dom.nodes[node.index()].kind { .Element(el) => { let t = std.text.ascii_lower_str(el.tag); t == "body" || t == "frameset" }, _ => false }
+        if is_body_or_fs && s12_is_window_forwarded_evh(attr_name) { return }
+        match vm.host_extra_props.lookup(dom_node_property_key(node.raw)) {
+            .Some(ep) => ep
+            .None => { if dom.get_element_attr(node, attr_name).is_none() { return }; ce_ensure_extra_props(mut vm, mut web, node) }
+        }
+    }
+    let .Some(hval) = s12_evh_get_handler_for_target(mut vm, mut web, mut dom, store_oid, if nt == 1 { .Some(node) } else { .None }, attr_name, has_dom) else { return }
+    s12_evh_invoke_common(mut vm, mut web, hval, node_val, ev_oid, [.Object(ev_oid)], phase, false, false, mut dom, has_dom)?
+}
+
+priv fn s12_evh_restore_realm_event(mut vm: web_js.Vm, h_realm: web_js.ObjId, prev_h_ev: Option<web_js.Value>) { vm.heap.set_prop(h_realm, "event", prev_h_ev ?? .Undefined) }
+
+priv fn s12_resolve_win_evh_handler(mut vm: web_js.Vm, mut web: WebState, win_oid: web_js.ObjId, attr_name: str, mut dom: web_html.Arena, has_dom: bool) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } {
+    let body_nid_opt: Option<web_html.NodeId> = if has_dom && s12_is_window_forwarded_evh(attr_name) {
+        let win_doc_oid = if win_oid == vm.global_obj { web.document_obj } else { heap_own_obj(vm.heap, win_oid, "document") ?? web.document_obj }
+        match is_js_document_obj(vm, web, win_doc_oid) { .Some(dnid) => match css.dom_find_first_tag_in(dom, dnid, "body") { .Some(b) => .Some(b), .None => css.dom_find_first_tag_in(dom, dnid, "frameset") }, .None => .None }
+    } else { .None }
+    if s12_evh_get_handler_for_target(mut vm, mut web, mut dom, win_oid, body_nid_opt, attr_name, has_dom) is .Some(v) { return .Some(v) }
+    if vm.heap.get_own_prop(win_oid, attr_name) is .Some(v) && ev_is_callable(vm, v) { return .Some(v) }
+    if win_oid == vm.global_obj && vm.heap.env_get(vm.global_env, attr_name) is .Some(v) && ev_is_callable(vm, v) { return .Some(v) }
+    .None
+}
+
+priv fn s12_dispatch_evh_on_window(mut vm: web_js.Vm, mut web: WebState, win_oid: web_js.ObjId, ev_oid: web_js.ObjId, ev_type: str, phase: f64, mut dom: web_html.Arena, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let .Some(hval) = s12_resolve_win_evh_handler(mut vm, mut web, win_oid, "on${std.text.ascii_lower_str(ev_type)}", mut dom, has_dom) else { return }
+    let ev_args: Vec<web_js.Value> = if ev_type == "error" && vm.heap.get_own_prop(ev_oid, "message").is_some() {
+        [vm.heap.get_prop(ev_oid, "message"), vm.heap.get_prop(ev_oid, "filename"), vm.heap.get_prop(ev_oid, "lineno"), vm.heap.get_prop(ev_oid, "colno"), vm.heap.get_prop(ev_oid, "error")]
+    } else { [.Object(ev_oid)] }
+    s12_evh_invoke_common(mut vm, mut web, hval, .Object(win_oid), ev_oid, ev_args, phase, ev_type == "error", true, mut dom, has_dom)?
+}
+
+priv fn s16_is_node_unfocusable_for_fixup(vm: web_js.Vm, web: WebState, dom: web_html.Arena, act_nid: web_html.NodeId, act_rules: Vec<css.CssRawRule>) -> bool {
+    if !dom_is_shadow_connected(vm, web, dom, act_nid) || s13_is_disabled_form_control(dom, act_nid) { return true }
+    let cur: Option<web_html.NodeId> = .Some(act_nid); let guard: u32 = 0
+    while cur is .Some(cn) && guard < 256 {
+        guard += 1; if cn.index() >= dom.nodes.len() { break }
+        if dom.nodes[cn.index()].kind is .Element(el) {
+            if el.attr("inert").is_some() || el.attr("hidden").is_some() || compute_element_css_prop_inner(vm, web, dom, cn, .None, "display", act_rules, 0) == "none" { return true }
+            if cn == act_nid { let vis = compute_element_css_prop_inner(vm, web, dom, cn, .None, "visibility", act_rules, 0); if vis == "hidden" || vis == "collapse" { return true } }
+        }
+        cur = css.css_flat_tree_parent_dom(dom, cn)
+    }
+    false
+}
+
+priv fn s16_is_flat_tree_hidden(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId) -> bool {
+    if !dom_is_shadow_connected(vm, web, dom, nid) { return true }
+    let rules = collect_document_css_rules_for_root(vm, web, dom, dom_get_root_node(vm, web, dom, nid, true))
+    let cur: Option<web_html.NodeId> = .Some(nid); let guard: u32 = 0
+    while cur is .Some(cn) && guard < 256 {
+        guard += 1; if cn.index() >= dom.nodes.len() { break }
+        if dom.nodes[cn.index()].kind is .Element(_) {
+            if compute_element_css_prop_inner(vm, web, dom, cn, .None, "display", rules, 0) == "none" { return true }
+            if dom.nodes[cn.index()].parent is .Some(p) {
+                if dom_shadow_root_of_host(vm, web, dom, p).is_some() {
+                    match dom_assigned_slot_for(vm, web, dom, cn) { .Some(slot_nid) => { cur = .Some(slot_nid); continue }, .None => return true }
+                }
+                if s12_is_html_slot(dom, p) && !dom_slot_assigned_nodes(vm, web, dom, p).is_empty() { return true }
+            }
+        }
+        cur = css.css_flat_tree_parent_dom(dom, cn)
+    }
+    false
+}
+
+priv fn s16_extract_px_val(raw: str) -> Option<f64> {
+    let .Some((nv, u)) = css.css_parse_number_and_unit(raw.trim()) else { return .None }
+    if (u == "px" || u.is_empty()) && std.f64.is_finite(nv) { .Some(nv) } else { .None }
+}
+
+priv fn s16_extract_transform_tx_ty(raw: str) -> (f64, f64) {
+    let ops = css.parse_transform_functions(raw)
+    if ops.is_empty() { return (0.0, 0.0) }
+    let op = ops[0]
+    let flw = op.name; let parts = op.args
+    if flw == "matrix" && parts.len() >= 6 { return ((try std.num.parse_f64(parts[4].trim())).ok() ?? 0.0, (try std.num.parse_f64(parts[5].trim())).ok() ?? 0.0) }
+    if flw == "matrix3d" && parts.len() >= 14 { return ((try std.num.parse_f64(parts[12].trim())).ok() ?? 0.0, (try std.num.parse_f64(parts[13].trim())).ok() ?? 0.0) }
+    if flw == "translatex" && !parts.is_empty() { return (s16_extract_px_val(parts[0]) ?? 0.0, 0.0) }
+    if flw == "translatey" && !parts.is_empty() { return (0.0, s16_extract_px_val(parts[0]) ?? 0.0) }
+    if (flw == "translate" || flw == "translate3d") && !parts.is_empty() { return (s16_extract_px_val(parts[0]) ?? 0.0, if parts.len() >= 2 { s16_extract_px_val(parts[1]) ?? 0.0 } else { 0.0 }) }
+    (0.0, 0.0)
+}
+
+priv fn s16_ensure_global_tr_obj(mut vm: web_js.Vm, key: str) -> web_js.ObjId {
+    if heap_own_obj(vm.heap, vm.global_obj, key) is .Some(o) { return o }
+    let o = vm.heap.alloc_object_with_proto(.None); vm.heap.set_prop(vm.global_obj, key, .Object(o)); o
+}
+
+priv fn s16_sync_subroot_transitions_for_root(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, subroot: web_html.NodeId) {
+    let any_sheet_tr = for snid in css.dom_collect_style_elements_from(dom, subroot) {
+        if std.text.ascii_lower_str(s14_css_style_text_for_el(vm, web, dom, snid)).contains("transition") { break true }
+    } else { false }
+    let els: Vec<web_html.NodeId> = []
+    for cn in dom_collect_descendants(dom, subroot, 4095) { if cn.index() < dom.nodes.len() && dom.nodes[cn.index()].kind is .Element(_) { els.push(cn) } }
+    let any_tr = any_sheet_tr || (for cn in els {
+        if vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${cn.raw}").is_some() || vm.heap.get_own_prop(vm.global_obj, "\0tr_snap_${cn.raw}").is_some() { break true }
+        if dom.get_element_attr(cn, "style") is .Some(st) && std.text.ascii_lower_str(st).contains("transition") { break true }
+    } else { false })
+    if !any_tr { return }
+    let rules = collect_document_css_rules_for_root(vm, web, dom, subroot)
+    let reg_props: Map<str, css.PropertyDefinition> = Map.new()
+    let tr_ctx = CssMathCtx { font_size: 16.0, root_font_size: 16.0, vw: web.viewport_width, vh: web.viewport_height, doc_seed: subroot.raw }
+    let empty_vars = CssResolvedVars { values: Map.new(), attr_tainted: Map.new(), anim_tainted: Map.new() }
+    for nid in els {
+        let cmap = css.css_collect_element_cascaded_map(dom, nid, .None, rules)
+        if cmap.lookup("transition").is_none() && cmap.lookup("transition-property").is_none() && vm.heap.get_own_prop(vm.global_obj, "\0tr_snap_${nid.raw}").is_none() && vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}").is_none() { continue }
+        let snap_oid = s16_ensure_global_tr_obj(mut vm, "\0tr_snap_${nid.raw}")
+        let tr_active = s16_ensure_global_tr_obj(mut vm, "\0tr_active_${nid.raw}")
+        vm.heap.set_prop(snap_oid, "\0snapped", .Bool(true))
+        for ts in s16_expand_subroot_tr_specs(vm, css_parse_all_transitions(cmap, empty_vars.values, dom, nid), cmap, snap_oid) {
+            s16_sync_subroot_tr_one(mut vm, mut web, dom, nid, ts, cmap, rules, empty_vars, reg_props, tr_ctx, snap_oid, tr_active)
+        }
+    }
+}
+
+priv fn s16_sync_subroot_transitions(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena) {
+    if web.shadow_roots.is_empty() && web.iframe_docs.is_empty() { return }
+    let ep_val = web.dom_mutation_epoch.to_f64()
+    if vm.heap.get_own_prop(vm.global_obj, "\0s16_subtr_epoch") == .Some(.Number(ep_val)) { return }
+    vm.heap.set_prop(vm.global_obj, "\0s16_subtr_epoch", .Number(ep_val))
+    for host_raw in web.shadow_roots.keys_view() {
+        let hnid = web_html.NodeId { raw: host_raw }
+        if hnid.index() < dom.nodes.len() && dom_is_shadow_connected(vm, web, dom, hnid) {
+            if web.shadow_roots.lookup(host_raw) is .Some(sr_nid) { s16_sync_subroot_transitions_for_root(mut vm, mut web, dom, sr_nid) }
+        }
+    }
+    for if_raw in web.iframe_docs.keys_view() {
+        let inid = web_html.NodeId { raw: if_raw }
+        if inid.index() < dom.nodes.len() && dom_is_shadow_connected(vm, web, dom, inid) {
+            if web.iframe_docs.lookup(if_raw) is .Some(d_oid) && is_js_document_obj(vm, web, d_oid) is .Some(d_nid) {
+                s16_sync_subroot_transitions_for_root(mut vm, mut web, dom, d_nid)
+            }
+        }
+    }
+}
+
+priv fn s16_tr_px_delta(vm: web_js.Vm, nid: web_html.NodeId, tr_map: web_js.ObjId, prop: str, tr_ctx: CssMathCtx) -> f64 {
+    if heap_own_obj(vm.heap, tr_map, prop) is .Some(rec) && !heap_own_bool(vm.heap, rec, "done", false) {
+        if css_eval_active_transition(vm, nid, prop, .None, tr_ctx) is .Some((cv, _)) {
+            let to_s = (vm.heap.get_own_prop(rec, "to") ?? .Undefined).to_display(vm.heap)
+            if s16_extract_px_val(cv) is .Some(cur_px) && s16_extract_px_val(to_s) is .Some(to_px) { return cur_px - to_px }
+        }
+    }
+    0.0
+}
+
+priv fn s16_apply_tr_rect_offsets(vm: web_js.Vm, web: WebState, nid: web_html.NodeId, mut vx: f64, mut vy: f64) {
+    let .Some(tr_map) = heap_own_obj(vm.heap, vm.global_obj, "\0tr_active_${nid.raw}") else { return }
+    let tr_ctx = CssMathCtx { font_size: 16.0, root_font_size: 16.0, vw: web.viewport_width, vh: web.viewport_height, doc_seed: 0 }
+    vx += s16_tr_px_delta(vm, nid, tr_map, "left", tr_ctx)
+    vy += s16_tr_px_delta(vm, nid, tr_map, "top", tr_ctx)
+    if heap_own_obj(vm.heap, tr_map, "transform") is .Some(xrec) && !heap_own_bool(vm.heap, xrec, "done", false) {
+        if css_eval_active_transition(vm, nid, "transform", .None, tr_ctx) is .Some((xv, _)) {
+            let (cur_tx, cur_ty) = s16_extract_transform_tx_ty(xv)
+            let (to_tx, to_ty) = s16_extract_transform_tx_ty((vm.heap.get_own_prop(xrec, "to") ?? .Undefined).to_display(vm.heap))
+            vx += cur_tx - to_tx; vy += cur_ty - to_ty
+        }
+    }
+}
+
+priv fn s16_element_client_rect_flat(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId) -> (f64, f64, f64, f64) {
+    if s16_is_flat_tree_hidden(vm, web, dom, nid) { return (0.0, 0.0, 0.0, 0.0) }
+    if dom_get_root_node(vm, web, dom, nid, false) != web_html.ROOT_NODE { s16_sync_subroot_transitions(mut vm, mut web, dom) }
+    let (vx, vy, rw, rh) = s12_element_client_rect(mut vm, mut web, dom, nid)
+    s16_apply_tr_rect_offsets(vm, web, nid, mut vx, mut vy)
+    if nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el) {
+        if std.text.ascii_lower_str(el.tag) == "img" {
+            let st_lw = std.text.ascii_lower_str(el.attr("style") ?? "")
+            let aw = (try std.num.parse_f64((el.attr("width") ?? "").trim())).ok() ?? 0.0
+            let ah = (try std.num.parse_f64((el.attr("height") ?? "").trim())).ok() ?? 0.0
+            if (aw > 0.0 || ah > 0.0) && !st_lw.contains("width") && !st_lw.contains("height") { return (vx, vy, if aw > 0.0 { aw } else { rw }, if ah > 0.0 { ah } else { rh }) }
+        }
+        if rw == 0.0 { let txt = dom.text_content(nid).trim(); if !txt.is_empty() { return (vx, vy, txt.len().to_f64() * 8.0, if rh > 0.0 { rh } else { 16.0 }) } }
+    }
+    (vx, vy, rw, rh)
+}
+
+priv fn s12_is_mouse_event_obj(vm: web_js.Vm, ev_oid: web_js.ObjId) -> bool {
+    if heap_own_bool(vm.heap, ev_oid, "\0is_mouse_event", false) { return true }
+    let .Some(mp) = s12_proto_of(vm, "MouseEvent") else { return false }
+    let cur = vm.heap.get_proto(ev_oid); let guard: u32 = 0
+    while cur is .Some(p) && guard < 16 { guard += 1; if p.raw == mp.raw { return true }; cur = vm.heap.get_proto(p) }
+    false
+}
+
+priv fn s20_set_mouse_offset_coords(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, ev_oid: web_js.ObjId, eff_target: web_html.NodeId) {
+    if eff_target.index() >= dom.nodes.len() || !(dom.nodes[eff_target.index()].kind is .Element(_)) { return }
+    let cx = vm.heap.get_prop(ev_oid, "clientX").to_number(vm.heap); let cy = vm.heap.get_prop(ev_oid, "clientY").to_number(vm.heap)
+    let ref_nid = eff_target
+    if std.text.ascii_lower_str(compute_element_css_prop(vm, web, dom, eff_target, .None, "display").trim()) == "inline" {
+        let cur = css.css_flat_tree_parent_dom(dom, eff_target); let g: u32 = 0
+        while cur is .Some(p) && g < 32 {
+            g += 1
+            if p.index() < dom.nodes.len() && dom.nodes[p.index()].kind is .Element(_) {
+                let pd = std.text.ascii_lower_str(compute_element_css_prop(vm, web, dom, p, .None, "display").trim())
+                if pd != "inline" && pd != "contents" { ref_nid = p; break }
+            }
+            cur = css.css_flat_tree_parent_dom(dom, p)
+        }
+    }
+    let (tx, ty, _, _) = s12_element_client_rect(mut vm, mut web, dom, ref_nid)
+    let tm = dom_compute_element_metrics_mut(mut vm, mut web, dom, ref_nid)
+    vm.heap.set_prop(ev_oid, "offsetX", .Number(cx - (tx + tm.client_left.to_f64())))
+    vm.heap.set_prop(ev_oid, "offsetY", .Number(cy - (ty + tm.client_top.to_f64())))
+}
+
+priv fn s12_find_click_activation_target(dom: web_html.Arena, path_entries: Vec<EventPathEntry>, bubbles: bool) -> Option<web_html.NodeId> {
+    let limit = if bubbles { path_entries.len() } else { std.num.min(1, path_entries.len()) }
+    for i in 0..limit {
+        let nid = path_entries[i].node
+        if nid.index() >= dom.nodes.len() { continue }
+        let .Element(el) = dom.nodes[nid.index()].kind else { continue }
+        let t = std.text.ascii_lower_str(el.tag)
+        if t == "input" { if r3_str_in(std.text.ascii_lower_str(el.attr("type") ?? "text"), ["checkbox", "radio", "submit", "image", "reset"]) { return .Some(nid) } }
+        else if t == "button" { if std.text.ascii_lower_str(el.attr("type") ?? "submit") != "button" { return .Some(nid) } }
+        else if (t == "a" || t == "area") && el.attr("href").is_some() { return .Some(nid) }
+        else if t == "summary" && dom.nodes[nid.index()].parent is .Some(p) && dom.tag_of(p) == .Some("details") { return .Some(nid) }
+        else if t == "label" { return .Some(nid) }
+    }
+    .None
+}
+
+priv fn ev_check_and_consume_obj_listener(vm: web_js.Vm, mut web: WebState, target_oid: web_js.ObjId, ev_type: str, want_cap: bool, cb: web_js.Value, once: bool) -> bool {
+    let active = if web.obj_listeners.lookup(target_oid.raw) is .Some(cur_list) {
+        for l in cur_list {
+            if l.event_type == ev_type && l.capture == want_cap && l.callback.strict_eq(cb, vm.heap) { break !ev_sig_aborted(vm, l.signal_oid) }
+        } else { false }
+    } else { false }
+    if !active { return false }
+    if once && web.obj_listeners.remove(target_oid.raw) is .Some(cur_list) {
+        for ri in 0..cur_list.len() {
+            if cur_list[ri].event_type == ev_type && cur_list[ri].capture == want_cap && cur_list[ri].callback.strict_eq(cb, vm.heap) { let _ = cur_list.try_remove(ri); break }
+        }
+        web.obj_listeners.insert(target_oid.raw, move cur_list)
+    }
+    true
+}
+
+priv fn ev_prepare_window_dispatch(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, ev_oid: web_js.ObjId, path_entries: Vec<EventPathEntry>, include_window: bool, has_rel: bool, orig_rel_nid: Option<web_html.NodeId>, orig_src_nid: Option<web_html.NodeId>, orig_sub_nid: Option<web_html.NodeId>) -> web_js.ObjId {
+    let win_t = dom_node_to_js_value(vm, web, path_entries[path_entries.len() - 1].target)
+    vm.heap.set_prop(ev_oid, "target", win_t); vm.heap.set_prop(ev_oid, "srcElement", win_t)
+    if has_rel && orig_rel_nid is .Some(rn) { vm.heap.set_prop(ev_oid, "relatedTarget", dom_node_to_js_value(vm, web, s12_retarget_against(vm, web, dom, rn, web_html.ROOT_NODE))) }
+    if orig_src_nid is .Some(sn) { vm.heap.set_prop(ev_oid, "source", dom_node_to_js_value(vm, web, s12_retarget_against(vm, web, dom, sn, web_html.ROOT_NODE))) }
+    if orig_sub_nid is .Some(sn) { vm.heap.set_prop(ev_oid, "submitter", dom_node_to_js_value(vm, web, s12_retarget_against(vm, web, dom, sn, web_html.ROOT_NODE))) }
+    vm.heap.set_prop(ev_oid, "\0composedPath", .Array(s12_build_composed_path_for(mut vm, mut web, dom, path_entries, include_window, .None)))
+    let win_go = vm.global_obj; vm.heap.set_prop(win_go, "event", .Object(ev_oid)); win_go
+}
+
+priv fn ev_setup_node_dispatch_props(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, ev_oid: web_js.ObjId, node: web_html.NodeId, entry_target: web_html.NodeId, eff_t_val: web_js.Value, is_mouse_ev: bool, has_rel: bool, eff_rel_val: Option<web_js.Value>, orig_src_nid: Option<web_html.NodeId>, orig_sub_nid: Option<web_html.NodeId>) {
+    vm.heap.set_prop(ev_oid, "target", eff_t_val); vm.heap.set_prop(ev_oid, "srcElement", eff_t_val)
+    if is_mouse_ev { s20_set_mouse_offset_coords(mut vm, mut web, dom, ev_oid, entry_target) }
+    if has_rel && eff_rel_val is .Some(rv) { vm.heap.set_prop(ev_oid, "relatedTarget", rv) }
+    if orig_src_nid is .Some(sn) { vm.heap.set_prop(ev_oid, "source", dom_node_to_js_value(vm, web, s12_retarget_against(vm, web, dom, sn, node))) }
+    if orig_sub_nid is .Some(sn) { vm.heap.set_prop(ev_oid, "submitter", dom_node_to_js_value(vm, web, s12_retarget_against(vm, web, dom, sn, node))) }
+    let in_sh = dom_is_shadow_root_in(vm, web, dom, dom_get_root_node(vm, web, dom, node, false))
+    vm.heap.set_prop(vm.global_obj, "event", if in_sh { .Undefined } else { .Object(ev_oid) })
+}
+
+priv fn ev_finish_dispatch_report(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, ev_oid: web_js.ObjId, fuel_stopped: bool, listeners_invoked: u64, start_dom_epoch: u64, start_canvas_epoch: u64, move errors: Vec<str>) -> EventReport needs { web_js.HostBridge, WebHostSlot } {
+    reset_event_dispatch_state(mut vm, ev_oid)
+    let default_prevented = vm.heap.get_prop(ev_oid, "defaultPrevented").is_truthy(vm.heap)
+    if !fuel_stopped && vm.instructions <= vm.max_instructions { let _ = ev_drain_mt_errors(mut vm, mut web, mut dom, mut errors) }
+    EventReport { default_prevented, listeners_invoked, dom_mutated: web.dom_mutation_epoch != start_dom_epoch, canvas_mutated: web.canvas_mutation_epoch != start_canvas_epoch, errors }
+}
+
+priv fn ev_make_rect_obj(mut vm: web_js.Vm, vx: f64, vy: f64, w: f64, h: f64) -> web_js.Value {
+    let rect = vm.heap.alloc_object()
+    for (k, v) in [("x", vx), ("y", vy), ("width", w), ("height", h), ("top", vy), ("left", vx), ("right", vx + w), ("bottom", vy + h)] { vm.heap.set_prop(rect, k, .Number(v)) }
+    .Object(rect)
+}
+
+priv fn ev_snapshot_obj_listeners(vm: web_js.Vm, web: WebState, target_oid: web_js.ObjId, ev_type: str, want_cap: bool) -> Vec<(web_js.Value, bool, bool)> {
+    let snap: Vec<(web_js.Value, bool, bool)> = []
+    if web.obj_listeners.lookup(target_oid.raw) is .Some(list) {
+        for l in list { if l.event_type == ev_type && l.capture == want_cap && !ev_sig_aborted(vm, l.signal_oid) { snap.push((l.callback, l.once, l.passive)) } }
+    }
+    snap
+}

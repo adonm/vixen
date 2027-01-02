@@ -1,0 +1,1334 @@
+namespace web_js
+
+priv fn byte_offset_of_char(s: str, char_idx: u64) -> Option<u64> {
+    let i: u64 = 0; let ccount: u64 = 0
+    while i < s.len() {
+        if ccount == char_idx { return .Some(i) }
+        i += std.text.decode_char(s, i).len; ccount += 1
+    }
+    if ccount == char_idx { .Some(s.len()) } else { .None }
+}
+
+priv fn char_offset_of_byte(s: str, byte_idx: u64) -> u64 {
+    let i: u64 = 0; let ccount: u64 = 0
+    while i < s.len() && i < byte_idx { i += std.text.decode_char(s, i).len; ccount += 1 }
+    ccount
+}
+
+priv fn parse_basic_regexp_flags(mut heap: Heap, flags: str) -> RegExpFlags fails { ExecError } {
+    let global = false; let ignore_case = false; let multiline = false; let dot_all = false; let sticky = false; let unicode = false
+    for i in 0..flags.len() {
+        let dup = match flags.byte(i) {
+            'g' => { let d = global; global = true; d }, 'i' => { let d = ignore_case; ignore_case = true; d }
+            'm' => { let d = multiline; multiline = true; d }, 's' => { let d = dot_all; dot_all = true; d }
+            'u' => { let d = unicode; unicode = true; d }, 'y' => { let d = sticky; sticky = true; d }
+            _ => fail jp_syn_err(mut heap, "Invalid regular expression flags: `$flags`")
+        }
+        if dup { fail jp_syn_err(mut heap, "Invalid regular expression flags: `$flags`") }
+    }
+    RegExpFlags { global, ignore_case, multiline, dot_all, sticky, unicode }
+}
+
+priv fn compile_js_regexp(mut vm: Vm, pattern: str, flags: str) -> RegExpId fails { ExecError } {
+    let re_flags = parse_basic_regexp_flags(mut vm.heap, flags)?
+    let prefix = ""
+    if re_flags.ignore_case || re_flags.multiline || re_flags.dot_all {
+        prefix.push("(?")
+        if re_flags.ignore_case { prefix.push("i") }
+        if re_flags.multiline { prefix.push("m") }
+        if re_flags.dot_all { prefix.push("s") }
+        prefix.push(")")
+    }
+    let full_pat = "$prefix${if pattern.is_empty() { "(?:)" } else { pattern }}"
+    let compiled = try regex.Matcher.compile(full_pat, regex.CompileOptions { budget: .Runtime })
+    let .Ok(matcher) = move compiled else { fail jp_syn_err(mut vm.heap, "Invalid regular expression `/$pattern/$flags`") }
+    vm.heap.alloc_regexp(pattern, flags, re_flags, move matcher)
+}
+
+priv fn find_named_group_span(m: JsRegExpMatch, nm: str) -> Option<(u64, u64)> {
+    for gi in 1..m.group_names.len() { if m.group_names[gi] == nm && m.spans[gi] is .Some(sp) { return .Some(sp) } }
+    .None
+}
+
+priv fn re_span_pair(mut heap: Heap, input: str, sp: Option<(u64, u64)>) -> Value {
+    match sp {
+        .Some((lo, hi)) => .Array(heap.alloc_array_with([.Number(char_offset_of_byte(input, lo).to_f64()), .Number(char_offset_of_byte(input, hi).to_f64())]))
+        .None => .Undefined
+    }
+}
+
+priv fn build_regexp_named_groups(mut heap: Heap, m: JsRegExpMatch, input_sidx: u64, is_ascii: bool) -> Value {
+    if m.distinct_names.is_empty() { return .Undefined }
+    let goid = heap.alloc_object_with_proto(.None)
+    for nm in m.distinct_names {
+        let gval: Value = match find_named_group_span(m, nm) { .Some((lo, hi)) => .Str(heap.alloc_utf8_slice(input_sidx, lo, hi, is_ascii)), .None => .Undefined }
+        heap.set_prop(goid, nm, gval)
+    }
+    .Object(goid)
+}
+
+priv fn build_regexp_indices_array(mut heap: Heap, m: JsRegExpMatch, input: str) -> ArrId {
+    let ind_items: Vec<Value> = Vec.with_capacity(m.spans.len())
+    for g in 0..m.spans.len() { ind_items.push(re_span_pair(mut heap, input, m.spans[g])) }
+    let ind_aid = heap.alloc_array_with(move ind_items)
+    if m.distinct_names.is_empty() { heap.set_array_extra_prop(ind_aid, "groups", .Undefined); return ind_aid }
+    let igoid = heap.alloc_object_with_proto(.None)
+    for nm in m.distinct_names { heap.set_prop(igoid, nm, re_span_pair(mut heap, input, find_named_group_span(m, nm))) }
+    heap.set_array_extra_prop(ind_aid, "groups", .Object(igoid))
+    ind_aid
+}
+
+priv fn re_match_with_last_index(mut heap: Heap, idx: u64, input: str) -> Option<JsRegExpMatch> {
+    let is_global = heap.regexps[idx].options.global; let is_sticky = heap.regexps[idx].options.sticky
+    let start_byte: u64 = if is_global || is_sticky {
+        let .Some(bo) = byte_offset_of_char(input, heap.regexps[idx].last_index) else { heap.regexps[idx].last_index = 0; return .None }
+        bo
+    } else { 0 }
+    let found = regexp_match_at(heap, heap.regexps[idx], input, start_byte, is_sticky, false)
+    if found is .None && (is_global || is_sticky) { heap.regexps[idx].last_index = 0 }
+    found
+}
+
+pub fn regexp_exec_into_array(mut vm: Vm, rid: RegExpId, input: str) -> Value {
+    let idx = rid.raw.to_u64()
+    if idx >= vm.heap.regexps.len() || !vm.heap.regexps[idx].alive { return .Null }
+    let is_gs = vm.heap.regexps[idx].options.global || vm.heap.regexps[idx].options.sticky
+    let .Some(m) = re_match_with_last_index(mut vm.heap, idx, input) else { return .Null }
+    let match_lo: u64 = if !m.spans.is_empty() && m.spans[0] is .Some((lo, hi)) {
+        if is_gs { vm.heap.regexps[idx].last_index = char_offset_of_byte(input, hi) }
+        lo
+    } else { 0 }
+    let input_sid = vm.heap.alloc_str(input); let input_sidx = input_sid.raw.to_u64()
+    let is_ascii = vm.heap.ensure_str_flat_classified(input_sid) == STR_FLAG_FLAT_ASCII
+    let items: Vec<Value> = Vec.with_capacity(m.spans.len())
+    for g in 0..m.spans.len() {
+        items.push(match m.spans[g] { .Some((lo, hi)) => .Str(vm.heap.alloc_utf8_slice(input_sidx, lo, hi, is_ascii)), .None => .Undefined })
+    }
+    let aid = vm.heap.alloc_array_with(move items)
+    vm.heap.set_array_extra_prop(aid, "index", .Number(char_offset_of_byte(input, match_lo).to_f64()))
+    vm.heap.set_array_extra_prop(aid, "input", .Str(input_sid))
+    let groups_val = build_regexp_named_groups(mut vm.heap, m, input_sidx, is_ascii)
+    vm.heap.set_array_extra_prop(aid, "groups", groups_val)
+    if vm.heap.regexps[idx].options.has_indices {
+        let ind_aid = build_regexp_indices_array(mut vm.heap, m, input)
+        vm.heap.set_array_extra_prop(aid, "indices", .Array(ind_aid))
+    }
+    .Array(aid)
+}
+
+priv fn call_regexp_method(mut vm: Vm, rid: RegExpId, method: str, args: Vec<Value>) -> Value fails { ExecError } {
+    let idx = rid.raw.to_u64()
+    if idx >= vm.heap.regexps.len() || !vm.heap.regexps[idx].alive { return .Undefined }
+    match method {
+        "test" => {
+            let input = if args.is_empty() { "undefined" } else { args[0].to_display(vm.heap) }
+            let is_gs = vm.heap.regexps[idx].options.global || vm.heap.regexps[idx].options.sticky
+            match re_match_with_last_index(mut vm.heap, idx, input) {
+                .Some(m) => { if is_gs && !m.spans.is_empty() && m.spans[0] is .Some((_, hi)) { vm.heap.regexps[idx].last_index = char_offset_of_byte(input, hi) }; .Bool(true) }
+                .None => .Bool(false)
+            }
+        }
+        "exec" => regexp_exec_into_array(mut vm, rid, if args.is_empty() { "undefined" } else { args[0].to_display(vm.heap) })
+        "toString" => .Str(vm.heap.alloc_str(Value.RegExp(rid).to_display(vm.heap)))
+        _ => fail pm_type_err(mut vm.heap, "RegExp method `$method` is not a function")
+    }
+}
+
+priv fn parse_dollar_capture_idx(rb: [u8], pos: u64, max_group: u64) -> Option<(u64, u64)> {
+    let c = rb[pos + 1u64]
+    if c < '0' || c > '9' { return .None }
+    let d1 = (c - '0').to_u64()
+    if pos + 2u64 < rb.len {
+        let c2 = rb[pos + 2u64]
+        if c2 >= '0' && c2 <= '9' {
+            let two = d1 * 10u64 + (c2 - '0').to_u64()
+            if two >= 1u64 && two <= max_group { return .Some((two, 3u64)) }
+        }
+    }
+    if d1 >= 1u64 && d1 <= max_group { .Some((d1, 2u64)) } else { .None }
+}
+
+priv fn try_expand_dollar_escape(rb: [u8], i: u64, input: str, m: JsRegExpMatch, mut out: str) -> Option<u64> {
+    let span0: Option<(u64, u64)> = if !m.spans.is_empty() { m.spans[0] } else { .None }
+    match rb[i + 1u64] {
+        '$' => { out.push("$"); .Some(2u64) }
+        '&' => { if span0 is .Some((lo, hi)) { let tv: view str = input[lo..hi]; out.push(tv.to_owned()) }; .Some(2u64) }
+        '`' => { if span0 is .Some((lo, _)) { let pv: view str = input[0..lo]; out.push(pv.to_owned()) }; .Some(2u64) }
+        '\'' => { if span0 is .Some((_, hi)) { let sv: view str = input[hi..]; out.push(sv.to_owned()) }; .Some(2u64) }
+        _ => {
+            let max_g = if m.spans.len() > 0 { m.spans.len() - 1 } else { 0 }
+            let .Some((g, consumed)) = parse_dollar_capture_idx(rb, i, max_g) else { return .None }
+            if m.spans[g] is .Some((lo, hi)) { let tv: view str = input[lo..hi]; out.push(tv.to_owned()) }
+            .Some(consumed)
+        }
+    }
+}
+
+priv fn expand_regex_replacement(repl: str, input: str, m: JsRegExpMatch) -> str {
+    let out = ""; let rb: [u8] = repl; let n = rb.len; let i: u64 = 0
+    while i < n {
+        if rb[i] == '$' && i + 1 < n { if try_expand_dollar_escape(rb, i, input, m, mut out) is .Some(consumed) { i += consumed; continue } }
+        let dec = std.text.decode_char(repl, i); std.text.push_char(mut out, dec.c); i += dec.len
+    }
+    out
+}
+
+priv fn push_regex_replacement_stream(mut out: std.bytes.Bytes, repl: str, input: str, lo0: u64, hi0: u64, ncaps: u64, cap_lo: [u64; 17], cap_hi: [u64; 17], cap_set: [bool; 17]) {
+    let rb: [u8] = repl; let rlen = rb.len; let ib: [u8] = input
+    let next_d = std.bytes.find_byte(rb, 0u64, rlen, '$')
+    if next_d >= rlen { out.push_bytes(rb); return }
+    let pos: u64 = 0u64
+    loop {
+        if next_d > pos { out.push_bytes(rb[pos..next_d]) }
+        if next_d + 1u64 >= rlen { if next_d < rlen { out.push_byte('$') }; return }
+        pos = match rb[next_d + 1u64] {
+            '$' => { out.push_byte('$'); next_d + 2u64 }
+            '&' => { out.push_bytes(ib[lo0..hi0]); next_d + 2u64 }
+            '`' => { out.push_bytes(ib[0u64..lo0]); next_d + 2u64 }
+            '\'' => { out.push_bytes(ib[hi0..ib.len]); next_d + 2u64 }
+            _ => match parse_dollar_capture_idx(rb, next_d, ncaps) {
+                .Some((grp, consumed)) => { if grp <= 16u64 && cap_set[grp] { out.push_bytes(ib[cap_lo[grp]..cap_hi[grp]]) }; next_d + consumed }
+                .None => { out.push_byte('$'); next_d + 1u64 }
+            }
+        }
+        if pos >= rlen { return }
+        next_d = std.bytes.find_byte(rb, pos, rlen, '$')
+        if next_d >= rlen { out.push_bytes(rb[pos..rlen]); return }
+    }
+}
+
+priv fn invoke_ascii_replace_cb(mut vm: Vm, repl_val: Value, isid: StrId, lo: u64, hi: u64, ncaps: u64, cap_lo: [u64; 17], cap_hi: [u64; 17], cap_set: [bool; 17]) -> str needs { HostBridge } fails { ExecError } {
+    let isidx = isid.raw.to_u64()
+    let cb_args: Vec<Value> = Vec.with_capacity(ncaps + 3u64)
+    cb_args.push(.Str(vm.heap.alloc_ascii_slice(isidx, lo, hi)))
+    for g in 1u64..=ncaps { cb_args.push(if cap_set[g] { .Str(vm.heap.alloc_ascii_slice(isidx, cap_lo[g], cap_hi[g])) } else { .Undefined }) }
+    cb_args.push(.Number(lo.to_f64())); cb_args.push(.Str(isid))
+    invoke_value(mut vm, repl_val, .Undefined, cb_args)?.to_display(vm.heap)
+}
+
+priv fn string_replace_regexp_ascii_fast(mut vm: Vm, idx: u64, input: str, repl_val: Value, is_global: bool, is_sticky: bool) -> Value needs { HostBridge } fails { ExecError } {
+    let ilen = input.len(); let ib: [u8] = input
+    let is_fn = repl_val is .Function(_)
+    let repl_str = if is_fn { "" } else { repl_val.to_display(vm.heap) }
+    let ncaps = match vm.heap.regexps[idx].ascii_fast { .Some(af0) => af0.num_caps.to_u64(), .None => 0u64 }
+    let need_caps = is_fn || (ncaps > 0u64 && std.bytes.find_byte(repl_str, 0u64, repl_str.len(), '$') < repl_str.len())
+    let cap_lo: [u64; 17] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let cap_hi: [u64; 17] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let cap_set: [bool; 17] = [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
+    let scan_pos: u64 = if is_global { vm.heap.regexps[idx].last_index = 0u64; 0u64 } else if is_sticky { vm.heap.regexps[idx].last_index } else { 0u64 }
+    if scan_pos > ilen { if is_sticky { vm.heap.regexps[idx].last_index = 0u64 }; return .Str(vm.heap.alloc_str(input)) }
+    let first_hit: Option<(u64, u64)> = match vm.heap.regexps[idx].ascii_fast {
+        .Some(af1) => exec_ascii_fast_re_match_inline(af1, input, scan_pos, is_sticky && !is_global, need_caps, mut cap_lo, mut cap_hi, mut cap_set), .None => .None
+    }
+    let .Some((lo_init, hi_init)) = first_hit else { if is_sticky { vm.heap.regexps[idx].last_index = 0u64 }; return .Str(vm.heap.alloc_str(input)) }
+    let out = std.bytes.Bytes.with_capacity(ilen + 16u64)
+    let input_sid_opt: Option<StrId> = if is_fn { .Some(vm.heap.alloc_str(input)) } else { .None }
+    let cursor: u64 = 0u64; let lo = lo_init; let hi = hi_init
+    loop {
+        if is_sticky && !is_global { vm.heap.regexps[idx].last_index = hi }
+        if lo > cursor { out.push_bytes(ib[cursor..lo]) }
+        if is_fn {
+            let isid = input_sid_opt ?? vm.heap.alloc_str(input)
+            out.push_str(invoke_ascii_replace_cb(mut vm, repl_val, isid, lo, hi, ncaps, cap_lo, cap_hi, cap_set)?)
+        } else { push_regex_replacement_stream(mut out, repl_str, input, lo, hi, ncaps, cap_lo, cap_hi, cap_set) }
+        cursor = hi
+        if !is_global { break }
+        let next_start = if hi == lo { hi + 1u64 } else { hi }
+        if next_start > ilen { break }
+        let next_hit: Option<(u64, u64)> = match vm.heap.regexps[idx].ascii_fast {
+            .Some(af2) => exec_ascii_fast_re_match_inline(af2, input, next_start, is_sticky, need_caps, mut cap_lo, mut cap_hi, mut cap_set), .None => .None
+        }
+        let .Some((nlo, nhi)) = next_hit else { break }
+        lo = nlo; hi = nhi
+    }
+    if cursor < ilen { out.push_bytes(ib[cursor..ilen]) }
+    let out_s = (try out.to_str()).ok() ?? ""
+    .Str(vm.heap.alloc_str_owned(move out_s))
+}
+
+priv fn collect_regexp_replace_matches(mut vm: Vm, idx: u64, input: str, is_global: bool, is_sticky: bool) -> Vec<JsRegExpMatch> {
+    if is_global { vm.heap.regexps[idx].last_index = 0; return regexp_match_all(vm.heap, vm.heap.regexps[idx], input) }
+    if !is_sticky { return match regexp_match_at(vm.heap, vm.heap.regexps[idx], input, 0, false, false) { .Some(c) => [move c], .None => [] } }
+    let .Some(start_byte) = byte_offset_of_char(input, vm.heap.regexps[idx].last_index) else { vm.heap.regexps[idx].last_index = 0; return [] }
+    let .Some(c) = regexp_match_at(vm.heap, vm.heap.regexps[idx], input, start_byte, true, false) else { vm.heap.regexps[idx].last_index = 0; return [] }
+    if !c.spans.is_empty() && c.spans[0] is .Some((_, hi)) { vm.heap.regexps[idx].last_index = char_offset_of_byte(input, hi); return [move c] }
+    vm.heap.regexps[idx].last_index = 0; []
+}
+
+priv fn invoke_regexp_replace_cb(mut vm: Vm, repl_val: Value, input: str, c: JsRegExpMatch, lo: u64) -> str needs { HostBridge } fails { ExecError } {
+    let cb_args: Vec<Value> = []
+    for g in 0..c.spans.len() {
+        cb_args.push(match c.spans[g] { .Some((glo, ghi)) => { let tv: view str = input[glo..ghi]; .Str(vm.heap.alloc_str(tv.to_owned())) }, .None => .Undefined })
+    }
+    cb_args.push(.Number(char_offset_of_byte(input, lo).to_f64())); cb_args.push(.Str(vm.heap.alloc_str(input)))
+    invoke_value(mut vm, repl_val, .Undefined, cb_args)?.to_display(vm.heap)
+}
+
+priv fn string_replace_regexp(mut vm: Vm, input: str, rid: RegExpId, repl_val: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let idx = rid.raw.to_u64()
+    if idx >= vm.heap.regexps.len() || !vm.heap.regexps[idx].alive { return .Str(vm.heap.alloc_str(input)) }
+    let is_global = vm.heap.regexps[idx].options.global; let is_sticky = vm.heap.regexps[idx].options.sticky
+    if vm.heap.regexps[idx].fast_kind == 0u8 && !vm.heap.regexps[idx].use_bt && !vm.heap.regexps[idx].has_named_groups
+        && vm.heap.regexps[idx].ascii_fast.is_some() && bytes_are_ascii_simd(input)
+    { return string_replace_regexp_ascii_fast(mut vm, idx, input, repl_val, is_global, is_sticky)? }
+    let all_caps = collect_regexp_replace_matches(mut vm, idx, input, is_global, is_sticky)
+    if all_caps.is_empty() { return .Str(vm.heap.alloc_str(input)) }
+    let is_fn = repl_val is .Function(_)
+    let repl_str = if is_fn { "" } else { repl_val.to_display(vm.heap) }
+    let out = ""; let cursor: u64 = 0
+    for c in all_caps {
+        let (lo, hi) = if !c.spans.is_empty() && c.spans[0] is .Some(sp) { sp } else { continue }
+        if lo < cursor { continue }
+        let pre_v: view str = input[cursor..lo]; out.push(pre_v.to_owned())
+        out.push(if is_fn { invoke_regexp_replace_cb(mut vm, repl_val, input, c, lo)? } else { expand_regex_replacement(repl_str, input, c) })
+        cursor = hi
+    }
+    if cursor <= input.len() { let tail_v: view str = input[cursor..]; out.push(tail_v.to_owned()) }
+    .Str(vm.heap.alloc_str(out))
+}
+
+priv fn string_search_regexp(vm: Vm, input: str, rid: RegExpId) -> Value {
+    let idx = rid.raw.to_u64()
+    if idx >= vm.heap.regexps.len() || !vm.heap.regexps[idx].alive { return .Number(-1.0) }
+    match regexp_match_at(vm.heap, vm.heap.regexps[idx], input, 0, vm.heap.regexps[idx].options.sticky, false) {
+        .Some(m) => if !m.spans.is_empty() && m.spans[0] is .Some((lo, _)) { .Number(char_offset_of_byte(input, lo).to_f64()) } else { .Number(-1.0) }
+        _ => .Number(-1.0)
+    }
+}
+
+priv fn string_split_regexp_ascii_fast(mut vm: Vm, idx: u64, input: str, limit: Option<u64>) -> Option<Value> {
+    if vm.heap.regexps[idx].fast_kind != 0u8 || vm.heap.regexps[idx].use_bt || !bytes_are_ascii_simd(input) { return .None }
+    let .Some(af) = vm.heap.regexps[idx].ascii_fast else { return .None }
+    let ilen = input.len()
+    if ilen == 0u64 {
+        return .Some(.Array(if exec_ascii_fast_re_test(af, input, 0u64, false).is_some() { vm.heap.alloc_array() }
+            else { vm.heap.alloc_array_with_nan([NanVal.from_str(vm.heap.empty_str_id())]) }))
+    }
+    let src_idx = vm.heap.alloc_str(input).raw.to_u64()
+    let items: Vec<NanVal> = Vec.with_capacity(16); let cursor: u64 = 0u64; let scan_pos: u64 = 0u64
+    while scan_pos <= ilen {
+        if limit is .Some(lim) && items.len() >= lim { break }
+        let .Some((lo, hi)) = exec_ascii_fast_re_test(af, input, scan_pos, false) else { break }
+        if lo < cursor { scan_pos = cursor; continue }
+        if lo == hi && (lo == cursor || lo == ilen) { scan_pos = hi + 1u64; continue }
+        items.push(NanVal.from_str(vm.heap.alloc_ascii_slice(src_idx, cursor, lo)))
+        cursor = hi; scan_pos = if hi == lo { hi + 1u64 } else { hi }
+    }
+    if limit.is_none() || items.len() < (limit ?? 0u64) { items.push(NanVal.from_str(vm.heap.alloc_ascii_slice(src_idx, cursor, ilen))) }
+    .Some(.Array(vm.heap.alloc_array_with_nan(move items)))
+}
+
+priv fn string_split_regexp(mut vm: Vm, input: str, rid: RegExpId, limit: Option<u64>) -> Value {
+    let idx = rid.raw.to_u64()
+    if idx >= vm.heap.regexps.len() || !vm.heap.regexps[idx].alive { return .Array(vm.heap.alloc_array_with([.Str(vm.heap.alloc_str(input))])) }
+    if limit == .Some(0u64) { return .Array(vm.heap.alloc_array()) }
+    if string_split_regexp_ascii_fast(mut vm, idx, input, limit) is .Some(fast_val) { return fast_val }
+    let matches = regexp_match_all(vm.heap, vm.heap.regexps[idx], input)
+    if input.is_empty() { return .Array(if !matches.is_empty() { vm.heap.alloc_array() } else { vm.heap.alloc_array_with([.Str(vm.heap.alloc_str(""))]) }) }
+    let items: Vec<Value> = []; let cursor: u64 = 0
+    for c in matches {
+        if limit is .Some(lim) && items.len() >= lim { break }
+        let (lo, hi) = if !c.spans.is_empty() && c.spans[0] is .Some(sp) { sp } else { continue }
+        if lo < cursor || (lo == hi && (lo == cursor || lo == input.len())) { continue }
+        let seg_v: view str = input[cursor..lo]; items.push(.Str(vm.heap.alloc_str(seg_v.to_owned()))); cursor = hi
+    }
+    if limit.is_none() || items.len() < (limit ?? 0) { let tail_v: view str = input[cursor..]; items.push(.Str(vm.heap.alloc_str(tail_v.to_owned()))) }
+    .Array(vm.heap.alloc_array_with(move items))
+}
+
+priv fn populate_collection_from_iterable(mut vm: Vm, target: Value, args: Vec<Value>, type_name: str, is_pair: bool) -> Value needs { HostBridge } fails { ExecError } {
+    if args.is_empty() || args[0] is .Undefined || args[0] is .Null { return target }
+    let method = if is_pair { "set" } else { "add" }
+    let adder = get_member(mut vm, target, method)?
+    if !is_callable_value(vm, adder) { fail pm_type_err(mut vm.heap, "$type_name.prototype.$method is not a function") }
+    let (iter, next_fn) = get_iterator_record(mut vm, args[0])?
+    loop {
+        tick(mut vm)?
+        let .Some(item) = iterator_step_value_direct(mut vm, iter, next_fn)? else { break }
+        let step_res: Result<(), ExecError> = try {
+            if is_pair {
+                if !is_js_object_like(item) { fail pm_type_err(mut vm.heap, "Iterator value is not an entry object") }
+                let _ = invoke_value(mut vm, adder, target, [get_index(mut vm, item, .Number(0.0))?, get_index(mut vm, item, .Number(1.0))?])?
+            } else { let _ = invoke_value(mut vm, adder, target, [item])? }
+        }
+        match move step_res {
+            .Ok(_) => {}, .Err(.JsThrow(thrown)) => { iterator_close_on_error(mut vm, iter); fail ExecError.JsThrow(thrown) }
+            .Err(.VmError(e)) => fail ExecError.VmError(e)
+        }
+    }
+    target
+}
+
+priv fn construct_map(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    populate_collection_from_iterable(mut vm, .Map(vm.heap.alloc_map()), args, "Map", true)?
+}
+priv fn call_map_method(mut vm: Vm, mid: MapId, method: str, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let idx = mid.raw.to_u64()
+    if idx >= vm.heap.maps.len() || !vm.heap.maps[idx].alive { return .Undefined }
+    let k = if args.is_empty() { Value.Undefined } else { args[0] }
+    match method {
+        "set" => { vm.heap.map_set(mid, k, if args.len() < 2 { Value.Undefined } else { args[1] }); .Map(mid) }
+        "get" => vm.heap.map_get(mid, k), "has" => .Bool(vm.heap.map_has(mid, k))
+        "delete" => .Bool(vm.heap.map_delete(mid, k)), "clear" => { vm.heap.map_clear(mid); .Undefined }
+        "keys" | "values" => {
+            let want_v = method == "values"; let items: Vec<Value> = []
+            for e in vm.heap.maps[idx].entries { if !(e.key is .Uninitialized) { items.push(if want_v { e.value } else { e.key }) } }
+            .Array(vm.heap.alloc_array_with(move items))
+        }
+        "entries" => {
+            let snapshot = vm.heap.maps[idx].entries.clone()
+            let items: Vec<Value> = Vec.with_capacity(vm.heap.maps[idx].live_count)
+            for e in snapshot { if !(e.key is .Uninitialized) { items.push(.Array(vm.heap.alloc_array_with([e.key, e.value]))) } }
+            .Array(vm.heap.alloc_array_with(move items))
+        }
+        "forEach" => {
+            if args.is_empty() { fail pm_type_err(mut vm.heap, "Map.prototype.forEach requires a callback") }
+            for e in vm.heap.maps[idx].entries.clone() { if !(e.key is .Uninitialized) { tick(mut vm)?; let _ = invoke_value(mut vm, args[0], .Undefined, [e.value, e.key, .Map(mid)])? } }
+            .Undefined
+        }
+        _ => fail pm_type_err(mut vm.heap, "Map method `$method` is not a function")
+    }
+}
+
+priv fn set_add_item(mut vm: Vm, sid: SetId, val: Value) { vm.heap.set_add(sid, val) }
+priv fn construct_set(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    populate_collection_from_iterable(mut vm, .Set(vm.heap.alloc_set()), args, "Set", false)?
+}
+
+priv fn call_set_method(mut vm: Vm, sid: SetId, method: str, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let idx = sid.raw.to_u64()
+    if idx >= vm.heap.sets.len() || !vm.heap.sets[idx].alive { return .Undefined }
+    let v = if args.is_empty() { Value.Undefined } else { args[0] }
+    match method {
+        "add" => { vm.heap.set_add(sid, v); .Set(sid) }, "has" => .Bool(vm.heap.set_has(sid, v))
+        "delete" => .Bool(vm.heap.set_delete(sid, v)), "clear" => { vm.heap.set_clear(sid); .Undefined }
+        "values" | "keys" => {
+            let items: Vec<Value> = Vec.with_capacity(vm.heap.sets[idx].live_count)
+            for it in vm.heap.sets[idx].items { if !(it is .Uninitialized) { items.push(it) } }
+            .Array(vm.heap.alloc_array_with(move items))
+        }
+        "forEach" => {
+            if args.is_empty() { fail pm_type_err(mut vm.heap, "Set.prototype.forEach requires a callback") }
+            for item in vm.heap.sets[idx].items.clone() { if !(item is .Uninitialized) { tick(mut vm)?; let _ = invoke_value(mut vm, args[0], .Undefined, [item, item, .Set(sid)])? } }
+            .Undefined
+        }
+        _ => fail pm_type_err(mut vm.heap, "Set method `$method` is not a function")
+    }
+}
+
+priv fn vm_date_now_ms(vm: Vm) -> f64 {
+    if vm.sandbox is .Some(st) { return sandbox_virtual_now_ms(vm, st) }
+    std.f64.floor(vm.epoch_ms + vm.now_ms.to_f64() + vm.instructions.to_f64() * 0.001)
+}
+
+priv fn normalize_date_ms(ms: f64) -> f64 {
+    if std.f64.is_nan(ms) || !std.f64.is_finite(ms) { return std.f64.NAN }
+    let t = std.f64.trunc(ms)
+    if std.f64.abs(t) > 8_640_000_000_000_000.0 { std.f64.NAN } else if t == 0.0 { 0.0 } else { t }
+}
+
+priv fn parse_date_string_ms(raw: str) -> f64 {
+    let s = raw.trim()
+    if s.is_empty() { return std.f64.NAN }
+    if (try std.time.parse_rfc3339(s)).ok() is .Some(ts) { return normalize_date_ms((ts.ns / 1_000_000).to_f64()) }
+    if (try std.time.parse_date(s)).ok() is .Some(d) { return normalize_date_ms((std.time.days_from_civil(d) * 86_400_000).to_f64()) }
+    if s.len() == 4 && (try std.num.parse_u64(s)).ok() is .Some(y) { return normalize_date_ms((civil_ymd_to_days(y.to_i64(), 1, 1) * 86_400_000).to_f64()) }
+    if s.len() == 7 && s.byte(4) == '-' {
+        let yv: view str = s[0..4]; let mv: view str = s[5..7]
+        if (try std.num.parse_u64(yv.to_owned())).ok() is .Some(y) && (try std.num.parse_u64(mv.to_owned())).ok() is .Some(m) && m >= 1 && m <= 12 {
+            return normalize_date_ms((civil_ymd_to_days(y.to_i64(), m.to_i64(), 1) * 86_400_000).to_f64())
+        }
+    }
+    std.f64.NAN
+}
+
+priv fn push_zero_padded(mut out: str, val: u64, width: u64) {
+    let digits = "$val"
+    if digits.len() < width { out.push(std.text.repeat("0", width - digits.len())) }
+    out.push(digits)
+}
+
+priv fn format_date_iso_ms(ms: f64) -> Option<str> {
+    let .Some(p) = date_decompose_utc(ms) else { return .None }
+    let out = ""
+    if p.year < 0 { out.push("-"); push_zero_padded(mut out, (0 - p.year).to_u64(), 6) }
+    else if p.year > 9999 { out.push("+"); push_zero_padded(mut out, p.year.to_u64(), 6) }
+    else { push_zero_padded(mut out, p.year.to_u64(), 4) }
+    out.push("-"); push_zero_padded(mut out, (p.month0 + 1).to_u64(), 2); out.push("-"); push_zero_padded(mut out, p.day.to_u64(), 2)
+    out.push("T"); push_zero_padded(mut out, p.hour.to_u64(), 2); out.push(":"); push_zero_padded(mut out, p.min.to_u64(), 2)
+    out.push(":"); push_zero_padded(mut out, p.sec.to_u64(), 2); out.push("."); push_zero_padded(mut out, p.msec.to_u64(), 3); out.push("Z")
+    .Some(move out)
+}
+
+priv fn construct_date(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let ms: f64 = if args.is_empty() { vm_date_now_ms(vm) }
+        else if args.len() >= 2 { date_utc_from_args(mut vm, args)? }
+        else {
+            match args[0] {
+                .Str(sid) => parse_date_string_ms(vm.heap.get_str(sid))
+                .Object(oid) => if vm.heap.obj_date_ms(oid) is .Some(dm) { dm } else {
+                    let prim = to_primitive_vm(mut vm, args[0], .Default)?
+                    if prim is .Str(psid) { parse_date_string_ms(vm.heap.get_str(psid)) } else { normalize_date_ms(to_number_vm(mut vm, prim)?) }
+                }
+                _ => normalize_date_ms(to_number_vm(mut vm, args[0])?)
+            }
+        }
+    let oid = vm.heap.alloc_object_with_proto(.Some(vm.date_proto))
+    vm.heap.set_obj_date_ms(oid, ms)
+    .Object(oid)
+}
+
+priv fn receiver_date_ms(vm: Vm, receiver: Value) -> Option<f64> {
+    if receiver is .Object(oid) { vm.heap.obj_date_ms(oid) } else { .None }
+}
+
+
+pub fn construct_intl_dtf(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let locale = "en-US"
+    if !args.is_empty() && !(args[0] is .Undefined) {
+        let src_v = if args[0] is .Array(aid) && vm.heap.array_len(aid) > 0 { vm.heap.array_get(aid, 0) } else { args[0] }
+        if !(src_v is .Undefined) { let s = to_string_vm(mut vm, src_v)?; if !s.is_empty() { locale = s } }
+    }
+    let tz = vm.tz_name.clone(); let tz_off = vm.tz_offset_minutes; let show_time = false
+    if args.len() >= 2 && !(args[1] is .Undefined) {
+        if !is_js_object_like(args[1]) { fail pm_type_err(mut vm.heap, "Intl.DateTimeFormat options must be an object") }
+        let tz_v = get_member(mut vm, args[1], "timeZone")?
+        if !(tz_v is .Undefined) {
+            let explicit_tz = to_string_vm(mut vm, tz_v)?
+            if explicit_tz.is_empty() { fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid time zone specified: ''")) }
+            if explicit_tz == "UTC" || explicit_tz == "GMT" || explicit_tz == "Etc/UTC" { tz = "UTC"; tz_off = 0 } else { tz = explicit_tz }
+        }
+        let hr_v = get_member(mut vm, args[1], "hour")?; let mn_v = get_member(mut vm, args[1], "minute")?
+        let sc_v = get_member(mut vm, args[1], "second")?; let ts_v = get_member(mut vm, args[1], "timeStyle")?
+        if !(hr_v is .Undefined) || !(mn_v is .Undefined) || !(sc_v is .Undefined) || !(ts_v is .Undefined) { show_time = true }
+    }
+    let oid = vm.heap.alloc_object_with_proto(.Some(vm.intl_dtf_proto))
+    vm.heap.set_prop(oid, "\0dtf_locale", .Str(vm.heap.alloc_str(locale)))
+    vm.heap.set_prop(oid, "\0dtf_tz", .Str(vm.heap.alloc_str(tz)))
+    vm.heap.set_prop(oid, "\0dtf_tz_off", .Number(tz_off.to_f64()))
+    vm.heap.set_prop(oid, "\0dtf_show_time", .Bool(show_time))
+    .Object(oid)
+}
+
+priv fn intl_dtf_resolved_options(mut vm: Vm, receiver: Value) -> Value fails { ExecError } {
+    let .Object(oid) = receiver else { fail pm_type_err(mut vm.heap, "Intl.DateTimeFormat.prototype.resolvedOptions called on incompatible receiver") }
+    let .Some(tz_v) = vm.heap.get_own_prop(oid, "\0dtf_tz") else { fail pm_type_err(mut vm.heap, "Intl.DateTimeFormat.prototype.resolvedOptions called on incompatible receiver") }
+    let out = vm.heap.alloc_object()
+    vm.heap.set_prop(out, "locale", vm.heap.get_own_prop(oid, "\0dtf_locale") ?? .Str(vm.heap.alloc_str("en-US")))
+    vm.heap.set_prop(out, "calendar", .Str(vm.heap.alloc_str("gregory")))
+    vm.heap.set_prop(out, "numberingSystem", .Str(vm.heap.alloc_str("latn")))
+    vm.heap.set_prop(out, "timeZone", tz_v)
+    .Object(out)
+}
+
+priv fn intl_dtf_format(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let tz_off = vm.tz_offset_minutes; let show_time = false
+    if receiver is .Object(oid) {
+        if vm.heap.get_own_prop(oid, "\0dtf_tz_off") is .Some(.Number(n)) { tz_off = n.to_i32() }
+        if vm.heap.get_own_prop(oid, "\0dtf_show_time") is .Some(.Bool(b)) { show_time = b }
+    }
+    let utc_ms = if args.is_empty() || args[0] is .Undefined { vm_date_now_ms(vm) }
+        else if receiver_date_ms(vm, args[0]) is .Some(dms) { dms } else { to_number_vm(mut vm, args[0])? }
+    if std.f64.is_nan(normalize_date_ms(utc_ms)) { fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid time value")) }
+    let .Some(p) = date_decompose_utc(utc_ms - tz_off.to_f64() * 60_000.0) else { fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid time value")) }
+    let out = "${p.month0 + 1}/${p.day}/${p.year}"
+    if show_time {
+        out.push(", "); push_zero_padded(mut out, p.hour.to_u64(), 2); out.push(":")
+        push_zero_padded(mut out, p.min.to_u64(), 2); out.push(":"); push_zero_padded(mut out, p.sec.to_u64(), 2)
+    }
+    .Str(vm.heap.alloc_str(out))
+}
+
+pub fn realm_ctor_proto(vm: Vm, fid: FnId) -> Option<ObjId> {
+    let fidx = fid.raw.to_u64()
+    if fidx < vm.heap.functions.len() && vm.heap.functions[fidx].props is .Some(poid) && vm.heap.get_own_prop(poid, "prototype") is .Some(.Object(proto_oid)) {
+        return .Some(proto_oid)
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum ModuleFn {
+    NsGet, NsSet, NsHas, NsDelete, NsGetOwnDesc, NsDefineProp, NsOwnKeys, NsGetProto, NsSetProto, NsIsExt, NsPreventExt,
+    AsyncFulfilled, AsyncRejected, DynFulfilled, DynRejected, DynLoad, AbstractSourceCtor, AbstractSourceTagGet,
+}
+
+priv const MOD_NS_TRAPS: [(str, ModuleFn); 11] = [
+    ("get", .NsGet), ("set", .NsSet), ("has", .NsHas), ("deleteProperty", .NsDelete),
+    ("getOwnPropertyDescriptor", .NsGetOwnDesc), ("defineProperty", .NsDefineProp), ("ownKeys", .NsOwnKeys),
+    ("getPrototypeOf", .NsGetProto), ("setPrototypeOf", .NsSetProto), ("isExtensible", .NsIsExt), ("preventExtensions", .NsPreventExt),
+]
+
+priv fn ensure_abstract_module_source(mut vm: Vm) -> (FnId, ObjId) {
+    if vm.abstract_module_source_ctor is .Some(c) && vm.abstract_module_source_proto is .Some(p) { return (c, p) }
+    let proto = vm.heap.alloc_object_with_proto(.Some(vm.object_proto))
+    let ctor = vm.heap.alloc_native_fn_meta_typed(.Module(.AbstractSourceCtor), "AbstractModuleSource", 0, true)
+    let _ = wire_ctor_proto(mut vm.heap, ctor, proto)
+    let tag_get = vm.heap.alloc_native_fn_meta_typed(.Module(.AbstractSourceTagGet), "get [Symbol.toStringTag]", 0, false)
+    vm.heap.define_sym_accessor(proto, vm.sym_to_string_tag, .Getter, .Function(tag_get), 0u8)
+    vm.abstract_module_source_ctor = .Some(ctor); vm.abstract_module_source_proto = .Some(proto)
+    (ctor, proto)
+}
+
+priv fn register_module_source_record(mut vm: Vm, specifier: str, source_name: str) -> Value {
+    let key = module_cache_key(specifier, "")
+    if vm.module_by_key.lookup(key) is .Some(existing_id) && vm.module_records[existing_id.to_u64()].module_source is .Some(ms) { return ms }
+    let (_, proto) = ensure_abstract_module_source(mut vm)
+    let sub_proto = vm.heap.alloc_object_with_proto(.Some(proto))
+    let src_oid = vm.heap.alloc_object_with_proto(.Some(sub_proto))
+    vm.heap.set_prop(src_oid, "\0module_source_name", .Str(vm.heap.alloc_str(source_name)))
+    let src_val = Value.Object(src_oid); let mod_id = vm.module_records.len().to_u32()
+    vm.module_records.push(ModuleRecord {
+        id: mod_id, specifier: specifier.clone(), cache_key: key.clone(), kind: .Source, status: .Evaluated,
+        ns_oid: vm.heap.alloc_object_with_proto(.None), has_ns_oid: true, module_source: .Some(src_val),
+        exported_names_sorted: [], has_exported_names: true,
+    })
+    vm.module_by_key.insert(key, mod_id)
+    src_val
+}
+
+priv const MOD_DEFER_BIT: u32 = 0x8000_0000u32
+priv fn module_cache_key(specifier: str, attr_type: str) -> str { if attr_type.is_empty() { specifier.clone() } else { "$specifier\0type:$attr_type" } }
+
+priv fn push_norm_path_seg(seg: str, is_abs: bool, mut parts: Vec<str>, leading_up: u64) -> u64 {
+    if seg.is_empty() || seg == "." { return leading_up }
+    if seg == ".." {
+        if !parts.is_empty() { let _ = parts.try_pop(); return leading_up }
+        return if !is_abs { leading_up + 1 } else { leading_up }
+    }
+    parts.push(seg.clone()); leading_up
+}
+
+priv fn normalize_rel_specifier(referrer: str, raw_spec: str) -> str {
+    if !(raw_spec.starts_with("./") || raw_spec.starts_with("../")) { return raw_spec.clone() }
+    let is_abs = referrer.starts_with("/"); let parts: Vec<str> = []; let leading_up: u64 = 0
+    if is_abs || referrer.starts_with("./") || referrer.starts_with("../") || referrer.contains("/") {
+        let ref_segs = referrer.split("/")
+        for i in 0..(if ref_segs.len() > 0 { ref_segs.len() - 1 } else { 0 }) { leading_up = push_norm_path_seg(ref_segs[i], is_abs, mut parts, leading_up) }
+    }
+    for seg in raw_spec.split("/") { leading_up = push_norm_path_seg(seg, is_abs, mut parts, leading_up) }
+    let out = if is_abs { "/" } else if leading_up == 0 { "./" } else { std.text.repeat("../", leading_up) }
+    out.push(std.text.join(parts, "/")); out
+}
+
+priv fn cmp_utf16_str(a: str, b: str) -> Ordering {
+    let c = cmp_utf16_units(utf16_units_of_str(a), utf16_units_of_str(b))
+    if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+}
+
+priv fn load_module_source_text(mut vm: Vm, specifier: str) -> str needs { HostBridge } fails { ExecError } {
+    match vm.module_sources.lookup(specifier) {
+        .Some(s) => s
+        .None => match HostBridge.host_load_module(mut vm, specifier) {
+            .Some(body) => { vm.module_sources.insert(specifier.clone(), body.clone()); body }
+            .None => fail ExecError.JsThrow(new_js_error(mut vm.heap, "ReferenceError", "Cannot resolve ES module '$specifier'"))
+        }
+    }
+}
+
+priv fn make_synthetic_module_record(mut vm: Vm, spec: str, key: str, kind: ModuleKind, default_val: Value) -> u32 {
+    let mod_id = vm.module_records.len().to_u32()
+    vm.module_records.push(ModuleRecord {
+        id: mod_id, specifier: spec.clone(), cache_key: key.clone(), kind, status: .Unlinked,
+        meta: ModuleMeta { local_exports: [ModuleLocalExport { exported: "default", local: "\0default" }] },
+        ns_oid: vm.heap.alloc_object_with_proto(.None), has_ns_oid: true, synthetic_default: default_val,
+        exported_names_sorted: ["default"], has_exported_names: true,
+    })
+    vm.module_by_key.insert(key.clone(), mod_id)
+    mod_id
+}
+
+priv fn load_module_graph(mut vm: Vm, specifier: str, attr_type: str, mut loaded_ids: Vec<u32>) -> u32 needs { HostBridge } fails { ExecError } {
+    let key = module_cache_key(specifier, attr_type)
+    if vm.module_by_key.lookup(key) is .Some(existing_id) { return existing_id }
+    if !attr_type.is_empty() && attr_type != "json" && attr_type != "bytes" && attr_type != "text" {
+        fail pm_type_err(mut vm.heap, "Unsupported import attribute type '$attr_type'")
+    }
+    let src = load_module_source_text(mut vm, specifier)?
+    if attr_type == "json" { let mid = make_synthetic_module_record(mut vm, specifier, key, .Json, json_parse(src, mut vm.heap)?); loaded_ids.push(mid); return mid }
+    if attr_type == "text" { let mid = make_synthetic_module_record(mut vm, specifier, key, .Text, .Str(vm.heap.alloc_str(src))); loaded_ids.push(mid); return mid }
+    if attr_type == "bytes" {
+        let raw_bytes = vm.module_raw_bytes.lookup(specifier) ?? std.bytes.of_str(src); let blen = raw_bytes.len()
+        let buf_id = heap_alloc_array_buffer_full(mut vm.heap, move raw_bytes, ArrayBufferInit { immutable: true, max_byte_length: blen })
+        let mid = make_synthetic_module_record(mut vm, specifier, key, .Bytes, .Uint8Array(vm.heap.alloc_uint8_array(buf_id, 0u64, blen)))
+        loaded_ids.push(mid); return mid
+    }
+    let mod_chunks_start = vm.chunks.len()
+    let (cid, meta) = try { compile_module_source(src, mut vm.ast, mut vm.chunks, mut vm.heap)? } catch { e => fail jp_syn_err(mut vm.heap, e.message()) }
+    for ci in mod_chunks_start..vm.chunks.len() { vm.chunks[ci].source_name = specifier.clone(); vm.chunks[ci].is_module = true }
+    let mod_id = vm.module_records.len().to_u32(); let ns_oid = vm.heap.alloc_object_with_proto(.None)
+    let has_tla = meta.has_tla; let reqs = meta.requested.clone()
+    vm.module_records.push(ModuleRecord {
+        id: mod_id, specifier: specifier.clone(), cache_key: key.clone(), kind: .SourceText, status: .Unlinked,
+        chunk_id: cid, meta: move meta, ns_oid, has_ns_oid: true, has_tla,
+    })
+    vm.module_by_key.insert(key, mod_id); vm.modules.insert(specifier.clone(), ns_oid); loaded_ids.push(mod_id)
+    for req in reqs { let _ = load_module_graph(mut vm, normalize_rel_specifier(specifier, req.specifier), req.attr_type, mut loaded_ids)? }
+    mod_id
+}
+
+priv fn resolve_dep_mod_id(vm: Vm, mod_id: u32, raw_spec: str, attr_type: str) -> Option<u32> {
+    vm.module_by_key.lookup(module_cache_key(normalize_rel_specifier(vm.module_records[mod_id.to_u64()].specifier, raw_spec), attr_type))
+}
+
+priv fn resolved_exports_equal(a: ResolvedExport, b: ResolvedExport) -> bool {
+    match (a, b) {
+        (.Binding { mod_id: m1, local_name: n1 }, .Binding { mod_id: m2, local_name: n2 }) => m1 == m2 && n1 == n2
+        (.Namespace(m1), .Namespace(m2)) | (.Source(m1), .Source(m2)) => m1 == m2
+        _ => false
+    }
+}
+
+priv fn resolve_local_binding_export(vm: Vm, mod_id: u32, local_name: str, mut visited: Vec<(u32, str)>) -> Option<ResolvedExport> {
+    for ie in vm.module_records[mod_id.to_u64()].meta.import_entries {
+        if ie.local != local_name { continue }
+        let .Some(dep_id) = resolve_dep_mod_id(vm, mod_id, ie.specifier, ie.attr_type) else { return .None }
+        if ie.imported == "\0source" { return .Some(.Source(dep_id)) }
+        if ie.imported == "*" { return .Some(if ie.is_defer { .Binding { mod_id, local_name: local_name.clone() } } else { .Namespace(dep_id) }) }
+        return resolve_export_rec(vm, dep_id, ie.imported, mut visited)
+    }
+    .Some(.Binding { mod_id, local_name: local_name.clone() })
+}
+
+priv fn resolve_export_rec(vm: Vm, mod_id: u32, export_name: str, mut visited: Vec<(u32, str)>) -> Option<ResolvedExport> {
+    for pair in visited { if pair.0 == mod_id && pair.1 == export_name { return .None } }
+    visited.push((mod_id, export_name.clone()))
+    let rec = vm.module_records[mod_id.to_u64()]
+    if rec.kind == .Source { return .None }
+    if rec.kind != .SourceText { return if export_name == "default" { .Some(.Binding { mod_id, local_name: "\0default" }) } else { .None } }
+    for le in rec.meta.local_exports { if le.exported == export_name { return resolve_local_binding_export(vm, mod_id, le.local, mut visited) } }
+    for ind in rec.meta.indirect_exports {
+        if ind.exported != export_name { continue }
+        let .Some(dep_id) = resolve_dep_mod_id(vm, mod_id, ind.specifier, ind.attr_type) else { return .None }
+        return if ind.import_name == "*" { .Some(.Namespace(dep_id)) } else { resolve_export_rec(vm, dep_id, ind.import_name, mut visited) }
+    }
+    if export_name == "default" { return .None }
+    resolve_star_exports(vm, mod_id, export_name, mut visited)
+}
+
+priv fn resolve_star_exports(vm: Vm, mod_id: u32, export_name: str, mut visited: Vec<(u32, str)>) -> Option<ResolvedExport> {
+    let star_res: Option<ResolvedExport> = .None
+    for st in vm.module_records[mod_id.to_u64()].meta.star_exports {
+        let .Some(dep_id) = resolve_dep_mod_id(vm, mod_id, st.0, st.1) else { continue }
+        let sub = resolve_export_rec(vm, dep_id, export_name, mut visited)
+        if sub is .Some(.Ambiguous) { return .Some(.Ambiguous) }
+        if sub is .Some(res) {
+            match star_res { .None => star_res = .Some(res), .Some(prev) => if !resolved_exports_equal(prev, res) { return .Some(.Ambiguous) } }
+        }
+    }
+    star_res
+}
+
+priv fn resolve_export(vm: Vm, mod_id: u32, export_name: str) -> Option<ResolvedExport> {
+    let visited: Vec<(u32, str)> = []; resolve_export_rec(vm, mod_id, export_name, mut visited)
+}
+
+priv fn collect_exported_names_rec(vm: Vm, mod_id: u32, mut visited_mods: Vec<u32>, mut out: Vec<str>) {
+    if visited_mods.contains(mod_id) { return }
+    visited_mods.push(mod_id)
+    let rec = vm.module_records[mod_id.to_u64()]
+    if rec.kind != .SourceText { if rec.kind != .Source && !out.contains("default") { out.push("default") }; return }
+    for le in rec.meta.local_exports { if !out.contains(le.exported) { out.push(le.exported.clone()) } }
+    for ind in rec.meta.indirect_exports { if !out.contains(ind.exported) { out.push(ind.exported.clone()) } }
+    for st in rec.meta.star_exports {
+        if resolve_dep_mod_id(vm, mod_id, st.0, st.1) is .Some(dep_id) {
+            let sub: Vec<str> = []; collect_exported_names_rec(vm, dep_id, mut visited_mods, mut sub)
+            for nm in sub { if nm != "default" && !out.contains(nm) { out.push(nm.clone()) } }
+        }
+    }
+}
+
+priv fn ensure_exported_names(mut vm: Vm, mod_id: u32) -> Vec<str> {
+    if vm.module_records[mod_id.to_u64()].has_exported_names { return vm.module_records[mod_id.to_u64()].exported_names_sorted.clone() }
+    let visited: Vec<u32> = []; let raw: Vec<str> = []
+    collect_exported_names_rec(vm, mod_id, mut visited, mut raw)
+    let unambiguous: Vec<str> = []
+    for nm in raw { match resolve_export(vm, mod_id, nm) { .Some(.Binding { .. }) | .Some(.Namespace(_)) | .Some(.Source(_)) => unambiguous.push(nm.clone()), _ => {} } }
+    unambiguous.sort_by { a, b => cmp_utf16_str(a, b) }
+    vm.module_records[mod_id.to_u64()].exported_names_sorted = unambiguous.clone()
+    vm.module_records[mod_id.to_u64()].has_exported_names = true
+    unambiguous
+}
+
+priv fn ensure_module_env_allocated(mut vm: Vm, mod_id: u32) -> EnvId {
+    if vm.module_records[mod_id.to_u64()].has_env { return vm.module_records[mod_id.to_u64()].mod_env }
+    let env = vm.heap.alloc_env(.Some(vm.global_env))
+    vm.heap.env_define_const(env, "this", .Undefined); vm.heap.env_define(env, "\0module_id", .Number(mod_id.to_f64()))
+    vm.module_records[mod_id.to_u64()].mod_env = env; vm.module_records[mod_id.to_u64()].has_env = true
+    env
+}
+
+priv fn define_source_phase_import(mut vm: Vm, mod_env: EnvId, target_mid: u32, local_name: str, specifier: str) -> () fails { ExecError } {
+    match vm.module_records[target_mid.to_u64()].module_source {
+        .Some(src_obj) => vm.heap.env_define_const(mod_env, local_name, src_obj)
+        .None => fail jp_syn_err(mut vm.heap, "Source phase import is not supported for module '$specifier'")
+    }
+}
+
+priv fn bind_module_imports(mut vm: Vm, mod_id: u32, mod_env: EnvId) -> () fails { ExecError } {
+    let imap: Map<str, IndirectBindingTarget> = Map.new()
+    for ie in vm.module_records[mod_id.to_u64()].meta.import_entries.clone() {
+        let .Some(dep_id) = resolve_dep_mod_id(vm, mod_id, ie.specifier, ie.attr_type) else { fail jp_syn_err(mut vm.heap, "Cannot resolve module '${ie.specifier}'") }
+        if ie.imported == "\0source" { define_source_phase_import(mut vm, mod_env, dep_id, ie.local, ie.specifier)? }
+        else if ie.imported == "*" { vm.heap.env_define_const(mod_env, ie.local, .Proxy(get_module_namespace_proxy(mut vm, dep_id, ie.is_defer))) }
+        else {
+            match resolve_export(vm, dep_id, ie.imported) {
+                .Some(.Namespace(ns_mid)) => vm.heap.env_define_const(mod_env, ie.local, .Proxy(get_module_namespace_proxy(mut vm, ns_mid, false)))
+                .Some(.Source(src_mid)) => define_source_phase_import(mut vm, mod_env, src_mid, ie.local, ie.specifier)?
+                .Some(.Binding { mod_id: orig_mid, local_name: orig_local }) => {
+                    imap.insert(ie.local.clone(), IndirectBindingTarget { env: ensure_module_env_allocated(mut vm, orig_mid), name: orig_local })
+                    vm.heap.env_define_const(mod_env, ie.local, .Uninitialized)
+                }
+                _ => fail jp_syn_err(mut vm.heap, "The requested module '${ie.specifier}' does not provide an export named '${ie.imported}'")
+            }
+        }
+    }
+    if !imap.is_empty() { vm.module_indirect_bindings.insert(mod_env.raw, move imap); vm.heap.env_set_indirect(mod_env) }
+}
+
+priv fn initialize_module_environment(mut vm: Vm, mod_id: u32) -> () fails { ExecError } {
+    let kind = vm.module_records[mod_id.to_u64()].kind; let mod_env = ensure_module_env_allocated(mut vm, mod_id)
+    if kind == .Source { return }
+    if kind != .SourceText { vm.heap.env_define_const(mod_env, "\0default", vm.module_records[mod_id.to_u64()].synthetic_default); return }
+    for ind in vm.module_records[mod_id.to_u64()].meta.indirect_exports.clone() {
+        if ind.import_name == "*" { continue }
+        let .Some(dep_id) = resolve_dep_mod_id(vm, mod_id, ind.specifier, ind.attr_type) else { fail jp_syn_err(mut vm.heap, "Cannot resolve module '${ind.specifier}'") }
+        match resolve_export(vm, dep_id, ind.import_name) {
+            .Some(.Binding { .. }) | .Some(.Namespace(_)) | .Some(.Source(_)) => {}
+            _ => fail jp_syn_err(mut vm.heap, "The requested module '${ind.specifier}' does not provide an export named '${ind.import_name}'")
+        }
+    }
+    bind_module_imports(mut vm, mod_id, mod_env)?
+    for vn in vm.module_records[mod_id.to_u64()].meta.var_names.clone() { vm.heap.env_define(mod_env, vn, .Undefined) }
+    let const_names = vm.module_records[mod_id.to_u64()].meta.const_names.clone()
+    for ln in vm.module_records[mod_id.to_u64()].meta.lex_names.clone() {
+        if const_names.contains(ln) { vm.heap.env_define_const(mod_env, ln, .Uninitialized) } else { vm.heap.env_define(mod_env, ln, .Uninitialized) }
+    }
+    for hf in vm.module_records[mod_id.to_u64()].meta.hoist_fns.clone() {
+        vm.heap.env_define(mod_env, hf.local_name, .Function(make_bytecode_closure(mut vm, hf.chunk_id, mod_env)))
+    }
+}
+
+priv fn inner_module_linking(mut vm: Vm, mod_id: u32, mut stack: Vec<u32>, index: u32) -> u32 fails { ExecError } {
+    if vm.module_records[mod_id.to_u64()].status != .Unlinked { return index }
+    vm.module_records[mod_id.to_u64()].status = .Linking
+    vm.module_records[mod_id.to_u64()].dfs_index = index; vm.module_records[mod_id.to_u64()].dfs_ancestor_index = index
+    let cur_index = index + 1u32; stack.push(mod_id)
+    for req in vm.module_records[mod_id.to_u64()].meta.requested.clone() {
+        if req.is_source { continue }
+        let .Some(dep_id) = resolve_dep_mod_id(vm, mod_id, req.specifier, req.attr_type) else { fail jp_syn_err(mut vm.heap, "Cannot resolve module '${req.specifier}'") }
+        cur_index = inner_module_linking(mut vm, dep_id, mut stack, cur_index)?
+        if vm.module_records[dep_id.to_u64()].status == .Linking {
+            let dep_anc = vm.module_records[dep_id.to_u64()].dfs_ancestor_index
+            if dep_anc < vm.module_records[mod_id.to_u64()].dfs_ancestor_index { vm.module_records[mod_id.to_u64()].dfs_ancestor_index = dep_anc }
+        }
+    }
+    initialize_module_environment(mut vm, mod_id)?
+    if vm.module_records[mod_id.to_u64()].dfs_ancestor_index == vm.module_records[mod_id.to_u64()].dfs_index {
+        loop { let .Some(popped) = stack.try_pop() else { break }; vm.module_records[popped.to_u64()].status = .Linked; if popped == mod_id { break } }
+    }
+    cur_index
+}
+
+priv fn link_module_graph(mut vm: Vm, root_id: u32) -> () fails { ExecError } {
+    let stack: Vec<u32> = []
+    let res = try inner_module_linking(mut vm, root_id, mut stack, 0u32)
+    if res is .Err(err) { for mid in stack { vm.module_records[mid.to_u64()].status = .Unlinked }; fail err }
+}
+
+priv fn is_module_scc_evaluated(vm: Vm, mod_id: u32) -> bool {
+    let rec = vm.module_records[mod_id.to_u64()]
+    if rec.status != .Evaluated { return false }
+    let root = rec.cycle_root
+    root.to_u64() >= vm.module_records.len() || vm.module_records[root.to_u64()].status == .Evaluated
+}
+
+priv fn gather_async_transitive_deps(vm: Vm, mod_id: u32, mut seen: Vec<u32>, mut out: Vec<u32>) {
+    if seen.contains(mod_id) { return }
+    seen.push(mod_id)
+    let rec = vm.module_records[mod_id.to_u64()]
+    if rec.kind != .SourceText || rec.status == .Evaluating || is_module_scc_evaluated(vm, mod_id) { return }
+    if rec.has_tla { if !out.contains(mod_id) { out.push(mod_id) }; return }
+    for req in rec.meta.requested { if resolve_dep_mod_id(vm, mod_id, req.specifier, req.attr_type) is .Some(dep_id) { gather_async_transitive_deps(vm, dep_id, mut seen, mut out) } }
+}
+
+priv fn mirror_module_exports_to_ns_oid(mut vm: Vm, mod_id: u32) {
+    let names = ensure_exported_names(mut vm, mod_id); let ns_oid = vm.module_records[mod_id.to_u64()].ns_oid
+    for nm in names {
+        match resolve_export(vm, mod_id, nm) {
+            .Some(.Namespace(ns_mid)) => vm.heap.set_prop(ns_oid, nm, .Proxy(get_module_namespace_proxy(mut vm, ns_mid, false)))
+            .Some(.Source(src_mid)) => if vm.module_records[src_mid.to_u64()].module_source is .Some(src_obj) { vm.heap.set_prop(ns_oid, nm, src_obj) }
+            .Some(.Binding { mod_id: orig_mid, local_name: orig_local }) => {
+                if vm.module_records[orig_mid.to_u64()].has_env {
+                    if vm.heap.env_get(vm.module_records[orig_mid.to_u64()].mod_env, orig_local) is .Some(v) && !(v is .Uninitialized) { vm.heap.set_prop(ns_oid, nm, v) }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn execute_async_module(mut vm: Vm, mod_id: u32) -> () needs { HostBridge } fails { ExecError } {
+    let chunk_id = vm.module_records[mod_id.to_u64()].chunk_id; let mod_env = vm.module_records[mod_id.to_u64()].mod_env
+    let cap = vm.heap.alloc_promise(); let bd = Value.Number(mod_id.to_f64())
+    let on_ful = Value.Function(vm.heap.alloc_bound_native_fn_typed(.Module(.AsyncFulfilled), "", .Some(bd)))
+    let on_rej = Value.Function(vm.heap.alloc_bound_native_fn_typed(.Module(.AsyncRejected), "", .Some(bd)))
+    let _ = promise_then(mut vm, cap, on_ful, on_rej)
+    run_async_frame(mut vm, AsyncFrame { alive: true, chunk_id, pc: 0, stack: [], handlers: [], cur_env: mod_env, fn_env: mod_env, promise: cap }, .None, false)?
+}
+
+priv fn gather_available_ancestors(mut vm: Vm, mod_id: u32, mut exec_list: Vec<u32>) {
+    for pm in vm.module_records[mod_id.to_u64()].async_parent_modules.clone() {
+        if exec_list.contains(pm) { continue }
+        if vm.module_records[vm.module_records[pm.to_u64()].cycle_root.to_u64()].eval_error.is_some() { continue }
+        if vm.module_records[pm.to_u64()].pending_async_deps > 0u32 { vm.module_records[pm.to_u64()].pending_async_deps -= 1u32 }
+        if vm.module_records[pm.to_u64()].pending_async_deps == 0u32 {
+            exec_list.push(pm)
+            if !vm.module_records[pm.to_u64()].has_tla { gather_available_ancestors(mut vm, pm, mut exec_list) }
+        }
+    }
+}
+
+priv fn async_module_execution_fulfilled(mut vm: Vm, mod_id: u32) -> () needs { HostBridge } fails { ExecError } {
+    if vm.module_records[mod_id.to_u64()].status == .Evaluated { return }
+    vm.module_records[mod_id.to_u64()].status = .Evaluated; vm.module_records[mod_id.to_u64()].async_eval = false
+    mirror_module_exports_to_ns_oid(mut vm, mod_id)
+    if vm.module_records[mod_id.to_u64()].top_level_capability is .Some(cap) { resolve_promise(mut vm, cap, .Undefined) }
+    let exec_list: Vec<u32> = []; gather_available_ancestors(mut vm, mod_id, mut exec_list)
+    for i in 1..exec_list.len() {
+        let key_m = exec_list[i]; let key_ord = vm.module_records[key_m.to_u64()].async_eval_order; let j = i
+        while j > 0 && vm.module_records[exec_list[j - 1].to_u64()].async_eval_order > key_ord { exec_list[j] = exec_list[j - 1]; j -= 1 }
+        exec_list[j] = key_m
+    }
+    for m in exec_list {
+        if vm.module_records[m.to_u64()].status == .Evaluated { continue }
+        if vm.module_records[m.to_u64()].has_tla { execute_async_module(mut vm, m)? }
+        else {
+            let cid = vm.module_records[m.to_u64()].chunk_id; let menv = vm.module_records[m.to_u64()].mod_env
+            let res = try run_chunk(mut vm, cid, menv, menv)
+            match move res {
+                .Ok(_) => {
+                    vm.module_records[m.to_u64()].status = .Evaluated; vm.module_records[m.to_u64()].async_eval = false
+                    mirror_module_exports_to_ns_oid(mut vm, m)
+                    if vm.module_records[m.to_u64()].top_level_capability is .Some(cap) { resolve_promise(mut vm, cap, .Undefined) }
+                }
+                .Err(.JsThrow(err)) => async_module_execution_rejected(mut vm, m, err)
+                .Err(.VmError(e)) => fail ExecError.VmError(e)
+            }
+        }
+    }
+}
+
+priv fn async_module_execution_rejected(mut vm: Vm, mod_id: u32, error: Value) {
+    if vm.module_records[mod_id.to_u64()].status == .Evaluated { return }
+    vm.module_records[mod_id.to_u64()].status = .Evaluated; vm.module_records[mod_id.to_u64()].async_eval = false
+    vm.module_records[mod_id.to_u64()].eval_error = .Some(error)
+    if vm.module_records[mod_id.to_u64()].top_level_capability is .Some(cap) { reject_promise(mut vm, cap, error) }
+    for pm in vm.module_records[mod_id.to_u64()].async_parent_modules.clone() { async_module_execution_rejected(mut vm, pm, error) }
+}
+
+priv fn collect_module_eval_deps(vm: Vm, mod_id: u32) -> Vec<u32> {
+    let eval_list: Vec<u32> = []
+    for req in vm.module_records[mod_id.to_u64()].meta.requested.clone() {
+        if req.is_source { continue }
+        let .Some(dep_id) = resolve_dep_mod_id(vm, mod_id, req.specifier, req.attr_type) else { continue }
+        if req.is_defer {
+            let seen: Vec<u32> = []; let add_mods: Vec<u32> = []
+            gather_async_transitive_deps(vm, dep_id, mut seen, mut add_mods)
+            for am in add_mods { if !eval_list.contains(am) { eval_list.push(am) } }
+        } else if !eval_list.contains(dep_id) { eval_list.push(dep_id) }
+    }
+    eval_list
+}
+
+priv fn inner_module_evaluation(mut vm: Vm, mod_id: u32, mut stack: Vec<u32>, index: u32) -> u32 needs { HostBridge } fails { ExecError } {
+    let st = vm.module_records[mod_id.to_u64()].status
+    if st == .EvaluatingAsync || st == .Evaluated {
+        if vm.module_records[mod_id.to_u64()].eval_error is .Some(err) { fail ExecError.JsThrow(err) }
+        return index
+    }
+    if st == .Evaluating { return index }
+    if vm.module_records[mod_id.to_u64()].kind != .SourceText {
+        vm.module_records[mod_id.to_u64()].status = .Evaluated; vm.module_records[mod_id.to_u64()].cycle_root = mod_id
+        mirror_module_exports_to_ns_oid(mut vm, mod_id); return index
+    }
+    vm.module_records[mod_id.to_u64()].status = .Evaluating
+    vm.module_records[mod_id.to_u64()].dfs_index = index; vm.module_records[mod_id.to_u64()].dfs_ancestor_index = index
+    vm.module_records[mod_id.to_u64()].pending_async_deps = 0u32
+    let cur_index = index + 1u32; stack.push(mod_id)
+    for dep_id in collect_module_eval_deps(vm, mod_id) {
+        cur_index = inner_module_evaluation(mut vm, dep_id, mut stack, cur_index)?
+        let eff_dep = if vm.module_records[dep_id.to_u64()].status == .Evaluating {
+            let danc = vm.module_records[dep_id.to_u64()].dfs_ancestor_index
+            if danc < vm.module_records[mod_id.to_u64()].dfs_ancestor_index { vm.module_records[mod_id.to_u64()].dfs_ancestor_index = danc }
+            dep_id
+        } else {
+            let cr = vm.module_records[dep_id.to_u64()].cycle_root
+            if vm.module_records[cr.to_u64()].eval_error is .Some(err) { fail ExecError.JsThrow(err) }
+            cr
+        }
+        if vm.module_records[eff_dep.to_u64()].async_eval && !vm.module_records[eff_dep.to_u64()].async_parent_modules.contains(mod_id) {
+            vm.module_records[mod_id.to_u64()].pending_async_deps += 1u32
+            vm.module_records[eff_dep.to_u64()].async_parent_modules.push(mod_id)
+        }
+    }
+    let pending = vm.module_records[mod_id.to_u64()].pending_async_deps
+    if pending > 0u32 || vm.module_records[mod_id.to_u64()].has_tla {
+        vm.module_async_eval_seq += 1u64
+        vm.module_records[mod_id.to_u64()].async_eval = true; vm.module_records[mod_id.to_u64()].async_eval_order = vm.module_async_eval_seq
+        if pending == 0u32 { execute_async_module(mut vm, mod_id)? }
+    } else {
+        let cid = vm.module_records[mod_id.to_u64()].chunk_id; let menv = vm.module_records[mod_id.to_u64()].mod_env
+        let _ = run_chunk(mut vm, cid, menv, menv)?
+        mirror_module_exports_to_ns_oid(mut vm, mod_id)
+    }
+    if vm.module_records[mod_id.to_u64()].dfs_ancestor_index == vm.module_records[mod_id.to_u64()].dfs_index {
+        loop {
+            let .Some(popped) = stack.try_pop() else { break }
+            vm.module_records[popped.to_u64()].cycle_root = mod_id
+            vm.module_records[popped.to_u64()].status = if vm.module_records[popped.to_u64()].async_eval { .EvaluatingAsync } else { .Evaluated }
+            if popped == mod_id { break }
+        }
+    }
+    cur_index
+}
+
+priv fn mod_mark_eval_error(mut vm: Vm, stack: Vec<u32>, root_id: u32, err: Value) {
+    for m in stack {
+        vm.module_records[m.to_u64()].status = .Evaluated; vm.module_records[m.to_u64()].async_eval = false
+        vm.module_records[m.to_u64()].cycle_root = root_id; vm.module_records[m.to_u64()].eval_error = .Some(err)
+    }
+    vm.module_records[root_id.to_u64()].status = .Evaluated; vm.module_records[root_id.to_u64()].async_eval = false
+    vm.module_records[root_id.to_u64()].cycle_root = root_id; vm.module_records[root_id.to_u64()].eval_error = .Some(err)
+}
+
+priv fn evaluate_module_record(mut vm: Vm, mod_id: u32) -> PromiseId needs { HostBridge } fails { ExecError } {
+    let st0 = vm.module_records[mod_id.to_u64()].status
+    let target_id = if st0 == .EvaluatingAsync || st0 == .Evaluated { vm.module_records[mod_id.to_u64()].cycle_root } else { mod_id }
+    if vm.module_records[target_id.to_u64()].top_level_capability is .Some(existing_cap) { return existing_cap }
+    let cap = vm.heap.alloc_promise()
+    if vm.module_records[target_id.to_u64()].status == .Evaluated {
+        if vm.module_records[target_id.to_u64()].eval_error is .Some(err) { reject_promise(mut vm, cap, err) } else { resolve_promise(mut vm, cap, .Undefined) }
+        return cap
+    }
+    vm.module_records[target_id.to_u64()].top_level_capability = .Some(cap)
+    let stack: Vec<u32> = []
+    let res = try inner_module_evaluation(mut vm, target_id, mut stack, 0u32)
+    match move res {
+        .Ok(_) => if !vm.module_records[target_id.to_u64()].async_eval { resolve_promise(mut vm, cap, .Undefined) }
+        .Err(.JsThrow(err)) => { mod_mark_eval_error(mut vm, stack, target_id, err); reject_promise(mut vm, cap, err) }
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+    cap
+}
+
+priv fn ready_for_sync_execution(vm: Vm, mod_id: u32, mut seen: Vec<u32>) -> bool {
+    if seen.contains(mod_id) { return true }
+    seen.push(mod_id)
+    let rec = vm.module_records[mod_id.to_u64()]
+    if rec.kind != .SourceText { return true }
+    if rec.status == .Evaluated { return is_module_scc_evaluated(vm, mod_id) }
+    if rec.status == .Evaluating || rec.status == .EvaluatingAsync || rec.has_tla { return false }
+    for req in rec.meta.requested {
+        if resolve_dep_mod_id(vm, mod_id, req.specifier, req.attr_type) is .Some(dep_id) && !ready_for_sync_execution(vm, dep_id, mut seen) { return false }
+    }
+    true
+}
+
+priv fn ensure_deferred_module_evaluated(mut vm: Vm, mod_id: u32) -> () needs { HostBridge } fails { ExecError } {
+    let seen: Vec<u32> = []
+    if !ready_for_sync_execution(vm, mod_id, mut seen) {
+        fail pm_type_err(mut vm.heap, "Cannot synchronously evaluate deferred module while an async or evaluating dependency is active")
+    }
+    if vm.module_records[mod_id.to_u64()].status == .Evaluated {
+        if vm.module_records[mod_id.to_u64()].eval_error is .Some(err) { fail ExecError.JsThrow(err) }
+        let root = vm.module_records[mod_id.to_u64()].cycle_root
+        if root.to_u64() < vm.module_records.len() && vm.module_records[root.to_u64()].eval_error is .Some(err) { fail ExecError.JsThrow(err) }
+        return
+    }
+    let stack: Vec<u32> = []
+    let res = try inner_module_evaluation(mut vm, mod_id, mut stack, 0u32)
+    match move res {
+        .Ok(_) => {}, .Err(.JsThrow(err)) => { mod_mark_eval_error(mut vm, stack, mod_id, err); fail ExecError.JsThrow(err) }
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+}
+
+priv fn read_live_export_value(mut vm: Vm, mod_id: u32, key: str) -> Option<Value> fails { ExecError } {
+    if !ensure_exported_names(mut vm, mod_id).contains(key) { return .None }
+    match resolve_export(vm, mod_id, key) {
+        .Some(.Namespace(ns_mid)) => .Some(.Proxy(get_module_namespace_proxy(mut vm, ns_mid, false)))
+        .Some(.Source(src_mid)) => match vm.module_records[src_mid.to_u64()].module_source {
+            .Some(src_obj) => .Some(src_obj), .None => fail ExecError.JsThrow(new_js_error(mut vm.heap, "ReferenceError", "Cannot access '$key' before initialization"))
+        }
+        .Some(.Binding { mod_id: orig_mid, local_name: orig_local }) => {
+            if !vm.module_records[orig_mid.to_u64()].has_env { fail ExecError.JsThrow(new_js_error(mut vm.heap, "ReferenceError", "Cannot access '$key' before initialization")) }
+            match vm.heap.env_get(vm.module_records[orig_mid.to_u64()].mod_env, orig_local) {
+                .Some(.Uninitialized) | .None => fail ExecError.JsThrow(new_js_error(mut vm.heap, "ReferenceError", "Cannot access '$key' before initialization"))
+                .Some(v) => .Some(v)
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn build_module_namespace_proxy(mut vm: Vm, mod_id: u32, is_defer: bool) -> ProxyId {
+    let names = ensure_exported_names(mut vm, mod_id)
+    let target_oid = if !is_defer { vm.module_records[mod_id.to_u64()].ns_oid } else { vm.heap.alloc_object_with_proto(.None) }
+    for nm in names {
+        vm.heap.set_prop(target_oid, nm, .Undefined)
+        vm.heap.set_prop_meta(target_oid, nm, PropMeta { writable: true, enumerable: true, configurable: false })
+    }
+    vm.heap.set_sym_prop(target_oid, vm.sym_to_string_tag, .Str(vm.heap.alloc_str(if is_defer { "Deferred Module" } else { "Module" })))
+    vm.heap.set_sym_prop_meta(target_oid, vm.sym_to_string_tag, PropMeta { writable: false, enumerable: false, configurable: false })
+    vm.heap.objects[target_oid.raw.to_u64()].extensible = false
+    let bd = Value.Number((if is_defer { mod_id | MOD_DEFER_BIT } else { mod_id }).to_f64())
+    let handler = vm.heap.alloc_object()
+    for tr in MOD_NS_TRAPS { vm.heap.set_prop(handler, tr.0, .Function(vm.heap.alloc_bound_native_fn_typed(.Module(tr.1), tr.0, .Some(bd)))) }
+    let pid = vm.heap.alloc_proxy(.Object(target_oid), .Object(handler))
+    vm.heap.proxies[pid.raw.to_u64()].is_module_ns = true
+    pid
+}
+
+priv fn get_module_namespace_proxy(mut vm: Vm, mod_id: u32, is_defer: bool) -> ProxyId {
+    if is_defer {
+        if vm.module_records[mod_id.to_u64()].defer_ns_proxy is .Some(p) { return p }
+        let p = build_module_namespace_proxy(mut vm, mod_id, true); vm.module_records[mod_id.to_u64()].defer_ns_proxy = .Some(p); p
+    } else {
+        if vm.module_records[mod_id.to_u64()].ns_proxy is .Some(p) { return p }
+        let p = build_module_namespace_proxy(mut vm, mod_id, false); vm.module_records[mod_id.to_u64()].ns_proxy = .Some(p); p
+    }
+}
+
+priv fn is_symbol_like_ns_key(vm: Vm, key_val: Value) -> bool {
+    match key_val { .Symbol(_) => true, .Str(sid) => vm.heap.get_str(sid) == "then", _ => false }
+}
+
+priv fn decode_mod_ns_bound(vm: Vm, fid: FnId) -> (u32, bool) {
+    let raw_u32 = match vm.heap.functions[fid.raw.to_u64()].bound_data { .Some(.Number(n)) => n.to_u32(), _ => 0u32 }
+    (raw_u32 & (~MOD_DEFER_BIT), (raw_u32 & MOD_DEFER_BIT) != 0u32)
+}
+
+priv fn mod_check_ns_desc(heap: Heap, desc_val: Value, want_ew: bool, want_val: Value) -> bool {
+    let .Object(doid) = desc_val else { return false }
+    if pm_is_acc_obj(heap, doid) { return false }
+    if heap.has_prop(doid, "configurable") && pm_own_bool(heap, doid, "configurable", false) { return false }
+    if heap.has_prop(doid, "enumerable") && pm_own_bool(heap, doid, "enumerable", want_ew) != want_ew { return false }
+    if heap.has_prop(doid, "writable") && pm_own_bool(heap, doid, "writable", want_ew) != want_ew { return false }
+    !heap.has_prop(doid, "value") || (heap.get_own_prop(doid, "value") ?? .Undefined).same_value(want_val, heap)
+}
+
+priv fn ns_trap_get_own_desc(mut vm: Vm, mod_id: u32, is_defer: bool, key_val: Value) -> Value needs { HostBridge } fails { ExecError } {
+    if key_val is .Symbol(sym_id) {
+        if sym_id != vm.sym_to_string_tag { return .Undefined }
+        let v = Value.Str(vm.heap.alloc_str(if is_defer { "Deferred Module" } else { "Module" }))
+        return new_desc_object(mut vm.heap, v, PropMeta { writable: false, enumerable: false, configurable: false })
+    }
+    if is_defer && !is_symbol_like_ns_key(vm, key_val) { ensure_deferred_module_evaluated(mut vm, mod_id)? }
+    if read_live_export_value(mut vm, mod_id, to_string_vm(mut vm, key_val)?)? is .Some(v) {
+        return new_desc_object(mut vm.heap, v, PropMeta { writable: true, enumerable: true, configurable: false })
+    }
+    .Undefined
+}
+
+priv fn ns_trap_define_prop(mut vm: Vm, mod_id: u32, is_defer: bool, key_val: Value, desc_val: Value) -> Value needs { HostBridge } fails { ExecError } {
+    if key_val is .Symbol(sym_id) {
+        if sym_id != vm.sym_to_string_tag { return .Bool(false) }
+        let want = Value.Str(vm.heap.alloc_str(if is_defer { "Deferred Module" } else { "Module" }))
+        return .Bool(mod_check_ns_desc(vm.heap, desc_val, false, want))
+    }
+    if is_defer && !is_symbol_like_ns_key(vm, key_val) { ensure_deferred_module_evaluated(mut vm, mod_id)? }
+    let .Some(cur_val) = read_live_export_value(mut vm, mod_id, to_string_vm(mut vm, key_val)?)? else { return .Bool(false) }
+    .Bool(mod_check_ns_desc(vm.heap, desc_val, true, cur_val))
+}
+
+priv fn construct_module_native(mut vm: Vm, mod_fn: ModuleFn) -> Value fails { ExecError } {
+    fail pm_type_err(mut vm.heap, match mod_fn { .AbstractSourceCtor => "AbstractModuleSource cannot be called or constructed", _ => "Function is not a constructor" })
+}
+
+priv fn call_module_dyn_load(mut vm: Vm, fid: FnId) -> Value needs { HostBridge } fails { ExecError } {
+    if vm.heap.functions[fid.raw.to_u64()].bound_data is .Some(.Object(bd_oid)) {
+        let resolved_spec = match vm.heap.get_prop(bd_oid, "\0spec") { .Str(sid) => vm.heap.get_str(sid), _ => "" }
+        let attr_type = match vm.heap.get_prop(bd_oid, "\0attr") { .Str(sid) => vm.heap.get_str(sid), _ => "" }
+        let is_defer = vm.heap.get_prop(bd_oid, "\0defer").is_truthy(vm.heap)
+        let is_source = vm.heap.get_prop(bd_oid, "\0source").is_truthy(vm.heap)
+        if vm.heap.get_prop(bd_oid, "\0cap") is .Promise(out_pid) {
+            continue_dynamic_import_vm(mut vm, resolved_spec, attr_type, is_defer, is_source, out_pid)?
+        }
+    }
+    .Undefined
+}
+
+priv fn call_module_dyn_settle(mut vm: Vm, fid: FnId, fulfilled: bool, args: Vec<Value>) -> Value {
+    if vm.heap.functions[fid.raw.to_u64()].bound_data is .Some(.Object(bd_oid)) && vm.heap.get_prop(bd_oid, "\0cap") is .Promise(out_pid) {
+        if fulfilled {
+            let mod_id = vm.heap.get_prop(bd_oid, "\0mod").to_number(vm.heap).to_u32()
+            let is_defer = vm.heap.get_prop(bd_oid, "\0defer").is_truthy(vm.heap)
+            resolve_promise(mut vm, out_pid, .Proxy(get_module_namespace_proxy(mut vm, mod_id, is_defer)))
+        } else { reject_promise(mut vm, out_pid, args.get_cloned(0) ?? .Undefined) }
+    }
+    .Undefined
+}
+
+priv fn ns_trap_get(mut vm: Vm, fid: FnId, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let (mod_id, is_defer) = decode_mod_ns_bound(vm, fid); let key_val = args.get_cloned(1) ?? .Undefined
+    if key_val is .Symbol(sym_id) {
+        return if sym_id == vm.sym_to_string_tag { .Str(vm.heap.alloc_str(if is_defer { "Deferred Module" } else { "Module" })) } else { .Undefined }
+    }
+    if is_defer && !is_symbol_like_ns_key(vm, key_val) { ensure_deferred_module_evaluated(mut vm, mod_id)? }
+    read_live_export_value(mut vm, mod_id, to_string_vm(mut vm, key_val)?)? ?? .Undefined
+}
+
+priv fn ns_trap_has_or_delete(mut vm: Vm, fid: FnId, args: Vec<Value>, is_delete: bool) -> Value needs { HostBridge } fails { ExecError } {
+    let (mod_id, is_defer) = decode_mod_ns_bound(vm, fid); let key_val = args.get_cloned(1) ?? .Undefined
+    let matched = if key_val is .Symbol(sym_id) { sym_id == vm.sym_to_string_tag } else {
+        if is_defer && !is_symbol_like_ns_key(vm, key_val) { ensure_deferred_module_evaluated(mut vm, mod_id)? }
+        ensure_exported_names(mut vm, mod_id).contains(to_string_vm(mut vm, key_val)?)
+    }
+    .Bool(if is_delete { !matched } else { matched })
+}
+
+priv fn ns_trap_own_keys(mut vm: Vm, fid: FnId) -> Value needs { HostBridge } fails { ExecError } {
+    let (mod_id, is_defer) = decode_mod_ns_bound(vm, fid)
+    if is_defer { ensure_deferred_module_evaluated(mut vm, mod_id)? }
+    let items: Vec<Value> = []
+    for nm in ensure_exported_names(mut vm, mod_id) { items.push(.Str(vm.heap.alloc_str(nm))) }
+    items.push(.Symbol(vm.sym_to_string_tag))
+    .Array(vm.heap.alloc_array_with(move items))
+}
+
+priv fn call_module_internal_native(mut vm: Vm, fid: FnId, mod_fn: ModuleFn, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    match mod_fn {
+        .AbstractSourceCtor => fail pm_type_err(mut vm.heap, "AbstractModuleSource cannot be called or constructed")
+        .AbstractSourceTagGet => if receiver is .Object(oid) && vm.heap.get_own_prop(oid, "\0module_source_name") is .Some(.Str(sid)) { .Str(sid) } else { .Undefined }
+        .AsyncFulfilled => { let (mod_id, _) = decode_mod_ns_bound(vm, fid); async_module_execution_fulfilled(mut vm, mod_id)?; .Undefined }
+        .AsyncRejected => { let (mod_id, _) = decode_mod_ns_bound(vm, fid); async_module_execution_rejected(mut vm, mod_id, args.get_cloned(0) ?? .Undefined); .Undefined }
+        .DynLoad => call_module_dyn_load(mut vm, fid)?
+        .DynFulfilled => call_module_dyn_settle(mut vm, fid, true, args)
+        .DynRejected => call_module_dyn_settle(mut vm, fid, false, args)
+        .NsGet => ns_trap_get(mut vm, fid, args)?
+        .NsSet => .Bool(false)
+        .NsHas => ns_trap_has_or_delete(mut vm, fid, args, false)?
+        .NsDelete => ns_trap_has_or_delete(mut vm, fid, args, true)?
+        .NsGetOwnDesc => { let (m, d) = decode_mod_ns_bound(vm, fid); ns_trap_get_own_desc(mut vm, m, d, args.get_cloned(1) ?? .Undefined)? }
+        .NsDefineProp => { let (m, d) = decode_mod_ns_bound(vm, fid); ns_trap_define_prop(mut vm, m, d, args.get_cloned(1) ?? .Undefined, args.get_cloned(2) ?? .Undefined)? }
+        .NsOwnKeys => ns_trap_own_keys(mut vm, fid)?
+        .NsGetProto => .Null, .NsSetProto => .Bool((args.get_cloned(1) ?? .Undefined) is .Null), .NsIsExt => .Bool(false), .NsPreventExt => .Bool(true)
+    }
+}
+
+priv fn get_import_meta_vm(mut vm: Vm, mod_id_opt: Option<u32>) -> ObjId {
+    if mod_id_opt is .Some(mod_id) && mod_id.to_u64() < vm.module_records.len() {
+        if vm.module_records[mod_id.to_u64()].import_meta_oid is .Some(existing) { return existing }
+        let oid = vm.heap.alloc_object_with_proto(.None); vm.module_records[mod_id.to_u64()].import_meta_oid = .Some(oid); return oid
+    }
+    vm.heap.alloc_object_with_proto(.None)
+}
+
+priv fn extract_dynamic_import_attr_type(mut vm: Vm, opts_val: Value) -> str needs { HostBridge } fails { ExecError } {
+    if opts_val is .Undefined { return "" }
+    if !is_js_object_like(opts_val) { fail pm_type_err(mut vm.heap, "Import options must be an object") }
+    let with_val = get_member(mut vm, opts_val, "with")?
+    if with_val is .Undefined { return "" }
+    if !is_js_object_like(with_val) { fail pm_type_err(mut vm.heap, "Import options 'with' must be an object") }
+    let attr_type = ""
+    if own_keys_of_value(mut vm, with_val)? is .Array(kaid) {
+        for ki in 0..vm.heap.array_len(kaid) {
+            if vm.heap.array_get(kaid, ki) is .Str(ksid) {
+                let desc = object_get_own_prop_descriptor(mut vm, with_val, .Str(ksid))?
+                if desc is .Undefined || !get_member(mut vm, desc, "enumerable")?.is_truthy(vm.heap) { continue }
+                let ks = vm.heap.get_str(ksid)
+                let .Str(vsid) = get_member(mut vm, with_val, ks)? else { fail pm_type_err(mut vm.heap, "Import attribute values must be strings") }
+                if ks == "type" { attr_type = vm.heap.get_str(vsid) }
+            }
+        }
+    }
+    attr_type
+}
+
+priv fn continue_dynamic_import_vm(mut vm: Vm, resolved_spec: str, attr_type: str, is_defer: bool, is_source: bool, out_pid: PromiseId) -> () needs { HostBridge } fails { ExecError } {
+    if is_source {
+        if vm.module_by_key.lookup(module_cache_key(resolved_spec, attr_type)) is .Some(mid) && vm.module_records[mid.to_u64()].module_source is .Some(src_obj) {
+            resolve_promise(mut vm, out_pid, src_obj); return
+        }
+        reject_promise(mut vm, out_pid, new_js_error(mut vm.heap, "SyntaxError", "Source phase import is not supported for module '$resolved_spec'"))
+        return
+    }
+    let loaded_ids: Vec<u32> = []
+    let load_res = try { let mid = load_module_graph(mut vm, resolved_spec, attr_type, mut loaded_ids)?; link_module_graph(mut vm, mid)?; mid }
+    let mod_id = match move load_res {
+        .Ok(mid) => mid
+        .Err(.JsThrow(err)) => { cleanup_failed_loaded_modules(mut vm, loaded_ids); reject_promise(mut vm, out_pid, err); return }
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+    if is_defer {
+        let seen: Vec<u32> = []; let async_deps: Vec<u32> = []
+        gather_async_transitive_deps(vm, mod_id, mut seen, mut async_deps)
+        if async_deps.is_empty() { resolve_promise(mut vm, out_pid, .Proxy(get_module_namespace_proxy(mut vm, mod_id, true))); return }
+        let last_cap: Option<PromiseId> = .None
+        for ad in async_deps { last_cap = .Some(evaluate_module_record(mut vm, ad)?) }
+        if last_cap is .Some(cap) { attach_dyn_import_settlement(mut vm, cap, mod_id, out_pid, true) }
+        return
+    }
+    let eval_res = try evaluate_module_record(mut vm, mod_id)
+    match move eval_res {
+        .Ok(cap) => attach_dyn_import_settlement(mut vm, cap, mod_id, out_pid, false)
+        .Err(.JsThrow(err)) => reject_promise(mut vm, out_pid, err)
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+}
+
+priv fn dynamic_import_vm(mut vm: Vm, spec_val: Value, opts_val: Value, is_defer: bool, is_source: bool, referrer_opt: Option<u32>) -> PromiseId needs { HostBridge } fails { ExecError } {
+    let out_pid = vm.heap.alloc_promise()
+    let spec_res = try to_string_vm(mut vm, spec_val)
+    let raw_spec = match move spec_res { .Ok(s) => s, .Err(.JsThrow(err)) => { reject_promise(mut vm, out_pid, err); return out_pid }, .Err(.VmError(e)) => fail ExecError.VmError(e) }
+    let attr_res = try extract_dynamic_import_attr_type(mut vm, opts_val)
+    let attr_type = match move attr_res { .Ok(a) => a, .Err(.JsThrow(err)) => { reject_promise(mut vm, out_pid, err); return out_pid }, .Err(.VmError(e)) => fail ExecError.VmError(e) }
+    let ref_spec = if referrer_opt is .Some(rmid) && rmid.to_u64() < vm.module_records.len() { vm.module_records[rmid.to_u64()].specifier.clone() } else { "./module.js" }
+    let bd_oid = vm.heap.alloc_object()
+    vm.heap.set_prop(bd_oid, "\0spec", .Str(vm.heap.alloc_str(normalize_rel_specifier(ref_spec, raw_spec))))
+    vm.heap.set_prop(bd_oid, "\0attr", .Str(vm.heap.alloc_str(attr_type)))
+    vm.heap.set_prop(bd_oid, "\0defer", .Bool(is_defer)); vm.heap.set_prop(bd_oid, "\0source", .Bool(is_source)); vm.heap.set_prop(bd_oid, "\0cap", .Promise(out_pid))
+    let job_fn = Value.Function(vm.heap.alloc_bound_native_fn_typed(.Module(.DynLoad), "", .Some(.Object(bd_oid))))
+    let trig_pid = vm.heap.alloc_promise(); resolve_promise(mut vm, trig_pid, .Undefined)
+    let _ = promise_then(mut vm, trig_pid, job_fn, .Undefined)
+    out_pid
+}
+
+priv fn attach_dyn_import_settlement(mut vm: Vm, cap: PromiseId, mod_id: u32, out_pid: PromiseId, is_defer: bool) {
+    let bd_oid = vm.heap.alloc_object()
+    vm.heap.set_prop(bd_oid, "\0mod", .Number(mod_id.to_f64())); vm.heap.set_prop(bd_oid, "\0cap", .Promise(out_pid)); vm.heap.set_prop(bd_oid, "\0defer", .Bool(is_defer))
+    let on_ful = Value.Function(vm.heap.alloc_bound_native_fn_typed(.Module(.DynFulfilled), "", .Some(.Object(bd_oid))))
+    let on_rej = Value.Function(vm.heap.alloc_bound_native_fn_typed(.Module(.DynRejected), "", .Some(.Object(bd_oid))))
+    let _ = promise_then(mut vm, cap, on_ful, on_rej)
+}
+
+priv fn cleanup_failed_loaded_modules(mut vm: Vm, loaded_ids: Vec<u32>) {
+    for mid in loaded_ids {
+        if mid.to_u64() < vm.module_records.len() {
+            let _ = vm.module_by_key.remove(vm.module_records[mid.to_u64()].cache_key.clone())
+            let _ = vm.modules.remove(vm.module_records[mid.to_u64()].specifier.clone())
+        }
+    }
+}
+
+pub fn load_or_eval_module(mut vm: Vm, specifier: str) -> ObjId needs { HostBridge } fails { ExecError } {
+    if vm.module_by_key.lookup(specifier) is .Some(existing_id) {
+        let rec = vm.module_records[existing_id.to_u64()]
+        if rec.status == .Evaluated {
+            if rec.eval_error is .Some(err) { fail ExecError.JsThrow(err) }
+            return rec.ns_oid
+        }
+    }
+    let loaded_ids: Vec<u32> = []
+    let load_res = try { let mid = load_module_graph(mut vm, specifier, "", mut loaded_ids)?; link_module_graph(mut vm, mid)?; mid }
+    let root_id = match move load_res { .Ok(mid) => mid, .Err(err) => { cleanup_failed_loaded_modules(mut vm, loaded_ids); fail err } }
+    let cap = evaluate_module_record(mut vm, root_id)?; let cap_idx = cap.raw.to_u64()
+    if cap_idx < vm.heap.promises.len() && vm.heap.promises[cap_idx].state == .Pending {
+        let drain_res = try drain_microtasks_es(mut vm)
+        if drain_res is .Err(e) { fail ExecError.VmError(e) }
+    }
+    if cap_idx < vm.heap.promises.len() && vm.heap.promises[cap_idx].state == .Rejected { fail ExecError.JsThrow(vm.heap.promises[cap_idx].value) }
+    mirror_module_exports_to_ns_oid(mut vm, root_id)
+    vm.module_records[root_id.to_u64()].ns_oid
+}

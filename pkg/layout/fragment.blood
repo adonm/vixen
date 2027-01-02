@@ -1,0 +1,1391 @@
+namespace layout
+
+/// Sentinel indicating no fragment / no block in flat O(1) index tables.
+pub const NO_FRAG: u32 = 0xFFFF_FFFF
+
+/// O(1) dense index into an immutable published `FragmentTree`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct FragId { pub raw: u32 }
+
+@inline
+pub fn FragId.index(id: FragId) -> u64
+    ensures { r => r <= std.u32.MAX_U64 }
+{ id.raw.to_u64() }
+
+/// Bitflags packed into `FragmentBounds.flags` for cache-friendly linear SoA queries.
+pub const FRAG_FLAG_VALID: u8 = 1u8
+pub const FRAG_FLAG_HIDDEN: u8 = 2u8
+pub const FRAG_FLAG_CLIPS: u8 = 4u8
+pub const FRAG_FLAG_FIXED: u8 = 8u8
+
+/// Compact Struct-of-Arrays fragment geometry row stored as contiguous columns via `@derive(std.SoA)`.
+@derive(Copy, Eq, std.SoA)
+pub struct FragmentBounds {
+    pub x: f32, pub y: f32, pub width: f32, pub height: f32, pub box_id: u32, pub dom_id: u32, pub flags: u8,
+}
+
+@inline
+priv fn frag_flags_of(valid: bool, visibility_hidden: bool, overflow_clips: bool, is_fixed: bool) -> u8 {
+    (if valid { FRAG_FLAG_VALID } else { 0u8 })
+        | (if visibility_hidden { FRAG_FLAG_HIDDEN } else { 0u8 })
+        | (if overflow_clips { FRAG_FLAG_CLIPS } else { 0u8 })
+        | (if is_fixed { FRAG_FLAG_FIXED } else { 0u8 })
+}
+
+@inline
+priv fn point_in_bounds(bx: f32, by: f32, bw: f32, bh: f32, x: f32, y: f32) -> bool {
+    bw > 0.0 && bh > 0.0 && x >= bx && x < bx + bw && y >= by && y < by + bh
+}
+
+@inline
+priv fn bounds_overlaps_rect(bx: f32, by: f32, bw: f32, bh: f32, rx: f32, ry: f32, rw: f32, rh: f32) -> bool {
+    bw > 0.0 && bh > 0.0 && rw > 0.0 && rh > 0.0 && bx + bw > rx && bx < rx + rw && by + bh > ry && by < ry + rh
+}
+
+@inline
+priv fn sync_fragment_bounds_at(mut bounds: FragmentBounds.SoA, idx: u64, f: Fragment)
+    requires idx < bounds.len()
+{
+    let cols = bounds.view_of_mut()
+    cols.x[idx] = f.rect.x; cols.y[idx] = f.rect.y
+    cols.width[idx] = f.rect.width; cols.height[idx] = f.rect.height
+    cols.box_id[idx] = f.block_id.raw; cols.dom_id[idx] = f.dom_id.raw
+    cols.flags[idx] = frag_flags_of(f.valid, f.visibility_hidden, f.overflow_clips, f.position == .Fixed)
+}
+
+@inline
+priv fn shift_fragment_bounds_at(mut bounds: FragmentBounds.SoA, idx: u64, dx: f32, dy: f32)
+    requires idx < bounds.len()
+{
+    let cols = bounds.view_of_mut()
+    cols.x[idx] += dx; cols.y[idx] += dy
+}
+
+priv fn clone_fragment_bounds(src: FragmentBounds.SoA) -> FragmentBounds.SoA {
+    let n = src.len()
+    let out = FragmentBounds.SoA.with_capacity(n)
+    let cols = src.view_of()
+    for i in 0..n {
+        out.push(FragmentBounds {
+            x: cols.x[i], y: cols.y[i], width: cols.width[i], height: cols.height[i],
+            box_id: cols.box_id[i], dom_id: cols.dom_id[i], flags: cols.flags[i],
+        })
+    }
+    out
+}
+
+/// Bitflags tracking per-node layout invalidation damage (Servo / LayoutNG pattern).
+pub const DAMAGE_NONE: u8 = 0
+pub const DAMAGE_PAINT_ONLY: u8 = 1
+pub const DAMAGE_CHILD_LAYOUT: u8 = 2
+pub const DAMAGE_SELF_GEOMETRY: u8 = 4
+pub const DAMAGE_FULL_SUBTREE: u8 = 8
+
+@derive(Copy, Eq, Show)
+pub struct Damage { pub bits: u8 = 0 }
+
+@inline
+pub fn Damage.none() -> Damage { Damage { bits: DAMAGE_NONE } }
+@inline
+pub fn Damage.paint_only() -> Damage { Damage { bits: DAMAGE_PAINT_ONLY } }
+@inline
+pub fn Damage.child_layout() -> Damage { Damage { bits: DAMAGE_CHILD_LAYOUT } }
+@inline
+pub fn Damage.self_geometry() -> Damage { Damage { bits: DAMAGE_SELF_GEOMETRY } }
+@inline
+pub fn Damage.full_subtree() -> Damage { Damage { bits: DAMAGE_FULL_SUBTREE } }
+@inline
+pub fn Damage.is_none(d: Damage) -> bool { d.bits == DAMAGE_NONE }
+@inline
+pub fn Damage.is_paint_only(d: Damage) -> bool { d.bits == DAMAGE_PAINT_ONLY }
+@inline
+pub fn Damage.needs_layout(d: Damage) -> bool { (d.bits & (DAMAGE_CHILD_LAYOUT | DAMAGE_SELF_GEOMETRY | DAMAGE_FULL_SUBTREE)) != 0 }
+@inline
+pub fn Damage.has_self_or_full(d: Damage) -> bool { (d.bits & (DAMAGE_SELF_GEOMETRY | DAMAGE_FULL_SUBTREE)) != 0 }
+@inline
+pub fn Damage.union(a: Damage, b: Damage) -> Damage { Damage { bits: a.bits | b.bits } }
+
+/// Per-node layout constraint signature `(avail_w, avail_h, containing_block, style_hash, dom_version)`.
+@derive(Copy, Eq, Show)
+pub struct ConstraintSignature {
+    pub avail_w: f32 = 0.0, pub avail_h: f32 = -1.0, pub cb_w: f32 = 0.0, pub cb_h: Option<f32> = .None,
+    pub forced_w: Option<f32> = .None, pub forced_h: Option<f32> = .None, pub forced_h_definite: bool = false,
+    pub is_bfc: bool = false, pub cb_is_vert: bool = false, pub style_hash: u64 = 0, pub dom_version: u64 = 0,
+}
+
+/// Immutable published geometry fragment for a laid-out box.
+@derive(Eq, Show)
+pub struct Fragment {
+    pub id: FragId = FragId { raw: 0 }, pub block_id: BlockId = BlockId { raw: 0 }
+    pub dom_id: web_html.NodeId = web_html.NodeId { raw: 0 }, pub parent: Option<FragId> = .None
+    pub child_start: u32 = 0, pub child_count: u32 = 0
+    pub rect: Rect = Rect {}, pub content_rect: Rect = Rect {}, pub subtree_bounds: Rect = Rect {}
+    pub padding: css.Edges = css.Edges {}
+    pub border_left: f32 = 0.0, pub border_top: f32 = 0.0, pub border_right: f32 = 0.0, pub border_bottom: f32 = 0.0
+    pub origin_x: f32 = 0.0, pub origin_y: f32 = 0.0, pub normal_bottom: f32 = 0.0, pub collapsed_mb: f32 = 0.0
+    pub pending_dx: f32 = 0.0, pub pending_dy: f32 = 0.0
+    pub position: css.Position = .Static, pub overflow_clips: bool = false, pub visibility_hidden: bool = false
+    pub is_root_or_body: bool = false, pub is_offset_parent: bool = false, pub is_table_op: bool = false
+    pub valid: bool = false, pub signature: ConstraintSignature = ConstraintSignature {}
+}
+
+/// Immutable, published flat-arena `FragmentTree` with O(1) `node_to_frag` lookup
+/// and dense `@derive(std.SoA)` `bounds` columns for linear culling and hit-testing.
+pub struct FragmentTree {
+    pub fragments: Vec<Fragment> = [], pub bounds: FragmentBounds.SoA = FragmentBounds.SoA.new()
+    pub paint_order: Vec<u32> = [], pub root_frags: Vec<FragId> = [], pub child_ids: Vec<FragId> = []
+    pub node_to_frag: Vec<u32> = [], pub block_to_frag: Vec<u32> = []
+    pub viewport_width: f32 = 0.0, pub viewport_height: f32 = 0.0, pub content_height: f32 = 0.0
+    pub dom_version: u64 = 0, pub has_pending_shifts: bool = false
+    pub reused_subtrees: u64 = 0, pub relaid_out_blocks: u64 = 0
+    priv doc_snapshot: Option<DisplayDoc> = .None, priv inc_snapshot: Option<RetainedIncrementalSnapshot> = .None
+}
+
+/// Selects full layout-with-snapshot vs geometry-only headless layout.
+@derive(Copy, Eq, Show)
+pub enum LayoutMode { Full, HeadlessNoPaint }
+
+/// Options for `layout_document_with_options` and `IncrementalLayoutState.layout_with_options`.
+@derive(Copy, Eq, Show)
+pub struct LayoutOptions {
+    pub mode: LayoutMode = .Full,
+}
+
+pub fn LayoutOptions.default() -> LayoutOptions { LayoutOptions {} }
+pub fn LayoutOptions.headless_no_paint() -> LayoutOptions { LayoutOptions { mode: .HeadlessNoPaint } }
+
+/// Telemetry returned by incremental/cached layout passes.
+@derive(Copy, Eq, Show)
+pub struct PassStats {
+    pub reused_subtrees: u64 = 0, pub relaid_out_blocks: u64 = 0, pub paint_only_skips: u64 = 0,
+    pub full_rebuilds: u64 = 0, pub cache_hits: u64 = 0, pub cache_misses: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CacheStats { pub hits: u64 = 0, pub misses: u64 = 0 }
+
+/// Persistent cross-frame layout cache holding both the per-pass Taffy 9-slot/intrinsic caches
+/// and the separated Box Tree + Damage Bitflags + published `FragmentTree` for O(1) incremental reuse.
+pub struct Cache {
+    priv enabled: bool = true, priv node_count: u64 = 0
+    priv slot_idx: Vec<u32> = [], priv slot_pool: Vec<CacheEntry> = []
+    priv intrinsic_valid: Vec<bool> = [], priv intrinsic_vals: Vec<IntrinsicWidths> = []
+    priv intrinsic_content_valid: Vec<bool> = [], priv intrinsic_content_vals: Vec<IntrinsicWidths> = []
+    priv record_grid_tracks: bool = false, priv grid_tracks: Vec<GridTrackMetrics> = []
+    priv subgrid_stack: Vec<SubgridInheritance> = []
+    priv record_table_rects: bool = false, priv table_extra_rects: Vec<TableExtraDomRect> = []
+    priv table_intrinsic_pct_mode: bool = false, priv stats: CacheStats = CacheStats {}
+    priv initialized: bool = false, priv record_fragments: bool = false, priv inc_active: bool = false
+    priv skip_paint_order: bool = false, priv dom_style_hashes: Option<Vec<u64>> = .None
+    priv keep_all_elements: bool = false, priv dom_node_count: u64 = 0, priv dom_version: u64 = 0
+    priv viewport_width: f32 = 0.0, priv viewport_height: f32 = 0.0, priv content_height: f32 = 0.0
+    priv url: Option<std.url.Url> = .None, priv title: str = "", priv canvas_background: Option<css.Rgba> = .None
+    priv font_metrics: FontMetricsSpec = FontMetricsSpec {}
+    pub measurer: TextMeasurer = TextMeasurer.new(), priv measurer_dirty: bool = false
+    priv html_opt: Option<web_html.NodeId> = .None, priv body_opt: Option<web_html.NodeId> = .None
+    priv root_cb_rtl: bool = false, priv root_cb_vert: bool = false
+    priv root_blocks: Vec<BlockId> = [], priv blocks: Vec<BlockNode> = [], priv extras: Option<LayoutExtras> = .None
+    priv links: Vec<LinkSummary> = [], priv anchors: Vec<AnchorEntry> = [], priv images: Vec<ImageMeta> = []
+    priv svg_count: u64 = 0, priv canvas_count: u64 = 0, priv form_controls: Vec<FormControlMeta> = []
+    priv parent_of_block: Vec<u32> = [], priv dom_to_block: Vec<u32> = []
+    priv damage: Vec<u8> = [], priv style_hashes: Vec<u64> = []
+    priv subtree_has_abs: Vec<bool> = [], priv subtree_has_fixed: Vec<bool> = []
+    priv subtree_has_escaping_oof: Vec<bool> = [], priv subtree_has_float: Vec<bool> = []
+    priv dirty_list: Vec<u32> = []
+    pub tree: FragmentTree = FragmentTree {}, pub last_pass: PassStats = PassStats {}
+}
+
+pub fn Cache.new() -> Cache { Cache {} }
+
+/// Mark the attached TextMeasurer as changed so the next pass rebuilds the layout tree.
+pub fn Cache.mark_measurer_dirty(mut c: Cache) { c.measurer_dirty = true }
+
+@overflow(wrap)
+@inline
+priv fn mix_hash_u64(h: u64, v: u64) -> u64 { (h ^ v) * 0x100000001B3u64 }
+
+@overflow(wrap)
+@inline
+priv fn f32_hash_bits(v: f32) -> u64 {
+    if v == 0.0 { 0u64 } else {
+        let neg: u64 = if v < 0.0 { 1u64 } else { 0u64 }
+        let av = if v < 0.0 { -v } else { v }
+        ((av * 1024.0).to_u64() << 1) | neg
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn opt_f32_hash(o: Option<f32>) -> u64 {
+    match o { .Some(v) => 0x9E3779B97F4A7C15u64 ^ f32_hash_bits(v), .None => 0x517CC1B727220A95u64 }
+}
+
+@overflow(wrap)
+priv fn mix_edges_hash(h: u64, e: css.Edges) -> u64 {
+    let cur = mix_hash_u64(h, f32_hash_bits(e.top))
+    cur = mix_hash_u64(cur, f32_hash_bits(e.right))
+    cur = mix_hash_u64(cur, f32_hash_bits(e.bottom))
+    mix_hash_u64(cur, f32_hash_bits(e.left))
+}
+
+/// Fast deterministic hash over all geometry-affecting fields of `css.ComputedStyle`.
+pub fn hash_computed_style(st: css.ComputedStyle) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    let disp_tag: u64 = match st.display { .Block => 1u64, .Inline => 2u64, .Flex => 3u64, .None => 4u64 }
+    let pos_tag: u64 = match st.position { .Static => 1u64, .Relative => 2u64, .Absolute => 3u64, .Fixed => 4u64, .Sticky => 5u64 }
+    let flt_tag: u64 = match st.float_mode { .None => 0u64, .Left => 1u64, .Right => 2u64 }
+    let clr_tag: u64 = match st.clear_mode { .None => 0u64, .Left => 1u64, .Right => 2u64, .Both => 3u64 }
+    let ov_tag: u64 = match st.overflow { .Visible => 0u64, .Hidden => 1u64, .Scroll => 2u64, .Auto => 3u64 }
+    let wm_tag: u64 = match st.writing_mode { .HorizontalTb => 0u64, .VerticalRl => 1u64, .VerticalLr => 2u64 }
+    let flags: u64 = disp_tag | (pos_tag << 4) | (flt_tag << 8) | (clr_tag << 11) | (ov_tag << 14) | (wm_tag << 17)
+        | (if st.flex_direction == .Row { 1u64 << 20 } else { 0u64 }) | (if st.box_sizing == .BorderBox { 1u64 << 21 } else { 0u64 })
+        | (if st.direction == .Rtl { 1u64 << 22 } else { 0u64 }) | (if st.flex_wrap { 1u64 << 23 } else { 0u64 })
+        | (if st.flex_reverse { 1u64 << 24 } else { 0u64 }) | (if st.flex_wrap_reverse { 1u64 << 25 } else { 0u64 })
+        | (if st.inline_flex { 1u64 << 26 } else { 0u64 }) | (if st.inline_grid { 1u64 << 27 } else { 0u64 })
+        | (if st.border_collapse { 1u64 << 28 } else { 0u64 }) | (if st.visibility_collapse { 1u64 << 29 } else { 0u64 })
+        | (if st.clip_zero { 1u64 << 30 } else { 0u64 }) | (if st.nowrap { 1u64 << 31 } else { 0u64 })
+        | (if st.preserve_ws { 1u64 << 32 } else { 0u64 }) | (if st.monospace { 1u64 << 33 } else { 0u64 })
+        | (if st.ahem { 1u64 << 34 } else { 0u64 }) | (if st.break_word { 1u64 << 35 } else { 0u64 })
+        | (if st.break_all { 1u64 << 36 } else { 0u64 }) | (if st.margin_left_auto { 1u64 << 37 } else { 0u64 })
+        | (if st.margin_right_auto { 1u64 << 38 } else { 0u64 }) | (if st.margin_top_auto { 1u64 << 39 } else { 0u64 })
+        | (if st.margin_bottom_auto { 1u64 << 40 } else { 0u64 }) | (if st.has_transform { 1u64 << 41 } else { 0u64 })
+        | (if st.table_layout_fixed { 1u64 << 42 } else { 0u64 }) | (if st.font_weight == .Bold { 1u64 << 43 } else { 0u64 })
+    h = mix_hash_u64(h, flags)
+    for ov in [st.width, st.height, st.min_width, st.max_width, st.min_height, st.max_height, st.width_percent, st.height_percent, st.top, st.right, st.bottom, st.left, st.flex_basis, st.flex_basis_percent] {
+        h = mix_hash_u64(h, opt_f32_hash(ov))
+    }
+    h = mix_edges_hash(mix_edges_hash(h, st.margin), st.padding)
+    for fv in [st.border_width, st.border_top_width, st.border_right_width, st.border_bottom_width, st.border_left_width, st.font_size, st.line_height, st.gap, st.flex_grow, st.flex_shrink, st.translate_x, st.translate_y, st.translate_x_pct, st.translate_y_pct] {
+        h = mix_hash_u64(h, f32_hash_bits(fv))
+    }
+    h = mix_hash_u64(h, st.grid_columns.to_u64())
+    h = mix_hash_u64(h, st.grid_col_tracks.len())
+    h = mix_hash_u64(h, st.grid_row_tracks.len())
+    mix_hash_u64(h, st.flex_order.to_u64())
+}
+
+/// Classify the minimal `Damage` required when transitioning from `old_st` to `new_st`.
+pub fn classify_style_damage(old_st: css.ComputedStyle, new_st: css.ComputedStyle) -> Damage {
+    if old_st == new_st { return Damage.none() }
+    let geom_same = old_st.display == new_st.display && old_st.flex_direction == new_st.flex_direction
+        && old_st.border_width == new_st.border_width && old_st.border_top_width == new_st.border_top_width
+        && old_st.border_right_width == new_st.border_right_width && old_st.border_bottom_width == new_st.border_bottom_width
+        && old_st.border_left_width == new_st.border_left_width && old_st.font_size == new_st.font_size
+        && old_st.line_height == new_st.line_height && old_st.font_weight == new_st.font_weight
+        && old_st.monospace == new_st.monospace && old_st.ahem == new_st.ahem && old_st.preserve_ws == new_st.preserve_ws
+        && old_st.text_align == new_st.text_align && old_st.margin == new_st.margin && old_st.padding == new_st.padding
+        && old_st.gap == new_st.gap && old_st.width == new_st.width && old_st.max_width == new_st.max_width
+        && old_st.flex_wrap == new_st.flex_wrap && old_st.flex_grow == new_st.flex_grow
+        && old_st.justify_content == new_st.justify_content && old_st.align_items == new_st.align_items
+        && old_st.grid_columns == new_st.grid_columns && old_st.height == new_st.height
+        && old_st.min_width == new_st.min_width && old_st.min_height == new_st.min_height
+        && old_st.max_height == new_st.max_height && old_st.position == new_st.position
+        && old_st.top == new_st.top && old_st.right == new_st.right && old_st.bottom == new_st.bottom && old_st.left == new_st.left
+        && old_st.float_mode == new_st.float_mode && old_st.clear_mode == new_st.clear_mode
+        && old_st.overflow == new_st.overflow && old_st.box_sizing == new_st.box_sizing
+        && old_st.text_transform == new_st.text_transform && old_st.aspect_ratio == new_st.aspect_ratio
+        && old_st.break_word == new_st.break_word && old_st.break_all == new_st.break_all
+        && old_st.before_content == new_st.before_content && old_st.after_content == new_st.after_content
+        && old_st.width_mode == new_st.width_mode && old_st.height_mode == new_st.height_mode
+        && old_st.width_percent == new_st.width_percent && old_st.height_percent == new_st.height_percent
+        && old_st.fit_content_width == new_st.fit_content_width && old_st.fit_content_height == new_st.fit_content_height
+        && old_st.min_width_mode == new_st.min_width_mode && old_st.max_width_mode == new_st.max_width_mode
+        && old_st.min_height_mode == new_st.min_height_mode && old_st.max_height_mode == new_st.max_height_mode
+        && old_st.grid_col_tracks == new_st.grid_col_tracks && old_st.grid_row_tracks == new_st.grid_row_tracks
+        && old_st.grid_col_start == new_st.grid_col_start && old_st.grid_col_end == new_st.grid_col_end
+        && old_st.grid_col_span == new_st.grid_col_span && old_st.grid_row_start == new_st.grid_row_start
+        && old_st.grid_row_end == new_st.grid_row_end && old_st.grid_row_span == new_st.grid_row_span
+        && old_st.align_self == new_st.align_self && old_st.align_content == new_st.align_content
+        && old_st.flex_shrink == new_st.flex_shrink && old_st.flex_basis == new_st.flex_basis
+        && old_st.flex_basis_percent == new_st.flex_basis_percent && old_st.flex_basis_mode == new_st.flex_basis_mode
+        && old_st.margin_left_auto == new_st.margin_left_auto && old_st.margin_right_auto == new_st.margin_right_auto
+        && old_st.margin_auto_x == new_st.margin_auto_x && old_st.margin_top_auto == new_st.margin_top_auto
+        && old_st.margin_bottom_auto == new_st.margin_bottom_auto && old_st.clip_zero == new_st.clip_zero
+        && old_st.translate_x == new_st.translate_x && old_st.translate_x_pct == new_st.translate_x_pct
+        && old_st.translate_y == new_st.translate_y && old_st.translate_y_pct == new_st.translate_y_pct
+        && old_st.nowrap == new_st.nowrap && old_st.direction == new_st.direction && old_st.writing_mode == new_st.writing_mode
+        && old_st.flex_reverse == new_st.flex_reverse && old_st.flex_wrap_reverse == new_st.flex_wrap_reverse
+        && old_st.flex_order == new_st.flex_order && old_st.inline_flex == new_st.inline_flex
+        && old_st.inline_grid == new_st.inline_grid && old_st.row_gap == new_st.row_gap && old_st.column_gap == new_st.column_gap
+        && old_st.justify_content_kw == new_st.justify_content_kw && old_st.align_items_kw == new_st.align_items_kw
+        && old_st.align_self_kw == new_st.align_self_kw && old_st.justify_self_kw == new_st.justify_self_kw
+        && old_st.zoom == new_st.zoom && old_st.table_display == new_st.table_display
+        && old_st.table_layout_fixed == new_st.table_layout_fixed && old_st.visibility_collapse == new_st.visibility_collapse
+        && old_st.has_author_box_sizing == new_st.has_author_box_sizing && old_st.has_transform == new_st.has_transform
+        && old_st.has_filter == new_st.has_filter && old_st.has_backdrop_filter == new_st.has_backdrop_filter
+        && old_st.has_perspective == new_st.has_perspective && old_st.will_change_cb == new_st.will_change_cb
+        && old_st.border_collapse == new_st.border_collapse && old_st.caption_side_bottom == new_st.caption_side_bottom
+        && old_st.border_spacing_h == new_st.border_spacing_h && old_st.border_spacing_v == new_st.border_spacing_v
+    if geom_same { Damage.paint_only() } else { Damage { bits: DAMAGE_SELF_GEOMETRY | DAMAGE_FULL_SUBTREE } }
+}
+
+priv fn style_requires_box_rebuild(old_st: css.ComputedStyle, new_st: css.ComputedStyle) -> bool {
+    (old_st.display == .None) != (new_st.display == .None)
+        || (old_st.display == .Flex) != (new_st.display == .Flex)
+        || (old_st.flex_direction == .Row) != (new_st.flex_direction == .Row)
+        || old_st.table_display != new_st.table_display
+        || old_st.inline_flex != new_st.inline_flex || old_st.inline_grid != new_st.inline_grid
+        || (old_st.position == .Absolute || old_st.position == .Fixed) != (new_st.position == .Absolute || new_st.position == .Fixed)
+        || old_st.float_mode != new_st.float_mode
+        || old_st.before_content != new_st.before_content || old_st.after_content != new_st.after_content
+        || old_st.has_transform != new_st.has_transform || old_st.has_filter != new_st.has_filter
+        || old_st.has_backdrop_filter != new_st.has_backdrop_filter || old_st.has_perspective != new_st.has_perspective
+        || old_st.will_change_cb != new_st.will_change_cb
+        || old_st.text_transform != new_st.text_transform || old_st.preserve_ws != new_st.preserve_ws
+}
+
+@inline
+priv fn union_rect(a: Rect, b: Rect) -> Rect {
+    if a.width <= 0.0 && a.height <= 0.0 { return b }
+    if b.width <= 0.0 && b.height <= 0.0 { return a }
+    let x0 = f32_min(a.x, b.x)
+    let y0 = f32_min(a.y, b.y)
+    Rect { x: x0, y: y0, width: f32_max(f32_max(a.x + a.width, b.x + b.width) - x0, 0.0), height: f32_max(f32_max(a.y + a.height, b.y + b.height) - y0, 0.0) }
+}
+
+@inline
+priv fn point_in_frag_rect(r: Rect, x: f32, y: f32) -> bool {
+    point_in_bounds(r.x, r.y, r.width, r.height, x, y)
+}
+
+@inline
+priv fn make_content_rect(r: Rect, st: css.ComputedStyle) -> Rect
+    ensures { cr => cr.width >= 0.0 && cr.height >= 0.0 }
+{
+    let (bl, br, bt, bb) = (style_border_left(st), style_border_right(st), style_border_top(st), style_border_bottom(st))
+    let (pl, pr) = (f32_max(st.padding.left, 0.0), f32_max(st.padding.right, 0.0))
+    let (pt, pb) = (f32_max(st.padding.top, 0.0), f32_max(st.padding.bottom, 0.0))
+    Rect { x: r.x + bl + pl, y: r.y + bt + pt, width: f32_max(r.width - bl - br - pl - pr, 0.0), height: f32_max(r.height - bt - bb - pt - pb, 0.0) }
+}
+
+@inline
+priv fn shift_fragment_fields(mut f: Fragment, dx: f32, dy: f32) {
+    f.rect.x += dx; f.rect.y += dy
+    f.content_rect.x += dx; f.content_rect.y += dy
+    f.subtree_bounds.x += dx; f.subtree_bounds.y += dy
+    f.origin_x += dx; f.origin_y += dy
+    f.normal_bottom += dy
+}
+
+@inline
+priv fn frag_ancestor_shift(tree: FragmentTree, fid: FragId) -> (f32, f32)
+    requires fid.raw.to_u64() < tree.fragments.len()
+{
+    if !tree.has_pending_shifts { return (0.0, 0.0) }
+    let fi = fid.index()
+    if !tree.fragments[fi].valid || tree.fragments[fi].position == .Fixed { return (0.0, 0.0) }
+    let dx: f32 = 0.0
+    let dy: f32 = 0.0
+    let cur = tree.fragments[fi].parent
+    let guard: u32 = 0
+    while cur is .Some(pid) && guard < 256 {
+        let pi = pid.index()
+        dx += tree.fragments[pi].pending_dx; dy += tree.fragments[pi].pending_dy
+        if tree.fragments[pi].position == .Fixed { break }
+        cur = tree.fragments[pi].parent
+        guard += 1
+    }
+    (dx, dy)
+}
+
+@inline
+priv fn frag_index_for_node(tree: FragmentTree, nid: web_html.NodeId) -> Option<u64> {
+    let ni = nid.index()
+    if ni >= tree.node_to_frag.len() { return .None }
+    let raw = tree.node_to_frag[ni]
+    if raw == NO_FRAG { return .None }
+    let fi = raw.to_u64()
+    if fi >= tree.fragments.len() { .None } else { .Some(fi) }
+}
+
+pub fn FragmentTree.fragment_for_node(tree: FragmentTree, nid: web_html.NodeId) -> Option<Fragment> {
+    let .Some(fi) = frag_index_for_node(tree, nid) else { return .None }
+    let f = tree.fragments[fi]
+    if !tree.has_pending_shifts { return .Some(f) }
+    let (dx, dy) = frag_ancestor_shift(tree, f.id)
+    if dx != 0.0 || dy != 0.0 { shift_fragment_fields(mut f, dx, dy) }
+    .Some(f)
+}
+
+@inline
+pub fn FragmentTree.fragment_at(tree: FragmentTree, fid: FragId) -> Fragment
+    requires fid.raw.to_u64() < tree.fragments.len()
+{ tree.fragments[fid.index()] }
+
+pub fn FragmentTree.bounding_box(tree: FragmentTree, nid: web_html.NodeId) -> Option<Rect> {
+    let .Some(fi) = frag_index_for_node(tree, nid) else { return .None }
+    if !tree.has_pending_shifts {
+        if fi < tree.bounds.len() {
+            let cols = tree.bounds.view_of()
+            return .Some(Rect { x: cols.x[fi], y: cols.y[fi], width: cols.width[fi], height: cols.height[fi] })
+        }
+        return .Some(tree.fragments[fi].rect)
+    }
+    let f = tree.fragments[fi]
+    let (dx, dy) = frag_ancestor_shift(tree, f.id)
+    .Some(Rect { x: f.rect.x + dx, y: f.rect.y + dy, width: f.rect.width, height: f.rect.height })
+}
+
+pub fn FragmentTree.element_box_metrics(tree: FragmentTree, nid: web_html.NodeId) -> Option<ElementBoxMetrics> {
+    let .Some(fi) = frag_index_for_node(tree, nid) else { return .None }
+    let f = tree.fragments[fi]
+    let (dx, dy) = frag_ancestor_shift(tree, f.id)
+    let rx = f.rect.x + dx
+    let ry = f.rect.y + dy
+    let cw = f32_max(f.rect.width - f.border_left - f.border_right, 0.0)
+    let ch = f32_max(f.rect.height - f.border_top - f.border_bottom, 0.0)
+    let (origin_x, origin_y): (f32, f32) = (0.0, 0.0)
+    if f.is_root_or_body {
+        origin_x = rx; origin_y = ry
+    } else if f.position != .Fixed {
+        let walk = f.parent
+        let guard: u32 = 0
+        while walk is .Some(pfid) && guard < 128 {
+            let p = tree.fragments[pfid.index()]
+            if p.is_root_or_body || p.is_offset_parent || (f.position == .Static && p.is_table_op) {
+                if !p.is_root_or_body || p.position != .Static {
+                    let (pdx, pdy) = frag_ancestor_shift(tree, pfid)
+                    origin_x = p.rect.x + pdx + p.border_left
+                    origin_y = p.rect.y + pdy + p.border_top
+                }
+                break
+            }
+            walk = p.parent
+            guard += 1
+        }
+    }
+    let sb = f.subtree_bounds
+    let sw = if f.child_count > 0 && sb.width > 0.0 { f32_max(cw, (sb.x + dx + sb.width + f32_max(f.padding.right, 0.0)) - (rx + f.border_left)) } else { cw }
+    let sh = if f.child_count > 0 && sb.height > 0.0 { f32_max(ch, (sb.y + dy + sb.height + f32_max(f.padding.bottom, 0.0)) - (ry + f.border_top)) } else { ch }
+    .Some(ElementBoxMetrics {
+        x: rx, y: ry, width: f.rect.width, height: f.rect.height,
+        offset_left: rx - origin_x, offset_top: ry - origin_y, offset_width: f.rect.width, offset_height: f.rect.height,
+        client_left: f.border_left, client_top: f.border_top, client_width: cw, client_height: ch,
+        scroll_width: sw, scroll_height: sh,
+    })
+}
+
+pub fn FragmentTree.metrics_for_all_nodes(tree: FragmentTree) -> Vec<Option<ElementBoxMetrics>> {
+    let n = tree.node_to_frag.len()
+    let out: Vec<Option<ElementBoxMetrics>> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(if tree.node_to_frag[i] == NO_FRAG { .None } else { tree.element_box_metrics(web_html.NodeId { raw: i.to_u32() }) })
+    }
+    out
+}
+
+priv fn hit_test_frag_dfs(tree: FragmentTree, fid: FragId, x: f32, y: f32, acc_dx: f32, acc_dy: f32) -> Option<web_html.NodeId> {
+    let fi = fid.index()
+    if fi >= tree.fragments.len() { return .None }
+    let r = Rect {
+        x: tree.fragments[fi].rect.x + acc_dx, y: tree.fragments[fi].rect.y + acc_dy,
+        width: tree.fragments[fi].rect.width, height: tree.fragments[fi].rect.height,
+    }
+    if tree.fragments[fi].overflow_clips && !point_in_frag_rect(r, x, y) { return .None }
+    if tree.fragments[fi].subtree_bounds.width > 0.0 && tree.fragments[fi].subtree_bounds.height > 0.0 {
+        let sb = Rect {
+            x: tree.fragments[fi].subtree_bounds.x + acc_dx, y: tree.fragments[fi].subtree_bounds.y + acc_dy,
+            width: tree.fragments[fi].subtree_bounds.width, height: tree.fragments[fi].subtree_bounds.height,
+        }
+        if !point_in_frag_rect(sb, x, y) && !point_in_frag_rect(r, x, y) { return .None }
+    }
+    if tree.fragments[fi].child_count > 0 {
+        let c0 = tree.fragments[fi].child_start.to_u64()
+        let k = c0 + tree.fragments[fi].child_count.to_u64()
+        let (next_dx, next_dy) = (acc_dx + tree.fragments[fi].pending_dx, acc_dy + tree.fragments[fi].pending_dy)
+        while k > c0 {
+            k -= 1
+            let cfid = tree.child_ids[k]
+            let is_fixed = tree.fragments[cfid.index()].position == .Fixed
+            if hit_test_frag_dfs(tree, cfid, x, y, if is_fixed { 0.0 } else { next_dx }, if is_fixed { 0.0 } else { next_dy }) is .Some(hit) {
+                return .Some(hit)
+            }
+        }
+    }
+    if !tree.fragments[fi].visibility_hidden && tree.fragments[fi].dom_id.raw > 0 && point_in_frag_rect(r, x, y) { .Some(tree.fragments[fi].dom_id) } else { .None }
+}
+
+pub fn FragmentTree.hit_test(tree: FragmentTree, x: f32, y: f32) -> Option<web_html.NodeId> {
+    let k = tree.root_frags.len()
+    while k > 0 {
+        k -= 1
+        if hit_test_frag_dfs(tree, tree.root_frags[k], x, y, 0.0, 0.0) is .Some(hit) { return .Some(hit) }
+    }
+    .None
+}
+
+@cold
+priv fn query_fragments_in_rect_slow(tree: FragmentTree, rx: f32, ry: f32, rw: f32, rh: f32, mut out: Vec<FragId>) {
+    for i in 0..tree.fragments.len() {
+        let f = tree.fragments[i]
+        if !f.valid { continue }
+        let (dx, dy) = frag_ancestor_shift(tree, f.id)
+        if bounds_overlaps_rect(f.rect.x + dx, f.rect.y + dy, f.rect.width, f.rect.height, rx, ry, rw, rh) { out.push(f.id) }
+    }
+}
+
+pub fn FragmentTree.query_fragments_in_rect(tree: FragmentTree, rx: f32, ry: f32, rw: f32, rh: f32, mut out: Vec<FragId>) {
+    out.clear()
+    if rw <= 0.0 || rh <= 0.0 { return }
+    if tree.has_pending_shifts || tree.bounds.len() != tree.fragments.len() {
+        query_fragments_in_rect_slow(tree, rx, ry, rw, rh, mut out)
+        return
+    }
+    let cols = tree.bounds.view_of()
+    for i in 0..cols.x.len {
+        if (cols.flags[i] & FRAG_FLAG_VALID) != 0u8 && bounds_overlaps_rect(cols.x[i], cols.y[i], cols.width[i], cols.height[i], rx, ry, rw, rh) {
+            out.push(FragId { raw: i.to_u32() })
+        }
+    }
+}
+
+@cold
+priv fn query_dirty_boxes_in_rect_slow(tree: FragmentTree, rx: f32, ry: f32, rw: f32, rh: f32, mut out: Vec<BlockId>) {
+    for i in 0..tree.fragments.len() {
+        let f = tree.fragments[i]
+        if !f.valid { continue }
+        let (dx, dy) = frag_ancestor_shift(tree, f.id)
+        if bounds_overlaps_rect(f.rect.x + dx, f.rect.y + dy, f.rect.width, f.rect.height, rx, ry, rw, rh) { out.push(f.block_id) }
+    }
+}
+
+pub fn FragmentTree.query_dirty_boxes_in_rect(tree: FragmentTree, rx: f32, ry: f32, rw: f32, rh: f32, mut out: Vec<BlockId>) {
+    out.clear()
+    if rw <= 0.0 || rh <= 0.0 { return }
+    if tree.has_pending_shifts || tree.bounds.len() != tree.fragments.len() {
+        query_dirty_boxes_in_rect_slow(tree, rx, ry, rw, rh, mut out)
+        return
+    }
+    let cols = tree.bounds.view_of()
+    for i in 0..cols.x.len {
+        if (cols.flags[i] & FRAG_FLAG_VALID) != 0u8 && bounds_overlaps_rect(cols.x[i], cols.y[i], cols.width[i], cols.height[i], rx, ry, rw, rh) {
+            out.push(BlockId { raw: cols.box_id[i] })
+        }
+    }
+}
+
+@inline
+priv fn soa_ancestors_allow_point(tree: FragmentTree, fi: u64, x: f32, y: f32) -> bool
+    requires fi < tree.fragments.len() && tree.bounds.len() == tree.fragments.len()
+{
+    let cols = tree.bounds.view_of()
+    let cur = tree.fragments[fi].parent
+    let guard: u32 = 0
+    while cur is .Some(pfid) && guard < 256 {
+        let pi = pfid.index()
+        if (cols.flags[pi] & FRAG_FLAG_CLIPS) != 0u8 && !point_in_bounds(cols.x[pi], cols.y[pi], cols.width[pi], cols.height[pi], x, y) {
+            return false
+        }
+        cur = tree.fragments[pi].parent
+        guard += 1
+    }
+    true
+}
+
+pub fn FragmentTree.hit_test_point_soa(tree: FragmentTree, x: f32, y: f32) -> Option<web_html.NodeId> {
+    if tree.has_pending_shifts || tree.bounds.len() != tree.fragments.len() || tree.paint_order.is_empty() {
+        return tree.hit_test(x, y)
+    }
+    let cols = tree.bounds.view_of()
+    let k = tree.paint_order.len()
+    while k > 0 {
+        k -= 1
+        let fi = tree.paint_order[k].to_u64()
+        let dom_raw = cols.dom_id[fi]
+        if (cols.flags[fi] & FRAG_FLAG_HIDDEN) != 0u8 || dom_raw == 0u32 { continue }
+        if point_in_bounds(cols.x[fi], cols.y[fi], cols.width[fi], cols.height[fi], x, y) && soa_ancestors_allow_point(tree, fi, x, y) {
+            return .Some(web_html.NodeId { raw: dom_raw })
+        }
+    }
+    .None
+}
+
+@inline
+priv fn shift_single_block_own(mut blocks: Vec<BlockNode>, idx: u64, dx: f32, dy: f32)
+    requires idx < blocks.len()
+{
+    blocks[idx].rect.x = (blocks[idx].rect.x.to_f64() + dx.to_f64()).to_f32()
+    blocks[idx].rect.y = (blocks[idx].rect.y.to_f64() + dy.to_f64()).to_f32()
+    let dy64 = dy.to_f64()
+    for i in 0..blocks[idx].lines.len() { blocks[idx].lines[i].y = (blocks[idx].lines[i].y.to_f64() + dy64).to_f32() }
+    for i in 0..blocks[idx].link_boxes.len() { blocks[idx].link_boxes[i].rect.x += dx; blocks[idx].link_boxes[i].rect.y += dy }
+    for i in 0..blocks[idx].inline_bg_boxes.len() { blocks[idx].inline_bg_boxes[i].rect.x += dx; blocks[idx].inline_bg_boxes[i].rect.y += dy }
+}
+
+priv fn push_down_pending_shift(mut blocks: Vec<BlockNode>, mut tree: FragmentTree, idx: u64)
+    requires idx < tree.fragments.len()
+{
+    let (pdx, pdy) = (tree.fragments[idx].pending_dx, tree.fragments[idx].pending_dy)
+    if pdx == 0.0 && pdy == 0.0 { return }
+    tree.fragments[idx].pending_dx = 0.0
+    tree.fragments[idx].pending_dy = 0.0
+    let c0 = tree.fragments[idx].child_start.to_u64()
+    let c1 = c0 + tree.fragments[idx].child_count.to_u64()
+    for k in c0..c1 {
+        let ci = tree.child_ids[k].index()
+        if blocks[ci].style.position == .Fixed { continue }
+        if tree.fragments[ci].valid {
+            shift_single_block_own(mut blocks, ci, pdx, pdy)
+            shift_fragment_fields(mut tree.fragments[ci], pdx, pdy)
+            if ci < tree.bounds.len() { shift_fragment_bounds_at(mut tree.bounds, ci, pdx, pdy) }
+        }
+        if tree.fragments[ci].child_count > 0 {
+            tree.fragments[ci].pending_dx += pdx
+            tree.fragments[ci].pending_dy += pdy
+        }
+    }
+}
+
+priv fn flush_pending_subtree(mut blocks: Vec<BlockNode>, mut tree: FragmentTree, idx: u64)
+    requires idx < tree.fragments.len()
+{
+    if tree.fragments[idx].child_count == 0 { return }
+    if tree.fragments[idx].pending_dx != 0.0 || tree.fragments[idx].pending_dy != 0.0 {
+        push_down_pending_shift(mut blocks, mut tree, idx)
+    }
+    let c0 = tree.fragments[idx].child_start.to_u64()
+    let c1 = c0 + tree.fragments[idx].child_count.to_u64()
+    for k in c0..c1 {
+        let ci = tree.child_ids[k].index()
+        if tree.fragments[ci].child_count > 0 { flush_pending_subtree(mut blocks, mut tree, ci) }
+    }
+}
+
+priv fn flush_all_pending_shifts(mut blocks: Vec<BlockNode>, mut tree: FragmentTree) {
+    if !tree.has_pending_shifts { return }
+    for ri in 0..tree.root_frags.len() { flush_pending_subtree(mut blocks, mut tree, tree.root_frags[ri].index()) }
+    tree.has_pending_shifts = false
+}
+
+priv fn sync_fragment_subtree_shift(mut tree: FragmentTree, idx: u64, dx: f32, dy: f32)
+    requires idx < tree.fragments.len()
+{
+    if dx == 0.0 && dy == 0.0 { return }
+    if tree.fragments[idx].valid {
+        shift_fragment_fields(mut tree.fragments[idx], dx, dy)
+        if idx < tree.bounds.len() { shift_fragment_bounds_at(mut tree.bounds, idx, dx, dy) }
+    }
+    let c0 = tree.fragments[idx].child_start.to_u64()
+    let c1 = c0 + tree.fragments[idx].child_count.to_u64()
+    for k in c0..c1 {
+        let ci = tree.child_ids[k].index()
+        if tree.fragments[ci].position != .Fixed { sync_fragment_subtree_shift(mut tree, ci, dx, dy) }
+    }
+}
+
+@inline
+priv fn try_reuse_cached_fragment(
+    mut blocks: Vec<BlockNode>, mut cache: Cache, bid: BlockId, x: f32, box_y: f32, avail_width: f32,
+    forced_width: Option<f32>, forced_height: Option<f32>, forced_h_definite: bool, cb_w: f32,
+    cb_h: Option<f32>, is_bfc: bool, cb_is_vert: bool,
+) -> Option<BlockSolveResult> {
+    if !cache.inc_active || cache.record_grid_tracks || cache.record_table_rects
+        || !cache.subgrid_stack.is_empty() || cache.table_intrinsic_pct_mode
+    { return .None }
+    let idx = bid.index()
+    if idx >= cache.tree.fragments.len() { return .None }
+    if (cache.damage[idx] & (DAMAGE_CHILD_LAYOUT | DAMAGE_SELF_GEOMETRY | DAMAGE_FULL_SUBTREE)) != 0 {
+        if cache.tree.fragments[idx].pending_dx != 0.0 || cache.tree.fragments[idx].pending_dy != 0.0 {
+            push_down_pending_shift(mut blocks, mut cache.tree, idx)
+        }
+        return .None
+    }
+    if cache.subtree_has_escaping_oof[idx] { return .None }
+    let f = cache.tree.fragments[idx]
+    if !f.valid { return .None }
+    let sig = f.signature
+    if sig.avail_w != avail_width || sig.avail_h != (cb_h ?? -1.0) || sig.cb_w != cb_w || sig.cb_h != cb_h
+        || sig.forced_w != forced_width || sig.forced_h != forced_height || sig.forced_h_definite != forced_h_definite
+        || sig.is_bfc != is_bfc || sig.cb_is_vert != cb_is_vert || sig.style_hash != cache.style_hashes[idx]
+    {
+        if cache.tree.fragments[idx].pending_dx != 0.0 || cache.tree.fragments[idx].pending_dy != 0.0 {
+            push_down_pending_shift(mut blocks, mut cache.tree, idx)
+        }
+        return .None
+    }
+    let (dx, dy) = (x - f.origin_x, box_y - f.origin_y)
+    let new_normal_bottom = if blocks[idx].rect.y == f.origin_y && f.normal_bottom == f.origin_y + f.rect.height {
+        box_y + f.rect.height
+    } else { f.normal_bottom + dy }
+    cache.tree.reused_subtrees += 1
+    if dx != 0.0 || dy != 0.0 {
+        shift_single_block_own(mut blocks, idx, dx, dy)
+        shift_fragment_fields(mut cache.tree.fragments[idx], dx, dy)
+        cache.tree.fragments[idx].origin_x = x
+        cache.tree.fragments[idx].origin_y = box_y
+        cache.tree.fragments[idx].normal_bottom = new_normal_bottom
+        if idx < cache.tree.bounds.len() { shift_fragment_bounds_at(mut cache.tree.bounds, idx, dx, dy) }
+        if f.child_count > 0 {
+            cache.tree.fragments[idx].pending_dx += dx
+            cache.tree.fragments[idx].pending_dy += dy
+            cache.tree.has_pending_shifts = true
+        }
+    }
+    .Some(BlockSolveResult { bottom: new_normal_bottom, collapsed_mb: f.collapsed_mb })
+}
+
+priv fn sync_fragment_children_bounds(blocks: Vec<BlockNode>, mut tree: FragmentTree, idx: u64) -> Rect
+    requires idx < blocks.len() && idx < tree.fragments.len()
+{
+    let sb = blocks[idx].rect
+    let c0 = tree.fragments[idx].child_start.to_u64()
+    let c1 = c0 + tree.fragments[idx].child_count.to_u64()
+    for k in c0..c1 {
+        let ci = tree.child_ids[k].index()
+        if tree.fragments[ci].valid {
+            let (sdx, sdy) = (blocks[ci].rect.x - tree.fragments[ci].rect.x, blocks[ci].rect.y - tree.fragments[ci].rect.y)
+            if sdx != 0.0 || sdy != 0.0 { sync_fragment_subtree_shift(mut tree, ci, sdx, sdy) }
+            if blocks[ci].rect.width != tree.fragments[ci].rect.width || blocks[ci].rect.height != tree.fragments[ci].rect.height {
+                tree.fragments[ci].rect.width = blocks[ci].rect.width
+                tree.fragments[ci].rect.height = blocks[ci].rect.height
+                tree.fragments[ci].content_rect = make_content_rect(blocks[ci].rect, blocks[ci].style)
+                tree.fragments[ci].subtree_bounds = union_rect(tree.fragments[ci].subtree_bounds, blocks[ci].rect)
+                if ci < tree.bounds.len() { sync_fragment_bounds_at(mut tree.bounds, ci, tree.fragments[ci]) }
+            }
+            sb = union_rect(sb, tree.fragments[ci].subtree_bounds)
+        } else {
+            sb = union_rect(sb, blocks[ci].rect)
+        }
+    }
+    sb
+}
+
+priv fn record_solved_fragment(
+    blocks: Vec<BlockNode>, mut cache: Cache, bid: BlockId, x: f32, box_y: f32, avail_width: f32,
+    forced_width: Option<f32>, forced_height: Option<f32>, forced_h_definite: bool, cb_w: f32,
+    cb_h: Option<f32>, is_bfc: bool, cb_is_vert: bool, normal_bottom: f32, collapsed_mb: f32,
+) {
+    if !cache.record_fragments || cache.table_intrinsic_pct_mode { return }
+    let idx = bid.index()
+    if idx >= cache.tree.fragments.len() { return }
+    let r = blocks[idx].rect
+    let sb = sync_fragment_children_bounds(blocks, mut cache.tree, idx)
+    let st = blocks[idx].style
+    let shash = if idx < cache.style_hashes.len() { cache.style_hashes[idx] } else { hash_computed_style(st) }
+    cache.tree.fragments[idx].rect = r
+    cache.tree.fragments[idx].content_rect = make_content_rect(r, st)
+    cache.tree.fragments[idx].subtree_bounds = sb
+    cache.tree.fragments[idx].padding = st.padding
+    cache.tree.fragments[idx].border_left = style_border_left(st)
+    cache.tree.fragments[idx].border_top = style_border_top(st)
+    cache.tree.fragments[idx].border_right = style_border_right(st)
+    cache.tree.fragments[idx].border_bottom = style_border_bottom(st)
+    cache.tree.fragments[idx].origin_x = x
+    cache.tree.fragments[idx].origin_y = box_y
+    cache.tree.fragments[idx].normal_bottom = normal_bottom
+    cache.tree.fragments[idx].collapsed_mb = collapsed_mb
+    cache.tree.fragments[idx].pending_dx = 0.0
+    cache.tree.fragments[idx].pending_dy = 0.0
+    cache.tree.fragments[idx].position = st.position
+    cache.tree.fragments[idx].overflow_clips = st.overflow != .Visible
+    cache.tree.fragments[idx].visibility_hidden = st.visibility_hidden
+    cache.tree.fragments[idx].valid = true
+    if idx < cache.tree.bounds.len() { sync_fragment_bounds_at(mut cache.tree.bounds, idx, cache.tree.fragments[idx]) }
+    cache.tree.fragments[idx].signature = ConstraintSignature {
+        avail_w: avail_width, avail_h: cb_h ?? -1.0, cb_w, cb_h, forced_w: forced_width, forced_h: forced_height,
+        forced_h_definite, is_bfc, cb_is_vert, style_hash: shash, dom_version: cache.dom_version,
+    }
+    if idx < cache.damage.len() { cache.damage[idx] = DAMAGE_NONE }
+    cache.tree.relaid_out_blocks += 1
+}
+
+priv fn record_oof_fragment(blocks: Vec<BlockNode>, mut cache: Cache, bid: BlockId) {
+    if !cache.record_fragments { return }
+    let idx = bid.index()
+    if idx >= cache.tree.fragments.len() { return }
+    let r = blocks[idx].rect
+    let sb = sync_fragment_children_bounds(blocks, mut cache.tree, idx)
+    cache.tree.fragments[idx].rect = r
+    cache.tree.fragments[idx].content_rect = make_content_rect(r, blocks[idx].style)
+    cache.tree.fragments[idx].subtree_bounds = sb
+    cache.tree.fragments[idx].pending_dx = 0.0
+    cache.tree.fragments[idx].pending_dy = 0.0
+    cache.tree.fragments[idx].valid = true
+    if idx < cache.tree.bounds.len() { sync_fragment_bounds_at(mut cache.tree.bounds, idx, cache.tree.fragments[idx]) }
+    if idx < cache.damage.len() { cache.damage[idx] = DAMAGE_NONE }
+}
+
+priv fn wire_fragment_parents(mut frags: Vec<Fragment>, child_ids: Vec<FragId>, mut parent_of: Vec<u32>, bn: u64) {
+    for i in 0..bn {
+        let c0 = frags[i].child_start.to_u64()
+        for k in c0..(c0 + frags[i].child_count.to_u64()) {
+            let ci = child_ids[k].index()
+            if ci < bn {
+                frags[ci].parent = .Some(FragId { raw: i.to_u32() })
+                parent_of[ci] = i.to_u32()
+            }
+        }
+    }
+}
+
+priv fn compute_fragment_subtree_flags(
+    blocks: Vec<BlockNode>, extras: LayoutExtras, frags: Vec<Fragment>, child_ids: Vec<FragId>,
+    root_blocks: Vec<BlockId>, mut sub_abs: Vec<bool>, mut sub_fixed: Vec<bool>, mut sub_esc_oof: Vec<bool>,
+    mut sub_float: Vec<bool>, layout_mode: LayoutMode,
+) -> (Vec<FragId>, Vec<u32>) {
+    let bn = blocks.len()
+    let keep_order = layout_mode == .Full
+    let order: Vec<u32> = if keep_order { Vec.with_capacity(bn) } else { [] }
+    let root_frags: Vec<FragId> = Vec.with_capacity(root_blocks.len())
+    for rb in root_blocks { root_frags.push(FragId { raw: rb.raw }) }
+    provide { std.mem.Arena } {
+        let stk = std.slice.new<u32>(bn, 0u32)
+        let ord = std.slice.new<u32>(bn, 0u32)
+        let stk_len: u64 = 0u64
+        let ord_len: u64 = 0u64
+        let rk = root_blocks.len()
+        while rk > 0 { rk -= 1; if stk_len < bn { stk[stk_len] = root_blocks[rk].raw; stk_len += 1 } }
+        while stk_len > 0 {
+            stk_len -= 1
+            let cur = stk[stk_len]
+            if ord_len < bn { ord[ord_len] = cur; ord_len += 1 }
+            if keep_order { order.push(cur) }
+            let ci = cur.to_u64()
+            let c0 = frags[ci].child_start.to_u64()
+            let k = c0 + frags[ci].child_count.to_u64()
+            while k > c0 { k -= 1; if stk_len < bn { stk[stk_len] = child_ids[k].raw; stk_len += 1 } }
+        }
+        let oi = ord_len
+        while oi > 0 {
+            oi -= 1
+            let idx = ord[oi].to_u64()
+            let st = blocks[idx].style
+            let is_fix_cb = is_fixed_cb_style(st, get_layout_extra(extras, blocks[idx].dom_id))
+            let is_abs_cb = st.position != .Static || is_fix_cb
+            let has_abs = st.position == .Absolute
+            let has_fix = st.position == .Fixed
+            let has_flt = st.float_mode != .None
+            let c0 = frags[idx].child_start.to_u64()
+            for k in c0..(c0 + frags[idx].child_count.to_u64()) {
+                let ci = child_ids[k].index()
+                if sub_abs[ci] { has_abs = true }
+                if sub_fixed[ci] { has_fix = true }
+                if sub_float[ci] { has_flt = true }
+            }
+            let esc_abs = has_abs && !is_abs_cb
+            let esc_fix = has_fix && !is_fix_cb
+            sub_abs[idx] = esc_abs || st.position == .Absolute
+            sub_fixed[idx] = esc_fix || st.position == .Fixed
+            sub_esc_oof[idx] = esc_abs || esc_fix
+            sub_float[idx] = has_flt
+        }
+    }
+    (move root_frags, move order)
+}
+
+@inline
+priv fn resolve_block_style_hash(
+    dom_style_hashes: Option<Vec<u64>>, extras: LayoutExtras, dom_id: web_html.NodeId, tag: str, st: css.ComputedStyle,
+) -> u64 {
+    if dom_style_hashes is .Some(hs) && tag != "body" {
+        let idx = dom_id.index()
+        if idx < hs.len() {
+            let has_ov = (!extras.logical_pool.is_empty() && idx < extras.logical_by_dom.len() && extras.logical_by_dom[idx] > 0)
+                || (extras.has_any_line_height_px && idx < extras.line_height_px_by_dom.len() && extras.line_height_px_by_dom[idx] >= 0.0)
+                || (!extras.pool.is_empty() && idx < extras.by_dom.len() && extras.by_dom[idx] > 0
+                    && (extras.pool[(extras.by_dom[idx] - 1).to_u64()].invalid_flex_shorthand
+                        || extras.pool[(extras.by_dom[idx] - 1).to_u64()].flex_basis_is_zero_pct))
+            if !has_ov { return hs[idx] }
+        }
+    }
+    hash_computed_style(st)
+}
+
+priv fn init_fragment_skeleton(
+    blocks: Vec<BlockNode>, extras: LayoutExtras, root_blocks: Vec<BlockId>, dom_len: u64, viewport_width: f32,
+    viewport_height: f32, dom_version: u64, mut cache: Cache,
+) {
+    let bn = blocks.len()
+    let frags: Vec<Fragment> = Vec.with_capacity(bn)
+    let bounds = FragmentBounds.SoA.with_capacity(bn)
+    let child_ids: Vec<FragId> = Vec.with_capacity(bn)
+    let parent_of: Vec<u32> = Vec.with_capacity(bn)
+    let block_to_frag: Vec<u32> = Vec.with_capacity(bn)
+    let damage: Vec<u8> = Vec.with_capacity(bn)
+    let style_hashes: Vec<u64> = Vec.with_capacity(bn)
+    let sub_abs: Vec<bool> = Vec.with_capacity(bn)
+    let sub_fixed: Vec<bool> = Vec.with_capacity(bn)
+    let sub_esc_oof: Vec<bool> = Vec.with_capacity(bn)
+    let sub_float: Vec<bool> = Vec.with_capacity(bn)
+    let node_to_frag: Vec<u32> = Vec.with_capacity(dom_len)
+    let dom_to_block: Vec<u32> = Vec.with_capacity(dom_len)
+    for _ in 0..dom_len { node_to_frag.push(NO_FRAG); dom_to_block.push(NO_FRAG) }
+    for i in 0..bn {
+        let b = blocks[i]
+        let st = b.style
+        let is_top = b.tag == "table" || b.tag == "td" || b.tag == "th"
+            || st.table_display == .Table || st.table_display == .InlineTable || st.table_display == .TableCell
+        let cstart = child_ids.len().to_u32()
+        let ccnt: u32 = match b.kind {
+            .Container { children } | .FlexRow { children } => {
+                for c in children { child_ids.push(FragId { raw: c.raw }) }
+                children.len().to_u32()
+            }
+            _ => 0u32
+        }
+        frags.push(Fragment {
+            id: FragId { raw: i.to_u32() }, block_id: b.id, dom_id: b.dom_id, child_start: cstart, child_count: ccnt,
+            padding: st.padding, border_left: style_border_left(st), border_top: style_border_top(st),
+            border_right: style_border_right(st), border_bottom: style_border_bottom(st),
+            position: st.position, overflow_clips: st.overflow != .Visible, visibility_hidden: st.visibility_hidden,
+            is_root_or_body: b.tag == "body" || b.tag == "html", is_offset_parent: st.position != .Static, is_table_op: is_top,
+        })
+        bounds.push(FragmentBounds {
+            x: 0.0, y: 0.0, width: 0.0, height: 0.0, box_id: b.id.raw, dom_id: b.dom_id.raw,
+            flags: frag_flags_of(false, st.visibility_hidden, st.overflow != .Visible, st.position == .Fixed),
+        })
+        parent_of.push(NO_FRAG); block_to_frag.push(i.to_u32()); damage.push(DAMAGE_FULL_SUBTREE)
+        let style_hash = resolve_block_style_hash(cache.dom_style_hashes, extras, b.dom_id, b.tag, st)
+        style_hashes.push(style_hash)
+        sub_abs.push(st.position == .Absolute); sub_fixed.push(st.position == .Fixed)
+        sub_esc_oof.push(false); sub_float.push(st.float_mode != .None)
+        if !b.tag.starts_with("__") {
+            let di = b.dom_id.index()
+            if di < dom_len { node_to_frag[di] = i.to_u32(); dom_to_block[di] = i.to_u32() }
+        }
+    }
+    wire_fragment_parents(mut frags, child_ids, mut parent_of, bn)
+    let layout_mode: LayoutMode = if cache.skip_paint_order { .HeadlessNoPaint } else { .Full }
+    let (root_frags, paint_order) = compute_fragment_subtree_flags(
+        blocks, extras, frags, child_ids, root_blocks, mut sub_abs, mut sub_fixed, mut sub_esc_oof, mut sub_float, layout_mode,
+    )
+    cache.node_count = bn
+    cache.slot_idx.clear(); cache.slot_pool.clear()
+    cache.intrinsic_valid.clear(); cache.intrinsic_vals.clear()
+    cache.intrinsic_content_valid.clear(); cache.intrinsic_content_vals.clear()
+    cache.parent_of_block = move parent_of; cache.dom_to_block = move dom_to_block
+    cache.damage = move damage; cache.style_hashes = move style_hashes
+    cache.subtree_has_abs = move sub_abs; cache.subtree_has_fixed = move sub_fixed
+    cache.subtree_has_escaping_oof = move sub_esc_oof; cache.subtree_has_float = move sub_float
+    cache.tree = FragmentTree {
+        fragments: move frags, bounds: move bounds, paint_order: move paint_order,
+        root_frags: move root_frags, child_ids: move child_ids, node_to_frag: move node_to_frag,
+        block_to_frag: move block_to_frag, viewport_width, viewport_height, dom_version,
+    }
+}
+
+@inline
+priv fn invalidate_taffy_slot(mut cache: Cache, idx: u64) {
+    if idx < cache.slot_idx.len() && cache.slot_idx[idx] > 0 {
+        let base = (cache.slot_idx[idx] - 1).to_u64() * 9
+        for k in 0..9 { cache.slot_pool[base + k].valid = false }
+    }
+    if idx < cache.intrinsic_valid.len() { cache.intrinsic_valid[idx] = false }
+    if idx < cache.intrinsic_content_valid.len() { cache.intrinsic_content_valid[idx] = false }
+}
+
+priv fn mark_block_damage(mut cache: Cache, bid_raw: u32, dmg: Damage) {
+    let idx = bid_raw.to_u64()
+    if idx >= cache.damage.len() { return }
+    cache.damage[idx] = cache.damage[idx] | dmg.bits
+    if !dmg.needs_layout() { return }
+    invalidate_taffy_slot(mut cache, idx)
+    let cur = cache.parent_of_block[idx]
+    let guard: u32 = 0
+    while cur != NO_FRAG && guard < 256 {
+        let ci = cur.to_u64()
+        let prev = cache.damage[ci]
+        cache.damage[ci] = prev | DAMAGE_CHILD_LAYOUT
+        invalidate_taffy_slot(mut cache, ci)
+        if (prev & DAMAGE_CHILD_LAYOUT) != 0 { break }
+        cur = cache.parent_of_block[ci]
+        guard += 1
+    }
+}
+
+priv fn default_blank_url() -> std.url.Url {
+    std.url.Url { text: "about:blank", scheme: "about", userinfo: "", host: "", port: .None, path: "blank", query: .None, fragment: .None }
+}
+
+pub fn FragmentTree.to_display_doc(tree: FragmentTree) -> DisplayDoc {
+    if tree.doc_snapshot is .Some(doc) {
+        let out = DisplayDoc {
+            url: doc.url.clone(), title: doc.title.clone(), viewport_width: tree.viewport_width, content_height: tree.content_height,
+            root_blocks: doc.root_blocks.clone(), blocks: doc.blocks.clone(), links: doc.links.clone(),
+            anchors: doc.anchors.clone(), images: doc.images.clone(), svg_count: doc.svg_count, canvas_count: doc.canvas_count,
+            form_controls: doc.form_controls.clone(), dom_nodes: doc.dom_nodes,
+            canvas_background: doc.canvas_background, font_metrics: doc.font_metrics,
+        }
+        if tree.has_pending_shifts {
+            for i in 0..std.num.min(out.blocks.len(), tree.fragments.len()) {
+                let (dx, dy) = frag_ancestor_shift(tree, tree.fragments[i].id)
+                if dx != 0.0 || dy != 0.0 { shift_single_block_own(mut out.blocks, i, dx, dy) }
+            }
+        }
+        return out
+    }
+    let blocks: Vec<BlockNode> = Vec.with_capacity(tree.fragments.len())
+    for i in 0..tree.fragments.len() {
+        let f = tree.fragments[i]
+        let (dx, dy) = frag_ancestor_shift(tree, f.id)
+        let kids: Vec<BlockId> = Vec.with_capacity(f.child_count.to_u64())
+        let c0 = f.child_start.to_u64()
+        for k in c0..(c0 + f.child_count.to_u64()) { kids.push(BlockId { raw: tree.child_ids[k].raw }) }
+        blocks.push(BlockNode {
+            id: f.block_id, dom_id: f.dom_id, tag: "div", element_id: .None,
+            style: css.ComputedStyle {
+                padding: f.padding, border_left_width: f.border_left, border_top_width: f.border_top,
+                border_right_width: f.border_right, border_bottom_width: f.border_bottom,
+                position: f.position, visibility_hidden: f.visibility_hidden,
+            },
+            rect: Rect { x: f.rect.x + dx, y: f.rect.y + dy, width: f.rect.width, height: f.rect.height },
+            kind: .Container { children: move kids },
+        })
+    }
+    let roots: Vec<BlockId> = Vec.with_capacity(tree.root_frags.len())
+    for rf in tree.root_frags { roots.push(BlockId { raw: rf.raw }) }
+    DisplayDoc {
+        url: default_blank_url(), title: "", viewport_width: tree.viewport_width, content_height: tree.content_height,
+        root_blocks: move roots, blocks: move blocks, links: [], anchors: [], dom_nodes: tree.node_to_frag.len(),
+    }
+}
+
+priv fn should_reverse_flex_block(blk: BlockNode, extras: LayoutExtras) -> bool {
+    let bst = blk.style
+    if bst.display != .Flex || blk.tag == "table" || blk.tag == "__inline_row" { return false }
+    let bex = get_layout_extra(extras, blk.dom_id)
+    !is_grid_container(bst, bex) && (bst.flex_reverse || bex.flex_reverse)
+}
+
+priv fn reverse_inflow_block_ids(blocks: Vec<BlockNode>, kids: Vec<BlockId>) -> Vec<BlockId> {
+    let inflow_rev: Vec<BlockId> = []
+    for k in kids {
+        let p = blocks[k.index()].style.position
+        if p != .Absolute && p != .Fixed { inflow_rev.push(k) }
+    }
+    let out: Vec<BlockId> = Vec.with_capacity(kids.len())
+    let ri = inflow_rev.len()
+    for k in kids {
+        let p = blocks[k.index()].style.position
+        if p == .Absolute || p == .Fixed { out.push(k) } else { ri -= 1; out.push(inflow_rev[ri]) }
+    }
+    out
+}
+
+priv fn apply_flex_reverse_visual_order(mut blocks: Vec<BlockNode>, extras: LayoutExtras) {
+    for bi in 0..blocks.len() {
+        if !should_reverse_flex_block(blocks[bi], extras) { continue }
+        let kids_opt: Option<(bool, Vec<BlockId>)> = match std.mem.replace(mut blocks[bi].kind, BlockKind.Rule) {
+            .FlexRow { children } => .Some((true, move children))
+            .Container { children } => .Some((false, move children))
+            other => { blocks[bi].kind = move other; .None }
+        }
+        if kids_opt is .Some((is_fr, kids)) {
+            let out = reverse_inflow_block_ids(blocks, kids)
+            blocks[bi].kind = if is_fr { BlockKind.FlexRow { children: move out } } else { BlockKind.Container { children: move out } }
+        }
+    }
+}
+
+pub fn Cache.bounding_box(cache: Cache, nid: web_html.NodeId) -> Option<Rect> { cache.tree.bounding_box(nid) }
+pub fn Cache.element_box_metrics(cache: Cache, nid: web_html.NodeId) -> Option<ElementBoxMetrics> { cache.tree.element_box_metrics(nid) }
+pub fn Cache.hit_test(cache: Cache, x: f32, y: f32) -> Option<web_html.NodeId> { cache.tree.hit_test(x, y) }
+
+pub fn Cache.to_display_doc(mut cache: Cache) -> DisplayDoc {
+    flush_all_pending_shifts(mut cache.blocks, mut cache.tree)
+    let out_blocks = cache.blocks.clone()
+    if !cache.keep_all_elements && cache.extras is .Some(ex) { apply_flex_reverse_visual_order(mut out_blocks, ex) }
+    DisplayDoc {
+        url: match cache.url { .Some(u) => u.clone(), .None => default_blank_url() },
+        title: cache.title.clone(), viewport_width: cache.viewport_width, content_height: cache.content_height,
+        root_blocks: cache.root_blocks.clone(), blocks: move out_blocks,
+        links: cache.links.clone(), anchors: cache.anchors.clone(), images: cache.images.clone(),
+        svg_count: cache.svg_count, canvas_count: cache.canvas_count, form_controls: cache.form_controls.clone(),
+        dom_nodes: cache.dom_node_count, canvas_background: cache.canvas_background, font_metrics: cache.font_metrics,
+    }
+}
+
+priv fn layout_document_full_into_cache(
+    mut cache: Cache, dom: web_html.Arena, styles_in: css.Tree, url: std.url.Url, viewport_width: f32,
+    viewport_height: f32, metrics: FontMetricsSpec, keep_all_elements: bool,
+) -> PassStats {
+    match normalize_replaced_table_styles_opt(dom, styles_in) {
+        .Some(norm) => layout_document_full_with_styles(mut cache, dom, norm, url, viewport_width, viewport_height, metrics, keep_all_elements)
+        .None => layout_document_full_with_styles(mut cache, dom, styles_in, url, viewport_width, viewport_height, metrics, keep_all_elements)
+    }
+}
+
+priv fn resolve_root_cb_flags(styles: css.Tree, html_opt: Option<web_html.NodeId>, body_opt: Option<web_html.NodeId>) -> (bool, bool) {
+    let root_cb_rtl = match html_opt {
+        .Some(hid) => styles.styles[hid.index()].direction == .Rtl
+        .None => match body_opt { .Some(bid) => styles.styles[bid.index()].direction == .Rtl, .None => false }
+    }
+    let root_cb_vert = match html_opt {
+        .Some(hid) => styles.styles[hid.index()].writing_mode != .HorizontalTb
+        .None => false
+    }
+    (root_cb_rtl, root_cb_vert)
+}
+
+priv fn solve_root_document_pass(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, root_blocks: Vec<BlockId>,
+    viewport_width: f32, viewport_height: f32, root_cb_rtl: bool, root_cb_vert: bool, metrics: FontMetricsSpec,
+    mut cache: Cache, flush_before_anchors: bool, skip_anchor_pass: bool = false,
+) -> f32 {
+    let root_abs: Vec<DeferredPos> = []
+    let root_fixed: Vec<DeferredPos> = []
+    let root_cb_h: Option<f32> = if extras.is_quirks_mode { .Some(-(if viewport_height > 0.0 { viewport_height } else { 600.0 })) } else { .None }
+    let stack_res = solve_vertical_stack(
+        mut blocks, dom, extras, root_blocks, 0.0, 0.0, viewport_width, root_cb_h,
+        true, false, false, metrics, mut cache, mut root_abs, mut root_fixed,
+    )
+    let content_height = f32_max(stack_res.end_y, 0.0)
+    let cb_h = if viewport_height > 0.0 { viewport_height } else if content_height > 0.0 { content_height } else { 600.0 }
+    for dp in root_abs {
+        solve_out_of_flow(mut blocks, dom, extras, dp, 0.0, 0.0, viewport_width, cb_h, root_cb_rtl, root_cb_vert, metrics, mut cache, mut root_fixed)
+        record_oof_fragment(blocks, mut cache, dp.bid)
+    }
+    let had_zero_content_h = content_height <= 0.0
+    while !root_fixed.is_empty() {
+        for dp in std.mem.take(mut root_fixed) {
+            solve_out_of_flow(mut blocks, dom, extras, dp, 0.0, 0.0, viewport_width, cb_h, root_cb_rtl, root_cb_vert, metrics, mut cache, mut root_fixed)
+            record_oof_fragment(blocks, mut cache, dp.bid)
+            if had_zero_content_h { content_height = f32_max(content_height, blocks[dp.bid.index()].rect.y + blocks[dp.bid.index()].rect.height) }
+        }
+    }
+    if extras.has_any_anchor_props && !skip_anchor_pass {
+        if flush_before_anchors { flush_all_pending_shifts(mut blocks, mut cache.tree) }
+        resolve_anchor_positioned_blocks(mut blocks, dom, extras, root_blocks, viewport_width, viewport_height, content_height, metrics, mut cache)
+    }
+    content_height
+}
+
+priv fn layout_document_full_with_styles(
+    mut cache: Cache, dom: web_html.Arena, styles_ref: css.Tree, url: std.url.Url, viewport_width: f32,
+    viewport_height: f32, metrics: FontMetricsSpec, keep_all_elements: bool,
+) -> PassStats {
+    let built = build_doc_tree_for_layout(dom, styles_ref, url, viewport_width, viewport_height, keep_all_elements)
+    let extras = move built.extras
+    let blocks = move built.blocks
+    let root_blocks = move built.root_blocks
+    let next_ver = cache.dom_version + 1
+    cache.dom_version = next_ver; cache.enabled = true; cache.stats = CacheStats {}
+    init_fragment_skeleton(blocks, extras, root_blocks, dom.nodes.len(), viewport_width, viewport_height, next_ver, mut cache)
+    cache.record_fragments = true; cache.inc_active = false
+    let (root_cb_rtl, root_cb_vert) = resolve_root_cb_flags(styles_ref, built.html_opt, built.body_opt)
+    let content_height = solve_root_document_pass(
+        mut blocks, dom, extras, root_blocks, viewport_width, viewport_height, root_cb_rtl, root_cb_vert, metrics, mut cache, false,
+    )
+    cache.record_fragments = false; cache.initialized = true; cache.keep_all_elements = keep_all_elements
+    cache.dom_node_count = dom.nodes.len(); cache.viewport_width = viewport_width; cache.viewport_height = viewport_height
+    cache.content_height = content_height; cache.url = .Some(url.clone()); cache.title = move built.title
+    cache.canvas_background = built.canvas_background; cache.font_metrics = metrics; cache.measurer_dirty = false
+    cache.html_opt = built.html_opt; cache.body_opt = built.body_opt
+    cache.root_cb_rtl = root_cb_rtl; cache.root_cb_vert = root_cb_vert
+    cache.root_blocks = move root_blocks; cache.blocks = move blocks; cache.extras = .Some(move extras)
+    cache.links = move built.links; cache.anchors = move built.anchors; cache.images = move built.images
+    cache.svg_count = built.svg_count; cache.canvas_count = built.canvas_count; cache.form_controls = move built.form_controls
+    cache.tree.content_height = content_height; cache.tree.viewport_width = viewport_width; cache.tree.viewport_height = viewport_height
+    let pass = PassStats {
+        reused_subtrees: cache.tree.reused_subtrees, relaid_out_blocks: cache.tree.relaid_out_blocks,
+        full_rebuilds: 1, cache_hits: cache.stats.hits, cache_misses: cache.stats.misses,
+    }
+    cache.last_pass = pass
+    pass
+}
+
+pub fn layout_document(dom: web_html.Arena, styles: css.Tree, url: std.url.Url, viewport_width: f32, viewport_height: f32) -> FragmentTree {
+    layout_document_with_options(dom, styles, url, viewport_width, viewport_height, LayoutOptions.default())
+}
+
+/// Geometry-first layout entry point. `LayoutOptions.headless_no_paint()` skips
+/// `paint_order` construction and `DisplayDoc` snapshot conversion.
+pub fn layout_document_with_options(
+    dom: web_html.Arena, styles: css.Tree, url: std.url.Url, viewport_width: f32, viewport_height: f32,
+    options: LayoutOptions,
+) -> FragmentTree {
+    let cache = Cache.new()
+    cache.skip_paint_order = options.mode == .HeadlessNoPaint
+    let _ = layout_document_full_into_cache(mut cache, dom, styles, url, viewport_width, viewport_height, FontMetricsSpec {}, false)
+    if options.mode == .HeadlessNoPaint { return std.mem.replace(mut cache.tree, FragmentTree {}) }
+    let doc = cache.to_display_doc()
+    let tree = std.mem.replace(mut cache.tree, FragmentTree {})
+    tree.doc_snapshot = .Some(move doc)
+    tree
+}
+
+/// Geometry-first layout using caller-supplied per-DOM-node style hashes to skip hashing.
+pub fn layout_document_with_options_and_hashes(
+    dom: web_html.Arena, styles: css.Tree, move style_hashes: Vec<u64>, url: std.url.Url, viewport_width: f32,
+    viewport_height: f32, options: LayoutOptions,
+) -> FragmentTree {
+    let cache = Cache.new()
+    cache.skip_paint_order = options.mode == .HeadlessNoPaint
+    cache.dom_style_hashes = .Some(style_hashes)
+    let _ = layout_document_full_into_cache(mut cache, dom, styles, url, viewport_width, viewport_height, FontMetricsSpec {}, false)
+    if options.mode == .HeadlessNoPaint { return std.mem.replace(mut cache.tree, FragmentTree {}) }
+    let doc = cache.to_display_doc()
+    let tree = std.mem.replace(mut cache.tree, FragmentTree {})
+    tree.doc_snapshot = .Some(move doc)
+    tree
+}
+
+pub fn layout_document_with_cache(
+    mut cache: Cache, dom: web_html.Arena, styles: css.Tree, url: std.url.Url, viewport_width: f32, viewport_height: f32,
+) -> PassStats {
+    cache.skip_paint_order = false
+    cache.dom_style_hashes = .None
+    layout_document_full_into_cache(mut cache, dom, styles, url, viewport_width, viewport_height, FontMetricsSpec {}, false)
+}
+
+pub fn layout_document_with_cache_and_options(
+    mut cache: Cache, dom: web_html.Arena, styles: css.Tree, url: std.url.Url, viewport_width: f32,
+    viewport_height: f32, options: LayoutOptions,
+) -> PassStats {
+    cache.skip_paint_order = options.mode == .HeadlessNoPaint
+    cache.dom_style_hashes = .None
+    layout_document_full_into_cache(mut cache, dom, styles, url, viewport_width, viewport_height, FontMetricsSpec {}, false)
+}
+
+pub fn layout_document_with_cache_and_hashes(
+    mut cache: Cache, dom: web_html.Arena, styles: css.Tree, move style_hashes: Vec<u64>, url: std.url.Url,
+    viewport_width: f32, viewport_height: f32,
+) -> PassStats {
+    cache.skip_paint_order = false
+    cache.dom_style_hashes = .Some(style_hashes)
+    layout_document_full_into_cache(mut cache, dom, styles, url, viewport_width, viewport_height, FontMetricsSpec {}, false)
+}
+
+pub fn relayout_incremental(
+    mut cache: Cache, dom: web_html.Arena, styles: css.Tree, dirty_nodes: Vec<web_html.NodeId>,
+    viewport_width: f32, viewport_height: f32,
+) -> PassStats {
+    cache.dom_style_hashes = .None
+    relayout_incremental_core(mut cache, dom, styles, dirty_nodes, viewport_width, viewport_height)
+}
+
+/// Incremental relayout with precomputed per-DOM-node style hashes, skipping per-node hashing.
+pub fn relayout_incremental_with_hashes(
+    mut cache: Cache, dom: web_html.Arena, styles: css.Tree, dirty_nodes: Vec<web_html.NodeId>,
+    viewport_width: f32, viewport_height: f32, move style_hashes: Vec<u64>,
+) -> PassStats {
+    cache.dom_style_hashes = .Some(style_hashes)
+    relayout_incremental_core(mut cache, dom, styles, dirty_nodes, viewport_width, viewport_height)
+}
+
+priv fn relayout_incremental_core(
+    mut cache: Cache, dom: web_html.Arena, styles: css.Tree, dirty_nodes: Vec<web_html.NodeId>,
+    viewport_width: f32, viewport_height: f32,
+) -> PassStats {
+    let fallback_url = match cache.url { .Some(u) => u.clone(), .None => default_blank_url() }
+    if !cache.initialized || dom.nodes.len() != cache.dom_node_count || cache.extras.is_none() {
+        let (fm, kae) = (cache.font_metrics, cache.keep_all_elements)
+        return layout_document_full_into_cache(mut cache, dom, styles, fallback_url, viewport_width, viewport_height, fm, kae)
+    }
+    let vp_changed = viewport_width != cache.viewport_width || viewport_height != cache.viewport_height
+    if !vp_changed && dirty_nodes.is_empty() {
+        let pass = PassStats { reused_subtrees: cache.tree.root_frags.len() }
+        cache.last_pass = pass
+        return pass
+    }
+    match normalize_replaced_table_styles_opt(dom, styles) {
+        .Some(norm) => relayout_incremental_with_styles(mut cache, dom, norm, dirty_nodes, viewport_width, viewport_height, fallback_url, vp_changed)
+        .None => relayout_incremental_with_styles(mut cache, dom, styles, dirty_nodes, viewport_width, viewport_height, fallback_url, vp_changed)
+    }
+}
+
+priv fn refresh_dirty_paragraph_block(
+    mut blk: BlockNode, dom: web_html.Arena, styles_ref: css.Tree, extras: LayoutExtras, nid: web_html.NodeId,
+    new_st: css.ComputedStyle, dmg: Damage, fallback_url: std.url.Url, viewport_width: f32,
+) -> (bool, bool) {
+    if !(blk.kind is .Paragraph { .. } || blk.kind is .CodeBlock { .. }) { return (true, false) }
+    let prev_text_changed = paragraph_or_code_text_differs(blk, dom, styles_ref, nid)
+    if !(dmg.needs_layout() || dmg.is_paint_only() || prev_text_changed) { return (true, false) }
+    let saved_style = blk.style.clone()
+    blk.style = new_st.clone()
+    if rebuild_paragraph_block_in_place(mut blk, dom, styles_ref, extras, fallback_url, viewport_width) { return (true, prev_text_changed) }
+    blk.style = move saved_style
+    (false, false)
+}
+
+priv fn process_dirty_dom_node(
+    mut cache: Cache, dom: web_html.Arena, styles_ref: css.Tree, extras: LayoutExtras, nid: web_html.NodeId,
+    fallback_url: std.url.Url, viewport_width: f32, mut any_layout_damage: bool, mut paint_only_count: u64,
+) -> bool {
+    let ni = nid.index()
+    if ni >= cache.dom_to_block.len() || ni >= styles_ref.styles.len() { return true }
+    let bid_raw = cache.dom_to_block[ni]
+    if bid_raw == NO_FRAG {
+        if try_update_dirty_inline_descendant(mut cache, dom, styles_ref, extras, nid, fallback_url, viewport_width) {
+            any_layout_damage = true
+            return false
+        }
+        return styles_ref.styles[ni].display != .None
+    }
+    let bi = bid_raw.to_u64()
+    let new_st = styles_ref.styles[ni].clone()
+    apply_logical_override(extras, nid, mut new_st)
+    let old_st = cache.blocks[bi].style
+    if style_requires_box_rebuild(old_st, new_st) { return true }
+    let dmg = classify_style_damage(old_st, new_st)
+    let (ok_para, text_changed) = refresh_dirty_paragraph_block(mut cache.blocks[bi], dom, styles_ref, extras, nid, new_st, dmg, fallback_url, viewport_width)
+    if !ok_para { return true }
+    if dmg.is_none() && !text_changed { return false }
+    cache.blocks[bi].style = move new_st
+    let new_hash = resolve_block_style_hash(cache.dom_style_hashes, extras, nid, cache.blocks[bi].tag, cache.blocks[bi].style)
+    cache.style_hashes[bi] = new_hash
+    if !text_changed && dmg.is_paint_only() {
+        paint_only_count += 1
+        cache.tree.fragments[bi].visibility_hidden = cache.blocks[bi].style.visibility_hidden
+        if bi < cache.tree.bounds.len() { sync_fragment_bounds_at(mut cache.tree.bounds, bi, cache.tree.fragments[bi]) }
+        cache.damage[bi] = cache.damage[bi] | DAMAGE_PAINT_ONLY
+    } else {
+        any_layout_damage = true
+        mark_block_damage(mut cache, bid_raw, if text_changed { Damage.union(dmg, Damage.self_geometry()) } else { dmg })
+    }
+    false
+}
+
+priv fn relayout_incremental_with_styles(
+    mut cache: Cache, dom: web_html.Arena, styles_ref: css.Tree, dirty_nodes: Vec<web_html.NodeId>,
+    viewport_width: f32, viewport_height: f32, fallback_url: std.url.Url, vp_changed: bool,
+) -> PassStats {
+    let need_full_rebuild = false
+    let any_layout_damage = vp_changed
+    let paint_only_count: u64 = 0
+    let (fm, kae, cb_rtl, cb_vert) = (cache.font_metrics, cache.keep_all_elements, cache.root_cb_rtl, cache.root_cb_vert)
+    let .Some(extras) = std.mem.replace(mut cache.extras, .None) else {
+        return layout_document_full_with_styles(mut cache, dom, styles_ref, fallback_url, viewport_width, viewport_height, fm, kae)
+    }
+    if vp_changed {
+        extras.viewport_width = viewport_width
+        extras.viewport_height = if viewport_height > 0.0 { viewport_height } else { 600.0 }
+    }
+    for nid in dirty_nodes {
+        if process_dirty_dom_node(mut cache, dom, styles_ref, extras, nid, fallback_url, viewport_width, mut any_layout_damage, mut paint_only_count) {
+            need_full_rebuild = true
+            break
+        }
+    }
+    if need_full_rebuild {
+        cache.extras = .Some(move extras)
+        return layout_document_full_with_styles(mut cache, dom, styles_ref, fallback_url, viewport_width, viewport_height, fm, kae)
+    }
+    if !any_layout_damage {
+        cache.extras = .Some(move extras)
+        let pass = PassStats { reused_subtrees: cache.tree.root_frags.len(), paint_only_skips: paint_only_count }
+        cache.last_pass = pass
+        return pass
+    }
+    if vp_changed {
+        for ri in 0..cache.root_blocks.len() { mark_block_damage(mut cache, cache.root_blocks[ri].raw, Damage.child_layout()) }
+    }
+    cache.dom_version += 1; cache.stats = CacheStats {}
+    cache.tree.reused_subtrees = 0; cache.tree.relaid_out_blocks = 0; cache.tree.dom_version = cache.dom_version
+    cache.record_fragments = true; cache.inc_active = true
+    let blocks = std.mem.take(mut cache.blocks)
+    let root_blocks = std.mem.take(mut cache.root_blocks)
+    let content_height = solve_root_document_pass(
+        mut blocks, dom, extras, root_blocks, viewport_width, viewport_height, cb_rtl, cb_vert, fm, mut cache, true,
+    )
+    cache.record_fragments = false; cache.inc_active = false
+    cache.viewport_width = viewport_width; cache.viewport_height = viewport_height; cache.content_height = content_height
+    cache.blocks = move blocks; cache.root_blocks = move root_blocks; cache.extras = .Some(move extras)
+    cache.tree.viewport_width = viewport_width; cache.tree.viewport_height = viewport_height; cache.tree.content_height = content_height
+    let pass = PassStats {
+        reused_subtrees: cache.tree.reused_subtrees, relaid_out_blocks: cache.tree.relaid_out_blocks,
+        paint_only_skips: paint_only_count, cache_hits: cache.stats.hits, cache_misses: cache.stats.misses,
+    }
+    cache.last_pass = pass
+    pass
+}

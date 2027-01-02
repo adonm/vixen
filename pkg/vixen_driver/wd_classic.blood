@@ -1,0 +1,1247 @@
+namespace vixen_driver
+
+// ============================================================================
+// W3C WebDriver Classic HTTP endpoints (session, navigation, elements, script,
+// cookies, actions, alerts, screenshots, and the WPT testdriver bridge).
+// ============================================================================
+
+pub const W3C_ELEMENT_KEY: str = "element-6066-11e4-a52e-4f735466cecf"
+
+priv struct WdText { pub value: str }
+
+priv struct WdKey { pub id: str }
+
+priv struct WdErrorSpec { pub code: str, pub message: str }
+
+priv struct WdLocator { pub strategy: str, pub value: str }
+
+priv struct WdBridgeSpec { pub session_id: str, pub authority: str }
+
+priv struct WdElementKey { pub id: str }
+
+priv struct WdElementRef { pub id: str, pub node: web_html.NodeId }
+
+@derive(Copy)
+priv enum WdLinkMatch { Exact, Partial }
+
+priv struct WdSessionState {
+    pub session_id: str
+    pub context_id: str
+    pub window_handle: str
+    pub next_element_id: u64 = 1
+    pub elements: Vec<WdElementRef> = []
+    pub script_timeout_ms: f64 = 30000.0
+    pub page_load_timeout_ms: f64 = 300000.0
+    pub implicit_timeout_ms: f64 = 0.0
+    pub pointer_x: f32 = 0.0
+    pub pointer_y: f32 = 0.0
+    pub pointer_down: bool = false
+    pub pressed_keys: Vec<str> = []
+}
+
+// ---------------------------------------------------------------------------
+// Small typed JSON / response / path helpers
+// ---------------------------------------------------------------------------
+
+priv fn wd_obj_str(obj: std.json.Value, keys: Vec<str>) -> Option<str> {
+    match obj.get_view(keys[0]) { .Some(v) if !v.is_null() => v.as_str(), _ => .None }
+}
+
+priv fn wd_obj_f64(obj: std.json.Value, keys: Vec<str>) -> Option<f64> {
+    match obj.get_view(keys[0]) { .Some(v) => v.as_f64(), _ => .None }
+}
+
+priv fn wd_obj_bool(obj: std.json.Value, keys: Vec<str>) -> Option<bool> {
+    match obj.get_view(keys[0]) { .Some(v) => v.as_bool(), _ => .None }
+}
+
+priv fn wd_parse_body(req: HttpRequest) -> Option<std.json.Value> {
+    let raw = req.body_str().trim()
+    if raw.is_empty() { return .None }
+    (try std.json.Value.parse(raw)).ok()
+}
+
+priv fn wd_err_status(spec: WdErrorSpec) -> u16 {
+    match spec.code {
+        "invalid argument" | "invalid selector" => 400u16
+        "invalid session id" | "no such element" | "no such window" | "no such frame"
+            | "no such cookie" | "no such alert" | "stale element reference" | "unknown command" => 404u16
+        "unknown error" | "javascript error" | "unsupported operation" | "unexpected alert open" => 500u16
+        _ => 500u16
+    }
+}
+
+priv fn wd_err(spec: WdErrorSpec) -> HttpResponse {
+    HttpResponse.json(wd_err_status(spec), "Error", webdriver_error_json(spec.code, spec.message))
+}
+
+priv fn wd_ok_null() -> HttpResponse {
+    HttpResponse.json(200u16, "OK", "{\"value\":null}")
+}
+
+priv fn wd_text(raw: str) -> WdText { WdText { value: raw.clone() } }
+
+priv fn wd_split_session_path(req: HttpRequest) -> Option<(WdKey, str)> {
+    let prefix = "/session/"
+    if !req.path.starts_with(prefix) { return .None }
+    let after = req.path[prefix.len()..req.path.len()].clone()
+    if after.is_empty() { return .None }
+    match (try after.find("/")).ok() {
+        .Some(slash) => {
+            let sid = after[0..slash].clone().trim()
+            if sid.is_empty() { return .None }
+            let rest = after[(slash + 1u64)..after.len()].clone()
+            .Some((WdKey { id: sid }, rest))
+        }
+        .None => .Some((WdKey { id: after.trim().clone() }, "")),
+    }
+}
+
+priv fn wd_path_suffix(text: WdText, prefix: WdText) -> Option<str> {
+    if !text.value.starts_with(prefix.value.clone()) { return .None }
+    .Some(text.value[prefix.value.len()..text.value.len()].clone())
+}
+
+priv fn wd_find_wd_session(state: DriverState, key: WdKey) -> Option<u64> {
+    for i in 0..state.wd_sessions.len() {
+        if state.wd_sessions[i].session_id == key.id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn wd_active_page(state: DriverState, key: WdKey) -> Option<str> {
+    let .Some(wi) = wd_find_wd_session(state, key) else { return .None }
+    let handle = state.wd_sessions[wi].window_handle.clone()
+    if state.pool.find_page_index(handle).is_some() { return .Some(handle) }
+    if state.pool.find_page_index(key.id).is_some() { return .Some(key.id.clone()) }
+    .None
+}
+
+priv fn wd_session_gone(key: WdKey) -> HttpResponse {
+    wd_err(WdErrorSpec { code: "invalid session id", message: "Unknown WebDriver session: ${key.id}" })
+}
+
+// ---------------------------------------------------------------------------
+// Session lifecycle and /status
+// ---------------------------------------------------------------------------
+
+priv fn wd_status_response(state: DriverState) -> HttpResponse {
+    let ident = state.identity
+    let w = std.json.Writer.new()
+    w.begin_object(); w.key("value"); w.begin_object()
+    w.field_bool("ready", true); w.field_str("message", "${ident.browser_name} ready")
+    w.end_object(); w.end_object()
+    HttpResponse.json(200u16, "OK", w.finish())
+}
+
+priv fn wd_create_session(mut state: DriverState, req: HttpRequest, authority: WdText) -> HttpResponse needs { automation.PageNavigator } {
+    let initial = parse_session_initial_url(req.body_str())
+    let cid = state.pool.create_browser_context()
+    let sid = create_initial_page(mut state, initial)
+    if state.pool.find_page_index(sid.clone()) is .Some(pi) {
+        state.pool.pages[pi].browser_context_id = .Some(cid.clone())
+    }
+    state.wd_sessions.push(WdSessionState { session_id: sid.clone(), context_id: cid, window_handle: sid.clone() })
+    let bridge = wd_testdriver_preload_js(WdBridgeSpec { session_id: sid.clone(), authority: authority.value.clone() })
+    let _ = state.pool.add_script_to_evaluate_on_new_document(sid.clone(), bridge.clone())
+    let _ = state.pool.eval_js_hosted(sid.clone(), bridge)
+    let ident = state.identity
+    let w = std.json.Writer.new()
+    w.begin_object(); w.key("value"); w.begin_object()
+    w.field_str("sessionId", sid)
+    w.key("capabilities"); w.begin_object()
+    w.field_str("browserName", ident.browser_name); w.field_str("browserVersion", ident.browser_version)
+    w.field_str("platformName", "linux"); w.field_str("webSocketUrl", "ws://${authority.value}/session/${sid}")
+    w.field_bool("acceptInsecureCerts", false); w.field_str("pageLoadStrategy", "normal")
+    w.field_bool("setWindowRect", true); w.field_bool("strictFileInteractability", false)
+    w.field_str("unhandledPromptBehavior", "dismiss and notify")
+    w.key("timeouts"); w.begin_object()
+    w.field_u64("implicit", 0u64); w.field_u64("pageLoad", 300000u64); w.field_u64("script", 30000u64)
+    w.end_object(); w.end_object(); w.end_object(); w.end_object()
+    HttpResponse.json(200u16, "OK", w.finish())
+}
+
+priv fn wd_delete_session(mut state: DriverState, key: WdKey) -> HttpResponse {
+    let .Some(wi) = wd_find_wd_session(state, key) else { return wd_session_gone(key) }
+    let context_id = state.wd_sessions[wi].context_id.clone()
+    let sid = state.wd_sessions[wi].session_id.clone()
+    let _ = state.pool.close_page(sid)
+    let _ = state.pool.dispose_browser_context(context_id)
+    let kept: Vec<WdSessionState> = []
+    for i in 0..state.wd_sessions.len() {
+        if i == wi { continue }
+        kept.push(state.wd_sessions[i].clone())
+    }
+    state.wd_sessions = move kept
+    wd_ok_null()
+}
+
+// ---------------------------------------------------------------------------
+// Timeouts
+// ---------------------------------------------------------------------------
+
+priv fn wd_get_timeouts(state: DriverState, key: WdKey) -> HttpResponse {
+    let .Some(wi) = wd_find_wd_session(state, key) else { return wd_session_gone(key) }
+    let s = state.wd_sessions[wi]
+    let w = std.json.Writer.new()
+    w.begin_object(); w.key("value"); w.begin_object()
+    w.field_u64("script", s.script_timeout_ms.to_u64())
+    w.field_u64("pageLoad", s.page_load_timeout_ms.to_u64())
+    w.field_u64("implicit", s.implicit_timeout_ms.to_u64())
+    w.end_object(); w.end_object()
+    HttpResponse.json(200u16, "OK", w.finish())
+}
+
+priv fn wd_post_timeouts(mut state: DriverState, req: HttpRequest, key: WdKey) -> HttpResponse {
+    let .Some(root) = wd_parse_body(req) else { return wd_err(WdErrorSpec { code: "invalid argument", message: "timeouts body must be a JSON object" }) }
+    let .Some(wi) = wd_find_wd_session(state, key) else { return wd_session_gone(key) }
+    if root.get_view("script") is .Some(v) && !v.is_null() {
+        let .Some(n) = v.as_f64() else { return wd_err(WdErrorSpec { code: "invalid argument", message: "invalid script timeout" }) }
+        if n < 0.0 { return wd_err(WdErrorSpec { code: "invalid argument", message: "script timeout must be non-negative" }) }
+        state.wd_sessions[wi].script_timeout_ms = n
+    }
+    if root.get_view("pageLoad") is .Some(v) && !v.is_null() {
+        let .Some(n) = v.as_f64() else { return wd_err(WdErrorSpec { code: "invalid argument", message: "invalid pageLoad timeout" }) }
+        if n < 0.0 { return wd_err(WdErrorSpec { code: "invalid argument", message: "pageLoad timeout must be non-negative" }) }
+        state.wd_sessions[wi].page_load_timeout_ms = n
+    }
+    if root.get_view("implicit") is .Some(v) && !v.is_null() {
+        let .Some(n) = v.as_f64() else { return wd_err(WdErrorSpec { code: "invalid argument", message: "invalid implicit timeout" }) }
+        if n < 0.0 { return wd_err(WdErrorSpec { code: "invalid argument", message: "implicit timeout must be non-negative" }) }
+        state.wd_sessions[wi].implicit_timeout_ms = n
+    }
+    wd_ok_null()
+}
+
+// ---------------------------------------------------------------------------
+// Navigation and document queries
+// ---------------------------------------------------------------------------
+
+priv fn wd_navigate_to(mut pool: automation.SessionPool, sid: WdText, target: WdText) -> Result<(), WdErrorSpec> needs { automation.PageNavigator } {
+    let sid_s = sid.value.clone()
+    let .Some(pi) = pool.find_page_index(sid_s.clone()) else { return .Err(WdErrorSpec { code: "no such window", message: "Window not found: ${sid_s}" }) }
+    let trimmed = target.value.clone().trim()
+    if trimmed.is_empty() { return .Err(WdErrorSpec { code: "invalid argument", message: "empty url" }) }
+    let local = automation.local_navigation(mut pool, sid_s.clone(), trimmed)
+    if local is .Some(res) {
+        return match res {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(WdErrorSpec { code: "unknown error", message: e.message() }),
+        }
+    }
+    let policy = pool.pages[pi].state.policy.clone()
+    match automation.PageNavigator.navigate(mut pool, sid_s, trimmed, mut policy) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(WdErrorSpec { code: "unknown error", message: e.message() }),
+    }
+}
+
+priv fn wd_post_url(mut state: DriverState, req: HttpRequest, key: WdKey) -> HttpResponse needs { automation.PageNavigator } {
+    let .Some(root) = wd_parse_body(req) else { return wd_err(WdErrorSpec { code: "invalid argument", message: "url body must be JSON" }) }
+    let .Some(url) = wd_obj_str(root, ["url"]) else { return wd_err(WdErrorSpec { code: "invalid argument", message: "missing 'url'" }) }
+    let .Some(sid) = wd_active_page(state, key) else { return wd_session_gone(key) }
+    match wd_navigate_to(mut state.pool, wd_text(sid), wd_text(url)) {
+        .Ok(_) => wd_ok_null(),
+        .Err(e) => wd_err(e),
+    }
+}
+
+priv fn wd_get_current_url(state: DriverState, key: WdKey) -> HttpResponse {
+    let .Some(sid) = wd_active_page(state, key) else { return wd_session_gone(key) }
+    let .Some(pi) = state.pool.find_page_index(sid) else { return wd_session_gone(key) }
+    let url = state.pool.pages[pi].state.tabs[0].url.href()
+    HttpResponse.json(200u16, "OK", "{\"value\":${std.json.encode(url)}}")
+}
+
+priv fn wd_traverse_history(mut state: DriverState, key: WdKey, delta: i64) -> HttpResponse needs { automation.PageNavigator } {
+    let .Some(sid) = wd_active_page(state, key) else { return wd_session_gone(key) }
+    let .Some(pi) = state.pool.find_page_index(sid.clone()) else { return wd_session_gone(key) }
+    let cur_i = state.pool.pages[pi].nav_history_index.to_i64() + delta
+    if cur_i < 0 || cur_i.to_u64() >= state.pool.pages[pi].nav_history.len() {
+        return wd_err(WdErrorSpec { code: "no such history entry", message: "history entry out of bounds" })
+    }
+    if delta == 0 { return wd_ok_null() }
+    let target_idx = cur_i.to_u64()
+    let target_url = state.pool.pages[pi].nav_history[target_idx].clone()
+    let saved_urls = state.pool.pages[pi].nav_history.clone()
+    match wd_navigate_to(mut state.pool, wd_text(sid.clone()), wd_text(target_url)) {
+        .Ok(_) => {
+            if state.pool.find_page_index(sid) is .Some(p2) {
+                state.pool.pages[p2].nav_history = move saved_urls
+                state.pool.pages[p2].nav_history_index = target_idx
+            }
+            wd_ok_null()
+        }
+        .Err(e) => wd_err(e),
+    }
+}
+
+priv fn wd_reload_current(mut state: DriverState, key: WdKey) -> HttpResponse needs { automation.PageNavigator } {
+    let .Some(sid) = wd_active_page(state, key) else { return wd_session_gone(key) }
+    match automation.PageNavigator.reload(mut state.pool, sid) {
+        .Ok(_) => wd_ok_null(),
+        .Err(e) => wd_err(WdErrorSpec { code: "unknown error", message: e.message() }),
+    }
+}
+
+priv fn wd_page_title(state: DriverState, key: WdKey) -> str {
+    let .Some(sid) = wd_active_page(state, key) else { return "" }
+    let .Some(pi) = state.pool.find_page_index(sid) else { return "" }
+    let dom = state.pool.pages[pi].state.tabs[0].dom
+    dom.title() ?? ""
+}
+
+priv fn wd_get_title(state: DriverState, key: WdKey) -> HttpResponse {
+    let title = wd_page_title(state, key)
+    HttpResponse.json(200u16, "OK", "{\"value\":${std.json.encode(title)}}")
+}
+
+priv fn wd_get_source(state: DriverState, key: WdKey) -> HttpResponse {
+    let .Some(sid) = wd_active_page(state, key) else { return wd_session_gone(key) }
+    let .Some(pi) = state.pool.find_page_index(sid) else { return wd_session_gone(key) }
+    let html = state.pool.pages[pi].state.tabs[0].dom.to_html()
+    HttpResponse.json(200u16, "OK", "{\"value\":${std.json.encode(html)}}")
+}
+
+// ---------------------------------------------------------------------------
+// Windows and frames
+// ---------------------------------------------------------------------------
+
+priv fn wd_window_handles(state: DriverState, key: WdKey) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(wi) = wd_find_wd_session(state, key) else { return out }
+    let cid = state.wd_sessions[wi].context_id.clone()
+    for p in state.pool.pages {
+        if p.session_id == key.id || (p.browser_context_id is .Some(c) && c == cid) {
+            if !out.contains(p.session_id) { out.push(p.session_id.clone()) }
+        }
+    }
+    out
+}
+
+priv fn wd_write_rect(mut w: std.json.Writer, state: DriverState, sid: WdText) -> bool {
+    let .Some(pi) = state.pool.find_page_index(sid.value.clone()) else { return false }
+    let vw = state.pool.pages[pi].viewport_width.to_i64()
+    let vh = state.pool.pages[pi].viewport_height.to_i64()
+    w.key("value"); w.begin_object()
+    w.field_i64("x", 0); w.field_i64("y", 0)
+    w.field_i64("width", vw); w.field_i64("height", vh)
+    w.end_object()
+    true
+}
+
+priv fn wd_get_window_rect(state: DriverState, key: WdKey) -> HttpResponse {
+    let .Some(sid) = wd_active_page(state, key) else { return wd_session_gone(key) }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let _ = wd_write_rect(mut w, state, wd_text(sid))
+    w.end_object()
+    HttpResponse.json(200u16, "OK", w.finish())
+}
+
+priv fn wd_post_window_rect(mut state: DriverState, req: HttpRequest, key: WdKey) -> HttpResponse {
+    let .Some(sid) = wd_active_page(state, key) else { return wd_session_gone(key) }
+    let .Some(root) = wd_parse_body(req) else { return wd_err(WdErrorSpec { code: "invalid argument", message: "rect body must be JSON" }) }
+    let width = wd_obj_f64(root, ["width"])
+    let height = wd_obj_f64(root, ["height"])
+    let cur_w = if width is .Some(v) { v.to_f32() } else { 1280.0 }
+    let cur_h = if height is .Some(v) { v.to_f32() } else { 720.0 }
+    if width.is_some() || height.is_some() { let _ = state.pool.set_viewport(sid.clone(), cur_w, cur_h) }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let _ = wd_write_rect(mut w, state, wd_text(sid))
+    w.end_object()
+    HttpResponse.json(200u16, "OK", w.finish())
+}
+
+priv fn wd_handle_windows(mut state: DriverState, req: HttpRequest, key: WdKey, route: WdText) -> Option<HttpResponse> {
+    let route_s = route.value.clone()
+    if route_s == "window" {
+        if req.method == "GET" {
+            let .Some(sid) = wd_active_page(state, key) else { return .Some(wd_session_gone(key)) }
+            return .Some(HttpResponse.json(200u16, "OK", "{\"value\":${std.json.encode(sid)}}"))
+        }
+        if req.method == "POST" {
+            let .Some(root) = wd_parse_body(req) else { return .Some(wd_err(WdErrorSpec { code: "invalid argument", message: "missing handle" })) }
+            let .Some(handle) = wd_obj_str(root, ["handle"]) else { return .Some(wd_err(WdErrorSpec { code: "invalid argument", message: "missing handle" })) }
+            if !wd_window_handles(state, key.clone()).contains(handle.clone()) {
+                return .Some(wd_err(WdErrorSpec { code: "no such window", message: "Unknown window handle: $handle" }))
+            }
+            match wd_find_wd_session(state, key.clone()) {
+                .Some(wi) => state.wd_sessions[wi].window_handle = handle,
+                .None => return .Some(wd_session_gone(key)),
+            }
+            return .Some(wd_ok_null())
+        }
+        if req.method == "DELETE" {
+            let .Some(sid) = wd_active_page(state, key.clone()) else { return .Some(wd_session_gone(key)) }
+            let _ = state.pool.close_page(sid)
+            match wd_find_wd_session(state, key.clone()) {
+                .Some(wi) => state.wd_sessions[wi].window_handle = key.id.clone(),
+                .None => {}
+            }
+            return .Some(wd_ok_null())
+        }
+    }
+    if route_s == "window/handles" && req.method == "GET" {
+        let handles = wd_window_handles(state, key)
+        let w = std.json.Writer.new()
+        w.begin_object(); w.key("value"); w.begin_array()
+        for h in handles { w.str(h.clone()) }
+        w.end_array(); w.end_object()
+        return .Some(HttpResponse.json(200u16, "OK", w.finish()))
+    }
+    if route_s == "window/new" && req.method == "POST" {
+        let .Some(wi) = wd_find_wd_session(state, key.clone()) else { return .Some(wd_session_gone(key)) }
+        let cid = state.wd_sessions[wi].context_id.clone()
+        let new_sid = state.pool.create_page("about:blank")
+        if state.pool.find_page_index(new_sid) is .Some(pi) {
+            state.pool.pages[pi].browser_context_id = .Some(cid)
+        }
+        let w = std.json.Writer.new()
+        w.begin_object(); w.key("value"); w.begin_object()
+        w.field_str("handle", new_sid); w.field_str("type", "tab")
+        w.end_object(); w.end_object()
+        return .Some(HttpResponse.json(200u16, "OK", w.finish()))
+    }
+    if route_s == "window/rect" {
+        if req.method == "GET" { return .Some(wd_get_window_rect(state, key)) }
+        if req.method == "POST" { return .Some(wd_post_window_rect(mut state, req, key)) }
+    }
+    .None
+}
+
+priv fn wd_handle_frame(mut state: DriverState, req: HttpRequest, key: WdKey, route: WdText) -> Option<HttpResponse> {
+    if req.method != "POST" { return .None }
+    let route_s = route.value.clone()
+    if route_s == "frame" {
+        let .Some(root) = wd_parse_body(req) else {
+            if req.body_str().trim().is_empty() { return .Some(wd_ok_null()) }
+            return .Some(wd_err(WdErrorSpec { code: "invalid argument", message: "frame body must be JSON" }))
+        }
+        match root.get_view("id") {
+            .None => return .Some(wd_ok_null()),
+            .Some(v) if v.is_null() => return .Some(wd_ok_null()),
+            .Some(v) if v.as_str() == .Some("") => return .Some(wd_ok_null()),
+            .Some(v) => {
+                if v.as_str() is .Some(s) {
+                    if s == key.id || wd_active_page(state, key.clone()) == .Some(s.clone()) { return .Some(wd_ok_null()) }
+                    return .Some(wd_err(WdErrorSpec { code: "no such frame", message: "Unknown frame: $s" }))
+                }
+                if wd_element_key_from_value(v) is .Some(ek) {
+                    if wd_ensure_element(state, key.clone(), ek) is .Ok(_) { return .Some(wd_ok_null()) }
+                    return .Some(wd_err(WdErrorSpec { code: "no such element", message: "Frame element not found" }))
+                }
+                return .Some(wd_err(WdErrorSpec { code: "no such frame", message: "Invalid frame id" }))
+            }
+        }
+    }
+    if route_s == "frame/parent" { return .Some(wd_ok_null()) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Element lookup, find, and per-element commands
+// ---------------------------------------------------------------------------
+
+priv fn wd_element_key_from_value(v: std.json.Value) -> Option<WdElementKey> {
+    if !v.is_object() { return .None }
+    let id = wd_obj_str(v, [W3C_ELEMENT_KEY])?
+    .Some(WdElementKey { id })
+}
+
+priv fn wd_element_key_from_json(root: std.json.Value, field: WdText) -> Option<WdElementKey> {
+    let .Some(v) = root.get_view(field.value.clone()) else { return .None }
+    wd_element_key_from_value(v.clone())
+}
+
+priv fn wd_register_element(mut state: DriverState, key: WdKey, node: web_html.NodeId) -> str {
+    let .Some(wi) = wd_find_wd_session(state, key) else { return "elem-0" }
+    let id = "elem-${state.wd_sessions[wi].next_element_id}"
+    state.wd_sessions[wi].next_element_id += 1u64
+    state.wd_sessions[wi].elements.push(WdElementRef { id: id.clone(), node })
+    id
+}
+
+priv fn wd_element_obj_json(eid: WdText) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object(); w.field_str(W3C_ELEMENT_KEY, eid.value.clone()); w.end_object()
+    w.finish()
+}
+
+priv fn wd_ensure_element(state: DriverState, key: WdKey, elem: WdElementKey) -> Result<web_html.NodeId, WdErrorSpec> {
+    let .Some(wi) = wd_find_wd_session(state, key.clone()) else { return .Err(WdErrorSpec { code: "invalid session id", message: "Unknown session" }) }
+    let .Some(sid) = wd_active_page(state, key) else { return .Err(WdErrorSpec { code: "no such window", message: "Window not found" }) }
+    let .Some(pi) = state.pool.find_page_index(sid) else { return .Err(WdErrorSpec { code: "no such window", message: "Window not found" }) }
+    for i in 0..state.wd_sessions[wi].elements.len() {
+        let e = state.wd_sessions[wi].elements[i]
+        if e.id == elem.id {
+            let dom = state.pool.pages[pi].state.tabs[0].dom
+            if e.node.index() >= dom.nodes.len() || !dom.is_connected(e.node) {
+                return .Err(WdErrorSpec { code: "stale element reference", message: "Element is no longer attached to the DOM: ${elem.id}" })
+            }
+            return .Ok(e.node)
+        }
+    }
+    .Err(WdErrorSpec { code: "no such element", message: "Unknown element reference: ${elem.id}" })
+}
+
+priv fn wd_link_text_nodes(dom: web_html.Arena, root: web_html.NodeId, needle: WdText, match_mode: WdLinkMatch) -> Vec<web_html.NodeId> {
+    let out: Vec<web_html.NodeId> = []
+    let want = std.text.trim(needle.value.clone()).clone()
+    for nid in dom.get_elements_by_tag_name(root, "a") {
+        let text = dom.visible_text(nid)
+        let matched = if match_mode is .Partial { text.contains(want) } else { text == want }
+        if matched { out.push(nid) }
+    }
+    out
+}
+
+priv fn wd_xpath_attr_match(dom: web_html.Arena, nid: web_html.NodeId, pred: WdText) -> bool {
+    if (try pred.value.find("@")).ok() is .Some(at) {
+        let rest = pred.value[at + 1u64..pred.value.len()].clone()
+        if pred.value.contains("=") {
+            let .Some(eq) = (try rest.find("=")).ok() else { return false }
+            let name = rest[0..eq].clone().trim()
+            let val = rest[(eq + 1u64)..rest.len()].clone().trim()
+            if val.len() >= 2u64 && ((val.starts_with("'") && val.ends_with("'")) || (val.starts_with("\"") && val.ends_with("\""))) {
+                val = val[1..(val.len() - 1u64)].clone()
+            }
+            return dom.get_element_attr(nid, name) == .Some(val)
+        }
+        return dom.get_element_attr(nid, rest.trim().clone()).is_some()
+    }
+    if pred.value.contains("text()") {
+        let text = dom.text_content(nid)
+        if (try pred.value.find("=")).ok() is .Some(eq) {
+            let val = pred.value[(eq + 1u64)..pred.value.len()].clone().trim()
+            if val.len() >= 2u64 && ((val.starts_with("'") && val.ends_with("'")) || (val.starts_with("\"") && val.ends_with("\""))) {
+                val = val[1..(val.len() - 1u64)].clone()
+            }
+            if pred.value.contains("contains(") { return text.contains(val) }
+            return std.text.trim(text) == val
+        }
+    }
+    false
+}
+
+priv fn wd_xpath_nodes(dom: web_html.Arena, root: web_html.NodeId, expr: WdText) -> Vec<web_html.NodeId> {
+    let out: Vec<web_html.NodeId> = []
+    let trimmed = expr.value.clone().trim()
+    let body = if trimmed.starts_with("//") { trimmed[2..trimmed.len()].clone() } else if trimmed.starts_with("/") { trimmed[1..trimmed.len()].clone() } else { return out }
+    let bracket = (try body.find("[")).ok()
+    let (tag_part, pred): (str, Option<str>) = match bracket {
+        .Some(b) => match (try body.find("]")).ok() {
+            .Some(c) if c > b && c <= body.len() => (body[0..b].clone(), .Some(body[(b + 1u64)..c].clone())),
+            _ => (body[0..b].clone(), Option<str>.None),
+        },
+        .None => (body.clone(), Option<str>.None),
+    }
+    let tag = if tag_part.is_empty() { "*" } else { tag_part.trim().clone() }
+    for nid in dom.get_elements_by_tag_name(root, tag) {
+        if pred is .Some(ps) { if !wd_xpath_attr_match(dom, nid, wd_text(ps)) { continue } }
+        out.push(nid)
+    }
+    out
+}
+
+priv fn wd_find_nodes(state: DriverState, key: WdKey, loc: WdLocator, root_opt: Option<web_html.NodeId>) -> Result<Vec<web_html.NodeId>, WdErrorSpec> {
+    let .Some(sid) = wd_active_page(state, key) else { return .Err(WdErrorSpec { code: "no such window", message: "Window not found" }) }
+    let .Some(pi) = state.pool.find_page_index(sid) else { return .Err(WdErrorSpec { code: "no such window", message: "Window not found" }) }
+    let dom = state.pool.pages[pi].state.tabs[0].dom
+    let root = root_opt ?? web_html.ROOT_NODE
+    let strategy = std.text.ascii_lower_str(loc.strategy.trim())
+    if strategy == "css selector" {
+        return .Ok(state.pool.query_selector_all_from(state.pool.pages[pi].session_id.clone(), root, loc.value.clone()))
+    }
+    if strategy == "tag name" { return .Ok(dom.get_elements_by_tag_name(root, loc.value.clone())) }
+    if strategy == "link text" { return .Ok(wd_link_text_nodes(dom, root, wd_text(loc.value.clone()), .Exact)) }
+    if strategy == "partial link text" { return .Ok(wd_link_text_nodes(dom, root, wd_text(loc.value.clone()), .Partial)) }
+    if strategy == "xpath" { return .Ok(wd_xpath_nodes(dom, root, wd_text(loc.value.clone()))) }
+    .Err(WdErrorSpec { code: "invalid argument", message: "Unsupported locator strategy: ${loc.strategy}" })
+}
+
+priv fn wd_read_locator(req: HttpRequest) -> Result<WdLocator, WdErrorSpec> {
+    let .Some(root) = wd_parse_body(req) else { return .Err(WdErrorSpec { code: "invalid argument", message: "locator body must be JSON" }) }
+    let .Some(using) = wd_obj_str(root, ["using"]) else { return .Err(WdErrorSpec { code: "invalid argument", message: "missing 'using'" }) }
+    let .Some(value) = wd_obj_str(root, ["value"]) else { return .Err(WdErrorSpec { code: "invalid argument", message: "missing 'value'" }) }
+    .Ok(WdLocator { strategy: using, value })
+}
+
+priv fn wd_find_one(mut state: DriverState, req: HttpRequest, key: WdKey, root_opt: Option<web_html.NodeId>) -> HttpResponse {
+    let loc = match wd_read_locator(req) { .Ok(l) => l, .Err(e) => return wd_err(e) }
+    let nodes = match wd_find_nodes(state, key.clone(), loc, root_opt) { .Ok(ns) => ns, .Err(e) => return wd_err(e) }
+    if nodes.is_empty() { return wd_err(WdErrorSpec { code: "no such element", message: "Unable to locate element" }) }
+    let eid = wd_register_element(mut state, key, nodes[0])
+    HttpResponse.json(200u16, "OK", "{\"value\":${wd_element_obj_json(wd_text(eid))}}")
+}
+
+priv fn wd_find_many(mut state: DriverState, req: HttpRequest, key: WdKey, root_opt: Option<web_html.NodeId>) -> HttpResponse {
+    let loc = match wd_read_locator(req) { .Ok(l) => l, .Err(e) => return wd_err(e) }
+    let nodes = match wd_find_nodes(state, key.clone(), loc, root_opt) { .Ok(ns) => ns, .Err(e) => return wd_err(e) }
+    let w = std.json.Writer.new()
+    w.begin_object(); w.key("value"); w.begin_array()
+    for nid in nodes {
+        let eid = wd_register_element(mut state, key, nid)
+        w.begin_object(); w.field_str(W3C_ELEMENT_KEY, eid); w.end_object()
+    }
+    w.end_array(); w.end_object()
+    HttpResponse.json(200u16, "OK", w.finish())
+}
+
+priv fn wd_node_eval(mut pool: automation.SessionPool, sid: WdText, nid: web_html.NodeId, source: WdText) -> Option<automation.EvalOutcome> needs { automation.PageNavigator } {
+    let req = automation.EvalBindingsRequest {
+        session_id: sid.value.clone(), source: source.value.clone(), bindings: [("__wds_el", nid)], await_promise: false,
+    }
+    pool.eval_js_with_bindings_request(req)
+}
+
+priv fn wd_click_node(mut pool: automation.SessionPool, sid: WdText, nid: web_html.NodeId) -> bool needs { automation.PageNavigator } {
+    let src = "(function(){ if (typeof __wds_el.click === 'function') { __wds_el.click(); return true; } return false; })()"
+    match wd_node_eval(mut pool, sid, nid, wd_text(src)) {
+        .Some(o) => o.ok && o.description == "true",
+        .None => false,
+    }
+}
+
+priv fn wd_element_text(state: DriverState, key: WdKey, elem: WdElementKey) -> Result<str, WdErrorSpec> {
+    let nid = wd_ensure_element(state, key.clone(), elem)? 
+    let .Some(sid) = wd_active_page(state, key) else { return .Err(WdErrorSpec { code: "no such window", message: "Window not found" }) }
+    let .Some(pi) = state.pool.find_page_index(sid) else { return .Err(WdErrorSpec { code: "no such window", message: "Window not found" }) }
+    let dom = state.pool.pages[pi].state.tabs[0].dom
+    .Ok(dom.visible_text(nid))
+}
+
+priv fn wd_element_property(mut state: DriverState, key: WdKey, elem: WdElementKey, prop: WdText) -> Result<str, WdErrorSpec> needs { automation.PageNavigator } {
+    let nid = wd_ensure_element(state, key.clone(), elem)?
+    let .Some(sid) = wd_active_page(state, key) else { return .Err(WdErrorSpec { code: "no such window", message: "Window not found" }) }
+    let src = "(function(){ try { var v = __wds_el[${std.json.encode(prop.value.clone())}]; return (v === undefined) ? null : v; } catch (e) { return null; } })()"
+    match wd_node_eval(mut state.pool, wd_text(sid), nid, wd_text(src)) {
+        .Some(o) if o.ok => .Ok(o.value_json),
+        _ => .Ok("null"),
+    }
+}
+
+priv fn wd_element_rect(state: DriverState, key: WdKey, elem: WdElementKey) -> Result<(f32, f32, f32, f32), WdErrorSpec> {
+    let nid = wd_ensure_element(state, key.clone(), elem)?
+    let .Some(sid) = wd_active_page(state, key) else { return .Err(WdErrorSpec { code: "no such window", message: "Window not found" }) }
+    match state.pool.get_box_model(sid, nid) {
+        .Some(bm) => .Ok((bm.x, bm.y, bm.width, bm.height)),
+        .None => .Ok((0.0, 0.0, 0.0, 0.0)),
+    }
+}
+
+priv fn wd_handle_element_mutation(mut state: DriverState, req: HttpRequest, key: WdKey, elem: WdElementKey, sub_s: str) -> Option<HttpResponse> needs { automation.PageNavigator } {
+    if req.method != "POST" { return .None }
+    if sub_s == "click" {
+        let nid = match wd_ensure_element(state, key.clone(), elem) { .Ok(n) => n, .Err(e) => return .Some(wd_err(e)) }
+        let .Some(sid) = wd_active_page(state, key) else { return .Some(wd_session_gone(key)) }
+        if !wd_click_node(mut state.pool, wd_text(sid), nid) { return .Some(wd_err(WdErrorSpec { code: "unknown error", message: "click did not dispatch" })) }
+        return .Some(wd_ok_null())
+    }
+    if sub_s == "clear" || sub_s == "value" {
+        let nid = match wd_ensure_element(state, key.clone(), elem) { .Ok(n) => n, .Err(e) => return .Some(wd_err(e)) }
+        let text = if sub_s == "value" {
+            let .Some(root) = wd_parse_body(req) else { return .Some(wd_err(WdErrorSpec { code: "invalid argument", message: "value body must be JSON" })) }
+            wd_obj_str(root, ["text"]) ?? ""
+        } else { "" }
+        let .Some(sid) = wd_active_page(state, key) else { return .Some(wd_session_gone(key)) }
+        let src = "(function(){ try { var t = ${std.json.encode(text)}; if ('value' in __wds_el) { __wds_el.value = ${if sub_s == "clear" { "''" } else { "String(__wds_el.value || '') + t" }}; } else { __wds_el.textContent = ${if sub_s == "clear" { "''" } else { "String(__wds_el.textContent || '') + t" }}; } __wds_el.dispatchEvent(new Event('input', {bubbles:true})); __wds_el.dispatchEvent(new Event('change', {bubbles:true})); return true; } catch (e) { return false; } })()"
+        let _ = wd_node_eval(mut state.pool, wd_text(sid), nid, wd_text(src))
+        return .Some(wd_ok_null())
+    }
+    .None
+}
+
+priv fn wd_handle_element_cmd(mut state: DriverState, req: HttpRequest, key: WdKey, elem: WdElementKey, sub: WdText) -> HttpResponse needs { automation.PageNavigator } {
+    let sub_s = sub.value.clone()
+    if wd_handle_element_mutation(mut state, req.clone(), key.clone(), elem, sub_s.clone()) is .Some(resp) { return resp }
+    if req.method != "GET" { return wd_err(WdErrorSpec { code: "unknown command", message: "Unsupported element command: ${sub_s}" }) }
+    if sub_s == "text" {
+        return match wd_element_text(state, key, elem) {
+            .Ok(t) => HttpResponse.json(200u16, "OK", "{\"value\":${std.json.encode(t)}}"),
+            .Err(e) => wd_err(e),
+        }
+    }
+    if sub_s == "name" {
+        let nid = match wd_ensure_element(state, key.clone(), elem) { .Ok(n) => n, .Err(e) => return wd_err(e) }
+        let .Some(sid) = wd_active_page(state, key) else { return wd_session_gone(key) }
+        let .Some(pi) = state.pool.find_page_index(sid) else { return wd_session_gone(key) }
+        let tag = state.pool.pages[pi].state.tabs[0].dom.tag_of(nid) ?? ""
+        return HttpResponse.json(200u16, "OK", "{\"value\":${std.json.encode(tag)}}")
+    }
+    if sub_s == "rect" {
+        return match wd_element_rect(state, key, elem) {
+            .Ok((x, y, width, height)) => {
+                let w = std.json.Writer.new()
+                w.begin_object(); w.key("value"); w.begin_object()
+                w.field_f64("x", x.to_f64()); w.field_f64("y", y.to_f64())
+                w.field_f64("width", width.to_f64()); w.field_f64("height", height.to_f64())
+                w.end_object(); w.end_object()
+                HttpResponse.json(200u16, "OK", w.finish())
+            }
+            .Err(e) => wd_err(e),
+        }
+    }
+    if sub_s == "enabled" {
+        let nid = match wd_ensure_element(state, key.clone(), elem) { .Ok(n) => n, .Err(e) => return wd_err(e) }
+        let .Some(sid) = wd_active_page(state, key) else { return wd_session_gone(key) }
+        let .Some(pi) = state.pool.find_page_index(sid) else { return wd_session_gone(key) }
+        let dom = state.pool.pages[pi].state.tabs[0].dom
+        let enabled = dom.get_element_attr(nid, "disabled").is_none()
+        return HttpResponse.json(200u16, "OK", if enabled { "{\"value\":true}" } else { "{\"value\":false}" })
+    }
+    if sub_s == "selected" {
+        let nid = match wd_ensure_element(state, key.clone(), elem) { .Ok(n) => n, .Err(e) => return wd_err(e) }
+        let .Some(sid) = wd_active_page(state, key) else { return wd_session_gone(key) }
+        let src = "(function(){ try { return !!__wds_el.selected; } catch (e) { return false; } })()"
+        let sel = match wd_node_eval(mut state.pool, wd_text(sid), nid, wd_text(src)) { .Some(o) if o.ok => o.description == "true", _ => false }
+        return HttpResponse.json(200u16, "OK", if sel { "{\"value\":true}" } else { "{\"value\":false}" })
+    }
+    wd_handle_element_attr_cmd(mut state, key, elem, wd_text(sub_s))
+}
+
+priv fn wd_handle_element_attr_cmd(mut state: DriverState, key: WdKey, elem: WdElementKey, sub: WdText) -> HttpResponse needs { automation.PageNavigator } {
+    let sub_s = sub.value.clone()
+    let attr_prefix = "attribute/"
+    let prop_prefix = "property/"
+    let css_prefix = "css/"
+    if sub_s.starts_with(attr_prefix) {
+        let name = sub_s[attr_prefix.len()..sub_s.len()].clone()
+        let nid = match wd_ensure_element(state, key.clone(), elem) { .Ok(n) => n, .Err(e) => return wd_err(e) }
+        let .Some(sid) = wd_active_page(state, key) else { return wd_session_gone(key) }
+        let .Some(pi) = state.pool.find_page_index(sid) else { return wd_session_gone(key) }
+        let dom = state.pool.pages[pi].state.tabs[0].dom
+        return match dom.get_element_attr(nid, name) {
+            .Some(v) => HttpResponse.json(200u16, "OK", "{\"value\":${std.json.encode(v)}}"),
+            .None => HttpResponse.json(200u16, "OK", "{\"value\":null}"),
+        }
+    }
+    if sub_s.starts_with(prop_prefix) {
+        let name = sub_s[prop_prefix.len()..sub_s.len()].clone()
+        return match wd_element_property(mut state, key, elem, wd_text(name)) {
+            .Ok(v) => HttpResponse.json(200u16, "OK", "{\"value\":${if v.is_empty() { "null" } else { v }}}"),
+            .Err(e) => wd_err(e),
+        }
+    }
+    if sub_s.starts_with(css_prefix) {
+        let name = sub_s[css_prefix.len()..sub_s.len()].clone()
+        let nid = match wd_ensure_element(state, key.clone(), elem) { .Ok(n) => n, .Err(e) => return wd_err(e) }
+        let .Some(sid) = wd_active_page(state, key) else { return wd_session_gone(key) }
+        let val = match state.pool.get_computed_style(sid, nid) {
+            .Some(m) => match m.lookup(std.text.ascii_lower_str(name)) { .Some(v) => v, .None => "" },
+            .None => "",
+        }
+        return HttpResponse.json(200u16, "OK", "{\"value\":${std.json.encode(val)}}")
+    }
+    wd_err(WdErrorSpec { code: "unknown command", message: "Unsupported element command: ${sub_s}" })
+}
+
+priv fn wd_handle_elements(mut state: DriverState, req: HttpRequest, key: WdKey, route: WdText) -> Option<HttpResponse> needs { automation.PageNavigator } {
+    let route_s = route.value.clone()
+    if route_s == "element" && req.method == "POST" { return .Some(wd_find_one(mut state, req, key, .None)) }
+    if route_s == "elements" && req.method == "POST" { return .Some(wd_find_many(mut state, req, key, .None)) }
+    let .Some(tail) = wd_path_suffix(route, wd_text("element/")) else { return .None }
+    let slash = (try tail.find("/")).ok()
+    let (eid_raw, sub) = match slash {
+        .Some(s) => (tail[0..s].clone(), tail[(s + 1u64)..tail.len()].clone()),
+        .None => (tail.clone(), ""),
+    }
+    if eid_raw.is_empty() { return .Some(wd_err(WdErrorSpec { code: "no such element", message: "missing element id" })) }
+    let elem = WdElementKey { id: eid_raw }
+    if sub.is_empty() { return .Some(wd_err(WdErrorSpec { code: "unknown command", message: "Unsupported element route" })) }
+    if sub == "element" && req.method == "POST" {
+        let root = match wd_ensure_element(state, key.clone(), elem) { .Ok(n) => n, .Err(e) => return .Some(wd_err(e)) }
+        return .Some(wd_find_one(mut state, req, key, .Some(root)))
+    }
+    if sub == "elements" && req.method == "POST" {
+        let root = match wd_ensure_element(state, key.clone(), elem) { .Ok(n) => n, .Err(e) => return .Some(wd_err(e)) }
+        return .Some(wd_find_many(mut state, req, key, .Some(root)))
+    }
+    if sub == "screenshot" && req.method == "GET" {
+        return .Some(wd_element_screenshot(mut state, key, elem))
+    }
+    .Some(wd_handle_element_cmd(mut state, req, key, elem, wd_text(sub)))
+}
+
+// ---------------------------------------------------------------------------
+// Script execution
+// ---------------------------------------------------------------------------
+
+priv fn wd_sync_script_source(script: WdText, arg_exprs: Vec<str>) -> str {
+    let joined = std.text.join(arg_exprs, ", ")
+    "(function(){ var __wds_args = [$joined]; return (function(){ ${script.value} }).apply(window, __wds_args); })()"
+}
+
+priv fn wd_async_script_source(script: WdText, arg_exprs: Vec<str>) -> str {
+    let joined = std.text.join(arg_exprs, ", ")
+    "new Promise(function(__resolve, __reject){ try { var __wds_args = [$joined, function(v){ __resolve(v); }]; (function(){ ${script.value} }).apply(window, __wds_args); } catch (__e) { __reject(__e); } })"
+}
+
+priv fn wd_script_arg_exprs(state: DriverState, key: WdKey, args_val: std.json.Value, mut bindings: Vec<(str, web_html.NodeId)>) -> Result<Vec<str>, WdErrorSpec> {
+    let out: Vec<str> = []
+    for i in 0..args_val.len() {
+        let .Some(arg) = args_val.at_view(i) else { continue }
+        let owned = arg.clone()
+        if wd_element_key_from_value(owned.clone()) is .Some(ek) {
+            let nid = wd_ensure_element(state, key, ek)?
+            let name = "__wds_arg_$i"
+            bindings.push((name.clone(), nid))
+            out.push(name)
+        } else {
+            out.push(owned.encode())
+        }
+    }
+    .Ok(out)
+}
+
+priv fn wd_result_value_json(mut state: DriverState, key: WdKey, out: automation.EvalOutcome) -> str {
+    if out.subtype == .Some("node") && out.object_id is .Some(oid) {
+        let .Some(sid) = wd_active_page(state, key.clone()) else { return "null" }
+        let .Some(pi) = state.pool.find_page_index(sid) else { return "null" }
+        match state.pool.pages[pi].remote_objects.get_cloned_str(oid) {
+            .Some(nid) => {
+                let eid = wd_register_element(mut state, key, nid)
+                return wd_element_obj_json(wd_text(eid))
+            }
+            .None => return "null",
+        }
+    }
+    if out.value_type == "undefined" || out.value_json.is_empty() { return "null" }
+    out.value_json.clone()
+}
+
+priv fn wd_post_execute(mut state: DriverState, req: HttpRequest, key: WdKey, is_async: bool) -> HttpResponse needs { automation.PageNavigator } {
+    let .Some(root) = wd_parse_body(req) else { return wd_err(WdErrorSpec { code: "invalid argument", message: "execute body must be JSON" }) }
+    let .Some(script) = wd_obj_str(root, ["script"]) else { return wd_err(WdErrorSpec { code: "invalid argument", message: "missing 'script'" }) }
+    let .Some(sid) = wd_active_page(state, key.clone()) else { return wd_session_gone(key) }
+    let arg_exprs: Vec<str> = []
+    let bindings: Vec<(str, web_html.NodeId)> = []
+    if root.get_view("args") is .Some(args_val) {
+        match wd_script_arg_exprs(state, key.clone(), args_val.clone(), mut bindings) {
+            .Ok(exprs) => arg_exprs = move exprs,
+            .Err(e) => return wd_err(e),
+        }
+    }
+    let source = if is_async { wd_async_script_source(wd_text(script), arg_exprs) } else { wd_sync_script_source(wd_text(script), arg_exprs) }
+    let eval_req = automation.EvalBindingsRequest { session_id: sid, source, bindings, await_promise: is_async }
+    let .Some(out) = state.pool.eval_js_with_bindings_request(eval_req) else { return wd_err(WdErrorSpec { code: "javascript error", message: "script evaluation failed" }) }
+    if !out.ok { return wd_err(WdErrorSpec { code: "javascript error", message: out.exception ?? out.description }) }
+    let value_json = wd_result_value_json(mut state, key, out)
+    HttpResponse.json(200u16, "OK", "{\"value\":$value_json}")
+}
+
+// ---------------------------------------------------------------------------
+// Cookies
+// ---------------------------------------------------------------------------
+
+priv fn wd_write_cookie(mut w: std.json.Writer, c: automation.CookieItem) {
+    w.begin_object()
+    w.field_str("name", c.name); w.field_str("value", c.value)
+    w.field_str("path", c.path); w.field_str("domain", c.domain)
+    w.field_bool("secure", c.secure); w.field_bool("httpOnly", c.http_only)
+    w.field_str("sameSite", c.same_site)
+    if !c.session { w.field_f64("expiry", c.expires) }
+    w.end_object()
+}
+
+priv fn wd_handle_cookie(mut state: DriverState, req: HttpRequest, key: WdKey, route: WdText) -> Option<HttpResponse> {
+    let route_s = route.value.clone()
+    if route_s == "cookie" && req.method == "GET" {
+        let cookies = state.pool.get_cookies_for_urls([])
+        let w = std.json.Writer.new()
+        w.begin_object(); w.key("value"); w.begin_array()
+        for c in cookies { wd_write_cookie(mut w, c) }
+        w.end_array(); w.end_object()
+        return .Some(HttpResponse.json(200u16, "OK", w.finish()))
+    }
+    if route_s == "cookie" && req.method == "POST" {
+        return .Some(wd_post_cookie(mut state, req, key))
+    }
+    if route_s == "cookie" && req.method == "DELETE" {
+        state.pool.clear_cookies()
+        return .Some(wd_ok_null())
+    }
+    let .Some(name) = wd_path_suffix(route, wd_text("cookie/")) else { return .None }
+    if req.method == "GET" {
+        let cookies = state.pool.get_cookies_for_urls([])
+        for c in cookies {
+            if c.name == name {
+                let w = std.json.Writer.new()
+                w.begin_object(); w.key("value"); wd_write_cookie(mut w, c); w.end_object()
+                return .Some(HttpResponse.json(200u16, "OK", w.finish()))
+            }
+        }
+        return .Some(HttpResponse.json(200u16, "OK", "{\"value\":null}"))
+    }
+    if req.method == "DELETE" {
+        state.pool.delete_cookies(name, .None, .None, .None)
+        return .Some(wd_ok_null())
+    }
+    .None
+}
+
+priv fn wd_cookie_domain(state: DriverState, key: WdKey) -> str {
+    let .Some(sid) = wd_active_page(state, key) else { return "localhost" }
+    let .Some(pi) = state.pool.find_page_index(sid) else { return "localhost" }
+    let host = state.pool.pages[pi].state.tabs[0].url.host.clone()
+    if host.trim().is_empty() { "localhost" } else { host }
+}
+
+priv fn wd_post_cookie(mut state: DriverState, req: HttpRequest, key: WdKey) -> HttpResponse {
+    let .Some(root) = wd_parse_body(req) else { return wd_err(WdErrorSpec { code: "invalid argument", message: "cookie body must be JSON" }) }
+    let .Some(ck) = root.get_view("cookie") else { return wd_err(WdErrorSpec { code: "invalid argument", message: "missing 'cookie'" }) }
+    let c = ck.clone()
+    let .Some(name) = wd_obj_str(c, ["name"]) else { return wd_err(WdErrorSpec { code: "invalid argument", message: "cookie missing name" }) }
+    let value = wd_obj_str(c, ["value"]) ?? ""
+    let domain_opt = wd_obj_str(c, ["domain"])
+    let domain = if domain_opt is .Some(d) && !d.trim().is_empty() { d } else { wd_cookie_domain(state, key) }
+    let path = wd_obj_str(c, ["path"]) ?? "/"
+    let expiry = wd_obj_f64(c, ["expiry"])
+    let secure = wd_obj_bool(c, ["secure"]) ?? false
+    let http_only = wd_obj_bool(c, ["httpOnly"]) ?? false
+    let same_site = wd_obj_str(c, ["sameSite"]) ?? "Lax"
+    let expires = expiry ?? -1.0
+    let cookie = automation.CookieItem {
+        name, value, domain, path, expires, http_only, secure, same_site,
+        session: expiry.is_none(), host_only: true,
+    }
+    if !state.pool.set_cookie(cookie) { return wd_err(WdErrorSpec { code: "unable to set cookie", message: "failed to store cookie" }) }
+    wd_ok_null()
+}
+
+// ---------------------------------------------------------------------------
+// Actions and alerts
+// ---------------------------------------------------------------------------
+
+priv fn wd_key_pair(raw: WdText) -> (str, str) {
+    let raw_s = raw.value.clone()
+    let bs: [u8] = raw_s
+    if bs.len == 3u64 && bs[0] == 0xEEu8 && bs[1] == 0x80u8 {
+        let k = match bs[2] {
+            0x83u8 => "Backspace", 0x84u8 => "Tab", 0x86u8 => "Enter", 0x87u8 => "Enter",
+            0x8Cu8 => "Escape", 0x8Du8 => " ", 0x8Eu8 => "PageUp", 0x8Fu8 => "PageDown",
+            0x90u8 => "End", 0x91u8 => "Home", 0x92u8 => "ArrowLeft", 0x93u8 => "ArrowUp",
+            0x94u8 => "ArrowRight", 0x95u8 => "ArrowDown", 0x96u8 => "Insert", 0x97u8 => "Delete",
+            _ => "Unidentified",
+        }
+        let text = if bs[2] == 0x8Du8 { " " } else { "" }
+        return (k.clone(), text.clone())
+    }
+    match raw_s.clone() {
+        "Backspace" | "Tab" | "Enter" | "Escape" | "PageUp" | "PageDown" | "End" | "Home"
+            | "ArrowLeft" | "ArrowUp" | "ArrowRight" | "ArrowDown" | "Insert" | "Delete" => (raw_s.clone(), ""),
+        _ => (raw_s.clone(), raw_s.clone()),
+    }
+}
+
+priv fn wd_action_origin(state: DriverState, key: WdKey, action: std.json.Value, wi: u64) -> Result<(f32, f32), WdErrorSpec> {
+    let .Some(orig) = action.get_view("origin") else { return .Ok((0.0, 0.0)) }
+    let orig_owned = orig.clone()
+    if orig_owned.as_str() is .Some(os) {
+        if os == "viewport" { return .Ok((0.0, 0.0)) }
+        if os == "pointer" { return .Ok((state.wd_sessions[wi].pointer_x, state.wd_sessions[wi].pointer_y)) }
+        return .Err(WdErrorSpec { code: "invalid argument", message: "Unknown action origin: $os" })
+    }
+    if orig_owned.is_object() {
+        let .Some(ek) = wd_element_key_from_value(orig_owned) else { return .Err(WdErrorSpec { code: "invalid argument", message: "Invalid element origin" }) }
+        let nid = wd_ensure_element(state, key, ek)?
+        let .Some(sid) = wd_active_page(state, key) else { return .Err(WdErrorSpec { code: "no such window", message: "Window not found" }) }
+        let .Some(bm) = state.pool.get_box_model(sid, nid) else { return .Err(WdErrorSpec { code: "move target out of bounds", message: "origin element has no box" }) }
+        return .Ok((bm.x + bm.width * 0.5, bm.y + bm.height * 0.5))
+    }
+    .Err(WdErrorSpec { code: "invalid argument", message: "Invalid action origin" })
+}
+
+priv fn wd_apply_pointer_action(mut state: DriverState, key: WdKey, wi: u64, action: std.json.Value) -> Result<(), WdErrorSpec> needs { automation.PageNavigator } {
+    let .Some(atype) = wd_obj_str(action, ["type"]) else { return .Err(WdErrorSpec { code: "invalid argument", message: "pointer action missing type" }) }
+    if atype == "pause" { return .Ok(()) }
+    let .Some(sid) = wd_active_page(state, key) else { return .Err(WdErrorSpec { code: "no such window", message: "Window not found" }) }
+    if atype == "pointerMove" {
+        let (ox, oy) = wd_action_origin(state, key, action, wi)?
+        let px = ox + (wd_obj_f64(action, ["x"]) ?? 0.0).to_f32()
+        let py = oy + (wd_obj_f64(action, ["y"]) ?? 0.0).to_f32()
+        state.wd_sessions[wi].pointer_x = px; state.wd_sessions[wi].pointer_y = py
+        let _ = state.pool.dispatch_mouse_event_hosted(sid, "mouseMoved", px, py)
+        return .Ok(())
+    }
+    if atype == "pointerDown" {
+        state.wd_sessions[wi].pointer_down = true
+        let (px, py) = (state.wd_sessions[wi].pointer_x, state.wd_sessions[wi].pointer_y)
+        let _ = state.pool.dispatch_mouse_event_hosted(sid, "mousePressed", px, py)
+        return .Ok(())
+    }
+    if atype == "pointerUp" {
+        state.wd_sessions[wi].pointer_down = false
+        let (px, py) = (state.wd_sessions[wi].pointer_x, state.wd_sessions[wi].pointer_y)
+        let _ = state.pool.dispatch_mouse_event_hosted(sid, "mouseReleased", px, py)
+        return .Ok(())
+    }
+    .Err(WdErrorSpec { code: "invalid argument", message: "Unsupported pointer action: $atype" })
+}
+
+priv fn wd_apply_key_action(mut state: DriverState, key: WdKey, wi: u64, action: std.json.Value) -> Result<(), WdErrorSpec> needs { automation.PageNavigator } {
+    let .Some(atype) = wd_obj_str(action, ["type"]) else { return .Err(WdErrorSpec { code: "invalid argument", message: "key action missing type" }) }
+    if atype == "pause" { return .Ok(()) }
+    let .Some(val) = wd_obj_str(action, ["value"]) else { return .Err(WdErrorSpec { code: "invalid argument", message: "key action missing value" }) }
+    let (key_name, text) = wd_key_pair(wd_text(val))
+    let .Some(sid) = wd_active_page(state, key) else { return .Err(WdErrorSpec { code: "no such window", message: "Window not found" }) }
+    if atype == "keyDown" {
+        state.wd_sessions[wi].pressed_keys.push(key_name.clone())
+        let _ = state.pool.dispatch_key_event_hosted(sid, "keyDown", key_name, "", text, 0)
+        return .Ok(())
+    }
+    if atype == "keyUp" {
+        let kept: Vec<str> = []
+        let dropped = false
+        for k in state.wd_sessions[wi].pressed_keys {
+            if !dropped && k == key_name { dropped = true } else { kept.push(k.clone()) }
+        }
+        state.wd_sessions[wi].pressed_keys = move kept
+        let _ = state.pool.dispatch_key_event_hosted(sid, "keyUp", key_name, "", "", 0)
+        return .Ok(())
+    }
+    .Err(WdErrorSpec { code: "invalid argument", message: "Unsupported key action: $atype" })
+}
+
+priv fn wd_run_actions(mut state: DriverState, key: WdKey, sources: std.json.Value) -> Result<(), WdErrorSpec> needs { automation.PageNavigator } {
+    let .Some(wi) = wd_find_wd_session(state, key.clone()) else { return .Err(WdErrorSpec { code: "invalid session id", message: "Unknown session" }) }
+    let max_ticks: u64 = 0u64
+    for si in 0..sources.len() {
+        let .Some(src) = sources.at_view(si) else { continue }
+        if src.get_view("actions") is .Some(acts) { if acts.len() > max_ticks { max_ticks = acts.len() } }
+    }
+    for tick in 0..max_ticks {
+        for si in 0..sources.len() {
+            let .Some(src) = sources.at_view(si) else { continue }
+            let .Some(acts) = src.get_view("actions") else { continue }
+            if tick >= acts.len() { continue }
+            let .Some(act) = acts.at_view(tick) else { continue }
+            let owned = act.clone()
+            let stype = wd_obj_str(src.clone(), ["type"]) ?? "none"
+            let step: Result<(), WdErrorSpec> = if stype == "key" { wd_apply_key_action(mut state, key, wi, owned) }
+                else if stype == "pointer" { wd_apply_pointer_action(mut state, key, wi, owned) }
+                else { .Ok(()) }
+            step?
+        }
+    }
+    .Ok(())
+}
+
+priv fn wd_release_actions(mut state: DriverState, key: WdKey) -> ActionResultState needs { automation.PageNavigator } {
+    let .Some(wi) = wd_find_wd_session(state, key.clone()) else { return ActionResultState {} }
+    let .Some(sid) = wd_active_page(state, key) else { return ActionResultState {} }
+    let held = std.mem.replace(mut state.wd_sessions[wi].pressed_keys, [])
+    let ki = held.len()
+    while ki > 0u64 {
+        ki -= 1u64
+        let _ = state.pool.dispatch_key_event_hosted(sid, "keyUp", held[ki], "", "", 0)
+    }
+    if state.wd_sessions[wi].pointer_down {
+        state.wd_sessions[wi].pointer_down = false
+        let (px, py) = (state.wd_sessions[wi].pointer_x, state.wd_sessions[wi].pointer_y)
+        let _ = state.pool.dispatch_mouse_event_hosted(sid, "mouseReleased", px, py)
+    }
+    ActionResultState {}
+}
+
+@derive(Copy)
+priv struct ActionResultState { pub done: bool = true }
+
+priv fn wd_post_actions(mut state: DriverState, req: HttpRequest, key: WdKey) -> HttpResponse needs { automation.PageNavigator } {
+    let .Some(root) = wd_parse_body(req) else { return wd_err(WdErrorSpec { code: "invalid argument", message: "actions body must be JSON" }) }
+    let .Some(srcs) = root.get_view("actions") else { return wd_err(WdErrorSpec { code: "invalid argument", message: "missing 'actions'" }) }
+    if srcs.kind() != .Array { return wd_err(WdErrorSpec { code: "invalid argument", message: "'actions' must be an array" }) }
+    match wd_run_actions(mut state, key, srcs.clone()) {
+        .Ok(_) => wd_ok_null(),
+        .Err(e) => wd_err(e),
+    }
+}
+
+priv fn wd_handle_actions(mut state: DriverState, req: HttpRequest, key: WdKey, route: WdText) -> Option<HttpResponse> needs { automation.PageNavigator } {
+    if route.value != "actions" { return .None }
+    if req.method == "POST" { return .Some(wd_post_actions(mut state, req, key)) }
+    if req.method == "DELETE" { let _ = wd_release_actions(mut state, key); return .Some(wd_ok_null()) }
+    .None
+}
+
+priv fn wd_handle_alert(mut state: DriverState, req: HttpRequest, key: WdKey, route: WdText) -> Option<HttpResponse> {
+    let route_s = route.value.clone()
+    if route_s == "alert/dismiss" || route_s == "alert/accept" || route_s == "alert/text" {
+        return .Some(wd_err(WdErrorSpec { code: "no such alert", message: "No user prompt is currently open" }))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Screenshots and testdriver bridge
+// ---------------------------------------------------------------------------
+
+priv fn wd_full_screenshot(mut state: DriverState, key: WdKey) -> HttpResponse {
+    let .Some(sid) = wd_active_page(state, key.clone()) else { return wd_session_gone(key) }
+    let .Some(pi) = state.pool.find_page_index(sid.clone()) else { return wd_session_gone(key) }
+    let w = std.f32.ceil(state.pool.pages[pi].viewport_width).to_u32()
+    let h = std.f32.ceil(state.pool.pages[pi].viewport_height).to_u32()
+    match state.pool.capture_screenshot_png(sid, w, h, false) {
+        .Some(png) => HttpResponse.json(200u16, "OK", "{\"value\":${std.json.encode(std.enc.base64_str(png.view_of(), std.enc.Base64.Standard))}}"),
+        .None => wd_err(WdErrorSpec { code: "unable to capture screen", message: "Failed to capture screenshot" }),
+    }
+}
+
+priv fn wd_element_screenshot(mut state: DriverState, key: WdKey, elem: WdElementKey) -> HttpResponse {
+    let (x, y, ew, eh) = match wd_element_rect(state, key.clone(), elem) { .Ok(r) => r, .Err(e) => return wd_err(e) }
+    let .Some(sid) = wd_active_page(state, key.clone()) else { return wd_session_gone(key) }
+    let .Some(pi) = state.pool.find_page_index(sid.clone()) else { return wd_session_gone(key) }
+    let vw = std.f32.ceil(state.pool.pages[pi].viewport_width).to_u32()
+    let vh = std.f32.ceil(state.pool.pages[pi].viewport_height).to_u32()
+    let req = automation.ClipScreenshotRequest {
+        session_id: sid, width: vw, height: vh, full_page: false,
+        clip_x: if x < 0.0 { 0u32 } else { std.f32.floor(x).to_u32() },
+        clip_y: if y < 0.0 { 0u32 } else { std.f32.floor(y).to_u32() },
+        clip_w: std.num.max(1u32, std.f32.ceil(ew).to_u32()),
+        clip_h: std.num.max(1u32, std.f32.ceil(eh).to_u32()),
+    }
+    match state.pool.capture_screenshot_png_request(req) {
+        .Some(png) => HttpResponse.json(200u16, "OK", "{\"value\":${std.json.encode(std.enc.base64_str(png.view_of(), std.enc.Base64.Standard))}}"),
+        .None => wd_err(WdErrorSpec { code: "unable to capture screen", message: "Failed to capture element screenshot" }),
+    }
+}
+
+priv fn wd_testdriver_preload_js(spec: WdBridgeSpec) -> str {
+    let endpoint = std.json.encode("http://${spec.authority}/session/${spec.session_id}/vixen/testdriver")
+    "(function(g){ try { if (g.test_driver_internal && g.test_driver_internal.__vixen_bridge) return; var endpoint = $endpoint; var tdi = g.test_driver_internal || (g.test_driver_internal = {}); tdi.__vixen_bridge = true; tdi.in_automation = true; function selectorOf(el){ try { if (!el) return ''; if (el.id) return '#' + String(el.id); if (el.getAttribute && el.getAttribute('name')) return '*[name=' + JSON.stringify(String(el.getAttribute('name'))) + ']'; } catch (e) {} return ''; } function send(payload){ try { if (typeof g.fetch === 'function') { return g.fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }).then(function(r){ return r.json(); }).then(function(j){ return j && j.value; }); } } catch (e) {} var q = g.__vixen_testdriver_pending || (g.__vixen_testdriver_pending = []); q.push(payload); return Promise.resolve(null); } tdi.click = function(el, coords){ var c = coords || {}; return send({ action: 'click', selector: selectorOf(el), x: c.x, y: c.y }); }; tdi.send_keys = function(el, keys){ return send({ action: 'send_keys', selector: selectorOf(el), text: String(keys == null ? '' : keys) }); }; tdi.action_sequence = function(actions){ return send({ action: 'action_sequence', actions: actions }); }; tdi.set_permission = function(descriptor, state){ return send({ action: 'set_permission', name: (descriptor && (descriptor.name || descriptor)) || '', state: String(state || '') }); }; tdi.get_events = function(){ return Promise.resolve([]); }; tdi.bounce = function(){ return Promise.resolve(); }; if (!tdi.set_webdriver_script) tdi.set_webdriver_script = function(){ return Promise.resolve(); }; } catch (eBridge) {} })(typeof window !== 'undefined' ? window : (typeof self !== 'undefined' ? self : this));"
+}
+
+priv fn wd_resolve_bridge_target(mut state: DriverState, key: WdKey, root: std.json.Value) -> Result<Option<web_html.NodeId>, WdErrorSpec> {
+    if wd_element_key_from_json(root.clone(), wd_text("element")) is .Some(ek) {
+        return match wd_ensure_element(state, key, ek) { .Ok(n) => .Ok(.Some(n)), .Err(e) => .Err(e) }
+    }
+    if root.get_view("element") is .Some(v) {
+        if v.as_str() is .Some(s) && !s.is_empty() {
+            let key_s = WdElementKey { id: s.clone() }
+            return match wd_ensure_element(state, key, key_s) { .Ok(n) => .Ok(.Some(n)), .Err(e) => .Err(e) }
+        }
+        if v.is_object() {
+            if wd_element_key_from_value(v.clone()) is .Some(ek) {
+                return match wd_ensure_element(state, key, ek) { .Ok(n) => .Ok(.Some(n)), .Err(e) => .Err(e) }
+            }
+        }
+    }
+    if wd_obj_str(root.clone(), ["selector"]) is .Some(sel) && !sel.trim().is_empty() {
+        let .Some(sid) = wd_active_page(state, key) else { return .Err(WdErrorSpec { code: "no such window", message: "Window not found" }) }
+        let found = state.pool.query_selector(sid, sel)
+        return .Ok(found)
+    }
+    .Ok(.None)
+}
+
+priv fn wd_bridge_set_permission(mut state: DriverState, key: WdKey, root: std.json.Value) -> HttpResponse {
+    let name = std.text.ascii_lower_str((wd_obj_str(root, ["name"]) ?? "").trim())
+    let st = std.text.ascii_lower_str((wd_obj_str(root, ["state"]) ?? "granted").trim())
+    let decision = if st == "denied" || st == "prompt" { web_cap.Decision.Deny } else { web_cap.Decision.Allow }
+    let cap = if name.contains("clipboard") { web_cap.SiteCapability.Clipboard }
+        else if name.contains("network") { web_cap.SiteCapability.Network }
+        else if name.contains("storage") { web_cap.SiteCapability.LocalStorage }
+        else { web_cap.SiteCapability.Scripting }
+    let .Some(sid0) = wd_active_page(state, key.clone()) else { return wd_ok_null() }
+    let .Some(pi) = state.pool.find_page_index(sid0) else { return wd_ok_null() }
+    let origin = state.pool.pages[pi].state.tabs[0].url.origin()
+    state.pool.pages[pi].state.policy.set(origin, cap, decision)
+    wd_ok_null()
+}
+
+priv fn wd_handle_testdriver(mut state: DriverState, req: HttpRequest, key: WdKey) -> HttpResponse needs { automation.PageNavigator } {
+    let .Some(root) = wd_parse_body(req) else { return wd_err(WdErrorSpec { code: "invalid argument", message: "testdriver body must be JSON" }) }
+    let action = wd_obj_str(root.clone(), ["action"]) ?? wd_obj_str(root.clone(), ["cmd"]) ?? wd_obj_str(root.clone(), ["command"]) ?? ""
+    if action == "click" {
+        match wd_resolve_bridge_target(mut state, key.clone(), root) {
+            .Ok(.Some(nid)) => {
+                let .Some(sid) = wd_active_page(state, key) else { return wd_session_gone(key) }
+                let _ = wd_click_node(mut state.pool, wd_text(sid), nid)
+                return wd_ok_null()
+            }
+            .Ok(.None) => return wd_ok_null(),
+            .Err(e) => return wd_err(e),
+        }
+    }
+    if action == "send_keys" {
+        let text = wd_obj_str(root.clone(), ["text"]) ?? wd_obj_str(root.clone(), ["value"]) ?? ""
+        match wd_resolve_bridge_target(mut state, key.clone(), root) {
+            .Ok(.Some(nid)) => {
+                let .Some(sid) = wd_active_page(state, key) else { return wd_session_gone(key) }
+                let src = "(function(){ try { var t = ${std.json.encode(text)}; if ('value' in __wds_el) { __wds_el.value = String(__wds_el.value || '') + t; } else { __wds_el.textContent = String(__wds_el.textContent || '') + t; } __wds_el.dispatchEvent(new Event('input', {bubbles:true})); __wds_el.dispatchEvent(new Event('change', {bubbles:true})); return true; } catch (e) { return false; } })()"
+                let _ = wd_node_eval(mut state.pool, wd_text(sid), nid, wd_text(src))
+                return wd_ok_null()
+            }
+            .Ok(.None) => {
+                let .Some(sid) = wd_active_page(state, key) else { return wd_session_gone(key) }
+                let _ = state.pool.insert_text_hosted(sid, text)
+                return wd_ok_null()
+            }
+            .Err(e) => return wd_err(e),
+        }
+    }
+    if action == "action_sequence" {
+        let .Some(acts) = root.get_view("actions") else { return wd_ok_null() }
+        return match wd_run_actions(mut state, key, acts.clone()) { .Ok(_) => wd_ok_null(), .Err(e) => wd_err(e) }
+    }
+    if action == "set_permission" { return wd_bridge_set_permission(mut state, key, root) }
+    if action == "get_events" || action == "bounce" || action == "set_webdriver_script" || action == "remove_webdriver_script" { return wd_ok_null() }
+    wd_err(WdErrorSpec { code: "unsupported operation", message: "Unsupported testdriver action: $action" })
+}
+
+// ---------------------------------------------------------------------------
+// Router dispatch
+// ---------------------------------------------------------------------------
+
+priv fn wd_dispatch_primary(mut state: DriverState, req: HttpRequest, key: WdKey, route: WdText) -> Option<HttpResponse> needs { automation.PageNavigator } {
+    let r = route.value.clone()
+    if r == "timeouts" {
+        if req.method == "GET" { return .Some(wd_get_timeouts(state, key)) }
+        if req.method == "POST" { return .Some(wd_post_timeouts(mut state, req, key)) }
+    }
+    if r == "url" {
+        if req.method == "GET" { return .Some(wd_get_current_url(state, key)) }
+        if req.method == "POST" { return .Some(wd_post_url(mut state, req, key)) }
+    }
+    if r == "back" && req.method == "POST" { return .Some(wd_traverse_history(mut state, key, -1)) }
+    if r == "forward" && req.method == "POST" { return .Some(wd_traverse_history(mut state, key, 1)) }
+    if r == "refresh" && req.method == "POST" { return .Some(wd_reload_current(mut state, key)) }
+    if r == "title" && req.method == "GET" { return .Some(wd_get_title(state, key)) }
+    if r == "source" && req.method == "GET" { return .Some(wd_get_source(state, key)) }
+    if r == "screenshot" && req.method == "GET" { return .Some(wd_full_screenshot(mut state, key)) }
+    if r == "execute/sync" && req.method == "POST" { return .Some(wd_post_execute(mut state, req, key, false)) }
+    if r == "execute/async" && req.method == "POST" { return .Some(wd_post_execute(mut state, req, key, true)) }
+    if r == "vixen/testdriver" && req.method == "POST" { return .Some(wd_handle_testdriver(mut state, req, key)) }
+    .None
+}
+
+priv fn wd_dispatch_known(mut state: DriverState, req: HttpRequest, key: WdKey, route: WdText) -> Option<HttpResponse> needs { automation.PageNavigator } {
+    if wd_dispatch_primary(mut state, req.clone(), key.clone(), route.clone()) is .Some(resp) { return .Some(resp) }
+    let r = route.value.clone()
+    if wd_handle_windows(mut state, req.clone(), key.clone(), route.clone()) is .Some(resp) { return .Some(resp) }
+    if wd_handle_frame(mut state, req.clone(), key.clone(), route.clone()) is .Some(resp) { return .Some(resp) }
+    if wd_handle_actions(mut state, req.clone(), key.clone(), route.clone()) is .Some(resp) { return .Some(resp) }
+    if wd_handle_alert(mut state, req.clone(), key.clone(), route.clone()) is .Some(resp) { return .Some(resp) }
+    if r == "cookie" || r.starts_with("cookie/") {
+        if wd_handle_cookie(mut state, req.clone(), key.clone(), route.clone()) is .Some(resp) { return .Some(resp) }
+    }
+    if wd_handle_elements(mut state, req.clone(), key.clone(), route.clone()) is .Some(resp) { return .Some(resp) }
+    .None
+}
+
+priv fn handle_webdriver_classic(mut state: DriverState, req: HttpRequest, authority: WdText) -> Option<HttpResponse> needs { automation.PageNavigator } {
+    if req.method == "GET" && req.path == "/status" { return .Some(wd_status_response(state)) }
+    if req.method == "POST" && req.path == "/session" { return .Some(wd_create_session(mut state, req, authority)) }
+    if !req.path.starts_with("/session/") { return .None }
+    let .Some((key, route)) = wd_split_session_path(req.clone()) else {
+        return .Some(wd_err(WdErrorSpec { code: "invalid session id", message: "Missing session id" }))
+    }
+    if wd_find_wd_session(state, key.clone()) is .None { return .Some(wd_session_gone(key)) }
+    if route.is_empty() {
+        if req.method == "DELETE" { return .Some(wd_delete_session(mut state, key)) }
+        return .Some(wd_err(WdErrorSpec { code: "unknown command", message: "Unsupported session command" }))
+    }
+    if wd_dispatch_known(mut state, req.clone(), key.clone(), wd_text(route.clone())) is .Some(resp) { return .Some(resp) }
+    .Some(wd_err(WdErrorSpec { code: "unknown command", message: "Unknown WebDriver command: ${route}" }))
+}

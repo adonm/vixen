@@ -1,0 +1,558 @@
+namespace browser
+
+// Property and differential coverage for pure parsers, escaping, and
+// incremental-vs-full render parity (pkg/verify).
+
+priv fn pbt_base_url() -> web_cap.Url {
+    match (try web_cap.Url.parse("https://example.test/app/page")).ok() {
+        .Some(u) => move u
+        .None => web_cap.Url { scheme: "https", host: "example.test", port: .None, path: "/app/page", query: .None, fragment: .None }
+    }
+}
+
+priv fn pbt_pbt_url() -> web_cap.Url {
+    match (try web_cap.Url.parse("https://example.test/pbt")).ok() {
+        .Some(u) => move u
+        .None => web_cap.Url { scheme: "https", host: "example.test", port: .None, path: "/pbt", query: .None, fragment: .None }
+    }
+}
+
+priv fn pbt_gen_meta_refresh(mut t: std.Tape) -> (str, u64, bool, str) {
+    let delay = match t.pick(6u64) {
+        0u64 => 0u64,
+        1u64 => 1u64,
+        2u64 => 30u64,
+        3u64 => t.uint_span(0u64, 60u64),
+        4u64 => t.uint_span(0u64, 999_999u64),
+        _ => t.uint_span(100u64, 3_600u64),
+    }
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    out.push_str("${delay}")
+    if t.pick(4u64) == 0u64 { out.push_str(".5") }
+    let sep = match t.pick(3u64) { 0u64 => ";", 1u64 => ",", _ => " " }
+    out.push_str(sep)
+    let has_url = t.pick(4u64) != 0u64
+    if !has_url { return (out.to_str() ?? "", delay, false, "") }
+    let url = match t.pick(5u64) {
+        0u64 => "/next",
+        1u64 => "https://other.test/a?b=1",
+        2u64 => "sub/page.html",
+        3u64 => "../up.html",
+        _ => "next",
+    }
+    let value = if t.pick(5u64) == 0u64 { "" } else { url }
+    let prefix = match t.pick(3u64) { 0u64 => "url=", 1u64 => "URL = ", _ => "" }
+    out.push_str(prefix)
+    let quote = t.pick(3u64)
+    if quote == 1u64 { out.push_str("\"${value}\"") }
+    else if quote == 2u64 { out.push_str("'${value}'") }
+    else { out.push_str(value) }
+    (out.to_str() ?? "", delay, !value.is_empty(), value)
+}
+
+priv fn pbt_meta_refresh_trial(mut t: std.Tape, mut reach: verify.ReachTracker, base: web_cap.Url) -> bool {
+    let (raw, expected_delay, has_target, value) = pbt_gen_meta_refresh(mut t)
+    let parsed = match parse_meta_refresh_content(raw, base) {
+        .Some(m) => move m,
+        .None => { let _ = reach.always("meta_delay_parsed", false); return false }
+    }
+    let delay_ok = parsed.delay_secs == expected_delay
+    let _ = reach.always("meta_delay_parsed", delay_ok)
+    if !delay_ok { return false }
+    let target_ok = if !has_target { parsed.target_url is .None } else {
+        let expected = (try base.resolve(value)).ok()
+        parsed.target_url == expected
+    }
+    let _ = reach.always("meta_target_resolved", target_ok)
+    target_ok
+}
+
+priv fn pbt_gen_css_imports(mut t: std.Tape) -> (str, Vec<CssImportRule>, str) {
+    let n = t.uint_span(0u64, 5u64)
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let imports: Vec<CssImportRule> = Vec.with_capacity(n)
+    if t.pick(3u64) == 0u64 { out.push_str("/* pbt header */\n") }
+    if t.pick(3u64) == 0u64 { out.push_str("@charset \"utf-8\";\n") }
+    for i in 0..n {
+        let url = match t.pick(3u64) {
+            0u64 => "p${i}.css",
+            1u64 => "/a/b${i}.css",
+            _ => "dir/theme${i}.css",
+        }
+        let media = match t.pick(4u64) {
+            0u64 => "",
+            1u64 => "print",
+            2u64 => "screen and (min-width: 600px)",
+            _ => "all",
+        }
+        let media_part = if media.is_empty() { "" } else { " ${media}" }
+        match t.pick(4u64) {
+            0u64 => out.push_str("@import \"${url}\"${media_part};\n"),
+            1u64 => out.push_str("@import url(\"${url}\") ${media_part};\n"),
+            2u64 => out.push_str("@import url(${url})${media_part};\n"),
+            _ => out.push_str("@import '${url}'${media_part};\n"),
+        }
+        imports.push(CssImportRule { url, media })
+    }
+    let body = ".pbt-import-body { color: #123456; }\n.pbt-import-extra { padding: ${t.uint_span(0u64, 24u64)}px; }\n"
+    out.push_str(body)
+    (out.to_str() ?? "", move imports, body)
+}
+
+priv fn pbt_css_imports_trial(mut t: std.Tape, mut reach: verify.ReachTracker) -> bool {
+    let (css, expected, body) = pbt_gen_css_imports(mut t)
+    let got = extract_css_imports(css)
+    let imports_ok = got.imports == expected
+    let _ = reach.always("css_imports_match", imports_ok)
+    if !imports_ok { return false }
+    let stripped_ok = got.stripped_css.contains(body) && !got.stripped_css.contains("@import")
+    let _ = reach.always("css_stripped_clean", stripped_ok)
+    stripped_ok
+}
+
+priv fn pbt_gen_srcset(mut t: std.Tape) -> (str, Vec<tab_plan.SrcsetCandidate>) {
+    let n = t.uint_span(0u64, 5u64)
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    let expected: Vec<tab_plan.SrcsetCandidate> = Vec.with_capacity(n)
+    for i in 0..n {
+        if i > 0u64 { out.push_str(if t.bool() { ", " } else { " , " }) }
+        let url = match t.pick(3u64) {
+            0u64 => "img${i}.png",
+            1u64 => "/assets/pic${i}.jpg",
+            _ => "p${i}.svg",
+        }
+        out.push_str(url)
+        let mode = t.pick(3u64)
+        if mode == 0u64 {
+            expected.push(tab_plan.SrcsetCandidate { url, width: .None, density: 1.0 })
+        } else if mode == 1u64 {
+            let w = t.uint_span(1u64, 4000u64)
+            out.push_str(" ${w}w")
+            expected.push(tab_plan.SrcsetCandidate { url, width: .Some(w.to_u32()), density: 1.0 })
+        } else {
+            let (ds, d) = match t.pick(4u64) { 0u64 => ("0.5", 0.5f32), 1u64 => ("1", 1.0f32), 2u64 => ("1.5", 1.5f32), _ => ("2", 2.0f32) }
+            out.push_str(" ${ds}x")
+            expected.push(tab_plan.SrcsetCandidate { url, width: .None, density: d })
+        }
+    }
+    (out.to_str() ?? "", move expected)
+}
+
+priv fn pbt_srcset_trial(mut t: std.Tape, mut reach: verify.ReachTracker) -> bool {
+    let (raw, expected) = pbt_gen_srcset(mut t)
+    let got = parse_srcset(raw)
+    let ok = got == expected
+    let _ = reach.always("srcset_candidates_match", ok)
+    ok
+}
+
+priv fn pbt_danger_token(mut t: std.Tape) -> str {
+    let palette: [str; 14] = [
+        "<script>alert(1)</script>", "<img src=x onerror=1>", "&", ">", "\"", "'", "&amp;",
+        "line", " ", "\t", "\n", "é", "🦀", "/*x*/",
+    ]
+    let out = std.bytes.Bytes.with_capacity(80u64)
+    for _ in 0..t.uint_span(1u64, 8u64) { out.push_str(palette[t.pick(14u64)]) }
+    out.to_str() ?? ""
+}
+
+priv fn pbt_escape_trial(mut t: std.Tape, mut reach: verify.ReachTracker, err_url: web_cap.Url) -> bool {
+    let snippet = pbt_danger_token(mut t)
+    let src = "line one <script>alert(1)</script> & <img src=x>\nline two\t${snippet}\n"
+    let raw_url = "https://example.test/view?x=<b>&y=1"
+    let hint = match t.pick(4u64) { 0u64 => "html", 1u64 => "css", 2u64 => "js", _ => "plain" }
+    let view = render_view_source_html(raw_url, src, hint)
+    let view_ok = !view.contains("<script") && !view.contains("</script") && view.contains("&lt;b&gt;") && view.contains("&lt;")
+    let _ = reach.always("view_source_no_breakout", view_ok)
+    if !view_ok { return false }
+    let err = error_page_html(err_url, "err <script>boom</script> & <img src=x> ${snippet}")
+    let err_ok = !err.contains("<script") && err.contains("&lt;script&gt;") && err.contains("&amp;")
+    let _ = reach.always("error_page_escaped", err_ok)
+    let pdf = render_pdf_viewer_html("https://example.test/<b>pdf", [0u8, 1u8, 2u8, 3u8])
+    let pdf_ok = !pdf.contains("<script") && pdf.contains("&lt;b&gt;")
+    let _ = reach.always("pdf_error_escaped", pdf_ok)
+    err_ok && pdf_ok
+}
+
+test "verify.property browser meta refresh, CSS imports, srcset, and viewer escaping" {
+    let base = pbt_base_url()
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Always, "meta_delay_parsed")
+    reach.expect(.Always, "meta_target_resolved")
+    reach.expect(.Always, "css_imports_match")
+    reach.expect(.Always, "css_stripped_clean")
+    reach.expect(.Always, "srcset_candidates_match")
+    reach.expect(.Always, "view_source_no_breakout")
+    reach.expect(.Always, "error_page_escaped")
+    reach.expect(.Always, "pdf_error_escaped")
+
+    verify.property(name: "browser_meta_refresh_parse", seed: 6201u64, trials: 64u64) { mut t =>
+        pbt_meta_refresh_trial(mut t, mut reach, base)
+    }
+    verify.property(name: "browser_css_imports_parse", seed: 6202u64, trials: 48u64) { mut t =>
+        pbt_css_imports_trial(mut t, mut reach)
+    }
+    verify.property(name: "browser_srcset_parse", seed: 6203u64, trials: 48u64) { mut t =>
+        pbt_srcset_trial(mut t, mut reach)
+    }
+    verify.property(name: "browser_viewer_escaping", seed: 6204u64, trials: 40u64) { mut t =>
+        pbt_escape_trial(mut t, mut reach, base)
+    }
+    let fuzz_reach = verify.ReachTracker.new()
+    fuzz_reach.expect(.Always, "meta_fuzz_deterministic")
+    fuzz_reach.expect(.Always, "css_fuzz_deterministic")
+    fuzz_reach.expect(.Always, "srcset_fuzz_deterministic")
+    verify.property(name: "browser_pure_parser_fuzz", seed: 6205u64, trials: 64u64) { mut t =>
+        let raw = t.utf8(96u64)
+        let meta_a = parse_meta_refresh_content(raw, base)
+        let meta_b = parse_meta_refresh_content(raw, base)
+        let _ = fuzz_reach.always("meta_fuzz_deterministic", meta_a == meta_b)
+        if meta_a != meta_b { return false }
+        let css_a = extract_css_imports(raw)
+        let css_b = extract_css_imports(raw)
+        let css_ok = css_a.imports == css_b.imports && css_a.stripped_css == css_b.stripped_css && css_a.stripped_css.len() <= raw.len()
+        let _ = fuzz_reach.always("css_fuzz_deterministic", css_ok)
+        if !css_ok { return false }
+        let src_raw = t.ascii(96u64)
+        let src_a = parse_srcset(src_raw)
+        let src_b = parse_srcset(src_raw)
+        let _ = fuzz_reach.always("srcset_fuzz_deterministic", src_a == src_b)
+        src_a == src_b
+    }
+    reach.assert_all()
+    fuzz_reach.assert_all()
+}
+
+// ---------------------------------------------------------------------------
+// Incremental vs fresh full render/state parity (verify.compare)
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+priv enum PbtBrowserMut {
+    Inline { node_id: str, prop: str, value: str }
+    Attr { node_id: str, attr_name: str, value: str }
+    Text { node_id: str, value: str }
+    RuleSet { rule_idx: u64, prop: str, value: str }
+    RuleInsert { at: u64, rule_css: str }
+    RuleDelete { at: u64 }
+    RuleReplace { at: u64, rule_css: str }
+    ToggleTheme
+    SetWidth { width: f32 }
+}
+
+@derive(Show)
+priv struct PbtBrowserDiffInput {
+    initial_html: str
+    final_html: str
+    initial_css: str
+    final_css: str
+    initial_dark: bool
+    final_dark: bool
+    initial_width: f32
+    final_width: f32
+    ops: Vec<PbtBrowserMut>
+}
+
+@derive(Eq, Show)
+priv struct PbtBrowserParity {
+    dark: bool
+    viewport_bits: u32
+    height_bits: u32
+    doc_json: str
+    doc_text: str
+    styles: Vec<css.ComputedStyle>
+    ops: Vec<paint.Op>
+    font_faces: Vec<str>
+}
+
+priv fn pbt_pick_width(mut t: std.Tape) -> f32 {
+    let widths: [f32; 5] = [360.0f32, 480.0f32, 640.0f32, 800.0f32, 1024.0f32]
+    widths[t.pick(5u64)]
+}
+
+priv fn pbt_pick_selector(mut t: std.Tape) -> str {
+    let sels: [str; 6] = [".box", ".hot", "#p0", "section", "[data-state=\"on\"]", ".alt"]
+    sels[t.pick(6u64)].clone()
+}
+
+priv fn pbt_pick_rule_decl(mut t: std.Tape) -> (str, str) {
+    if t.bool() {
+        ("padding", "${t.uint_span(0u64, 24u64)}px")
+    } else {
+        let colors: [str; 5] = ["#112233", "#dc2626", "#059669", "#2563eb", "#7c3aed"]
+        ("color", colors[t.pick(5u64)].clone())
+    }
+}
+
+priv fn pbt_insert_str(xs: Vec<str>, at: u64, val: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len() + 1u64)
+    for i in 0..xs.len() {
+        if i == at { out.push(val.clone()) }
+        out.push(xs[i].clone())
+    }
+    if at >= xs.len() { out.push(val.clone()) }
+    out
+}
+
+priv fn pbt_build_css(has_font: bool, sels: Vec<str>, props: Vec<str>, vals: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    if has_font { out.push_str("@font-face { font-family: \"PbtFont\"; src: url(\"fonts/pbt.woff2\"); }\n") }
+    for i in 0..sels.len() { out.push_str("${sels[i]} { ${props[i]}: ${vals[i]}; }\n") }
+    out.to_str() ?? ""
+}
+
+priv fn pbt_build_html(rows: u64, depth: u64, has_shadow: bool, classes: Vec<str>, datas: Vec<str>, inline_props: Vec<str>, inline_vals: Vec<str>, texts: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("<!doctype html><html><head><title>Pbt Parity</title></head><body>")
+    for _ in 0..depth { out.push_str("<div class=\"wrap\">") }
+    for i in 0..rows {
+        out.push_str("<section id=\"s${i}\" class=\"${classes[i]}\" data-state=\"${datas[i]}\"")
+        if !inline_props[i].is_empty() && !inline_vals[i].is_empty() { out.push_str(" style=\"${inline_props[i]}: ${inline_vals[i]};\"") }
+        out.push_str("><p id=\"p${i}\">${texts[i]}</p></section>")
+    }
+    if has_shadow { out.push_str("<div id=\"shadow-host\"><template shadowrootmode=\"open\"><span id=\"shadow-child\">shadow-ok</span></template></div>") }
+    for _ in 0..depth { out.push_str("</div>") }
+    out.push_str("</body></html>")
+    out.to_str() ?? ""
+}
+
+priv fn pbt_gen_browser_diff(mut t: std.Tape) -> PbtBrowserDiffInput {
+    let rows = t.uint_span(2u64, 4u64)
+    let depth = t.uint_span(1u64, 5u64)
+    let has_shadow = t.pick(4u64) == 0u64
+    let has_font = t.pick(3u64) != 0u64
+    let initial_dark = t.bool()
+    let mut_final_dark = initial_dark
+    let initial_width = pbt_pick_width(mut t)
+    let mut_final_width = initial_width
+
+    let rule_sels: Vec<str> = Vec.with_capacity(5u64)
+    let rule_props: Vec<str> = Vec.with_capacity(5u64)
+    let rule_vals: Vec<str> = Vec.with_capacity(5u64)
+    for _ in 0..t.uint_span(2u64, 4u64) {
+        let (prop, val) = pbt_pick_rule_decl(mut t)
+        rule_sels.push(pbt_pick_selector(mut t))
+        rule_props.push(prop)
+        rule_vals.push(val)
+    }
+    let initial_css = pbt_build_css(has_font, rule_sels, rule_props, rule_vals)
+
+    let init_classes: Vec<str> = Vec.with_capacity(rows)
+    let fin_classes: Vec<str> = Vec.with_capacity(rows)
+    let init_datas: Vec<str> = Vec.with_capacity(rows)
+    let fin_datas: Vec<str> = Vec.with_capacity(rows)
+    let init_iprops: Vec<str> = Vec.with_capacity(rows)
+    let fin_iprops: Vec<str> = Vec.with_capacity(rows)
+    let init_ivals: Vec<str> = Vec.with_capacity(rows)
+    let fin_ivals: Vec<str> = Vec.with_capacity(rows)
+    let init_texts: Vec<str> = Vec.with_capacity(rows)
+    let fin_texts: Vec<str> = Vec.with_capacity(rows)
+    for i in 0..rows {
+        init_classes.push("box")
+        fin_classes.push("box")
+        init_datas.push("off")
+        fin_datas.push("off")
+        init_iprops.push("")
+        fin_iprops.push("")
+        init_ivals.push("")
+        fin_ivals.push("")
+        let txt = "row ${i}"
+        init_texts.push(txt.clone())
+        fin_texts.push(txt)
+    }
+    let initial_html = pbt_build_html(rows, depth, has_shadow, init_classes, init_datas, init_iprops, init_ivals, init_texts)
+
+    let ops: Vec<PbtBrowserMut> = Vec.with_capacity(8u64)
+    // Apply theme/viewport changes before CSSOM rule splices: relayout rebuilds
+    // tab caches from external stylesheets, so rule mutations then stay live.
+    if t.pick(2u64) == 0u64 {
+        mut_final_dark = !mut_final_dark
+        ops.push(.ToggleTheme)
+    }
+    if t.pick(2u64) == 0u64 {
+        mut_final_width = pbt_pick_width(mut t)
+        ops.push(.SetWidth { width: mut_final_width })
+    }
+
+    let n_ops = t.uint_span(3u64, 7u64)
+    for _ in 0..n_ops {
+        let kind = t.pick(10u64)
+        if kind <= 2u64 {
+            let ri = t.pick(rows)
+            if fin_iprops[ri].is_empty() {
+                fin_iprops[ri] = if t.bool() { "padding" } else { "color" }
+            }
+            let prop = fin_iprops[ri].clone()
+            let val = if t.pick(5u64) == 0u64 { "" } else if prop == "color" {
+                let colors: [str; 5] = ["#112233", "#dc2626", "#059669", "#2563eb", "#7c3aed"]
+                colors[t.pick(5u64)].clone()
+            } else { "${t.uint_span(0u64, 24u64)}px" }
+            fin_ivals[ri] = val.clone()
+            ops.push(.Inline { node_id: "s${ri}", prop, value: val })
+        } else if kind == 3u64 {
+            let ri = t.pick(rows)
+            let classes: [str; 5] = ["box", "box hot", "hot", "box alt", ""]
+            let val = classes[t.pick(5u64)].clone()
+            fin_classes[ri] = val.clone()
+            ops.push(.Attr { node_id: "s${ri}", attr_name: "class", value: val })
+        } else if kind == 4u64 {
+            let ri = t.pick(rows)
+            let vals: [str; 3] = ["off", "on", ""]
+            let val = vals[t.pick(3u64)].clone()
+            fin_datas[ri] = val.clone()
+            ops.push(.Attr { node_id: "s${ri}", attr_name: "data-state", value: val })
+        } else if kind == 5u64 {
+            let ri = t.pick(rows)
+            let val = "row ${ri} v${t.uint_span(0u64, 99u64)}"
+            fin_texts[ri] = val.clone()
+            ops.push(.Text { node_id: "p${ri}", value: val })
+        } else if has_shadow {
+            // Shadow-root tabs always take the full rerender path; keep their
+            // op stream on DOM mutations so the CSSOM sheet stays consistent.
+            let ri = t.pick(rows)
+            let val = "row ${ri} v${t.uint_span(0u64, 99u64)}"
+            fin_texts[ri] = val.clone()
+            ops.push(.Text { node_id: "p${ri}", value: val })
+        } else if kind == 6u64 {
+            if rule_sels.is_empty() {
+                let sel = pbt_pick_selector(mut t)
+                let (prop, val) = pbt_pick_rule_decl(mut t)
+                let rule_css = "${sel} { ${prop}: ${val}; }"
+                rule_sels.push(sel); rule_props.push(prop); rule_vals.push(val)
+                ops.push(.RuleInsert { at: 0u64, rule_css })
+            } else {
+                let idx = t.pick(rule_sels.len())
+                let prop = rule_props[idx].clone()
+                let val = if prop == "color" {
+                    let colors: [str; 5] = ["#112233", "#dc2626", "#059669", "#2563eb", "#7c3aed"]
+                    colors[t.pick(5u64)].clone()
+                } else { "${t.uint_span(0u64, 24u64)}px" }
+                rule_vals[idx] = val.clone()
+                ops.push(.RuleSet { rule_idx: idx, prop, value: val })
+            }
+        } else if kind == 7u64 {
+            let at = t.uint_span(0u64, rule_sels.len())
+            let sel = pbt_pick_selector(mut t)
+            let (prop, val) = pbt_pick_rule_decl(mut t)
+            let rule_css = "${sel} { ${prop}: ${val}; }"
+            rule_sels = pbt_insert_str(rule_sels, at, sel)
+            rule_props = pbt_insert_str(rule_props, at, prop)
+            rule_vals = pbt_insert_str(rule_vals, at, val)
+            ops.push(.RuleInsert { at, rule_css })
+        } else if kind == 8u64 {
+            if !rule_sels.is_empty() && t.bool() {
+                let at = t.pick(rule_sels.len())
+                let _ = rule_sels.try_remove(at); let _ = rule_props.try_remove(at); let _ = rule_vals.try_remove(at)
+                ops.push(.RuleDelete { at })
+            } else if !rule_sels.is_empty() {
+                let at = t.pick(rule_sels.len())
+                let sel = pbt_pick_selector(mut t)
+                let (prop, val) = pbt_pick_rule_decl(mut t)
+                let rule_css = "${sel} { ${prop}: ${val}; }"
+                rule_sels[at] = sel; rule_props[at] = prop; rule_vals[at] = val
+                ops.push(.RuleReplace { at, rule_css })
+            } else {
+                let ri = t.pick(rows)
+                let val = "row ${ri} v${t.uint_span(0u64, 99u64)}"
+                fin_texts[ri] = val.clone()
+                ops.push(.Text { node_id: "p${ri}", value: val })
+            }
+        } else {
+            let ri = t.pick(rows)
+            let val = "row ${ri} v${t.uint_span(0u64, 99u64)}"
+            fin_texts[ri] = val.clone()
+            ops.push(.Text { node_id: "p${ri}", value: val })
+        }
+    }
+    let final_css = pbt_build_css(has_font, rule_sels, rule_props, rule_vals)
+    let final_html = pbt_build_html(rows, depth, has_shadow, fin_classes, fin_datas, fin_iprops, fin_ivals, fin_texts)
+    PbtBrowserDiffInput {
+        initial_html, final_html, initial_css, final_css,
+        initial_dark, final_dark: mut_final_dark,
+        initial_width, final_width: mut_final_width,
+        ops,
+    }
+}
+
+priv fn pbt_browser_sig(tab: TabState, dark: bool) -> PbtBrowserParity {
+    let fonts: Vec<str> = []
+    for f in tab.font_face_urls() { fonts.push("${f.family}|${f.bold}|${f.italic}|${f.url}|${f.font_display}") }
+    PbtBrowserParity {
+        dark,
+        viewport_bits: tab.doc.viewport_width.to_bits(),
+        height_bits: tab.doc.content_height.to_bits(),
+        doc_json: tab.doc.dump_json(),
+        doc_text: tab.doc.dump_text(),
+        styles: tab.styles.styles.clone(),
+        ops: tab.display_list.ops.clone(),
+        font_faces: fonts,
+    }
+}
+
+priv fn pbt_run_browser_fast(input: PbtBrowserDiffInput) -> PbtBrowserParity {
+    let st = State.new(input.initial_width, input.initial_dark)
+    st.commit_page_with_sheets(pbt_pbt_url(), input.initial_html.clone(), [input.initial_css.clone()], true, 0)
+    for oi in 0..input.ops.len() {
+        let op = input.ops[oi].clone()
+        match move op {
+            .Inline { node_id, prop, value } => {
+                if st.tabs[0].dom.get_element_by_id(node_id) is .Some(nid) { let _ = st.apply_inline_style_mutation(nid, prop, value) }
+            }
+            .Attr { node_id, attr_name, value } => {
+                if st.tabs[0].dom.get_element_by_id(node_id) is .Some(nid) { let _ = st.apply_attribute_mutation(nid, attr_name, value) }
+            }
+            .Text { node_id, value } => {
+                if st.tabs[0].dom.get_element_by_id(node_id) is .Some(nid) { let _ = st.apply_text_mutation(nid, value) }
+            }
+            .RuleSet { rule_idx, prop, value } => { let _ = st.apply_stylesheet_rule_mutation_in_sheet(0u64, rule_idx, prop, value) }
+            .RuleInsert { at, rule_css } => { let _ = st.insert_stylesheet_rule(0u64, at, rule_css) }
+            .RuleDelete { at } => { let _ = st.delete_stylesheet_rule(0u64, at) }
+            .RuleReplace { at, rule_css } => { let _ = st.replace_stylesheet_rule(0u64, at, rule_css) }
+            .ToggleTheme => st.toggle_theme(),
+            .SetWidth { width } => { let _ = st.set_viewport_width(width) }
+        }
+    }
+    pbt_browser_sig(st.tabs[0], st.dark_mode)
+}
+
+priv fn pbt_run_browser_full(input: PbtBrowserDiffInput) -> PbtBrowserParity {
+    let st = State.new(input.final_width, input.final_dark)
+    st.commit_page_with_sheets(pbt_pbt_url(), input.final_html.clone(), [input.final_css.clone()], true, 0)
+    pbt_browser_sig(st.tabs[0], st.dark_mode)
+}
+
+test "verify.compare browser incremental mutations match fresh full render and state" {
+    verify.compare<PbtBrowserDiffInput, PbtBrowserParity>(
+        .{ name: "browser_incremental_parity", seed: 6210u64, trials: 24u64, shrink_replays: 12u64 },
+        { mut t => pbt_gen_browser_diff(mut t) },
+        { input => pbt_run_browser_fast(input) },
+        { input => pbt_run_browser_full(input) },
+    )
+}
+
+@tag("pbt")
+test "pbt browser pure parser and escaping invariants" (seed: u64) {
+    let base = pbt_base_url()
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Always, "meta_delay_parsed")
+    reach.expect(.Always, "meta_target_resolved")
+    reach.expect(.Always, "css_imports_match")
+    reach.expect(.Always, "css_stripped_clean")
+    reach.expect(.Always, "srcset_candidates_match")
+    reach.expect(.Always, "view_source_no_breakout")
+    reach.expect(.Always, "error_page_escaped")
+    reach.expect(.Always, "pdf_error_escaped")
+    verify.property(name: "browser_meta_refresh_pbt", seed: seed + 9201u64, trials: 8u64, shrink_replays: 16u64) { mut t =>
+        pbt_meta_refresh_trial(mut t, mut reach, base)
+    }
+    verify.property(name: "browser_css_imports_pbt", seed: seed + 9202u64, trials: 8u64, shrink_replays: 16u64) { mut t =>
+        pbt_css_imports_trial(mut t, mut reach)
+    }
+    verify.property(name: "browser_srcset_pbt", seed: seed + 9203u64, trials: 8u64, shrink_replays: 16u64) { mut t =>
+        pbt_srcset_trial(mut t, mut reach)
+    }
+    verify.property(name: "browser_escaping_pbt", seed: seed + 9204u64, trials: 6u64, shrink_replays: 16u64) { mut t =>
+        pbt_escape_trial(mut t, mut reach, base)
+    }
+    reach.assert_all()
+}

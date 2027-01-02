@@ -1,0 +1,230 @@
+namespace web_runtime
+
+priv fn lazy_test_pump(mut rt: WebRuntime, mut dom: web_html.Arena, rounds: u64) -> () fails { web_js.Error } {
+    let i = 0u64
+    while i < rounds {
+        rt.drain_microtasks(mut dom, true)?
+        let _ = rt.tick(mut dom, i * 5u64 + 5u64)
+        rt.drain_microtasks(mut dom, true)?
+        i += 1
+    }
+}
+
+priv fn lazy_part_index(rt: WebRuntime, global_name: str) -> u64 {
+    match rt.web.lazy_parts.part_for_global(global_name) {
+        .Some(idx) => idx
+        .None => 999u64
+    }
+}
+
+test "cold runtime keeps lazy parts unloaded and activates only touched part" {
+    let rt = WebRuntime.new()
+    assert rt.lazy_part_load_count() == 0u64
+    let sched_idx = lazy_part_index(rt, "scheduler")
+    let report_idx = lazy_part_index(rt, "ReportingObserver")
+    let idle_idx = lazy_part_index(rt, "requestIdleCallback")
+    let comp_idx = lazy_part_index(rt, "CompressionStream")
+    assert sched_idx < 4u64 && report_idx < 4u64 && idle_idx < 4u64 && comp_idx < 4u64
+    assert !rt.web.lazy_parts.is_loaded(sched_idx)
+    assert !rt.web.lazy_parts.is_loaded(report_idx)
+    let kind = rt.eval_str("typeof scheduler") catch { e => fail e }
+    assert kind == "object"
+    assert rt.lazy_part_load_count() == 1u64
+    assert rt.web.lazy_parts.is_loaded(sched_idx)
+    assert !rt.web.lazy_parts.is_loaded(report_idx)
+    assert !rt.web.lazy_parts.is_loaded(idle_idx)
+    assert !rt.web.lazy_parts.is_loaded(comp_idx)
+}
+
+test "custom LazyPartSpec registers and loads lazily on first global touch" {
+    let rt = WebRuntime.new()
+    rt.register_lazy_part(LazyPartSpec {
+        name: "part_custom_widget"
+        globals: ["customWidget"]
+        source: "globalThis.customWidget = { answer: 42, hello: function(n) { return n + 1; } };"
+        bytecode: []
+    })
+    assert rt.lazy_part_load_count() == 0u64
+    let idx = lazy_part_index(rt, "customWidget")
+    assert !rt.web.lazy_parts.is_loaded(idx)
+    let answer = rt.eval_str("customWidget.answer") catch { e => fail e }
+    assert answer == "42"
+    assert rt.lazy_part_load_count() == 1u64
+    assert rt.web.lazy_parts.is_loaded(idx)
+    let inc = rt.eval_str("customWidget.hello(9)") catch { e => fail e }
+    assert inc == "10"
+    assert rt.lazy_part_load_count() == 1u64
+}
+
+test "attach_part_bytecode activates real BJCB bundle zero-parse and falls back on corrupt bytes" {
+    let rt = WebRuntime.new()
+    assert !rt.attach_part_bytecode("part_does_not_exist", [1u8, 2u8])
+    assert rt.precompile_lazy_parts() == 4u64
+    let idx = lazy_part_index(rt, "ReportingObserver")
+    assert rt.web.lazy_parts.part_load_mode(idx) is .PrecompiledBundle
+    assert rt.lazy_part_bundle_hits() == 0u64
+    let kind = rt.eval_str("typeof ReportingObserver") catch { e => fail e }
+    assert kind == "function"
+    assert rt.lazy_part_load_count() == 1u64
+    assert rt.lazy_part_bundle_hits() == 1u64
+    let untouched = lazy_part_index(rt, "scheduler")
+    assert !rt.web.lazy_parts.is_loaded(untouched)
+
+    // Bytecode-only custom part (empty source) proves zero-parse BJCB execution.
+    let bundle = web_js.compile_source_to_bundle("globalThis.zeroParsePart = { ok: 7 * 6 };", "zero_parse.js") catch { _ => { assert false; return } }
+    rt.register_lazy_part(LazyPartSpec {
+        name: "part_zero_parse"
+        globals: ["zeroParsePart"]
+        source: ""
+        bytecode: move bundle.bytes
+    })
+    assert (rt.eval_str("zeroParsePart.ok") catch { e => fail e }) == "42"
+    assert rt.lazy_part_bundle_hits() == 2u64
+
+    // Corrupt bundle header falls back to source compilation without bumping bundle_hits.
+    let rt2 = WebRuntime.new()
+    assert rt2.attach_part_bytecode("part_reporting", [0x42u8, 0x4Au8, 0x43u8, 0x42u8])
+    assert (rt2.eval_str("typeof ReportingObserver") catch { e => fail e }) == "function"
+    assert rt2.lazy_part_load_count() == 1u64
+    assert rt2.lazy_part_bundle_hits() == 0u64
+}
+
+test "loading Streams does not prevent subsequent lazy parts from activating" {
+    let rt = WebRuntime.new()
+    let _ = rt.eval_standalone("void new ReadableStream()") catch { e => fail e }
+    assert rt.web.streams_installed
+    assert rt.lazy_part_load_count() == 0u64
+    assert rt.vm.has_lazy_globals
+    let sched_kind = rt.eval_str("typeof scheduler") catch { e => fail e }
+    assert sched_kind == "object"
+    assert rt.lazy_part_load_count() == 1u64
+    assert rt.vm.has_lazy_globals
+    let _ = rt.eval_standalone("void [ReportingObserver, requestIdleCallback, CompressionStream]") catch { e => fail e }
+    assert rt.lazy_part_load_count() == 4u64
+    assert rt.web.lazy_parts.all_loaded()
+    assert !rt.vm.has_lazy_globals
+}
+
+test "lazy part_scheduler exposes TaskController, TaskSignal, and prioritychange" {
+    let rt = WebRuntime.new()
+    let src = "const c = new TaskController({ priority: 'background' });
+const sig = c.signal;
+let prev = '';
+let evType = '';
+let priorityAtEvent = '';
+sig.onprioritychange = (e) => { prev = e.previousPriority; evType = e.type; priorityAtEvent = sig.priority; };
+const before = sig.priority;
+const ret = c.setPriority('user-blocking');
+const after = sig.priority;
+let badErr = '';
+try { c.setPriority('urgent'); } catch (e) { badErr = e.name; }
+let illegalErr = '';
+try { new TaskSignal(); } catch (e) { illegalErr = e.name; }
+let noNewErr = '';
+try { TaskController({}); } catch (e) { noNewErr = e.name; }
+[
+  before, ret, after, prev, evType, priorityAtEvent,
+  sig instanceof TaskSignal, sig instanceof AbortSignal,
+  c instanceof TaskController, c instanceof AbortController,
+  badErr, illegalErr, noNewErr,
+  typeof scheduler.postTask, typeof scheduler.yield
+].join('|');"
+    let out = rt.eval_str(src) catch { e => fail e }
+    assert out == "background|user-blocking|user-blocking|background|prioritychange|user-blocking|true|true|true|true|TypeError|TypeError|TypeError|function|function"
+}
+
+test "lazy part_scheduler executes postTask by priority and abort rejects" {
+    let dom = web_html.parse_html("<!doctype html><html><body></body></html>")
+    let rt = WebRuntime.new()
+    let src = "globalThis.__sched = [];
+scheduler.postTask(() => { __sched.push('bg'); }, { priority: 'background' });
+scheduler.postTask(() => { __sched.push('uv'); }, { priority: 'user-visible' });
+scheduler.postTask(() => { __sched.push('ub'); }, { priority: 'user-blocking' });
+const ctrl = new TaskController();
+ctrl.abort();
+globalThis.__schedAbort = 'pending';
+scheduler.postTask(() => { __sched.push('aborted'); }, { signal: ctrl.signal }).catch((e) => { globalThis.__schedAbort = e.name; });"
+    let _ = rt.eval(src, mut dom) catch { e => fail e }
+    lazy_test_pump(mut rt, mut dom, 5u64)?
+    let order = rt.eval("__sched.join(',')", mut dom) catch { e => fail e }
+    assert order.to_display(rt.vm.heap) == "ub,uv,bg"
+    let aborted = rt.eval("__schedAbort", mut dom) catch { e => fail e }
+    assert aborted.to_display(rt.vm.heap) == "AbortError"
+}
+
+test "lazy part_reporting and part_idle implement basic spec surface" {
+    let dom = web_html.parse_html("<!doctype html><html><body></body></html>")
+    let rt = WebRuntime.new()
+    let rep = "const ro = new ReportingObserver(() => {}, {});
+ro.observe({ types: ['deprecation', 'intervention'], buffered: true });
+const empty = ro.takeRecords().length;
+ro.disconnect();
+let badCb = '';
+try { new ReportingObserver(42); } catch (e) { badCb = e.name; }
+let badTypes = '';
+try { ro.observe({ types: 'deprecation' }); } catch (e) { badTypes = e.name; }
+let reportErr = '';
+try { new Report(); } catch (e) { reportErr = e.name; }
+[empty, badCb, badTypes, reportErr, ro instanceof ReportingObserver].join('|');"
+    assert (rt.eval_str(rep) catch { e => fail e }) == "0|TypeError|TypeError|TypeError|true"
+    let src = "globalThis.__idle = 'pending';
+const id = requestIdleCallback((dl) => { globalThis.__idle = dl.didTimeout + ':' + (dl.timeRemaining() > 0) + ':' + (dl instanceof IdleDeadline); }, { timeout: 500 });
+const id2 = requestIdleCallback(() => { globalThis.__idle = 'cancelled-ran'; });
+cancelIdleCallback(id2);
+let illegal = '';
+try { new IdleDeadline(); } catch (e) { illegal = e.name; }
+globalThis.__idleId = id + ':' + illegal;"
+    let _ = rt.eval(src, mut dom) catch { e => fail e }
+    lazy_test_pump(mut rt, mut dom, 5u64)?
+    let idle_val = rt.eval("__idle + '|' + __idleId", mut dom) catch { e => fail e }
+    assert idle_val.to_display(rt.vm.heap) == "false:true:true|1:TypeError"
+}
+
+test "lazy part_web_compression validates formats and roundtrips gzip, deflate, deflate-raw" {
+    let dom = web_html.parse_html("<!doctype html><html><body></body></html>")
+    let rt = WebRuntime.new()
+    let check = "let bad = '';
+try { new CompressionStream('brotli'); } catch (e) { bad = e.name; }
+let missing = '';
+try { new DecompressionStream(); } catch (e) { missing = e.name; }
+const c1 = new CompressionStream('gzip');
+const ok = (c1.readable instanceof ReadableStream) && (c1.writable instanceof WritableStream) && (c1 instanceof CompressionStream);
+[bad, missing, ok].join('|');"
+    assert (rt.eval_str(check) catch { e => fail e }) == "TypeError|TypeError|true"
+    let src = "globalThis.__comp = {};
+async function roundtrip(fmt, text) {
+  const cs = new CompressionStream(fmt);
+  const writer = cs.writable.getWriter();
+  const reader = cs.readable.getReader();
+  const enc = new TextEncoder();
+  const writing = (async () => { await writer.write(enc.encode(text)); await writer.close(); })();
+  const chunks = [];
+  const reading = (async () => { while (true) { const r = await reader.read(); if (r.done) break; chunks.push(r.value); } })();
+  await Promise.all([writing, reading]);
+  let total = 0; for (const f of chunks) total += f.length;
+  const bytes = new Uint8Array(total); let off = 0;
+  for (const f of chunks) { bytes.set(f, off); off += f.length; }
+  const ds = new DecompressionStream(fmt);
+  const dw = ds.writable.getWriter();
+  const dr = ds.readable.getReader();
+  const dwriting = (async () => { await dw.write(bytes); await dw.close(); })();
+  const out = [];
+  const dr2 = (async () => { while (true) { const r = await dr.read(); if (r.done) break; out.push(r.value); } })();
+  await Promise.all([dwriting, dr2]);
+  let l = 0; for (const o of out) l += o.length;
+  const dec = new Uint8Array(l); let p = 0;
+  for (const o of out) { dec.set(o, p); p += o.length; }
+  return new TextDecoder().decode(dec);
+}
+(async () => {
+  try {
+    __comp.gzip = await roundtrip('gzip', 'hello gzip 123');
+    __comp.deflate = await roundtrip('deflate', 'hello deflate');
+    __comp.raw = await roundtrip('deflate-raw', 'hello raw');
+  } catch (e) { __comp.error = e.name + ':' + e.message; }
+})();"
+    let _ = rt.eval(src, mut dom) catch { e => fail e }
+    lazy_test_pump(mut rt, mut dom, 12u64)?
+    let res = rt.eval("__comp.gzip + '|' + __comp.deflate + '|' + __comp.raw + '|' + (__comp.error || 'ok')", mut dom) catch { e => fail e }
+    assert res.to_display(rt.vm.heap) == "hello gzip 123|hello deflate|hello raw|ok"
+}

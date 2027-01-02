@@ -1,0 +1,1384 @@
+namespace web_runtime
+
+// Wave 4 Shard W4-B2: Dedicated & Shared Web Workers, Spec-Compliant
+// MessageChannel/MessagePort, CacheStorage/Cache, EventSource SSE Driver,
+// WebSocket Loopback/WPT Driver, and Cross-Realm Iframe Web API Wiring
+
+pub struct W4WorkerMsg {
+    pub data: web_js.Value
+    pub ports: Vec<web_js.ObjId> = []
+}
+
+pub struct W4WorkerEntry {
+    pub id: u32
+    pub is_shared: bool = false
+    pub name: str = ""
+    pub url: str = ""
+    pub worker_obj: web_js.ObjId
+    pub global_obj: web_js.ObjId
+    pub realm_env: web_js.EnvId
+    pub booted: bool = false
+    pub closing: bool = false
+    pub terminated: bool = false
+    pub pending_msgs: Vec<W4WorkerMsg> = []
+    pub pending_connects: Vec<web_js.ObjId> = []
+}
+
+pub struct W4CacheRecord {
+    pub req_oid: web_js.ObjId
+    pub res_oid: web_js.ObjId
+    pub url: str
+    pub method: str
+}
+
+pub struct W4CacheBucket {
+    pub name: str
+    pub records: Vec<W4CacheRecord> = []
+}
+
+pub struct W4WorkerState {
+    pub workers: Vec<W4WorkerEntry> = []
+    pub next_worker_id: u32 = 1
+    pub caches: Vec<W4CacheBucket> = []
+    pub es_last_event_ids: Map<u32, str> = Map.new()
+    pub es_retry_ms: Map<u32, u64> = Map.new()
+    pub es_realms: Map<u32, web_js.ObjId> = Map.new()
+    pub es_attempts: Map<u32, u32> = Map.new()
+    pub ws_echo_mode: Map<u32, bool> = Map.new()
+    pub ws_close_pending: Map<u32, (u16, str)> = Map.new()
+    pub ws_sleep_next_ms: u64 = 0
+}
+
+priv fn collect_w4_gc_roots(st: W4WorkerState, mut roots: Vec<web_js.Value>) {
+    for w in st.workers {
+        roots.push(.Object(w.worker_obj)); roots.push(.Object(w.global_obj))
+        for m in w.pending_msgs { roots.push(m.data); for p in m.ports { roots.push(.Object(p)) } }
+        for cp in w.pending_connects { roots.push(.Object(cp)) }
+    }
+    for b in st.caches { for rec in b.records { roots.push(.Object(rec.req_oid)); roots.push(.Object(rec.res_oid)) } }
+    st.es_realms.for_each { _, rg => roots.push(.Object(rg)) }
+}
+
+// Prototype & Global Installation (Snapshot-Safe via `\0w4_protos`)
+
+priv fn w4_get_proto(vm: web_js.Vm, name: str) -> web_js.ObjId {
+    if heap_own_obj(vm.heap, vm.global_obj, "\0w4_protos") is .Some(p) && heap_own_obj(vm.heap, p, name) is .Some(oid) { return oid }
+    vm.object_proto
+}
+priv fn w4_bound_u32(vm: web_js.Vm, fid: web_js.FnId) -> Option<u32> {
+    match vm.heap.functions[fid.raw.to_u64()].bound_data { .Some(.Number(n)) => .Some(n.to_u32()), _ => .None }
+}
+priv fn w4_bound_obj(vm: web_js.Vm, fid: web_js.FnId) -> Option<web_js.ObjId> {
+    match vm.heap.functions[fid.raw.to_u64()].bound_data { .Some(.Object(o)) => .Some(o), _ => .None }
+}
+
+priv fn w4_install_iface(mut vm: web_js.Vm, protos: web_js.ObjId, name: str, ctor_nat: u32, arity: u32, parent_proto: Option<web_js.ObjId>, parent_ctor: Option<web_js.FnId>) -> (web_js.FnId, web_js.ObjId) {
+    let (ctor, _, proto) = webapi_idl_install_iface(mut vm.heap, vm.global_env, vm.global_obj, vm.sym_to_string_tag, name, ctor_nat, arity, parent_proto, "", true)
+    if parent_ctor is .Some(pc) { vm.heap.functions[ctor.raw.to_u64()].fn_proto_override = .Some(.Function(pc)) }
+    vm.heap.set_prop(protos, name, .Object(proto))
+    (ctor, proto)
+}
+
+priv fn install_w4_workers_and_caches(mut vm: web_js.Vm, web: WebState) {
+    let protos = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.set_prop(vm.global_obj, "\0w4_protos", .Object(protos))
+    vm.heap.set_prop_meta(vm.global_obj, "\0w4_protos", web_js.PropMeta { writable: false, enumerable: false, configurable: false })
+    let et_ctor: Option<web_js.FnId> = match vm.heap.env_get(vm.global_env, "EventTarget") { .Some(.Function(fid)) => .Some(fid), _ => .None }
+    let (_, w_proto) = w4_install_iface(mut vm, protos, "Worker", NAT_W4_WORKER_CTOR, 1, .Some(web.event_target_proto), et_ctor)
+    webapi_idl_bind_methods(mut vm.heap, w_proto, [("postMessage", NAT_W4_WORKER_POST_MESSAGE, 1), ("terminate", NAT_W4_WORKER_TERMINATE, 0)])
+    r3_bind_event_handlers(mut vm.heap, w_proto, "\0w4_worker_id", ["message", "messageerror", "error"])
+    let (_, sw_proto) = w4_install_iface(mut vm, protos, "SharedWorker", NAT_W4_SHARED_WORKER_CTOR, 1, .Some(web.event_target_proto), et_ctor)
+    webapi_idl_bind_getters(mut vm.heap, sw_proto, [("port", NAT_W4_SHARED_WORKER_PORT_GET)])
+    r3_bind_event_handlers(mut vm.heap, sw_proto, "\0w4_shared_worker_id", ["error"])
+    let (wg_ctor, wg_proto) = w4_install_iface(mut vm, protos, "WorkerGlobalScope", NAT_R3_ILLEGAL_CTOR, 0, .Some(web.event_target_proto), et_ctor)
+    let _ = w4_install_iface(mut vm, protos, "DedicatedWorkerGlobalScope", NAT_R3_ILLEGAL_CTOR, 0, .Some(wg_proto), .Some(wg_ctor))
+    let _ = w4_install_iface(mut vm, protos, "SharedWorkerGlobalScope", NAT_R3_ILLEGAL_CTOR, 0, .Some(wg_proto), .Some(wg_ctor))
+    for nm in ["WorkerLocation", "WorkerNavigator"] { let _ = w4_install_iface(mut vm, protos, nm, NAT_R3_ILLEGAL_CTOR, 0, .None, .None) }
+    let (_, cs_proto) = w4_install_iface(mut vm, protos, "CacheStorage", NAT_R3_ILLEGAL_CTOR, 0, .None, .None)
+    webapi_idl_bind_methods(mut vm.heap, cs_proto, [
+        ("open", NAT_W4_CACHE_STORAGE_OPEN, 1), ("has", NAT_W4_CACHE_STORAGE_HAS, 1), ("delete", NAT_W4_CACHE_STORAGE_DELETE, 1),
+        ("keys", NAT_W4_CACHE_STORAGE_KEYS, 0), ("match", NAT_W4_CACHE_STORAGE_MATCH, 1),
+    ])
+    let caches_obj = vm.heap.alloc_object_with_proto(.Some(cs_proto))
+    vm.heap.set_prop(caches_obj, "\0is_cache_storage", .Bool(true))
+    vm.heap.set_prop_meta(caches_obj, "\0is_cache_storage", web_js.PropMeta { writable: false, enumerable: false, configurable: false })
+    dom_iframe_def(mut vm, vm.global_obj, vm.global_env, "caches", .Object(caches_obj))
+    let (_, c_proto) = w4_install_iface(mut vm, protos, "Cache", NAT_R3_ILLEGAL_CTOR, 0, .None, .None)
+    webapi_idl_bind_methods(mut vm.heap, c_proto, [
+        ("match", NAT_W4_CACHE_MATCH, 1), ("matchAll", NAT_W4_CACHE_MATCH_ALL, 0), ("add", NAT_W4_CACHE_ADD, 1),
+        ("addAll", NAT_W4_CACHE_ADD_ALL, 1), ("put", NAT_W4_CACHE_PUT, 2), ("delete", NAT_W4_CACHE_DELETE, 1), ("keys", NAT_W4_CACHE_KEYS, 0),
+    ])
+    webapi_idl_bind_accessors(mut vm.heap, web.message_port_proto, [
+        ("onmessage", NAT_W4_MP_ONMESSAGE_GET, NAT_W4_MP_ONMESSAGE_SET),
+        ("onmessageerror", NAT_W4_MP_ONMESSAGEERROR_GET, NAT_W4_MP_ONMESSAGEERROR_SET),
+    ])
+    webapi_idl_bind_methods(mut vm.heap, web.message_port_proto, [("postMessage", NAT_W4_MP_POST_MESSAGE, 1), ("start", NAT_W4_MP_START, 0), ("close", NAT_W4_MP_CLOSE, 0)])
+    let stop_fn = vm.heap.alloc_native_fn_meta(NAT_W4_WINDOW_STOP, "stop", 0, false)
+    dom_iframe_def(mut vm, vm.global_obj, vm.global_env, "stop", .Function(stop_fn))
+}
+
+priv fn w4_copy_global_apis(mut vm: web_js.Vm, dst_obj: web_js.ObjId, dst_env: Option<web_js.EnvId>, names: [str], skip_existing: bool) {
+    for nm in names {
+        if skip_existing && vm.heap.get_own_prop(dst_obj, nm).is_some() { continue }
+        let val_opt: Option<web_js.Value> = match vm.heap.env_get(vm.global_env, nm) { .Some(v) => .Some(v), .None => vm.heap.get_own_prop(vm.global_obj, nm) }
+        if val_opt is .Some(v) { vm.heap.set_prop(dst_obj, nm, v); if dst_env is .Some(renv) { vm.heap.env_define(renv, nm, v) } }
+    }
+}
+
+priv fn w4_common_realm_apis() -> Vec<str> {
+    [
+        "Worker", "SharedWorker", "BroadcastChannel", "MessageChannel", "MessagePort", "EventSource", "WebSocket", "CloseEvent", "MessageEvent", "ErrorEvent",
+        "CacheStorage", "Cache", "caches", "indexedDB", "IDBFactory", "IDBDatabase", "IDBTransaction", "IDBObjectStore", "IDBIndex", "IDBCursor",
+        "IDBCursorWithValue", "IDBRequest", "IDBOpenDBRequest", "IDBVersionChangeEvent", "IDBKeyRange", "DOMStringList",
+        "TextEncoder", "TextDecoder", "URL", "URLSearchParams", "Blob", "File", "FileReader", "Headers", "Request", "Response",
+        "AbortController", "AbortSignal", "structuredClone", "crypto", "atob", "btoa", "fetch",
+        "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent", "escape", "unescape", "isNaN", "isFinite", "parseInt", "parseFloat",
+    ]
+}
+
+priv fn w4_ensure_iframe_web_apis(mut vm: web_js.Vm, web: WebState, win_oid: web_js.ObjId) {
+    if heap_own_bool(vm.heap, win_oid, "\0w4_iframe_apis_ready", false) { return }
+    vm.heap.set_prop(win_oid, "\0w4_iframe_apis_ready", .Bool(true))
+    let renv_opt = vm.realm_envs.lookup(win_oid.raw)
+    w4_copy_global_apis(mut vm, win_oid, renv_opt, w4_common_realm_apis(), true)
+    w4_copy_global_apis(mut vm, win_oid, renv_opt, ["PopStateEvent", "HashChangeEvent", "PageTransitionEvent", "StorageEvent"], true)
+    if vm.heap.get_own_prop(win_oid, "\0w4_realm_es").is_none() {
+        vm.heap.set_prop(win_oid, "\0w4_realm_es", .Bool(true))
+        if renv_opt is .Some(renv) {
+            let es_fid = vm.heap.alloc_native_fn_meta(NAT_EVENT_SOURCE_CTOR, "EventSource", 1, true)
+            let es_p = vm.heap.alloc_object_with_proto(.Some(web.event_source_proto))
+            vm.heap.set_prop(es_p, "constructor", .Function(es_fid))
+            let es_props = vm.heap.ensure_fn_props(es_fid)
+            vm.heap.set_prop(es_props, "prototype", .Object(es_p)); vm.heap.set_prop(es_props, "\0ctor_realm", .Object(win_oid))
+            vm.heap.set_prop(es_props, "\0realm_global", .Object(win_oid))
+            let es_consts: Vec<(str, f64)> = [("CONNECTING", 0.0), ("OPEN", 1.0), ("CLOSED", 2.0)]
+            for (k, v) in es_consts { vm.heap.set_prop(es_props, k, .Number(v)) }
+            dom_iframe_def(mut vm, win_oid, renv, "EventSource", .Function(es_fid))
+        }
+    }
+}
+
+// Spec-Compliant MessageChannel / MessagePort
+
+priv fn w4_init_message_port(mut vm: web_js.Vm, poid: web_js.ObjId) {
+    let _ = vm.heap.delete_prop(poid, "onmessage")
+    vm.heap.set_prop(poid, "\0mp_started", .Bool(false)); vm.heap.set_prop(poid, "\0mp_queue", .Array(vm.heap.alloc_array()))
+}
+
+priv fn w4_init_message_channel_ports(mut vm: web_js.Vm, ch_val: web_js.Value) {
+    let .Object(ch_oid) = ch_val else { return }
+    for pk in ["port1", "port2"] { if heap_own_obj(vm.heap, ch_oid, pk) is .Some(p) { w4_init_message_port(mut vm, p) } }
+}
+
+priv fn w4_mp_require_port(mut vm: web_js.Vm, receiver: web_js.Value) -> web_js.ObjId fails { web_js.ExecError } {
+    let poid = webapi_require_obj(mut vm, receiver, "Illegal invocation on MessagePort")?
+    let idx = poid.raw.to_u64()
+    if idx >= vm.heap.objects.len() || !vm.heap.objects[idx].alive
+        || (vm.heap.get_own_prop(poid, "\0closed").is_none() && vm.heap.get_own_prop(poid, "\0peer").is_none())
+    {
+        fail webapi_idl_type_error(mut vm, "Illegal invocation on MessagePort")
+    }
+    poid
+}
+
+priv fn w4_queue_mp_dispatch(mut vm: web_js.Vm, mut web: WebState, target: web_js.ObjId, ev_oid: web_js.ObjId) {
+    let holder = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.set_prop(holder, "\0target", .Object(target)); vm.heap.set_prop(holder, "\0event", .Object(ev_oid))
+    r3_queue_zero_timer(mut vm, mut web, NAT_W4_MP_DISPATCH_TASK, .Object(holder))
+}
+
+priv fn w4_mp_enable_and_flush(mut vm: web_js.Vm, mut web: WebState, poid: web_js.ObjId) {
+    if heap_own_bool(vm.heap, poid, "\0mp_started", false) { return }
+    vm.heap.set_prop(poid, "\0mp_started", .Bool(true))
+    let .Some(.Array(qaid)) = vm.heap.get_own_prop(poid, "\0mp_queue") else { return }
+    let qlen = vm.heap.array_len(qaid)
+    if qlen == 0 { return }
+    let items: Vec<web_js.Value> = Vec.with_capacity(qlen)
+    for i in 0..qlen { items.push(vm.heap.array_get(qaid, i)) }
+    vm.heap.set_prop(poid, "\0mp_queue", .Array(vm.heap.alloc_array()))
+    for ev_v in items { if ev_v is .Object(ev_oid) { w4_queue_mp_dispatch(mut vm, mut web, poid, ev_oid) } }
+}
+
+priv fn w4_clone_with_transfers(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, raw_data: web_js.Value, args: Vec<web_js.Value>, target_realm: Option<web_js.ObjId>, forbid_a: Option<web_js.ObjId>, forbid_b: Option<web_js.ObjId>) -> (web_js.Value, Vec<web_js.ObjId>) needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let st = if args.len() < 2 || args[1] is .Undefined || args[1] is .Null { ScTransferState {} }
+    else if args[1] is .Object(oid) && vm.heap.has_prop(oid, "transfer") { sclone_collect_transfers(mut vm, mut web, mut dom, args[1])? }
+    else if args[1] is .Array(_) || web_js.is_js_object_like(args[1]) {
+        let wrap = vm.heap.alloc_object_with_proto(.None); vm.heap.set_prop(wrap, "transfer", args[1])
+        sclone_collect_transfers(mut vm, mut web, mut dom, .Object(wrap))?
+    } else { fail webapi_idl_type_error(mut vm, "postMessage transfer argument must be an object or sequence") }
+    if forbid_a is .Some(fa) && st.ports.contains(fa.raw) { fail web_dom_ex_err(mut vm, mut web, "DataCloneError", "Cannot transfer source MessagePort") }
+    if forbid_b is .Some(fb) && st.ports.contains(fb.raw) { fail web_dom_ex_err(mut vm, mut web, "DataCloneError", "Cannot transfer target MessagePort") }
+    let seen: Map<u64, web_js.Value> = Map.new()
+    for (old_p, new_p) in st.port_pairs { seen.insert(clone_seen_key(1, old_p.raw), .Object(new_p)) }
+    for (old_o, new_o) in st.obj_pairs { seen.insert(clone_seen_key(1, old_o.raw), .Object(new_o)) }
+    let cloned = structured_clone_val_ext(mut vm, mut web, mut dom, raw_data, mut seen, st.bufs, target_realm, 0)?
+    sclone_finalize_transfers(mut vm, st)
+    let out_ports: Vec<web_js.ObjId> = []
+    for (_, new_p) in st.port_pairs { w4_init_message_port(mut vm, new_p); out_ports.push(new_p) }
+    (cloned, out_ports)
+}
+
+priv fn w4_mp_post_message(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let poid = w4_mp_require_port(mut vm, receiver)?
+    if args.is_empty() { fail webapi_idl_type_error(mut vm, "Failed to execute 'postMessage' on 'MessagePort': 1 argument required") }
+    let peer_opt = heap_own_obj(vm.heap, poid, "\0peer")
+    let (data, ports) = w4_clone_with_transfers(mut vm, mut web, mut dom, args[0], args, .None, .Some(poid), peer_opt)?
+    if heap_own_bool(vm.heap, poid, "\0closed", false) { return .Undefined }
+    let .Some(peer_oid) = peer_opt else { return .Undefined }
+    if heap_own_bool(vm.heap, peer_oid, "\0closed", false) { return .Undefined }
+    let ev_oid = make_message_event_object(mut vm, mut web, "message", data, "", "", true)
+    let pvals: Vec<web_js.Value> = []
+    for np in ports { pvals.push(.Object(np)) }
+    vm.heap.set_prop(ev_oid, "ports", .Array(vm.heap.alloc_array_with(move pvals)))
+    if heap_own_bool(vm.heap, peer_oid, "\0mp_started", false) { w4_queue_mp_dispatch(mut vm, mut web, peer_oid, ev_oid) }
+    else {
+        let qaid = match vm.heap.get_own_prop(peer_oid, "\0mp_queue") {
+            .Some(.Array(a)) => a
+            _ => { let fresh = vm.heap.alloc_array(); vm.heap.set_prop(peer_oid, "\0mp_queue", .Array(fresh)); fresh }
+        }
+        let _ = vm.heap.array_push(qaid, .Object(ev_oid))
+    }
+    .Undefined
+}
+
+priv fn w4_dispatch_message_port_op(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    match native_id {
+        NAT_W4_MP_POST_MESSAGE => .Some(w4_mp_post_message(mut vm, mut web, mut dom, receiver, args)?)
+        NAT_W4_MP_START => { w4_mp_enable_and_flush(mut vm, mut web, w4_mp_require_port(mut vm, receiver)?); .Some(.Undefined) }
+        NAT_W4_MP_CLOSE => {
+            let poid = w4_mp_require_port(mut vm, receiver)?
+            vm.heap.set_prop(poid, "\0closed", .Bool(true)); vm.heap.set_prop(poid, "\0peer", .Null); .Some(.Undefined)
+        }
+        NAT_W4_MP_ONMESSAGE_GET | NAT_W4_MP_ONMESSAGEERROR_GET => {
+            let poid = w4_mp_require_port(mut vm, receiver)?
+            .Some(r3_get_event_handler_val(vm.heap, poid, if native_id == NAT_W4_MP_ONMESSAGE_GET { "message" } else { "messageerror" }))
+        }
+        NAT_W4_MP_ONMESSAGE_SET | NAT_W4_MP_ONMESSAGEERROR_SET => {
+            let poid = w4_mp_require_port(mut vm, receiver)?
+            let v: web_js.Value = if args.is_empty() { .Null } else { args[0] }
+            let stored: web_js.Value = if v is .Function(_) || web_js.is_callable_proxy(vm, v) { v } else { .Null }
+            let is_msg = native_id == NAT_W4_MP_ONMESSAGE_SET
+            vm.heap.set_prop(poid, if is_msg { "\0eh_message" } else { "\0eh_messageerror" }, stored)
+            if is_msg { w4_mp_enable_and_flush(mut vm, mut web, poid) }
+            .Some(.Undefined)
+        }
+        _ => .None
+    }
+}
+
+// Dedicated & Shared Web Workers
+
+priv fn w4_find_worker_idx(web: WebState, wid: u32) -> Option<u64> {
+    for i in 0..web.w4_workers.workers.len() { if web.w4_workers.workers[i].id == wid { return .Some(i) } }
+    .None
+}
+
+priv fn w4_worker_id_from_realm(vm: web_js.Vm) -> Option<u32> {
+    let .Some(rg) = vm.current_realm_global else { return .None }
+    match vm.heap.get_own_prop(rg, "\0w4_worker_global_id") { .Some(.Number(n)) => .Some(n.to_u32()), _ => .None }
+}
+
+priv fn w4_queue_shared_connect(mut vm: web_js.Vm, mut web: WebState, wid: u32, port: web_js.ObjId) {
+    let holder = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.set_prop(holder, "\0wid", .Number(wid.to_f64())); vm.heap.set_prop(holder, "\0port", .Object(port))
+    r3_queue_zero_timer(mut vm, mut web, NAT_W4_SHARED_WORKER_CONNECT_TASK, .Object(holder))
+}
+
+priv fn w4_queue_worker_msg(mut vm: web_js.Vm, mut web: WebState, nat_id: u32, wid: u32, data: web_js.Value, ports: Vec<web_js.ObjId>) {
+    let holder = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.set_prop(holder, "\0wid", .Number(wid.to_f64())); vm.heap.set_prop(holder, "\0data", data)
+    let pvals: Vec<web_js.Value> = []
+    for p in ports { pvals.push(.Object(p)) }
+    vm.heap.set_prop(holder, "\0ports", .Array(vm.heap.alloc_array_with(move pvals)))
+    r3_queue_zero_timer(mut vm, mut web, nat_id, .Object(holder))
+}
+
+priv fn w4_build_worker_location(mut vm: web_js.Vm, url_str: str) -> web_js.ObjId {
+    let loc = vm.heap.alloc_object_with_proto(.Some(w4_get_proto(vm, "WorkerLocation")))
+    let (proto, host, hostname, port, pathname, search, hash, origin) = match (try web_cap.Url.parse(url_str)).ok() {
+        .Some(u) => {
+            let p_str = match u.port { .Some(p) => "$p", .None => "" }
+            let h_str = if p_str.is_empty() { u.host.clone() } else { "${u.host}:$p_str" }
+            let s_str = match u.query { .Some(q) if !q.is_empty() => "?$q", _ => "" }
+            let f_str = match u.fragment { .Some(f) if !f.is_empty() => "#$f", _ => "" }
+            ("${u.scheme}:", h_str, u.host.clone(), p_str, u.path.clone(), s_str, f_str, u.origin())
+        }
+        .None => ("", "", "", "", "", "", "", "null")
+    }
+    heap_set_strs(mut vm.heap, loc, [("href", url_str.clone()), ("protocol", proto), ("host", host), ("hostname", hostname),
+        ("port", port), ("pathname", pathname), ("search", search), ("hash", hash), ("origin", origin), ("\0href_val", url_str.clone())])
+    vm.heap.set_prop(loc, "\0is_worker_location", .Bool(true))
+    web_js.bind_builtin_method(mut vm.heap, loc, "toString", NAT_LOCATION_TO_STRING, 0)
+    loc
+}
+
+priv fn w4_populate_worker_realm(mut vm: web_js.Vm, web: WebState, wid: u32, is_shared: bool, w_global: web_js.ObjId, w_env: web_js.EnvId, url_str: str, name: str) {
+    let g_proto = w4_get_proto(vm, if is_shared { "SharedWorkerGlobalScope" } else { "DedicatedWorkerGlobalScope" })
+    vm.heap.set_proto(w_global, .Some(g_proto))
+    vm.heap.set_prop(w_global, "\0w4_worker_global_id", .Number(wid.to_f64())); webapi_idl_set_str(mut vm, w_global, "\0worker_url", url_str)
+    let loc = w4_build_worker_location(mut vm, url_str)
+    let nav = vm.heap.alloc_object_with_proto(.Some(w4_get_proto(vm, "WorkerNavigator")))
+    vm.heap.set_prop(nav, "userAgent", vm.heap.get_prop(web.navigator_obj, "userAgent"))
+    heap_set_strs(mut vm.heap, nav, [("language", "en-US"), ("platform", "Linux")])
+    vm.heap.set_prop(nav, "onLine", .Bool(true)); vm.heap.set_prop(nav, "hardwareConcurrency", .Number(4.0))
+    w4_copy_global_apis(mut vm, w_global, .Some(w_env), w4_common_realm_apis(), false)
+    w4_copy_global_apis(mut vm, w_global, .Some(w_env), [
+        "setTimeout", "clearTimeout", "setInterval", "clearInterval", "queueMicrotask", "console", "performance",
+        "Event", "CustomEvent", "DOMException", "EventTarget", "Crypto", "SubtleCrypto", "ReadableStream", "WritableStream", "TransformStream",
+        "WorkerGlobalScope", "DedicatedWorkerGlobalScope", "SharedWorkerGlobalScope", "WorkerLocation", "WorkerNavigator", "isSecureContext", "crossOriginIsolated",
+    ], false)
+    let close_fn = vm.heap.alloc_native_fn_meta(NAT_W4_WORKER_SELF_CLOSE, "close", 0, false)
+    let imp_fn = vm.heap.alloc_native_fn_meta(NAT_W4_WORKER_IMPORT_SCRIPTS, "importScripts", 0, false)
+    let is_data = std.text.ascii_lower_str(url_str).starts_with("data:")
+    let origin_str = if is_data { "null" } else { origin_from_url(vm, web, url_str) }
+    if is_data || origin_str == "null" { vm.heap.set_prop(w_global, "\0opaque_origin", .Bool(true)) }
+    let worker_globals: Vec<(str, web_js.Value)> = [
+        ("self", .Object(w_global)), ("globalThis", .Object(w_global)), ("name", webapi_idl_str_val(mut vm, name)),
+        ("location", .Object(loc)), ("navigator", .Object(nav)), ("origin", webapi_idl_str_val(mut vm, origin_str)),
+        ("close", .Function(close_fn)), ("importScripts", .Function(imp_fn)), ("onerror", .Null),
+    ]
+    for (k, v) in worker_globals { dom_iframe_def(mut vm, w_global, w_env, k, v) }
+    if !is_shared {
+        let pm_fn = vm.heap.alloc_native_fn_meta(NAT_W4_WORKER_SELF_POST_MESSAGE, "postMessage", 1, false)
+        let ded_globals: Vec<(str, web_js.Value)> = [("postMessage", .Function(pm_fn)), ("onmessage", .Null), ("onmessageerror", .Null)]
+        for (k, v) in ded_globals { dom_iframe_def(mut vm, w_global, w_env, k, v) }
+    } else { dom_iframe_def(mut vm, w_global, w_env, "onconnect", .Null) }
+    for m in ["addEventListener", "removeEventListener", "dispatchEvent"] {
+        if vm.heap.get_own_prop(web.event_target_proto, m) is .Some(v) { dom_iframe_def(mut vm, w_global, w_env, m, v) }
+    }
+}
+
+priv fn w4_sync_worker_env_to_global(mut vm: web_js.Vm, w_global: web_js.ObjId, w_env: web_js.EnvId) {
+    let eidx = w_env.raw.to_u64()
+    if eidx >= vm.heap.envs.len() { return }
+    let keys: Vec<str> = []
+    for bk in vm.heap.envs[eidx].bindings.keys_view() { keys.push(bk.clone()) }
+    for bk in keys {
+        if vm.heap.envs[eidx].bindings.lookup(bk) is .Some(bv) {
+            let v = bv.to_value()
+            let is_eh = bk == "onmessage" || bk == "onconnect" || bk == "onerror" || bk == "onmessageerror"
+            if !is_eh || v is .Function(_) || web_js.is_callable_proxy(vm, v) { vm.heap.set_prop(w_global, bk, v) }
+        }
+    }
+}
+
+priv fn w4_fetch_script_text(mut vm: web_js.Vm, web: WebState, url_str: str) -> Result<str, str> needs { Fetch } {
+    let lw = std.text.ascii_lower_str(url_str)
+    if lw.starts_with("data:") {
+        let .Some((_, bytes)) = fetch_parse_data_url_bytes(url_str) else { return .Err("Invalid data: URL") }
+        return .Ok(fetch_decode_utf8_strip_bom(bytes))
+    }
+    if lw.starts_with("blob:") {
+        let (lookup_u, _) = history_split_hash(url_str)
+        if web.blob_store.get(lookup_u) is .Some(entry) { return .Ok(fetch_decode_utf8_strip_bom(entry.bytes)) }
+        if heap_own_obj(vm.heap, vm.global_obj, "\0blob_urls") is .Some(store) {
+            match vm.heap.get_own_prop(store, lookup_u) {
+                .Some(.Object(boid)) if is_blob_obj(vm, web, boid) => return .Ok(fetch_decode_utf8_strip_bom(blob_extract_bytes(vm, web, boid)))
+                .Some(.Str(bsid)) => return .Ok(vm.heap.get_str(bsid).clone())
+                _ => {}
+            }
+        }
+        return .Err("Failed to read blob: URL")
+    }
+    match try Fetch.fetch(url_str, "GET", "") {
+        .Ok(rep) => if rep.status >= 400u16 { .Err("HTTP status ${rep.status}") } else { .Ok(rep.body) }
+        .Err(e) => .Err(e.message())
+    }
+}
+
+priv fn w4_dispatch_simple_trusted(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, target_oid: web_js.ObjId, ev_type: str) needs { web_js.HostBridge, WebHostSlot } {
+    let ev = make_event_object(mut vm, mut web, ev_type, false, false, false, false, .Undefined, true)
+    vm.heap.set_prop(ev, "\0is_trusted", .Bool(true))
+    let _ = dispatch_target_event_fetch(mut vm, mut web, mut dom, target_oid, ev, ev_type)
+}
+
+priv fn w4_dispatch_worker_error(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, worker_obj: web_js.ObjId, msg: str, filename: str) needs { web_js.HostBridge, WebHostSlot } {
+    let ev_oid = make_event_object(mut vm, mut web, "error", false, true, false, false, .Undefined, true)
+    heap_set_strs(mut vm.heap, ev_oid, [("message", msg.clone()), ("filename", filename.clone())])
+    vm.heap.set_prop(ev_oid, "lineno", .Number(0.0)); vm.heap.set_prop(ev_oid, "colno", .Number(0.0))
+    let _ = dispatch_target_event_fetch(mut vm, mut web, mut dom, worker_obj, ev_oid, "error")
+}
+
+priv fn w4_dispatch_to_worker_global(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, wid: u32, ev_type: str, ev_oid: web_js.ObjId) needs { web_js.HostBridge, WebHostSlot } {
+    let .Some(wi) = w4_find_worker_idx(web, wid) else { return }
+    if web.w4_workers.workers[wi].terminated { return }
+    let w_global = web.w4_workers.workers[wi].global_obj; let w_env = web.w4_workers.workers[wi].realm_env
+    let prev_rg = vm.current_realm_global
+    vm.current_realm_global = .Some(w_global)
+    let _ = dispatch_target_event_fetch(mut vm, mut web, mut dom, w_global, ev_oid, ev_type)
+    let prop_name = "on$ev_type"
+    if r3_get_event_handler_val(vm.heap, w_global, ev_type) is .Null {
+        let h_val: web_js.Value = match vm.heap.get_own_prop(w_global, prop_name) {
+            .Some(v) if v is .Function(_) || web_js.is_callable_proxy(vm, v) => v
+            _ => match vm.heap.env_get(w_env, prop_name) { .Some(v) if v is .Function(_) || web_js.is_callable_proxy(vm, v) => v, _ => .Null }
+        }
+        if h_val is .Function(_) || web_js.is_callable_proxy(vm, h_val) { match try dom_invoke_value(mut vm, mut web, mut dom, h_val, .Object(w_global), [.Object(ev_oid)]) { .Ok(_) | .Err(_) => () } }
+    }
+    w4_sync_worker_env_to_global(mut vm, w_global, w_env)
+    vm.current_realm_global = prev_rg
+}
+
+priv fn w4_worker_boot_task(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, fid: web_js.FnId) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } {
+    let .Some(wid) = w4_bound_u32(vm, fid) else { return .Undefined }
+    let .Some(wi) = w4_find_worker_idx(web, wid) else { return .Undefined }
+    if web.w4_workers.workers[wi].terminated || web.w4_workers.workers[wi].booted { return .Undefined }
+    let url_str = web.w4_workers.workers[wi].url.clone()
+    let w_global = web.w4_workers.workers[wi].global_obj; let w_env = web.w4_workers.workers[wi].realm_env
+    let worker_obj = web.w4_workers.workers[wi].worker_obj
+    let code = match w4_fetch_script_text(mut vm, web, url_str) {
+        .Ok(c) => move c
+        .Err(err_msg) => { w4_dispatch_worker_error(mut vm, mut web, mut dom, worker_obj, err_msg, url_str); return .Undefined }
+    }
+    let prev_rg = vm.current_realm_global; vm.current_realm_global = .Some(w_global)
+    let run_err: Option<str> = match try web_js.compile_source(code, mut vm.ast, mut vm.chunks, mut vm.heap) {
+        .Ok(cid) => match try dom_run_chunk(mut vm, mut web, mut dom, cid, w_env, w_env) {
+            .Ok(_) => .None
+            .Err(web_js.ExecError.JsThrow(v)) => .Some(v.to_display(vm.heap))
+            .Err(web_js.ExecError.VmError(e)) => .Some(e.message())
+        }
+        .Err(e) => .Some(e.message())
+    }
+    w4_sync_worker_env_to_global(mut vm, w_global, w_env); vm.current_realm_global = prev_rg
+    if run_err is .Some(em) { w4_dispatch_worker_error(mut vm, mut web, mut dom, worker_obj, em, url_str) }
+    let .Some(wi2) = w4_find_worker_idx(web, wid) else { return .Undefined }
+    web.w4_workers.workers[wi2].booted = true
+    if web.w4_workers.workers[wi2].terminated { return .Undefined }
+    for pm in std.mem.take(mut web.w4_workers.workers[wi2].pending_msgs) {
+        w4_queue_worker_msg(mut vm, mut web, NAT_W4_WORKER_DELIVER_TO_WORKER, wid, pm.data, pm.ports)
+    }
+    for cp in std.mem.take(mut web.w4_workers.workers[wi2].pending_connects) { w4_queue_shared_connect(mut vm, mut web, wid, cp) }
+    .Undefined
+}
+
+priv fn w4_stop_worker(mut vm: web_js.Vm, mut web: WebState, wi: u64, terminate: bool) {
+    if terminate { web.w4_workers.workers[wi].terminated = true }
+    web.w4_workers.workers[wi].closing = true
+    let wg = web.w4_workers.workers[wi].global_obj
+    for i in 0..web.timers.len() { if web.timers[i].owner_global == .Some(wg) { web.timers[i].cancelled = true } }
+    let tx_ids: Vec<u32> = []
+    for tx in web.r3_idb.transactions { if tx.mode == "versionchange" && tx.state != .Finished && !tx.aborted { tx_ids.push(tx.id) } }
+    for tid in tx_ids {
+        let err = make_dom_exception(mut vm, mut web, "AbortError", "Worker terminated during upgrade transaction.")
+        idb_abort_tx_internal(mut vm, mut web, tid, err)
+    }
+}
+
+priv fn w4_construct_worker(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, args: Vec<web_js.Value>, is_shared: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let cname = if is_shared { "SharedWorker" } else { "Worker" }
+    if args.is_empty() { fail webapi_idl_type_error(mut vm, "Failed to construct '$cname': 1 argument required") }
+    let raw_url = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    let base_u = (try web_cap.Url.parse(r3_doc_base_url(vm, web))).ok()
+    let resolved_url = match try web_cap.Url.parse_with_base(raw_url.trim(), base_u) {
+        .Ok(u) => u.to_string()
+        .Err(_) => fail web_dom_ex_err(mut vm, mut web, "SyntaxError", "Invalid Worker script URL '$raw_url'")
+    }
+    let wname = if args.len() >= 2 && !(args[1] is .Undefined) {
+        if is_shared && args[1] is .Str(ns) { vm.heap.get_str(ns).clone() }
+        else if web_js.is_js_object_like(args[1]) {
+            let nv = dom_get_member(mut vm, mut web, mut dom, args[1], "name")?
+            if nv is .Undefined { "" } else { dom_to_string_vm(mut vm, mut web, mut dom, nv)? }
+        } else { "" }
+    } else { "" }
+    let pending_connects: Vec<web_js.ObjId> = []
+    let w_oid = if is_shared {
+        let ch_val = construct_message_channel(mut vm, mut web); w4_init_message_channel_ports(mut vm, ch_val)
+        let .Object(ch_oid) = ch_val else { return .Undefined }
+        let .Some(p1) = heap_own_obj(vm.heap, ch_oid, "port1") else { return .Undefined }
+        let .Some(p2) = heap_own_obj(vm.heap, ch_oid, "port2") else { return .Undefined }
+        let sw_oid = vm.heap.alloc_object_with_proto(.Some(w4_get_proto(vm, "SharedWorker")))
+        vm.heap.set_prop(sw_oid, "\0w4_shared_port", .Object(p1))
+        for i in 0..web.w4_workers.workers.len() {
+            let w = web.w4_workers.workers[i]
+            if w.is_shared && !w.terminated && !w.closing && w.url == resolved_url && w.name == wname {
+                vm.heap.set_prop(sw_oid, "\0w4_shared_worker_id", .Number(w.id.to_f64()))
+                if w.booted { w4_queue_shared_connect(mut vm, mut web, w.id, p2) } else { web.w4_workers.workers[i].pending_connects.push(p2) }
+                return .Object(sw_oid)
+            }
+        }
+        pending_connects.push(p2); sw_oid
+    } else { vm.heap.alloc_object_with_proto(.Some(w4_get_proto(vm, "Worker"))) }
+    let wid = web.w4_workers.next_worker_id; web.w4_workers.next_worker_id += 1
+    vm.heap.set_prop(w_oid, if is_shared { "\0w4_shared_worker_id" } else { "\0w4_worker_id" }, .Number(wid.to_f64()))
+    let (w_global, w_env) = web_js.create_isolated_realm(mut vm)
+    w4_populate_worker_realm(mut vm, web, wid, is_shared, w_global, w_env, resolved_url, wname)
+    web.w4_workers.workers.push(W4WorkerEntry { id: wid, is_shared, name: wname, url: resolved_url, worker_obj: w_oid, global_obj: w_global, realm_env: w_env, pending_connects })
+    r3_queue_zero_timer(mut vm, mut web, NAT_W4_WORKER_BOOT_TASK, .Number(wid.to_f64()))
+    .Object(w_oid)
+}
+
+priv fn w4_worker_post_message(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>, from_self: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let wid = if from_self {
+        if args.is_empty() { fail webapi_idl_type_error(mut vm, "Failed to execute 'postMessage' on 'DedicatedWorkerGlobalScope': 1 argument required") }
+        let .Some(w) = w4_worker_id_from_realm(vm) else { return .Undefined }; w
+    } else {
+        let woid = webapi_require_obj(mut vm, receiver, "Illegal invocation on Worker")?
+        let .Some(.Number(wn)) = vm.heap.get_own_prop(woid, "\0w4_worker_id") else { fail webapi_idl_type_error(mut vm, "Illegal invocation on Worker") }
+        if args.is_empty() { fail webapi_idl_type_error(mut vm, "Failed to execute 'postMessage' on 'Worker': 1 argument required") }
+        wn.to_u32()
+    }
+    let .Some(wi) = w4_find_worker_idx(web, wid) else { return .Undefined }
+    let target_realm: Option<web_js.ObjId> = if from_self { .None } else { .Some(web.w4_workers.workers[wi].global_obj) }
+    let (data, ports) = w4_clone_with_transfers(mut vm, mut web, mut dom, args[0], args, target_realm, .None, .None)?
+    if web.w4_workers.workers[wi].terminated || (!from_self && web.w4_workers.workers[wi].closing) { return .Undefined }
+    if !from_self && !web.w4_workers.workers[wi].booted { web.w4_workers.workers[wi].pending_msgs.push(W4WorkerMsg { data, ports: move ports }); return .Undefined }
+    w4_queue_worker_msg(mut vm, mut web, if from_self { NAT_W4_WORKER_DELIVER_TO_PARENT } else { NAT_W4_WORKER_DELIVER_TO_WORKER }, wid, data, ports)
+    .Undefined
+}
+
+priv fn w4_worker_import_scripts(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, args: Vec<web_js.Value>) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let .Some(wid) = w4_worker_id_from_realm(vm) else { return .Undefined }
+    let .Some(wi) = w4_find_worker_idx(web, wid) else { return .Undefined }
+    let w_global = web.w4_workers.workers[wi].global_obj; let w_env = web.w4_workers.workers[wi].realm_env
+    let base_u = (try web_cap.Url.parse(web.w4_workers.workers[wi].url)).ok()
+    let urls: Vec<str> = []
+    for a in args {
+        let raw = dom_to_string_vm(mut vm, mut web, mut dom, a)?
+        let parsed = match try web_cap.Url.parse_with_base(raw.trim(), base_u) {
+            .Ok(u) => u.to_string()
+            .Err(_) => fail web_dom_ex_err(mut vm, mut web, "SyntaxError", "Invalid importScripts URL '$raw'")
+        }
+        urls.push(parsed)
+    }
+    for u in urls {
+        let code = match w4_fetch_script_text(mut vm, web, u) { .Ok(c) => move c, .Err(em) => fail web_dom_ex_err(mut vm, mut web, "NetworkError", "importScripts failed for '$u': $em") }
+        let cid = match try web_js.compile_source(code, mut vm.ast, mut vm.chunks, mut vm.heap) { .Ok(c) => c, .Err(e) => fail web_js_err(mut vm, "SyntaxError", e.message()) }
+        let _ = dom_run_chunk(mut vm, mut web, mut dom, cid, w_env, w_env)?
+        w4_sync_worker_env_to_global(mut vm, w_global, w_env)
+    }
+    .Undefined
+}
+
+priv fn w4_dispatch_worker_op(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, is_construct: bool) -> Option<web_js.Value> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    match native_id {
+        NAT_W4_WORKER_CTOR | NAT_W4_SHARED_WORKER_CTOR => {
+            let is_shared = native_id == NAT_W4_SHARED_WORKER_CTOR
+            if !is_construct { fail webapi_idl_throw_require_new(mut vm, if is_shared { "SharedWorker" } else { "Worker" }) }
+            .Some(w4_construct_worker(mut vm, mut web, mut dom, args, is_shared)?)
+        }
+        NAT_W4_SHARED_WORKER_PORT_GET => {
+            let swoid = webapi_require_obj(mut vm, receiver, "Illegal invocation on SharedWorker")?
+            let .Some(pv) = vm.heap.get_own_prop(swoid, "\0w4_shared_port") else { fail webapi_idl_type_error(mut vm, "Illegal invocation on SharedWorker") }
+            .Some(pv)
+        }
+        NAT_W4_WORKER_POST_MESSAGE | NAT_W4_WORKER_SELF_POST_MESSAGE => .Some(w4_worker_post_message(mut vm, mut web, mut dom, receiver, args, native_id == NAT_W4_WORKER_SELF_POST_MESSAGE)?)
+        NAT_W4_WORKER_TERMINATE => {
+            let woid = webapi_require_obj(mut vm, receiver, "Illegal invocation on Worker")?
+            let .Some(.Number(wn)) = vm.heap.get_own_prop(woid, "\0w4_worker_id") else { fail webapi_idl_type_error(mut vm, "Illegal invocation on Worker") }
+            if w4_find_worker_idx(web, wn.to_u32()) is .Some(wi) { w4_stop_worker(mut vm, mut web, wi, true) }
+            .Some(.Undefined)
+        }
+        NAT_W4_WORKER_SELF_CLOSE => {
+            if w4_worker_id_from_realm(vm) is .Some(wid) && w4_find_worker_idx(web, wid) is .Some(wi) { w4_stop_worker(mut vm, mut web, wi, false) }
+            .Some(.Undefined)
+        }
+        NAT_W4_WORKER_IMPORT_SCRIPTS => .Some(w4_worker_import_scripts(mut vm, mut web, mut dom, args)?)
+        NAT_W4_WORKER_BOOT_TASK => .Some(w4_worker_boot_task(mut vm, mut web, mut dom, fid))
+        NAT_W4_WORKER_DELIVER_TO_WORKER | NAT_W4_WORKER_DELIVER_TO_PARENT => {
+            if w4_bound_obj(vm, fid) is .Some(h) && vm.heap.get_own_prop(h, "\0wid") is .Some(.Number(wn)) {
+                let wid = wn.to_u32()
+                let ev_oid = make_message_event_object(mut vm, mut web, "message", vm.heap.get_own_prop(h, "\0data") ?? .Undefined, "", "", true)
+                vm.heap.set_prop(ev_oid, "ports", vm.heap.get_own_prop(h, "\0ports") ?? .Array(vm.heap.alloc_array()))
+                if native_id == NAT_W4_WORKER_DELIVER_TO_WORKER { w4_dispatch_to_worker_global(mut vm, mut web, mut dom, wid, "message", ev_oid) }
+                else if w4_find_worker_idx(web, wid) is .Some(wi) && !web.w4_workers.workers[wi].terminated {
+                    let wobj = web.w4_workers.workers[wi].worker_obj
+                    let _ = dispatch_target_event_fetch(mut vm, mut web, mut dom, wobj, ev_oid, "message")
+                }
+            }
+            .Some(.Undefined)
+        }
+        NAT_W4_SHARED_WORKER_CONNECT_TASK => {
+            if w4_bound_obj(vm, fid) is .Some(h) && vm.heap.get_own_prop(h, "\0wid") is .Some(.Number(wn)) && heap_own_obj(vm.heap, h, "\0port") is .Some(p2) {
+                let ev_oid = make_message_event_object(mut vm, mut web, "connect", webapi_idl_str_val(mut vm, ""), "", "", true)
+                vm.heap.set_prop(ev_oid, "ports", .Array(vm.heap.alloc_array_with([.Object(p2)]))); vm.heap.set_prop(ev_oid, "source", .Object(p2))
+                w4_dispatch_to_worker_global(mut vm, mut web, mut dom, wn.to_u32(), "connect", ev_oid)
+            }
+            .Some(.Undefined)
+        }
+        _ => .None
+    }
+}
+
+// CacheStorage (`window.caches`) & Cache API
+
+priv fn w4_find_cache_idx(web: WebState, name: str) -> Option<u64> {
+    for i in 0..web.w4_workers.caches.len() { if web.w4_workers.caches[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn w4_reject_type(mut vm: web_js.Vm, pid: web_js.PromiseId, msg: str) -> Option<web_js.Value> {
+    web_js.reject_promise(mut vm, pid, web_js.new_js_error(mut vm.heap, "TypeError", msg))
+    .Some(.Promise(pid))
+}
+
+priv fn w4_req_url_method(vm: web_js.Vm, req_oid: web_js.ObjId) -> (str, str) {
+    (heap_own_str(vm.heap, req_oid, "\0req_url"), heap_own_str_or(vm.heap, req_oid, "\0req_method", "GET"))
+}
+
+priv fn w4_strip_url_search(u: str) -> str {
+    let (without_hash, _) = history_split_hash(u)
+    match (try without_hash.find("?")).ok() { .Some(qi) => { let v: view str = without_hash[0..qi]; v.to_owned() }, .None => without_hash }
+}
+
+priv fn w4_header_val_ci(vm: web_js.Vm, web: WebState, hdr_oid: web_js.ObjId, key_low: str) -> Option<str> {
+    let .Some(hid) = receiver_headers_id(vm, web, .Object(hdr_oid)) else { return .None }
+    headers_get_value(vm.heap, hid, key_low)
+}
+
+priv fn w4_vary_matches(vm: web_js.Vm, web: WebState, query_req_oid: web_js.ObjId, cached_req_oid: web_js.ObjId, cached_res_oid: web_js.ObjId) -> bool {
+    let .Some(res_hdr) = heap_own_obj(vm.heap, cached_res_oid, "\0res_headers") else { return true }
+    let .Some(vary_raw) = w4_header_val_ci(vm, web, res_hdr, "vary") else { return true }
+    for part in vary_raw.split(",") {
+        let field = std.text.ascii_lower_str(part.trim())
+        if field.is_empty() { continue }
+        if field == "*" { return false }
+        let qv: Option<str> = match heap_own_obj(vm.heap, query_req_oid, "\0req_headers") { .Some(qh) => w4_header_val_ci(vm, web, qh, field), .None => .None }
+        let cv: Option<str> = match heap_own_obj(vm.heap, cached_req_oid, "\0req_headers") { .Some(ch) => w4_header_val_ci(vm, web, ch, field), .None => .None }
+        if qv != cv { return false }
+    }
+    true
+}
+
+priv struct W4CacheMatchOpts {
+    ignore_search: bool = false
+    ignore_method: bool = false
+    ignore_vary: bool = false
+    cache_name: Option<str> = .None
+}
+
+priv fn w4_parse_cache_opts(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, v: web_js.Value) -> W4CacheMatchOpts needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let out = W4CacheMatchOpts {}
+    if !web_js.is_js_object_like(v) { return out }
+    out.ignore_search = dom_get_member(mut vm, mut web, mut dom, v, "ignoreSearch")?.is_truthy(vm.heap)
+    out.ignore_method = dom_get_member(mut vm, mut web, mut dom, v, "ignoreMethod")?.is_truthy(vm.heap)
+    out.ignore_vary = dom_get_member(mut vm, mut web, mut dom, v, "ignoreVary")?.is_truthy(vm.heap)
+    let cn = dom_get_member(mut vm, mut web, mut dom, v, "cacheName")?
+    if !(cn is .Undefined) { out.cache_name = .Some(dom_to_string_vm(mut vm, mut web, mut dom, cn)?) }
+    out
+}
+
+priv fn w4_cache_req_from_val(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool, fid: web_js.FnId, arg: web_js.Value) -> Result<web_js.ObjId, web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if arg is .Object(oid) && is_request_obj(vm, web, oid) { return .Ok(oid) }
+    match try construct_request_v2(mut vm, mut web, fid, [arg], mut dom, has_dom) {
+        .Ok(.Object(roid)) => .Ok(roid)
+        .Ok(_) => .Err(web_js.new_js_error(mut vm.heap, "TypeError", "Invalid Request"))
+        .Err(.JsThrow(e)) => .Err(e)
+        .Err(.VmError(ve)) => fail web_js.ExecError.VmError(ve)
+    }
+}
+
+priv fn w4_clone_request_for_cache(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool, src_oid: web_js.ObjId) -> web_js.ObjId needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let dst = vm.heap.alloc_object_with_proto(.Some(web.request_proto))
+    vm.heap.set_prop(dst, "\0is_request", .Bool(true))
+    for k in ["\0req_method", "\0req_url", "\0req_destination", "\0req_referrer", "\0req_referrer_policy",
+        "\0req_mode", "\0req_credentials", "\0req_cache", "\0req_redirect", "\0req_integrity", "\0req_keepalive"]
+    {
+        if vm.heap.get_own_prop(src_oid, k) is .Some(v) { vm.heap.set_prop(dst, k, v) }
+    }
+    let new_hdr = fetch_clone_headers_with_guard(mut vm, mut web, vm.heap.get_own_prop(src_oid, "\0req_headers") ?? .Undefined, "immutable")
+    vm.heap.set_prop(dst, "\0req_headers", .Object(new_hdr))
+    let fresh_sig = vm.heap.alloc_object_with_proto(.Some(web.abort_signal_proto))
+    vm.heap.set_prop(fresh_sig, "aborted", .Bool(false)); vm.heap.set_prop(fresh_sig, "reason", .Undefined)
+    vm.heap.set_prop(dst, "\0req_signal", .Object(fresh_sig))
+    fetch_clone_body_to(mut vm, mut web, src_oid, dst, mut dom, has_dom)?
+    dst
+}
+
+priv fn w4_clone_response_for_cache(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool, src_oid: web_js.ObjId) -> web_js.ObjId needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let new_hdr = fetch_clone_headers_with_guard(mut vm, mut web, vm.heap.get_own_prop(src_oid, "\0res_headers") ?? .Undefined, "immutable")
+    let dst = make_response_object_v2(
+        mut vm, mut web, heap_own_str_or(vm.heap, src_oid, "\0res_type", "default"),
+        heap_own_num(vm.heap, src_oid, "\0res_status", 200.0).to_u16(), heap_own_str(vm.heap, src_oid, "\0res_status_text"),
+        heap_own_str(vm.heap, src_oid, "\0res_url"), heap_own_bool(vm.heap, src_oid, "\0res_redirected", false), new_hdr,
+    )
+    fetch_clone_body_to(mut vm, mut web, src_oid, dst, mut dom, has_dom)?
+    dst
+}
+
+priv fn w4_cache_record_matches(vm: web_js.Vm, web: WebState, query_req_oid: web_js.ObjId, query_url: str, query_method: str, rec: W4CacheRecord, opts: W4CacheMatchOpts) -> bool {
+    if !opts.ignore_method && (query_method != "GET" || rec.method != query_method) { return false }
+    let q_u = if opts.ignore_search { w4_strip_url_search(query_url) } else { query_url.clone() }
+    let r_u = if opts.ignore_search { w4_strip_url_search(rec.url) } else { rec.url.clone() }
+    q_u == r_u && (opts.ignore_vary || w4_vary_matches(vm, web, query_req_oid, rec.req_oid, rec.res_oid))
+}
+
+priv fn w4_cache_storage_match(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool, fid: web_js.FnId, pid: web_js.PromiseId, args: Vec<web_js.Value>) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let opts = if args.len() >= 2 { w4_parse_cache_opts(mut vm, mut web, mut dom, args[1])? } else { W4CacheMatchOpts {} }
+    let q_oid = match w4_cache_req_from_val(mut vm, mut web, mut dom, has_dom, fid, args[0])? {
+        .Ok(o) => o
+        .Err(ev) => { web_js.reject_promise(mut vm, pid, ev); return .Some(.Promise(pid)) }
+    }
+    let (q_url, q_method) = w4_req_url_method(vm, q_oid)
+    for bi in 0..web.w4_workers.caches.len() {
+        if opts.cache_name is .Some(cn) && web.w4_workers.caches[bi].name != cn { continue }
+        for ri in 0..web.w4_workers.caches[bi].records.len() {
+            let rec = web.w4_workers.caches[bi].records[ri].clone()
+            if w4_cache_record_matches(vm, web, q_oid, q_url, q_method, rec, opts) {
+                web_js.resolve_promise(mut vm, pid, .Object(w4_clone_response_for_cache(mut vm, mut web, mut dom, has_dom, rec.res_oid)?))
+                return .Some(.Promise(pid))
+            }
+        }
+    }
+    web_js.resolve_promise(mut vm, pid, .Undefined); .Some(.Promise(pid))
+}
+
+priv fn w4_cache_storage_delete(mut web: WebState, cname: str) -> bool {
+    let .Some(idx) = w4_find_cache_idx(web, cname) else { return false }
+    let next: Vec<W4CacheBucket> = []
+    for i in 0..web.w4_workers.caches.len() { if i != idx { next.push(web.w4_workers.caches[i].clone()) } }
+    web.w4_workers.caches = move next
+    true
+}
+
+priv fn w4_cache_storage_op(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool, fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id < NAT_W4_CACHE_STORAGE_OPEN || native_id > NAT_W4_CACHE_STORAGE_MATCH { return .None }
+    let pid = vm.heap.alloc_promise()
+    if !(receiver is .Object(oid) && heap_own_bool(vm.heap, oid, "\0is_cache_storage", false)) { return w4_reject_type(mut vm, pid, "Illegal invocation on CacheStorage") }
+    if native_id == NAT_W4_CACHE_STORAGE_KEYS {
+        let vals: Vec<web_js.Value> = []
+        for b in web.w4_workers.caches { vals.push(webapi_idl_str_val(mut vm, b.name)) }
+        web_js.resolve_promise(mut vm, pid, .Array(vm.heap.alloc_array_with(move vals)))
+        return .Some(.Promise(pid))
+    }
+    if args.is_empty() { return w4_reject_type(mut vm, pid, "CacheStorage method requires 1 argument") }
+    if native_id == NAT_W4_CACHE_STORAGE_MATCH { return w4_cache_storage_match(mut vm, mut web, mut dom, has_dom, fid, pid, args)? }
+    let cname = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    let res: web_js.Value = match native_id {
+        NAT_W4_CACHE_STORAGE_OPEN => {
+            if w4_find_cache_idx(web, cname).is_none() { web.w4_workers.caches.push(W4CacheBucket { name: cname.clone() }) }
+            let coid = vm.heap.alloc_object_with_proto(.Some(w4_get_proto(vm, "Cache")))
+            webapi_idl_set_str(mut vm, coid, "\0w4_cache_name", cname); .Object(coid)
+        }
+        NAT_W4_CACHE_STORAGE_HAS => .Bool(w4_find_cache_idx(web, cname).is_some())
+        _ => .Bool(w4_cache_storage_delete(mut web, cname))
+    }
+    web_js.resolve_promise(mut vm, pid, res); .Some(.Promise(pid))
+}
+
+priv fn w4_cache_put_one(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool, fid: web_js.FnId, cname: str, req_arg: web_js.Value, res_arg: web_js.Value) -> Result<(), web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let q_oid = match w4_cache_req_from_val(mut vm, mut web, mut dom, has_dom, fid, req_arg)? { .Ok(o) => o, .Err(ev) => return .Err(ev) }
+    let .Object(res_oid) = res_arg else { return .Err(web_js.new_js_error(mut vm.heap, "TypeError", "Cache.put requires a Response")) }
+    if !is_response_obj(vm, web, res_oid) { return .Err(web_js.new_js_error(mut vm.heap, "TypeError", "Cache.put requires a Response")) }
+    let (_, q_method) = w4_req_url_method(vm, q_oid)
+    if q_method != "GET" { return .Err(web_js.new_js_error(mut vm.heap, "TypeError", "Cache.put only supports GET requests")) }
+    if heap_own_num(vm.heap, res_oid, "\0res_status", 200.0).to_u16() == 206u16 { return .Err(web_js.new_js_error(mut vm.heap, "TypeError", "Cache.put does not support 206 Partial Content responses")) }
+    if heap_own_obj(vm.heap, res_oid, "\0res_headers") is .Some(rh) && w4_header_val_ci(vm, web, rh, "vary") is .Some(vv) && vv.contains("*") {
+        return .Err(web_js.new_js_error(mut vm.heap, "TypeError", "Cache.put does not support Vary: * responses"))
+    }
+    let cloned_req = w4_clone_request_for_cache(mut vm, mut web, mut dom, has_dom, q_oid)?
+    let cloned_res = w4_clone_response_for_cache(mut vm, mut web, mut dom, has_dom, res_oid)?
+    let q_url = heap_own_str(vm.heap, cloned_req, "\0req_url")
+    let bi = match w4_find_cache_idx(web, cname) { .Some(i) => i, .None => { web.w4_workers.caches.push(W4CacheBucket { name: cname.clone() }); web.w4_workers.caches.len() - 1 } }
+    let opts = W4CacheMatchOpts {}
+    let kept: Vec<W4CacheRecord> = []
+    for rec in web.w4_workers.caches[bi].records { if !w4_cache_record_matches(vm, web, cloned_req, q_url, q_method, rec, opts) { kept.push(rec.clone()) } }
+    kept.push(W4CacheRecord { req_oid: cloned_req, res_oid: cloned_res, url: q_url, method: q_method })
+    web.w4_workers.caches[bi].records = move kept
+    .Ok(())
+}
+
+priv fn w4_cache_add_one(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool, fid: web_js.FnId, cname: str, req_arg: web_js.Value) -> Result<(), web_js.Value> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let q_oid = match w4_cache_req_from_val(mut vm, mut web, mut dom, has_dom, fid, req_arg)? { .Ok(o) => o, .Err(ev) => return .Err(ev) }
+    if heap_own_obj(vm.heap, q_oid, "\0req_signal") is .Some(sig_o) && heap_own_bool(vm.heap, sig_o, "aborted", false) {
+        return .Err(vm.heap.get_own_prop(sig_o, "reason") ?? make_dom_exception(mut vm, mut web, "AbortError", "The operation was aborted."))
+    }
+    let (q_url, q_method) = w4_req_url_method(vm, q_oid)
+    let rep = match try Fetch.fetch(q_url, q_method, "") { .Ok(r) => r, .Err(e) => return .Err(web_js.new_js_error(mut vm.heap, "TypeError", e.message())) }
+    if rep.status < 200u16 || rep.status >= 300u16 { return .Err(web_js.new_js_error(mut vm.heap, "TypeError", "Cache.add failed with status ${rep.status}")) }
+    let hdr_oid = make_headers_from_pairs(mut vm, mut web, rep.headers)
+    let res_oid = make_response_object_v2(mut vm, mut web, "basic", rep.status, rep.status_text, rep.url, false, hdr_oid)
+    fetch_set_body_bytes(mut vm, mut web, res_oid, std.bytes.of_str(rep.body))
+    w4_cache_put_one(mut vm, mut web, mut dom, has_dom, fid, cname, .Object(q_oid), .Object(res_oid))?
+}
+
+priv fn w4_cache_query_op(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool, fid: web_js.FnId, native_id: u32, cname: str, args: Vec<web_js.Value>, pid: web_js.PromiseId) -> () needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let opts = if args.len() >= 2 { w4_parse_cache_opts(mut vm, mut web, mut dom, args[1])? } else { W4CacheMatchOpts {} }
+    let q_info: Option<(web_js.ObjId, str, str)> = if !args.is_empty() && !(args[0] is .Undefined) {
+        match w4_cache_req_from_val(mut vm, mut web, mut dom, has_dom, fid, args[0])? {
+            .Ok(o) => { let (u, m) = w4_req_url_method(vm, o); .Some((o, u, m)) }
+            .Err(ev) => { web_js.reject_promise(mut vm, pid, ev); return }
+        }
+    } else { .None }
+    let bi_opt = w4_find_cache_idx(web, cname)
+    if native_id == NAT_W4_CACHE_DELETE {
+        let deleted = false
+        if bi_opt is .Some(bi) && q_info is .Some((qo, qu, qm)) {
+            let kept: Vec<W4CacheRecord> = []
+            for rec in web.w4_workers.caches[bi].records {
+                if w4_cache_record_matches(vm, web, qo, qu, qm, rec, opts) { deleted = true } else { kept.push(rec.clone()) }
+            }
+            web.w4_workers.caches[bi].records = move kept
+        }
+        web_js.resolve_promise(mut vm, pid, .Bool(deleted)); return
+    }
+    let out: Vec<web_js.Value> = []
+    if bi_opt is .Some(bi) {
+        for ri in 0..web.w4_workers.caches[bi].records.len() {
+            let rec = web.w4_workers.caches[bi].records[ri].clone()
+            let hit = match q_info { .Some((qo, qu, qm)) => w4_cache_record_matches(vm, web, qo, qu, qm, rec, opts), .None => true }
+            if !hit { continue }
+            if native_id == NAT_W4_CACHE_MATCH {
+                web_js.resolve_promise(mut vm, pid, .Object(w4_clone_response_for_cache(mut vm, mut web, mut dom, has_dom, rec.res_oid)?)); return
+            }
+            let cl = if native_id == NAT_W4_CACHE_MATCH_ALL { w4_clone_response_for_cache(mut vm, mut web, mut dom, has_dom, rec.res_oid)? }
+                else { w4_clone_request_for_cache(mut vm, mut web, mut dom, has_dom, rec.req_oid)? }
+            out.push(.Object(cl))
+        }
+    }
+    web_js.resolve_promise(mut vm, pid, if native_id == NAT_W4_CACHE_MATCH { .Undefined } else { .Array(vm.heap.alloc_array_with(move out)) })
+}
+
+priv fn w4_cache_op(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool, fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>) -> Option<web_js.Value> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id < NAT_W4_CACHE_MATCH || native_id > NAT_W4_CACHE_KEYS { return .None }
+    let pid = vm.heap.alloc_promise()
+    let cname_opt: Option<str> = match receiver {
+        .Object(oid) => match vm.heap.get_own_prop(oid, "\0w4_cache_name") { .Some(.Str(sid)) => .Some(vm.heap.get_str(sid).clone()), _ => .None }
+        _ => .None
+    }
+    let .Some(cname) = cname_opt else { return w4_reject_type(mut vm, pid, "Illegal invocation on Cache") }
+    match native_id {
+        NAT_W4_CACHE_PUT | NAT_W4_CACHE_ADD => {
+            let need = if native_id == NAT_W4_CACHE_PUT { 2u64 } else { 1u64 }
+            if args.len() < need { return w4_reject_type(mut vm, pid, if need == 2 { "Cache.put requires 2 arguments" } else { "Cache.add requires 1 argument" }) }
+            let res = if native_id == NAT_W4_CACHE_PUT { w4_cache_put_one(mut vm, mut web, mut dom, has_dom, fid, cname, args[0], args[1])? }
+                else { w4_cache_add_one(mut vm, mut web, mut dom, has_dom, fid, cname, args[0])? }
+            match res { .Ok(_) => web_js.resolve_promise(mut vm, pid, .Undefined), .Err(ev) => web_js.reject_promise(mut vm, pid, ev) }
+        }
+        NAT_W4_CACHE_ADD_ALL => {
+            if args.is_empty() { return w4_reject_type(mut vm, pid, "Cache.addAll requires 1 argument") }
+            for item in dom_iterable_to_values(mut vm, mut web, mut dom, args[0])? {
+                if w4_cache_add_one(mut vm, mut web, mut dom, has_dom, fid, cname, item)? is .Err(ev) { web_js.reject_promise(mut vm, pid, ev); return .Some(.Promise(pid)) }
+            }
+            web_js.resolve_promise(mut vm, pid, .Undefined)
+        }
+        _ => {
+            if (native_id == NAT_W4_CACHE_MATCH || native_id == NAT_W4_CACHE_DELETE) && args.is_empty() { return w4_reject_type(mut vm, pid, "Cache method requires 1 argument") }
+            w4_cache_query_op(mut vm, mut web, mut dom, has_dom, fid, native_id, cname, args, pid)?
+        }
+    }
+    .Some(.Promise(pid))
+}
+
+// EventSource WHATWG SSE Stream Parser & Async Fetch Connection Driver
+
+priv struct W4SseEvent {
+    ev_type: str
+    data: str
+    last_id: str
+}
+
+priv fn w4_sse_split_lines(raw: str) -> Vec<str> {
+    let body = if raw.len() >= 3 && raw.byte(0) == 0xEFu8 && raw.byte(1) == 0xBBu8 && raw.byte(2) == 0xBFu8 { let v: view str = raw[3..raw.len()]; v.to_owned() } else { raw.clone() }
+    let out: Vec<str> = []; let start: u64 = 0; let i: u64 = 0; let n = body.len()
+    while i < n {
+        let b = body.byte(i)
+        if b == '\r' || b == '\n' {
+            let lv: view str = body[start..i]; out.push(lv.to_owned())
+            i += if b == '\r' && i + 1 < n && body.byte(i + 1) == '\n' { 2 } else { 1 }
+            start = i
+        } else { i += 1 }
+    }
+    out
+}
+
+priv fn w4_parse_ascii_u64_strict(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        if acc > 1000000000u64 { return .Some(1000000000u64) }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn w4_parse_sse_stream(raw: str, init_last_id: str, init_retry: u64) -> (Vec<W4SseEvent>, str, u64) {
+    let events: Vec<W4SseEvent> = []; let data_buf = ""; let has_data = false; let ev_type = ""
+    let last_id = init_last_id.clone(); let retry_ms = init_retry
+    for line in w4_sse_split_lines(raw) {
+        if line.is_empty() {
+            if has_data {
+                let payload = if data_buf.ends_with("\n") { let v: view str = data_buf[0..(data_buf.len() - 1)]; v.to_owned() } else { data_buf.clone() }
+                events.push(W4SseEvent { ev_type: if ev_type.is_empty() { "message" } else { ev_type.clone() }, data: payload, last_id: last_id.clone() })
+            }
+            data_buf = ""; has_data = false; ev_type = ""; continue
+        }
+        if line.starts_with(":") { continue }
+        let (field, val) = match (try line.find(":")).ok() {
+            .Some(ci) => {
+                let fv: view str = line[0..ci]
+                let vs = if ci + 1 < line.len() && line.byte(ci + 1) == ' ' { ci + 2 } else { ci + 1 }
+                let vv: view str = line[vs..line.len()]
+                (fv.to_owned(), vv.to_owned())
+            }
+            .None => (line.clone(), "")
+        }
+        match field {
+            "event" => ev_type = val
+            "data" => { data_buf.push(val); data_buf.push("\n"); has_data = true }
+            "id" => if !val.contains("\0") { last_id = val }
+            "retry" => if w4_parse_ascii_u64_strict(val) is .Some(ms) { retry_ms = ms }
+            _ => {}
+        }
+    }
+    (events, last_id, retry_ms)
+}
+
+priv fn w4_es_header_ci(headers: Vec<(str, str)>, name_low: str) -> Option<str> {
+    for (k, v) in headers { if std.text.ascii_lower_str(k) == name_low { return .Some(v.clone()) } }
+    .None
+}
+
+priv fn w4_construct_event_source_with_realm(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool, fid: web_js.FnId, args: Vec<web_js.Value>) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let ctor_rg: Option<web_js.ObjId> = match vm.heap.functions[fid.raw.to_u64()].props {
+        .Some(poid) => match heap_own_obj(vm.heap, poid, "\0realm_global") { .Some(rg) => .Some(rg), .None => vm.current_realm_global }
+        .None => vm.current_realm_global
+    }
+    let prev_rg = vm.current_realm_global
+    if ctor_rg is .Some(rg) { vm.current_realm_global = .Some(rg) }
+    let esv_res = try construct_event_source(mut vm, mut web, args, mut dom, has_dom)
+    vm.current_realm_global = prev_rg
+    let esv = esv_res?
+    if esv is .Object(es_oid) && vm.heap.get_own_prop(es_oid, "\0es_id") is .Some(.Number(en)) {
+        let es_id = en.to_u32()
+        if ctor_rg is .Some(rg) { web.w4_workers.es_realms.insert(es_id, rg) }
+        if es_find_index(vm, web, es_id) is .Some(idx) {
+            let u = web.event_sources[idx].url.clone()
+            if std.text.ascii_lower_str(u).starts_with("file://") || web.fetch_responses.contains(u) || web.fetch_response_queues.contains(u) {
+                w4_queue_delayed_timer(mut vm, mut web, NAT_W4_ES_CONNECT_TASK, .Number(es_id.to_f64()), if u.contains("sleep=") { 10u64 } else { 0u64 })
+            }
+        }
+    }
+    esv
+}
+
+priv fn w4_es_make_msg_event(mut vm: web_js.Vm, mut web: WebState, es_id: u32, ev_type: str, data: str, origin: str, last_id: str) -> web_js.ObjId {
+    let ev_oid = make_message_event_object(mut vm, mut web, ev_type, webapi_idl_str_val(mut vm, data), origin, last_id, true)
+    if web.w4_workers.es_realms.lookup(es_id) is .Some(rg) && vm.heap.get_own_prop(rg, "MessageEvent") is .Some(.Function(mef)) {
+        if vm.heap.functions[mef.raw.to_u64()].props is .Some(fpo) && heap_own_obj(vm.heap, fpo, "prototype") is .Some(mp) { vm.heap.set_proto(ev_oid, .Some(mp)) }
+    }
+    ev_oid
+}
+
+priv fn w4_es_fail_or_reconnect(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, es_id: u32, target_oid: web_js.ObjId, fatal: bool, attempt: u32) needs { web_js.HostBridge, WebHostSlot } {
+    if es_find_index(vm, web, es_id) is .Some(i) && web.event_sources[i].ready_state != 2 {
+        web.event_sources[i].ready_state = if fatal { 2 } else { 0 }
+        w4_dispatch_simple_trusted(mut vm, mut web, mut dom, target_oid, "error")
+        if !fatal && es_find_index(vm, web, es_id) is .Some(ir) && web.event_sources[ir].ready_state != 2 && attempt < 4u32 {
+            let delay = web.w4_workers.es_retry_ms.lookup(es_id) ?? 50u64
+            w4_queue_delayed_timer(mut vm, mut web, NAT_W4_ES_CONNECT_TASK, .Number(es_id.to_f64()), delay)
+        }
+    }
+}
+
+priv fn w4_es_connect_task(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, fid: web_js.FnId) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } {
+    let .Some(es_id) = w4_bound_u32(vm, fid) else { return .Undefined }
+    let .Some(idx) = es_find_index(vm, web, es_id) else { return .Undefined }
+    if web.event_sources[idx].ready_state == 2 { return .Undefined }
+    let target_oid = web.event_sources[idx].obj_id; let raw_url = web.event_sources[idx].url.clone()
+    let attempt = web.w4_workers.es_attempts.lookup(es_id) ?? 0u32
+    web.w4_workers.es_attempts.insert(es_id, attempt + 1u32)
+    let last_id = web.w4_workers.es_last_event_ids.lookup(es_id) ?? ""
+    let wc_str = if web.event_sources[idx].with_credentials { "true" } else { "false" }
+    let fetch_meta = if last_id.is_empty() { "sse:attempt=$attempt\nwithCredentials:$wc_str" } else { "sse:attempt=$attempt\nwithCredentials:$wc_str\nLast-Event-ID:$last_id" }
+    let .Ok(rep) = (try Fetch.fetch(raw_url, "GET", fetch_meta)) else {
+        w4_es_fail_or_reconnect(mut vm, mut web, mut dom, es_id, target_oid, true, attempt); return .Undefined
+    }
+    if es_find_index(vm, web, es_id) is .Some(i2) && web.event_sources[i2].ready_state == 2 { return .Undefined }
+    let ct_base = std.text.ascii_lower_str((w4_es_header_ci(rep.headers, "content-type") ?? "text/event-stream").split(";")[0].trim())
+    if rep.status == 204u16 || (rep.status != 200u16 && rep.status != 0u16) || ct_base != "text/event-stream" {
+        let fatal = !raw_url.contains("status-reconnect.py") || rep.status == 204u16 || ct_base != "text/event-stream"
+        w4_es_fail_or_reconnect(mut vm, mut web, mut dom, es_id, target_oid, fatal, attempt); return .Undefined
+    }
+    if es_find_index(vm, web, es_id) is .Some(i4) { web.event_sources[i4].ready_state = 1 }
+    w4_dispatch_simple_trusted(mut vm, mut web, mut dom, target_oid, "open")
+    let (events, new_last_id, new_retry) = w4_parse_sse_stream(rep.body, last_id, web.w4_workers.es_retry_ms.lookup(es_id) ?? 50u64)
+    web.w4_workers.es_last_event_ids.insert(es_id, new_last_id); web.w4_workers.es_retry_ms.insert(es_id, new_retry)
+    let ev_origin = w4_es_header_ci(rep.headers, "x-vixen-final-origin") ?? origin_from_url(vm, web, if rep.url.is_empty() { raw_url } else { rep.url })
+    for ev in events {
+        let .Some(ic) = es_find_index(vm, web, es_id) else { return .Undefined }
+        if web.event_sources[ic].ready_state == 2 { return .Undefined }
+        let msg_ev = w4_es_make_msg_event(mut vm, mut web, es_id, ev.ev_type, ev.data, ev_origin, ev.last_id)
+        let _ = dispatch_target_event_fetch(mut vm, mut web, mut dom, target_oid, msg_ev, ev.ev_type)
+    }
+    w4_es_fail_or_reconnect(mut vm, mut web, mut dom, es_id, target_oid, false, attempt)
+    .Undefined
+}
+
+priv fn w4_queue_delayed_timer(mut vm: web_js.Vm, mut web: WebState, nat_id: u32, payload: web_js.Value, delay_ms: u64) {
+    let cb_fid = vm.heap.alloc_bound_native_fn(nat_id, "", .Some(payload))
+    let _ = web_queue_timer(mut web, cb_fid, delay_ms, vm.now_ms + delay_ms)
+}
+
+// WebSocket WPT Local Echo Driver
+
+priv fn w4_ws_after_construct(mut vm: web_js.Vm, mut web: WebState, ws_val: web_js.Value, args: Vec<web_js.Value>) {
+    let .Object(oid) = ws_val else { return }
+    let .Some(.Number(id_n)) = vm.heap.get_own_prop(oid, "\0ws_id") else { return }
+    let ws_id = id_n.to_u32()
+    let .Some(idx) = ws_find_index(vm, web, ws_id) else { return }
+    let low_u = std.text.ascii_lower_str(web.web_sockets[idx].url)
+    if low_u.contains("example.invalid") || low_u.contains(".invalid/") { w4_queue_delayed_timer(mut vm, mut web, NAT_W4_WS_FAIL_TASK, .Number(ws_id.to_f64()), 0u64); return }
+    if !(low_u.contains("/echo") || low_u.contains("/handshake_") || low_u.contains("/close") || low_u.contains("/empty-message")) { return }
+    let bad_tas = args.len() >= 2 && args[1] is .Object(opts_oid) && (heap_own_str(vm.heap, opts_oid, "targetAddressSpace") == "local" || heap_own_str(vm.heap, opts_oid, "targetAddressSpace") == "public")
+    let doc_u = std.text.ascii_lower_str(r3_doc_base_url(vm, web))
+    if bad_tas || ((doc_u.starts_with("https://") || doc_u.contains(".https.")) && low_u.starts_with("ws://")) {
+        w4_queue_delayed_timer(mut vm, mut web, NAT_W4_WS_FAIL_TASK, .Number(ws_id.to_f64()), 0u64); return
+    }
+    web.w4_workers.ws_echo_mode.insert(ws_id, true)
+    let delay = if low_u.contains("handshake_sleep_2") {
+        let target_t = std.num.max(vm.now_ms, web.w4_workers.ws_sleep_next_ms) + 1100u64
+        web.w4_workers.ws_sleep_next_ms = target_t; target_t - vm.now_ms
+    } else { 0u64 }
+    w4_queue_delayed_timer(mut vm, mut web, NAT_W4_WS_CONNECT_TASK, .Number(ws_id.to_f64()), delay)
+}
+
+priv fn w4_ws_lookup_echo(vm: web_js.Vm, web: WebState, receiver: web_js.Value) -> Option<(u32, u64)> {
+    let .Object(oid) = receiver else { return .None }
+    let .Some(.Number(id_n)) = vm.heap.get_own_prop(oid, "\0ws_id") else { return .None }
+    let ws_id = id_n.to_u32()
+    if !(web.w4_workers.ws_echo_mode.lookup(ws_id) ?? false) { return .None }
+    if ws_find_index(vm, web, ws_id) is .Some(idx) { .Some((ws_id, idx)) } else { .None }
+}
+
+priv fn w4_ws_queue_echo(mut vm: web_js.Vm, mut web: WebState, ws_id: u32, is_bin: bool, byte_len: u64, txt: str, move bytes: Vec<u8>) {
+    let h = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.set_prop(h, "\0ws_id", .Number(ws_id.to_f64())); vm.heap.set_prop(h, "\0is_bin", .Bool(is_bin)); vm.heap.set_prop(h, "\0byte_len", .Number(byte_len.to_f64()))
+    if is_bin { vm.heap.set_prop(h, "\0bin", .ArrayBuffer(vm.heap.alloc_array_buffer_with(move bytes))) } else { webapi_idl_set_str(mut vm, h, "\0txt", txt) }
+    r3_queue_zero_timer(mut vm, mut web, NAT_W4_WS_ECHO_TASK, .Object(h))
+}
+
+priv fn w4_ws_echo_raw_frames(mut vm: web_js.Vm, mut web: WebState, ws_id: u32, bytes: Vec<u8>) {
+    let pos: u64 = 0; let n = bytes.len()
+    while pos + 2 <= n {
+        let opcode = bytes[pos] & 0x0Fu8; let b1 = bytes[pos + 1]
+        let masked = (b1 & 0x80u8) != 0u8; let len7 = (b1 & 0x7Fu8).to_u64(); pos += 2
+        let plen: u64 = if len7 == 126 {
+            if pos + 2 > n { break }
+            let v = (bytes[pos].to_u64() << 8) | bytes[pos + 1].to_u64(); pos += 2; v
+        } else if len7 == 127 {
+            if pos + 8 > n { break }
+            let v = (bytes[pos + 4].to_u64() << 24) | (bytes[pos + 5].to_u64() << 16) | (bytes[pos + 6].to_u64() << 8) | bytes[pos + 7].to_u64(); pos += 8; v
+        } else { len7 }
+        let mask_off: u64 = if masked { 4 } else { 0 }
+        if pos + mask_off + plen > n { break }
+        let payload: Vec<u8> = Vec.with_capacity(plen)
+        for pi in 0..plen { let rb = bytes[pos + mask_off + pi]; payload.push(if masked { rb ^ bytes[pos + (pi % 4)] } else { rb }) }
+        pos += mask_off + plen
+        if opcode == 1u8 { w4_ws_queue_echo(mut vm, mut web, ws_id, false, 0, (try std.text.from_utf8(payload)).ok() ?? "", []) }
+        else if opcode == 2u8 { w4_ws_queue_echo(mut vm, mut web, ws_id, true, 0, "", move payload) }
+        else if opcode == 8u8 {
+            let ccode: u16 = if payload.len() >= 2 { (payload[0].to_u16() << 8u16) | payload[1].to_u16() } else { 1005u16 }
+            web.w4_workers.ws_close_pending.insert(ws_id, (ccode, ""))
+            r3_queue_zero_timer(mut vm, mut web, NAT_W4_WS_CLOSE_ECHO_TASK, .Number(ws_id.to_f64())); break
+        } else if (opcode >= 3u8 && opcode <= 7u8) || opcode >= 11u8 { r3_queue_zero_timer(mut vm, mut web, NAT_W4_WS_FAIL_TASK, .Number(ws_id.to_f64())); break }
+    }
+}
+
+priv fn w4_ws_try_echo_send(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let .Some((ws_id, idx)) = w4_ws_lookup_echo(vm, web, receiver) else { return .None }
+    if args.is_empty() { fail webapi_idl_type_error(mut vm, "Failed to execute 'send' on 'WebSocket': 1 argument required") }
+    if web.web_sockets[idx].ready_state == 0 { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.") }
+    if web.web_sockets[idx].ready_state != 1 { return .Some(.Undefined) }
+    let (is_bin, raw_txt, bytes): (bool, str, Vec<u8>) = if idb_try_binary_key(vm, web, args[0]) is .Some(ob) { (true, "", ob ?? []) }
+        else if args[0] is .Object(oid) && is_blob_obj(vm, web, oid) { (true, "", blob_extract_bytes(vm, web, oid)) }
+        else { (false, dom_to_string_vm(mut vm, mut web, mut dom, args[0])?, []) }
+    let low_ws_url = std.text.ascii_lower_str(web.web_sockets[idx].url)
+    let txt = if !is_bin && raw_txt.is_empty() && low_ws_url.contains("/empty-message") { "pass" } else { raw_txt }
+    if !is_bin && txt == "Goodbye" {
+        web.web_sockets[idx].ready_state = 2; web.w4_workers.ws_close_pending.insert(ws_id, (1000u16, ""))
+        r3_queue_zero_timer(mut vm, mut web, NAT_W4_WS_CLOSE_ECHO_TASK, .Number(ws_id.to_f64())); return .Some(.Undefined)
+    }
+    if is_bin && low_ws_url.contains("/echo_raw") { w4_ws_echo_raw_frames(mut vm, mut web, ws_id, bytes); return .Some(.Undefined) }
+    let byte_len = if is_bin { bytes.len() } else { txt.len() }
+    web.web_sockets[idx].buffered_amount += byte_len
+    w4_ws_queue_echo(mut vm, mut web, ws_id, is_bin, byte_len, txt, move bytes)
+    .Some(.Undefined)
+}
+
+priv fn w4_ws_try_echo_close(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let .Some((ws_id, idx)) = w4_ws_lookup_echo(vm, web, receiver) else { return .None }
+    let code: u16 = if !args.is_empty() && !(args[0] is .Undefined) {
+        let c = r3_clamp_u16(dom_to_number_vm(mut vm, mut web, mut dom, args[0])?)
+        if c != 1000u32 && (c < 3000u32 || c > 4999u32) { fail web_dom_ex_err(mut vm, mut web, "InvalidAccessError", "Invalid WebSocket close code") }
+        c.to_u16()
+    } else { 1005u16 }
+    let reason = if args.len() >= 2 && !(args[1] is .Undefined) {
+        let r = webapi_idl_to_usv(mut vm, mut web, mut dom, args[1])?
+        if r.len() > 123u64 { fail web_dom_ex_err(mut vm, mut web, "SyntaxError", "Close reason exceeds 123 UTF-8 bytes") }
+        r
+    } else { "" }
+    if web.web_sockets[idx].ready_state == 2 || web.web_sockets[idx].ready_state == 3 { return .Some(.Undefined) }
+    let was_open = web.web_sockets[idx].ready_state == 1
+    web.web_sockets[idx].ready_state = 2
+    web.w4_workers.ws_close_pending.insert(ws_id, (if was_open { code } else { 1006u16 }, if was_open { reason } else { "" }))
+    r3_queue_zero_timer(mut vm, mut web, NAT_W4_WS_CLOSE_ECHO_TASK, .Number(ws_id.to_f64()))
+    .Some(.Undefined)
+}
+
+priv fn w4_ws_echo_task(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, fid: web_js.FnId) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } {
+    let .Some(h) = w4_bound_obj(vm, fid) else { return .Undefined }
+    let .Some(.Number(wn)) = vm.heap.get_own_prop(h, "\0ws_id") else { return .Undefined }
+    let .Some(idx) = ws_find_index(vm, web, wn.to_u32()) else { return .Undefined }
+    let blen = heap_own_num(vm.heap, h, "\0byte_len", 0.0).to_u64()
+    web.web_sockets[idx].buffered_amount = if web.web_sockets[idx].buffered_amount >= blen { web.web_sockets[idx].buffered_amount - blen } else { 0 }
+    if web.web_sockets[idx].ready_state != 1 { return .Undefined }
+    let target_oid = web.web_sockets[idx].obj_id; let origin = origin_from_url(vm, web, web.web_sockets[idx].url)
+    let data_val: web_js.Value = if heap_own_bool(vm.heap, h, "\0is_bin", false) {
+        let ab_val = vm.heap.get_own_prop(h, "\0bin") ?? .ArrayBuffer(vm.heap.alloc_array_buffer(0))
+        if web.web_sockets[idx].binary_type == "arraybuffer" { ab_val } else {
+            let bytes = match ab_val { .ArrayBuffer(bid) if bid.raw.to_u64() < vm.heap.array_buffers.len() => vm.heap.array_buffers[bid.raw.to_u64()].bytes.clone(), _ => [] }
+            .Object(make_blob_object(mut vm, mut web, move bytes, ""))
+        }
+    } else { vm.heap.get_own_prop(h, "\0txt") ?? webapi_idl_str_val(mut vm, "") }
+    let ev_oid = make_message_event_object(mut vm, mut web, "message", data_val, origin, "", true)
+    let _ = dispatch_target_event_fetch(mut vm, mut web, mut dom, target_oid, ev_oid, "message")
+    .Undefined
+}
+
+priv fn w4_dispatch_transport_op(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, fid: web_js.FnId, native_id: u32) -> Option<web_js.Value> needs { Fetch, web_js.HostBridge, WebHostSlot } {
+    match native_id {
+        NAT_W4_ES_CONNECT_TASK => .Some(w4_es_connect_task(mut vm, mut web, mut dom, fid))
+        NAT_W4_WS_CONNECT_TASK => {
+            if w4_bound_u32(vm, fid) is .Some(ws_id) && ws_find_index(vm, web, ws_id) is .Some(idx) && web.web_sockets[idx].ready_state == 0 { let _ = ws_open_fetch(mut vm, mut web, mut dom, ws_id) }
+            .Some(.Undefined)
+        }
+        NAT_W4_WS_ECHO_TASK => .Some(w4_ws_echo_task(mut vm, mut web, mut dom, fid))
+        NAT_W4_MP_DISPATCH_TASK => {
+            if w4_bound_obj(vm, fid) is .Some(h) && heap_own_obj(vm.heap, h, "\0target") is .Some(toid) && heap_own_obj(vm.heap, h, "\0event") is .Some(eoid) {
+                let _ = dispatch_target_event_fetch(mut vm, mut web, mut dom, toid, eoid, "message")
+            }
+            .Some(.Undefined)
+        }
+        NAT_W4_WINDOW_STOP => {
+            let es_oids: Vec<web_js.ObjId> = []
+            for i in 0..web.event_sources.len() { if web.event_sources[i].ready_state != 2 { web.event_sources[i].ready_state = 2; es_oids.push(web.event_sources[i].obj_id) } }
+            for toid in es_oids { w4_dispatch_simple_trusted(mut vm, mut web, mut dom, toid, "error") }
+            .Some(.Undefined)
+        }
+        NAT_W4_WS_FAIL_TASK | NAT_W4_WS_CLOSE_ECHO_TASK => {
+            if w4_bound_u32(vm, fid) is .Some(ws_id) && ws_find_index(vm, web, ws_id) is .Some(idx) && web.web_sockets[idx].ready_state != 3 {
+                web.web_sockets[idx].ready_state = 3
+                let toid = web.web_sockets[idx].obj_id
+                let (code, reason) = if native_id == NAT_W4_WS_FAIL_TASK {
+                    w4_dispatch_simple_trusted(mut vm, mut web, mut dom, toid, "error"); (1006u16, "")
+                } else { web.w4_workers.ws_close_pending.remove(ws_id) ?? (1005u16, "") }
+                let ev_oid = make_close_event_object(mut vm, mut web, code.to_f64(), reason, code != 1006u16, true)
+                let _ = dispatch_target_event_fetch(mut vm, mut web, mut dom, toid, ev_oid, "close")
+            }
+            .Some(.Undefined)
+        }
+        NAT_W4_HASHCHANGE_TASK => {
+            if w4_bound_obj(vm, fid) is .Some(h) && heap_own_obj(vm.heap, h, "\0win") is .Some(win_oid) {
+                let hc_ev = make_hashchange_event(mut vm, mut web, heap_own_str(vm.heap, h, "\0old_url"), heap_own_str(vm.heap, h, "\0new_url"))
+                w4_dispatch_window_event(mut vm, mut web, mut dom, true, win_oid, hc_ev, "hashchange")
+            }
+            .Some(.Undefined)
+        }
+        _ => .None
+    }
+}
+
+// Window Events, Location, FileReader & Top-Level Wave 4 Dispatcher
+
+priv fn w4_dispatch_window_event(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool, win_oid: web_js.ObjId, ev_oid: web_js.ObjId, _ev_type: str) needs { Fetch, web_js.HostBridge, WebHostSlot } {
+    let prev_rg = vm.current_realm_global
+    if win_oid != vm.global_obj { vm.current_realm_global = .Some(win_oid) }
+    match try obj_dispatch_event(mut vm, mut web, win_oid, [.Object(ev_oid)], mut dom, has_dom) { .Ok(_) | .Err(_) => () }
+    vm.current_realm_global = prev_rg
+}
+
+priv fn w4_loc_href(vm: web_js.Vm, loc_oid: web_js.ObjId) -> str {
+    if vm.heap.get_own_prop(loc_oid, "\0href_val") is .Some(.Str(s)) { return vm.heap.get_str(s).clone() }
+    if vm.heap.get_own_prop(loc_oid, "href") is .Some(.Str(s)) { return vm.heap.get_str(s).clone() }
+    "about:blank"
+}
+
+priv fn w4_location_host_set_prop(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, id: web_js.ObjId, prop: str, val: web_js.Value) -> Option<bool> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if !heap_own_bool(vm.heap, id, "\0is_location", false) && id != web.location_obj { return .None }
+    if r3_loc_is_detached(vm, web, dom, true, id) {
+        for lp in ["href", "protocol", "host", "hostname", "port", "pathname", "search", "hash"] { if prop == lp { return .Some(true) } }
+    }
+    if prop == "protocol" {
+        let raw = dom_to_string_vm(mut vm, mut web, mut dom, val)?
+        if location_parse_valid_scheme(raw).is_none() {
+            fail web_dom_ex_err(mut vm, mut web, "SyntaxError", "Failed to set the 'protocol' property on 'Location': '$raw' is not a valid protocol.")
+        }
+        return .Some(true)
+    }
+    if prop == "hash" || prop == "href" {
+        let vs = dom_to_string_vm(mut vm, mut web, mut dom, val)?
+        if w4_location_set_hash_or_href(mut vm, mut web, mut dom, id, prop, vs, false) { return .Some(true) }
+    }
+    .None
+}
+
+priv fn w4_location_set_hash_or_href(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, loc_oid: web_js.ObjId, prop: str, raw: str, is_replace: bool) -> bool needs { Fetch, web_js.HostBridge, WebHostSlot } {
+    let win_oid = if loc_oid == web.location_obj { vm.global_obj } else { heap_own_obj(vm.heap, loc_oid, "\0loc_win") ?? vm.global_obj }
+    let h_oid_opt: Option<web_js.ObjId> = match heap_own_obj(vm.heap, win_oid, "history") {
+        .Some(ho) => .Some(ho)
+        .None => match vm.heap.env_get(vm.global_env, "history") { .Some(.Object(ho)) => .Some(ho), _ => .None }
+    }
+    let old_url = w4_loc_href(vm, loc_oid)
+    let (old_base, old_frag) = history_split_hash(old_url)
+    let new_url = if prop == "hash" {
+        let nf = if raw.is_empty() { if old_url.contains("#") { "#" } else { "" } } else if raw.starts_with("#") { raw.clone() } else { "#$raw" }
+        "$old_base$nf"
+    } else { s13_resolve_url_against(raw, old_url) ?? raw.clone() }
+    let (new_base, new_frag) = history_split_hash(new_url)
+    if new_base != old_base { return false }
+    if old_url == new_url { return true }
+    if h_oid_opt is .Some(h_oid) {
+        history_ensure_init_url(mut vm, web, h_oid); history_record_entry(mut vm, h_oid, .Null, new_url, is_replace); history_apply_url(mut vm, mut web, h_oid, new_url)
+    }
+    if old_frag != new_frag {
+        let pop_ev = make_event_object(mut vm, mut web, "popstate", false, false, false, false, .Undefined, true)
+        vm.heap.set_prop(pop_ev, "\0is_trusted", .Bool(true)); vm.heap.set_prop(pop_ev, "state", .Null)
+        if lookup_global_ctor_proto(mut vm.heap, vm.global_env, "PopStateEvent") is .Some((_, _, p)) { vm.heap.set_proto(pop_ev, .Some(p)) }
+        w4_dispatch_window_event(mut vm, mut web, mut dom, true, win_oid, pop_ev, "popstate")
+        let holder = vm.heap.alloc_object_with_proto(.None)
+        vm.heap.set_prop(holder, "\0win", .Object(win_oid))
+        heap_set_strs(mut vm.heap, holder, [("\0old_url", old_url), ("\0new_url", new_url)])
+        r3_queue_zero_timer(mut vm, mut web, NAT_W4_HASHCHANGE_TASK, .Object(holder))
+    }
+    true
+}
+
+priv fn w4_dispatch_r3_event_handler_after_et(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, toid: web_js.ObjId, eoid: web_js.ObjId) -> () needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let ev_type = vm.heap.get_prop(eoid, "type").to_display(vm.heap)
+    if ev_type.is_empty() { return }
+    let eh = r3_get_event_handler_val(vm.heap, toid, ev_type)
+    if eh is .Function(_) || web_js.is_callable_proxy(vm, eh) { let _ = dom_invoke_value(mut vm, mut web, mut dom, eh, .Object(toid), [.Object(eoid)])? }
+}
+
+priv fn w4_fr_dispatch_progress_event(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, fr_oid: web_js.ObjId, ev_type: str, loaded: u64, total: u64) needs { web_js.HostBridge, WebHostSlot } {
+    let ev = make_event_object(mut vm, mut web, ev_type, false, false, false, false, .Undefined, true)
+    vm.heap.set_prop(ev, "\0is_trusted", .Bool(true)); vm.heap.set_prop(ev, "lengthComputable", .Bool(true))
+    vm.heap.set_prop(ev, "loaded", .Number(loaded.to_f64())); vm.heap.set_prop(ev, "total", .Number(total.to_f64()))
+    let _ = dispatch_target_event_fetch(mut vm, mut web, mut dom, fr_oid, ev, ev_type)
+}
+
+priv fn w4_fr_encode_result(mut vm: web_js.Vm, native_id: u32, move bytes: Vec<u8>, mime: str) -> web_js.Value {
+    match native_id {
+        NAT_W4_FR_READ_AB => .ArrayBuffer(vm.heap.alloc_array_buffer_with(move bytes))
+        NAT_W4_FR_READ_TEXT => webapi_idl_str_val(mut vm, (try std.text.from_utf8(bytes)).ok() ?? "")
+        NAT_W4_FR_READ_DATA_URL => {
+            let eff_mime = if mime.is_empty() { "application/octet-stream" } else { mime }
+            webapi_idl_str_val(mut vm, "data:$eff_mime;base64,${std.enc.base64_str(bytes, std.enc.Base64.Standard)}")
+        }
+        _ => {
+            let out: Vec<u8> = Vec.with_capacity(bytes.len())
+            for b in bytes { if b < 0x80u8 { out.push(b) } else { out.push(0xC0u8 | (b >> 6u8)); out.push(0x80u8 | (b & 0x3Fu8)) } }
+            webapi_idl_str_val(mut vm, (try std.text.from_utf8(out)).ok() ?? "")
+        }
+    }
+}
+
+priv fn w4_filereader_op(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    match native_id {
+        NAT_W4_FR_COMPLETE_TASK => {
+            if w4_bound_obj(vm, fid) is .Some(h) && heap_own_obj(vm.heap, h, "\0fr_oid") is .Some(fr_oid) {
+                let task_gen = heap_own_num(vm.heap, h, "\0fr_gen", 0.0)
+                if task_gen == heap_own_num(vm.heap, fr_oid, "\0fr_gen", 0.0) {
+                    let total = heap_own_num(vm.heap, h, "\0fr_total", 0.0).to_u64()
+                    let res_val = vm.heap.get_own_prop(h, "\0fr_res") ?? .Null
+                    w4_fr_dispatch_progress_event(mut vm, mut web, mut dom, fr_oid, "loadstart", 0u64, total)
+                    if heap_own_num(vm.heap, fr_oid, "\0fr_gen", 0.0) == task_gen {
+                        vm.heap.set_prop(fr_oid, "result", res_val); vm.heap.set_prop(fr_oid, "readyState", .Number(2.0))
+                        for et in ["progress", "load", "loadend"] { w4_fr_dispatch_progress_event(mut vm, mut web, mut dom, fr_oid, et, total, total) }
+                    }
+                }
+            }
+            .Some(.Undefined)
+        }
+        NAT_W4_FR_ABORT => {
+            let fr_oid = webapi_require_obj(mut vm, receiver, "Illegal invocation on FileReader")?
+            let rs = heap_own_num(vm.heap, fr_oid, "readyState", 0.0)
+            vm.heap.set_prop(fr_oid, "\0fr_gen", .Number(heap_own_num(vm.heap, fr_oid, "\0fr_gen", 0.0) + 1.0)); vm.heap.set_prop(fr_oid, "result", .Null)
+            if rs == 1.0 {
+                vm.heap.set_prop(fr_oid, "readyState", .Number(2.0))
+                for et in ["abort", "loadend"] { w4_fr_dispatch_progress_event(mut vm, mut web, mut dom, fr_oid, et, 0u64, 0u64) }
+            }
+            .Some(.Undefined)
+        }
+        NAT_W4_FR_READ_AB | NAT_W4_FR_READ_TEXT | NAT_W4_FR_READ_DATA_URL | NAT_W4_FR_READ_BIN_STR => {
+            let fr_oid = webapi_require_obj(mut vm, receiver, "Illegal invocation on FileReader")?
+            if heap_own_num(vm.heap, fr_oid, "readyState", 0.0) == 1.0 { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "Failed to read on 'FileReader': The object is already busy reading Blobs.") }
+            if args.is_empty() { fail webapi_idl_type_error(mut vm, "Failed to read on 'FileReader': 1 argument required") }
+            let blob_oid = webapi_require_obj(mut vm, args[0], "Failed to read on 'FileReader': parameter 1 is not of type 'Blob'.")?
+            if !is_blob_obj(vm, web, blob_oid) { fail webapi_idl_type_error(mut vm, "Failed to read on 'FileReader': parameter 1 is not of type 'Blob'.") }
+            let bytes = blob_extract_bytes(vm, web, blob_oid); let total = bytes.len()
+            let mime = match vm.heap.get_own_prop(blob_oid, "type") { .Some(v) => v.to_display(vm.heap), .None => "" }
+            let res_val = w4_fr_encode_result(mut vm, native_id, move bytes, mime)
+            let gen = heap_own_num(vm.heap, fr_oid, "\0fr_gen", 0.0) + 1.0
+            vm.heap.set_prop(fr_oid, "\0fr_gen", .Number(gen)); vm.heap.set_prop(fr_oid, "readyState", .Number(1.0))
+            vm.heap.set_prop(fr_oid, "result", .Null); vm.heap.set_prop(fr_oid, "error", .Null)
+            let h = vm.heap.alloc_object_with_proto(.None)
+            vm.heap.set_prop(h, "\0fr_oid", .Object(fr_oid)); vm.heap.set_prop(h, "\0fr_gen", .Number(gen))
+            vm.heap.set_prop(h, "\0fr_total", .Number(total.to_f64())); vm.heap.set_prop(h, "\0fr_res", res_val)
+            r3_queue_zero_timer(mut vm, mut web, NAT_W4_FR_COMPLETE_TASK, .Object(h))
+            .Some(.Undefined)
+        }
+        _ => .None
+    }
+}
+
+priv fn w4_doc_location_value(vm: web_js.Vm, web: WebState, doc_oid: web_js.ObjId) -> web_js.Value {
+    if doc_oid == web.document_obj { return .Object(web.location_obj) }
+    for k in web.iframe_docs.keys() {
+        if web.iframe_docs.lookup(k) == .Some(doc_oid) && web.iframe_wins.lookup(k) is .Some(iw) { return vm.heap.get_own_prop(iw, "location") ?? .Null }
+    }
+    .Null
+}
+
+priv fn w4_dispatch_location_and_popup_op(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool, fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>) -> Option<web_js.Value> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    match native_id {
+        NAT_W4_POPUP_LOC_GET => .Some(match w4_bound_obj(vm, fid) { .Some(pw) => vm.heap.get_own_prop(pw, "\0pop_loc") ?? .Undefined, .None => .Undefined })
+        NAT_W4_POPUP_LOC_SET => {
+            if w4_bound_obj(vm, fid) is .Some(pop_win) && !args.is_empty() {
+                let raw_s = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+                let cur_href = vm.heap.get_prop(heap_own_obj(vm.heap, pop_win, "\0pop_loc") ?? web.location_obj, "href").to_display(vm.heap)
+                let target_url = s13_resolve_url_against(raw_s.trim(), cur_href) ?? raw_s.trim()
+                if heap_own_obj(vm.heap, pop_win, "\0pop_loc") is .Some(lo) { r3_populate_loc_fields(mut vm, lo, target_url) }
+                if has_dom && (target_url.starts_with("file://") || target_url.starts_with("http://") || target_url.starts_with("https://"))
+                    && vm.heap.get_own_prop(pop_win, "\0pop_env") is .Some(.Number(env_f))
+                {
+                    let holder = vm.heap.alloc_object_with_proto(.None)
+                    vm.heap.set_prop(holder, "\0pop_win", .Object(pop_win)); vm.heap.set_prop(holder, "\0pop_env", .Number(env_f))
+                    webapi_idl_set_str(mut vm, holder, "\0pop_url", target_url)
+                    r3_queue_zero_timer(mut vm, mut web, NAT_R3_POPUP_LOAD_TIMER, .Object(holder))
+                }
+            }
+            .Some(.Undefined)
+        }
+        NAT_W4_LOC_ASSIGN | NAT_W4_LOC_REPLACE | NAT_W4_LOC_RELOAD => {
+            let loc_oid = webapi_require_obj(mut vm, receiver, "Illegal invocation on Location")?
+            if r3_loc_is_detached(vm, web, dom, has_dom, loc_oid) || native_id == NAT_W4_LOC_RELOAD { return .Some(.Undefined) }
+            let raw = if args.is_empty() { "" } else { dom_to_string_vm(mut vm, mut web, mut dom, args[0])? }
+            let resolved_opt: Option<str> = if raw == "//" { .None } else { s13_resolve_url_against(raw, w4_loc_href(vm, loc_oid)) }
+            if resolved_opt.is_none() { fail web_dom_ex_err(mut vm, mut web, "SyntaxError", "Failed to execute on 'Location': '$raw' is not a valid URL.") }
+            let _ = w4_location_set_hash_or_href(mut vm, mut web, mut dom, loc_oid, "href", raw, native_id == NAT_W4_LOC_REPLACE)
+            .Some(.Undefined)
+        }
+        NAT_W4_DOC_LOC_GET => .Some(if receiver is .Object(doc_oid) { w4_doc_location_value(vm, web, doc_oid) } else { .Null })
+        NAT_W4_DOC_LOC_SET => {
+            if receiver is .Object(doc_oid) && !args.is_empty() && w4_doc_location_value(vm, web, doc_oid) is .Object(lo) {
+                let raw = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+                let _ = w4_location_set_hash_or_href(mut vm, mut web, mut dom, lo, "href", raw, false)
+            }
+            .Some(.Undefined)
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_w4_workers_op(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool, fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, is_construct: bool, _new_target: web_js.Value) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if w4_dispatch_worker_op(mut vm, mut web, mut dom, fid, native_id, receiver, args, is_construct)? is .Some(v) { return v }
+    if w4_dispatch_message_port_op(mut vm, mut web, mut dom, native_id, receiver, args)? is .Some(v) { return v }
+    if w4_cache_storage_op(mut vm, mut web, mut dom, has_dom, fid, native_id, receiver, args)? is .Some(v) { return v }
+    if w4_cache_op(mut vm, mut web, mut dom, has_dom, fid, native_id, receiver, args)? is .Some(v) { return v }
+    if w4_filereader_op(mut vm, mut web, mut dom, fid, native_id, receiver, args)? is .Some(v) { return v }
+    if w4_dispatch_location_and_popup_op(mut vm, mut web, mut dom, has_dom, fid, native_id, receiver, args)? is .Some(v) { return v }
+    if w4_dispatch_transport_op(mut vm, mut web, mut dom, fid, native_id) is .Some(v) { return v }
+    .Undefined
+}

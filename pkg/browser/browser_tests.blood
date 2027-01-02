@@ -1,0 +1,1098 @@
+namespace browser
+
+priv fn browser_test_url(target: str) -> web_cap.Url fails { web_cap.Error } {
+    let raw = if target.contains("://") || target.starts_with("about:") || target.starts_with("view-source:") { target } else { "file:///$target" }
+    try { web_cap.Url.parse(raw)? } catch { e => fail web_cap.Error.InvalidUrl(e.message()) }
+}
+
+priv fn navigate_test(mut state: State, target: str, push_history: bool) -> () needs { web_cap.Net, std.sys.Fs, std.sys.Clock } fails { web_cap.Error } {
+    state.navigate_url(browser_test_url(target)?, push_history)?
+}
+
+priv fn stub_resp(url: web_cap.Url, status: u16, ct: str, body: str) -> web_cap.HttpResponse {
+    web_cap.HttpResponse { final_url: url.clone(), status, content_type: ct.clone(), body: body.clone() }
+}
+
+priv const STUB_HTML: str = "text/html; charset=utf-8"
+priv const STUB_JS: str = "application/javascript"
+priv const STUB_CSS: str = "text/css"
+
+priv fn lookup_stub_route(key: str) -> Option<(u16, str, str)> {
+    let routes: Vec<(str, u16, str, str)> = [
+        ("example.org/hello", 200u16, STUB_HTML, "<html><head><title>Hi</title></head><body><p id=\"msg\">Old</p><p id=\"ua\"></p><script>document.getElementById(\"msg\").textContent = \"New\"; document.getElementById(\"ua\").textContent = navigator.userAgent;</script></body></html>"),
+        ("example.org/counter", 200u16, STUB_HTML, "<html><head><title>Counter</title></head><body><p id=\"out\">0</p><script>let prev = localStorage.getItem(\"visits\"); let next = prev ? (Number(prev) + 1) : 1; localStorage.setItem(\"visits\", String(next)); document.getElementById(\"out\").textContent = \"visits=\" + next;</script></body></html>"),
+        ("example.org/ext-script", 200u16, STUB_HTML, "<html><head><title>Ext Script</title><script type=\"application/ld+json\" src=\"/meta.json\"></script><script type=\"importmap\">{\"imports\":{}}</script></head><body><p id=\"order\">start</p><script>let seq = \"1\";</script><script src=\"/app.js\"></script><script>seq = seq + \"-3\"; document.getElementById(\"order\").textContent = seq;</script></body></html>"),
+        ("example.org/app.js", 200u16, STUB_JS, "seq = seq + \"-2\";"),
+        ("example.org/meta.json", 200u16, "application/ld+json", "THIS IS NOT JAVASCRIPT AND MUST NOT EXECUTE"),
+        ("example.org/fetch-page", 200u16, STUB_HTML, "<html><head><title>Live Fetch Page</title></head><body><p id=\"out\">pending</p><script>fetch(\"/api/info\").then(r => r.json()).then(d => { document.getElementById(\"out\").textContent = d.msg; });</script></body></html>"),
+        ("example.org/api/info", 200u16, "application/json", "{\"msg\":\"hello-from-live-fetch\"}"),
+        ("example.org/blocked-fetch", 200u16, STUB_HTML, "<html><head><title>Blocked Fetch</title></head><body><p id=\"out\">init</p><script>fetch(\"https://blocked.test/secret\").then(r => r.text()).catch(e => { document.getElementById(\"out\").textContent = \"denied:\" + e.message; });</script></body></html>"),
+        ("example.org/fonts/page", 200u16, STUB_HTML, """
+            <html><head><title>Webfonts</title><link rel="stylesheet" href="/css/theme.css"><style>@font-face { font-family: "Inter"; src: local("Inter"), url("/assets/inter.ttf") format("truetype"), url("../assets/inter.woff?v=1") format("woff"), url("inter-regular.woff2?v=2#iefix") format("woff2"); font-weight: 400; font-style: normal; } @font-face { font-family: "DataFallback"; src: url("data:font/woff2;base64,AAAA"), url("fallback.woff") format("woff"), url("fallback.ttf") format("truetype"); font-weight: 700; font-style: italic; } @font-face { font-family: "DataOnly"; src: url("data:font/woff2;base64,BBBB"); } @media (prefers-color-scheme: light) { @font-face { font-family: "LightOnly"; src: url("/assets/light.woff2"); } }</style></head><body><h1>Webfonts</h1></body></html>
+        """),
+        ("example.org/css/theme.css", 200u16, STUB_CSS, "@font-face { font-family: \"Mono External\"; src: url(\"//cdn.example.org/mono.ttf\"), url(\"//cdn.example.org/mono.woff2\"); font-weight: bold; }"),
+        ("example.org/forms-demo", 200u16, STUB_HTML, """
+            <html><head><title>Forms Demo</title></head><body><form action="/search" method="get"><input type="text" name="q" value="default"><input type="hidden" name="lang" value="en"><button type="submit">Search</button></form><form action="/api/submit" method="post"><input type="text" name="user" value="alice"><input type="checkbox" name="agree" value="yes" checked><textarea name="note">hello</textarea><input type="hidden" name="token" value="t42"><button type="submit">Send</button></form></body></html>
+        """),
+        ("realweb.test/scripts", 200u16, STUB_HTML, """
+            <html><head><title>Script Order</title><script defer src="/defer1.js" id="d1" data-tag="D1"></script><script async src="/async1.js" id="a1" data-tag="A1"></script><script type="module" id="m1">import { label } from "/helper.mjs"; log.push("mod:" + label + ":" + (document.currentScript === null)); document.getElementById("out").textContent = log.join(",");</script><script nomodule>log.push("NOMODULE_BUG");</script><script defer src="/defer2.js" id="d2" data-tag="D2"></script></head><body><p id="out">init</p><script id="inline1" data-tag="I1">var log = []; log.push("i1:" + document.currentScript.getAttribute("data-tag"));</script><script src="/sync1.js" id="s1" data-tag="S1"></script><script defer id="inline_defer" data-tag="I2">log.push("i2:" + document.currentScript.getAttribute("data-tag"));</script></body></html>
+        """),
+        ("realweb.test/sync1.js", 200u16, STUB_JS, "log.push('s1:' + document.currentScript.getAttribute('data-tag'));"),
+        ("realweb.test/async1.js", 200u16, STUB_JS, "log.push('a1:' + document.currentScript.getAttribute('data-tag'));"),
+        ("realweb.test/defer1.js", 200u16, STUB_JS, "log.push('d1:' + document.currentScript.getAttribute('data-tag'));"),
+        ("realweb.test/defer2.js", 200u16, STUB_JS, "log.push('d2:' + document.currentScript.getAttribute('data-tag')); document.getElementById('out').textContent = log.join(',');"),
+        ("realweb.test/helper.mjs", 200u16, STUB_JS, "export const label = 'M1';"),
+        ("realweb.test/base-demo", 200u16, STUB_HTML, """
+            <html><head><title>Base Demo</title><base target="_blank"><base href="https://cdn.realweb.test/v2/app/"><link rel="stylesheet" href="css/main.css"><link rel="stylesheet" href="css/print.css" media="print"><link rel="stylesheet" href="css/dark.css" media="(prefers-color-scheme: dark)"><link rel="stylesheet" href="css/light.css" media="(prefers-color-scheme: light)"><link rel="stylesheet" href="css/wide.css" media="(min-width: 1200px)"></head><body><a href="docs/guide.html">Guide</a><img src="img/logo.png" alt="Logo"><form action="submit" method="get"><input type="text" name="k" value="v"></form><p id="status">pending</p><script src="js/init.js"></script></body></html>
+        """),
+        ("cdn.realweb.test/v2/app/css/main.css", 200u16, STUB_CSS, "@import \"tokens.css\";\n@import url(\"print-only.css\") print;\n@import url(\"cycle.css\");\nbody { margin: 8px; }"),
+        ("cdn.realweb.test/v2/app/css/tokens.css", 200u16, STUB_CSS, ":root { --accent: #3366ff; }"),
+        ("cdn.realweb.test/v2/app/css/cycle.css", 200u16, STUB_CSS, "@import \"main.css\"; .cycled { padding: 4px; }"),
+        ("cdn.realweb.test/v2/app/css/dark.css", 200u16, STUB_CSS, ".dark-rule { color: #eeeeee; }"),
+        ("cdn.realweb.test/v2/app/js/init.js", 200u16, STUB_JS, "document.getElementById('status').textContent = 'base-script-ok';"),
+        ("realweb.test/meta-redir", 200u16, STUB_HTML, "<html><head><meta http-equiv=\"Refresh\" content=\"0; URL='/meta-dest'\"></head><body>Redirecting...</body></html>"),
+        ("realweb.test/meta-dest", 200u16, STUB_HTML, "<html><head><title>Meta Destination</title><meta http-equiv=\"refresh\" content=\"30; url=/later\"></head><body><h1>Arrived via Meta Refresh</h1></body></html>"),
+        ("mod.test/app/index.html", 200u16, STUB_HTML, """
+            <html><head><title>ModTest</title></head><body><p id="out">pending</p><p id="bad">untouched</p><script type="module">import { val } from './dep.mjs'; const settled = await new Promise(resolve => setTimeout(() => resolve(val), 15)); const r = await fetch('/missing.js'); document.getElementById('out').textContent = settled + ':fetch' + r.status;</script><script type="module">import { x } from './bad-mime.mjs'; document.getElementById('bad').textContent = x;</script><script type="module">import { y } from './missing-mod.mjs'; document.getElementById('bad').textContent = y;</script></body></html>
+        """),
+        ("mod.test/app/dep.mjs", 200u16, STUB_JS, "import { base } from './leaf.mjs'; export const val = base + '-dep';"),
+        ("mod.test/app/leaf.mjs", 200u16, "text/javascript; charset=utf-8", "export const base = 'leaf';"),
+        ("mod.test/app/bad-mime.mjs", 200u16, "text/html", "export const x = 'BAD_MIME_EXECUTED';"),
+        ("mod.test/app/missing-mod.mjs", 404u16, "text/plain", "Not Found"),
+        ("mod.test/missing.js", 404u16, "text/plain", "Not Found"),
+    ]
+    for r in routes { if r.0 == key { return .Some((r.1, r.2.clone(), r.3.clone())) } }
+    .None
+}
+
+priv layer NetStub: web_cap.Net {
+    fn get(url: web_cap.Url) -> web_cap.HttpResponse fails { web_cap.Error } {
+        let key = "${url.host}${url.path}"
+        if lookup_stub_route(key) is .Some((st, ct, body)) { return stub_resp(url, st, ct, body) }
+        if key == "example.org/search" {
+            let q = url.query_param("q") ?? ""
+            return stub_resp(url, 200u16, "text/html; charset=utf-8", "<html><head><title>Search: $q</title></head><body><form action=\"/search\" method=\"get\"><input type=\"text\" name=\"q\" value=\"initial\"><button type=\"submit\">Go</button></form><p id=\"res\">Query=$q</p></body></html>")
+        }
+        if key == "example.org/many-css" {
+            let links = std.bytes.Bytes.new()
+            for i in 1..=12 { links.push_str("<link rel=\"stylesheet\" href=\"/s$i.css\">") }
+            let links_html = links.to_str() ?? ""
+            return stub_resp(url, 200u16, "text/html; charset=utf-8", "<html><head><title>Many CSS</title>$links_html</head><body><h1 id=\"h12\">Twelve Sheets</h1></body></html>")
+        }
+        if url.host == "example.org" && url.path.starts_with("/s") && url.path.ends_with(".css") {
+            return stub_resp(url, 200u16, "text/css", if url.path == "/s12.css" { "#h12 { color: #12aa34; }" } else { ".sheet { margin: 0; }" })
+        }
+        if key == "example.org/doc.pdf" {
+            let pdf_body = try { std.text.from_utf8(build_test_pdf())? } catch { std.Malformed { .. } => fail web_cap.Error.Network("invalid test pdf utf-8") }
+            return web_cap.HttpResponse { final_url: url.clone(), status: 200, content_type: "application/pdf", body: move pdf_body }
+        }
+        fail web_cap.Error.Network("404: ${url.to_string()}")
+    }
+}
+
+priv fn build_test_pdf() -> Vec<u8> {
+    let s1 = "BT /F1 12 Tf 72 720 Td (Hello from Blood PDF page 1) Tj ET"
+    let s2 = "BT /F1 12 Tf 72 720 Td (Second page text) Tj ET"
+    let objs: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R >>",
+        "<< /Length ${s1.len()} >>\nstream\n$s1\nendstream", "<< /Length ${s2.len()} >>\nstream\n$s2\nendstream",
+        "<< /Title (Blood Engine PDF) /Author (Blood Browser) >>",
+    ]
+    let out = std.bytes.Bytes.new(); out.push_str("%PDF-1.4\n")
+    let offs: Vec<u64> = [0]
+    for i in 0..objs.len() { offs.push(out.len()); out.push_u64(i + 1); out.push_str(" 0 obj\n"); out.push_str(objs[i]); out.push_str("\nendobj\n") }
+    let xref_off = out.len(); let sz = offs.len()
+    out.push_str("xref\n0 "); out.push_u64(sz); out.push_str("\n0000000000 65535 f \n")
+    for i in 1..sz {
+        let s = "${offs[i]}"
+        for _ in 0..(10 - s.len()) { out.push_byte('0') }
+        out.push_str(s); out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size "); out.push_u64(sz); out.push_str(" /Root 1 0 R /Info 7 0 R >>\nstartxref\n"); out.push_u64(xref_off); out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+priv fn interactive_fixture_html() -> str {
+    """
+    <!doctype html><html><head><title>Interactive Fixture</title><style>:root { color-scheme: light dark; --bg: light-dark(#ffffff, #09090b); --fg: light-dark(#262626, #e5e5e5); } body { background: var(--bg); color: var(--fg); }</style></head><body>
+      <h1>Interactive Fixture</h1><p><span id="mo-count">0 mutations</span></p>
+      <div id="playground">
+        <p>Count: <strong id="count-val">0</strong></p><button id="btn-inc">Increment (+1)</button>
+        <button id="btn-inline" onclick="const s = document.getElementById('inline-status'); s.textContent = (s.textContent === 'Idle') ? 'Active' : 'Idle';">Toggle Mode</button>
+        <p>Inline mode: <span id="inline-status">Idle</span></p>
+        <input id="live-input" type="text" placeholder="Type..."><p>Mirrored value: <span id="live-mirror">Waiting for input...</span></p>
+        <p>Ticks: <strong id="tick-val">0</strong></p><button id="btn-timer">Pause Timer</button>
+        <canvas id="anim-canvas" width="460" height="120"></canvas>
+      </div>
+      <script>
+        let count = 0, countVal = document.getElementById("count-val"), btnInc = document.getElementById("btn-inc");
+        btnInc.addEventListener("click", function() { count = count + 1; countVal.textContent = String(count); });
+        let liveInput = document.getElementById("live-input"), liveMirror = document.getElementById("live-mirror");
+        liveInput.addEventListener("input", function(e) { let v = e.target.value; liveMirror.textContent = v.length > 0 ? v : "Waiting for input..."; });
+        let ticks = 0, tickVal = document.getElementById("tick-val"), btnTimer = document.getElementById("btn-timer"), timerId = 0, timerRunning = true;
+        function startTimer() { timerId = setInterval(function() { ticks = ticks + 1; tickVal.textContent = String(ticks); }, 1000); timerRunning = true; btnTimer.textContent = "Pause Timer"; }
+        btnTimer.addEventListener("click", function() { if (timerRunning) { clearInterval(timerId); timerRunning = false; btnTimer.textContent = "Resume Timer"; } else { startTimer(); } });
+        startTimer();
+        let canvas = document.getElementById("anim-canvas"), ctx = canvas.getContext("2d"), frame = 0;
+        function paintPulse(ts) { frame = frame + 1; ctx.clearRect(0, 0, 460, 120); ctx.fillStyle = "#18181b"; ctx.fillRect(0, 0, 460, 120); ctx.font = "12px sans-serif"; ctx.fillStyle = "#a1a1aa"; ctx.fillText("Pulse • frame " + frame, 16, 20); }
+        paintPulse(0); function step(ts) { paintPulse(ts); requestAnimationFrame(step); } requestAnimationFrame(step);
+        let moCount = 0, moBadge = document.getElementById("mo-count"), playground = document.getElementById("playground");
+        new MutationObserver(function(records) { moCount = moCount + records.length; moBadge.textContent = moCount + (moCount === 1 ? " mutation" : " mutations"); }).observe(playground, { childList: true, subtree: true, attributes: true, characterData: true });
+      </script>
+    </body></html>
+    """
+}
+
+priv fn custom_app_page(u: web_cap.Url) -> Option<str> {
+    if u.scheme == "app" && u.host == "home" { .Some("<!doctype html><html><head><title>App Home</title></head><body><h1>Custom Page</h1></body></html>") } else { .None }
+}
+
+priv fn must_el(tab: TabState, id: str) -> web_html.NodeId {
+    match tab.dom.get_element_by_id(id) { .Some(n) => n, .None => { assert false; web_html.ROOT_NODE } }
+}
+
+priv fn block_color(doc: layout.DisplayDoc, id: str) -> css.Rgba {
+    for b in doc.blocks { if b.element_id is .Some(eid) && eid == id { return b.style.color } }
+    css.Rgba.rgb(0, 0, 0)
+}
+
+priv fn canvas_fill_text(dl: paint.DisplayList, raw_id: u32) -> str {
+    for op in dl.ops {
+        if op is .CanvasDraw { dom_id, cmds, .. } && dom_id == raw_id {
+            for c in cmds { if c is .FillText { text, .. } { return text.clone() } }
+        }
+    }
+    ""
+}
+
+priv fn el_style_attr(dom: web_html.Arena, id: web_html.NodeId) -> str {
+    match dom.nodes[id.index()].kind { .Element(el) => el.attr("style") ?? "", _ => "" }
+}
+
+test "State.new starts on about:blank with default user agent and supports custom internal pages" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = State.new(860.0, true)
+        assert state.tabs.len() == 1 && state.tabs[0].url.scheme == "about" && state.tabs[0].url.path == "blank"
+        assert state.settings.homepage == "about:blank" && state.user_agent == DEFAULT_USER_AGENT && state.tabs[0].display_list.is_balanced()
+
+        navigate_test(mut state, "https://example.org/hello", true)?
+        assert state.tabs[0].doc.dump_text().contains(DEFAULT_USER_AGENT)
+
+        state.user_agent = "CustomShell/2.0 (Blood)"
+        navigate_test(mut state, "https://example.org/hello", false)?
+        assert state.tabs[0].doc.dump_text().contains("CustomShell/2.0 (Blood)")
+
+        state.navigate_url_with(web_cap.Url.parse("app://home")?, true, { u => custom_app_page(u) })?
+        assert state.tabs[0].title == "App Home" && state.tabs[0].doc.dump_text().contains("Custom Page")
+
+        state.navigate_url_with(web_cap.Url.parse("app://view-source?url=app%3A%2F%2Fhome")?, true, { u => custom_app_page(u) })?
+        assert state.tabs[0].url.scheme == "app" && state.tabs[0].url.host == "view-source" && state.tabs[0].title.contains("View Source") && state.tabs[0].doc.dump_text().contains("Custom Page")
+    }
+}
+
+test "navigates via Blood typed effect layers and runs inline script" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = State.new(860.0, true)
+        navigate_test(mut state, "https://example.org/hello", true)?
+        let tab = state.tabs[state.active_tab]
+        assert tab.title == "Hi" && tab.doc.dump_text().contains("New") && tab.metrics.js_instructions > 0 && tab.display_list.is_balanced() && !tab.display_list.ops.is_empty()
+    }
+}
+
+test "reads local HTML through MemFs effect layer" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("demo.html", "<html><head><title>MemFs</title></head><body><h1>From MemFs</h1></body></html>")?
+        let state = State.new(860.0, true)
+        navigate_test(mut state, "demo.html", true)?
+        assert state.tabs[state.active_tab].title == "MemFs" && state.tabs[state.active_tab].doc.dump_text().contains("From MemFs")
+    }
+}
+
+test "inline script mutates arena dom and reclaims handle garbage" {
+    let html = "<!doctype html><html><head><title>Pending</title></head><body><p id=\"out\">none</p><script>function fib(n) { return n <= 1 ? n : fib(n - 1) + fib(n - 2); } let temp = { discarded: true }; temp = null; let ans = fib(12); document.getElementById(\"out\").textContent = \"fib=\" + ans; document.title = \"fib(12)=\" + ans;</script></body></html>"
+    let state = State.new(860.0, true)
+    state.commit_page(web_cap.Url.parse("https://example.org/fib")?, html, true, 0)
+    assert state.tabs[0].title == "fib(12)=144" && state.tabs[0].doc.dump_text().contains("fib=144") && state.tabs[0].metrics.js_reclaimed_objects == 1
+}
+
+test "localStorage persists across reloads on the same origin" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = State.new(860.0, true)
+        navigate_test(mut state, "https://example.org/counter", true)?
+        assert state.tabs[state.active_tab].doc.dump_text().contains("visits=1")
+        navigate_test(mut state, "https://example.org/counter", false)?
+        assert state.tabs[state.active_tab].doc.dump_text().contains("visits=2")
+        let .Some(origin_map) = state.origin_storage.lookup("https://example.org") else { assert false; return }
+        assert origin_map.lookup("visits") == .Some("2")
+    }
+}
+
+test "submit_form navigates to GET query URL with overrides" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = State.new(860.0, true)
+        navigate_test(mut state, "https://example.org/search", true)?
+        assert state.tabs[state.active_tab].forms.len() == 1
+        let overrides: Map<str, str> = Map.new(); overrides.insert("q", "pure blood")
+        state.submit_form(0, overrides)?
+        let tab = state.tabs[state.active_tab]
+        assert tab.url.to_string() == "https://example.org/search?q=pure+blood" && tab.doc.dump_text().contains("Query=pure blood")
+    }
+}
+
+test "MediaContext applies viewport width and color scheme media queries" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("media.html", "<html><head><style>#banner { color: #112233; } @media (prefers-color-scheme: light) { #banner { color: #44aa55; } }</style></head><body><h1 id=\"banner\">Theme</h1></body></html>")?
+        let state = State.new(860.0, true)
+        navigate_test(mut state, "media.html", true)?
+        assert block_color(state.tabs[0].doc, "banner") == css.Rgba.rgb(17, 34, 51)
+        state.toggle_theme()
+        assert block_color(state.tabs[0].doc, "banner") == css.Rgba.rgb(68, 170, 85)
+    }
+}
+
+test "fetches and executes external script src in document order and skips non-JS types" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = State.new(860.0, true)
+        navigate_test(mut state, "https://example.org/ext-script", true)?
+        let tab = state.tabs[state.active_tab]
+        assert tab.metrics.scripts_loaded == 1 && tab.metrics.js_errors.is_empty() && tab.doc.dump_text().contains("1-2-3")
+
+        let blocked = State.new(860.0, true); blocked.policy.default_scripting = false
+        navigate_test(mut blocked, "https://example.org/ext-script", true)?
+        let btab = blocked.tabs[blocked.active_tab]
+        assert btab.metrics.scripts_loaded == 0 && btab.metrics.js_instructions == 0 && btab.doc.dump_text().contains("start")
+    }
+}
+
+test "loads more than 8 external stylesheets up to lifted CSS cap" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = State.new(860.0, true)
+        navigate_test(mut state, "https://example.org/many-css", true)?
+        let tab = state.tabs[state.active_tab]
+        assert tab.metrics.stylesheets_loaded == 12 && block_color(tab.doc, "h12") == css.Rgba.rgb(18, 170, 52)
+    }
+}
+
+test "canvas 2d drawing populates canvas_cmds, DisplayList Op.CanvasDraw, and MutationObserver log" {
+    let html = """
+        <!doctype html><html><head><title>Canvas Demo</title></head><body><div id="stage"><canvas id="chart" width="480" height="200"></canvas></div><blockquote id="mo-log">waiting</blockquote><script>
+        let chart = document.getElementById("chart"), stage = document.getElementById("stage"), logEl = document.getElementById("mo-log"), events = [];
+        new MutationObserver((records) => {
+            for (let i = 0; i < records.length; i++) { let r = records[i]; events.push(r.type === "attributes" ? ("attr:" + r.attributeName) : ("childList:+" + r.addedNodes.length)); }
+            logEl.textContent = "MutationObserver captured " + events.length + ": " + events.join(", ");
+        }).observe(stage, { attributes: true, childList: true, subtree: true });
+        let ctx = chart.getContext("2d"); ctx.fillStyle = "#18181b"; ctx.fillRect(0, 0, 480, 200);
+        ctx.strokeStyle = "#303036"; ctx.lineWidth = 2; ctx.strokeRect(8, 8, 464, 184);
+        ctx.beginPath(); ctx.moveTo(20, 165); ctx.lineTo(350, 165); ctx.stroke();
+        ctx.beginPath(); ctx.arc(412, 86, 26, 0, 6.2831853); ctx.fillStyle = "#e5e5e5"; ctx.fill();
+        chart.setAttribute("data-rendered", "gpu-ok");
+        let p = document.createElement("p"); p.textContent = "Painted"; stage.appendChild(p);
+    </script></body></html>
+    """
+    let state = State.new(860.0, true)
+    state.commit_page(web_cap.Url.parse("https://example.org/canvas")?, html, true, 0)
+    let tab = state.tabs[state.active_tab]
+    assert tab.metrics.js_errors.is_empty() && !tab.canvas_cmds.is_empty() && tab.display_list.is_balanced()
+    let canvas_cmd_count: u64 = 0
+    for op in tab.display_list.ops { if op is .CanvasDraw { cmds, .. } { canvas_cmd_count += cmds.len() } }
+    let dump = tab.doc.dump_text()
+    assert canvas_cmd_count >= 4 && dump.contains("MutationObserver captured") && dump.contains("attr:data-rendered") && dump.contains("childList:+1")
+}
+
+test "BrowserJsFetch executes live relative fetch() over web_cap.Net and enforces PermissionPolicy" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = State.new(860.0, true)
+        navigate_test(mut state, "https://example.org/fetch-page", true)?
+        assert state.tabs[state.active_tab].metrics.js_errors.is_empty() && state.tabs[state.active_tab].doc.dump_text().contains("hello-from-live-fetch")
+        state.policy.set("https://blocked.test", .Network, .Deny)
+        navigate_test(mut state, "https://example.org/blocked-fetch", true)?
+        assert state.tabs[state.active_tab].metrics.js_errors.is_empty() && state.tabs[state.active_tab].doc.dump_text().contains("denied:")
+    }
+}
+
+test "State.font_metrics calibration flows through layout pipeline" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("metrics.html", "<html><head><title>Metrics</title></head><body><p>First line of calibrated text</p><p>Second line of calibrated text</p></body></html>")?
+        let state = State.new(860.0, true)
+        navigate_test(mut state, "metrics.html", true)?
+        let default_h = state.tabs[state.active_tab].doc.content_height
+        state.font_metrics = layout.FontMetricsSpec { char_width_ratio: 0.52, mono_width_ratio: 0.60, ascent_ratio: 1.40, descent_ratio: 0.50, leading_ratio: 0.60 }
+        state.relayout_active()
+        assert state.tabs[state.active_tab].doc.content_height > default_h
+    }
+}
+
+test "dispatches live click, inline onclick, input, and MutationObserver events" {
+    let state = State.new(860.0, true)
+    state.commit_page(web_cap.Url.parse("https://example.org/interactive")?, interactive_fixture_html(), true, 0)
+    let btn_inc = must_el(state.tabs[0], "btn-inc"); let btn_inline = must_el(state.tabs[0], "btn-inline")
+    let live_input = must_el(state.tabs[0], "live-input"); let count_val = must_el(state.tabs[0], "count-val")
+    let inline_status = must_el(state.tabs[0], "inline-status"); let live_mirror = must_el(state.tabs[0], "live-mirror")
+    let mo_count = must_el(state.tabs[0], "mo-count")
+    assert state.active_tab_has_pending_work() && state.tabs[0].doc.canvas_background == .Some(css.Rgba.rgb(9, 9, 11))
+
+    let ops_before = state.tabs[0].metrics.js_instructions
+    assert state.dispatch_dom_event(btn_inc.raw, "click", "", "") && state.tabs[0].metrics.js_errors.is_empty() && state.tabs[0].metrics.js_instructions > ops_before
+    assert state.tabs[0].dom.text_content(count_val) == "1" && state.tabs[0].doc.dump_text().contains("Count: 1") && state.tabs[0].display_list.is_balanced()
+
+    assert state.dispatch_dom_event(btn_inline.raw, "click", "", "") && state.tabs[0].metrics.js_errors.is_empty()
+    assert state.tabs[0].dom.text_content(inline_status) == "Active" && state.tabs[0].doc.dump_text().contains("Inline mode: Active")
+
+    assert state.dispatch_dom_event(live_input.raw, "input", "", "hello blood") && state.tabs[0].metrics.js_errors.is_empty()
+    assert state.tabs[0].dom.text_content(live_mirror) == "hello blood" && state.tabs[0].doc.dump_text().contains("hello blood")
+
+    let mo_text = state.tabs[0].dom.text_content(mo_count)
+    assert mo_text != "0 mutations" && mo_text.contains("mutation")
+}
+
+test "tick_active_tab fires setInterval and requestAnimationFrame and updates canvas_cmds" {
+    let state = State.new(860.0, true)
+    state.commit_page(web_cap.Url.parse("https://example.org/interactive")?, interactive_fixture_html(), true, 0)
+    let tick_val = must_el(state.tabs[0], "tick-val"); let canvas_id = must_el(state.tabs[0], "anim-canvas"); let btn_timer = must_el(state.tabs[0], "btn-timer")
+
+    let initial_label = canvas_fill_text(state.tabs[0].display_list, canvas_id.raw)
+    assert initial_label.contains("frame 1")
+
+    assert state.tick_active_tab(1000) && state.tabs[0].last_tick_ms == 1000 && state.tabs[0].metrics.js_errors.is_empty()
+    assert state.tabs[0].dom.text_content(tick_val) == "1" && state.tabs[0].doc.dump_text().contains("Ticks: 1") && state.tabs[0].display_list.is_balanced()
+    let frame2_label = canvas_fill_text(state.tabs[0].display_list, canvas_id.raw)
+    assert frame2_label.contains("frame 2") && frame2_label != initial_label
+
+    assert state.dispatch_dom_event(btn_timer.raw, "click", "", "") && state.tabs[0].dom.text_content(btn_timer) == "Resume Timer"
+    assert state.tick_active_tab(2000) && state.tabs[0].dom.text_content(tick_val) == "1"
+}
+
+test "set_viewport_width, toggle_theme, dispatch_dom_click_at, close_tab, and toggle_scripting preserve or reset live state" {
+    let state = State.new(860.0, true)
+    state.commit_page(web_cap.Url.parse("https://example.org/interactive")?, interactive_fixture_html(), true, 0)
+    let btn_inc = must_el(state.tabs[0], "btn-inc"); let count_val = must_el(state.tabs[0], "count-val")
+    let btn_rect: Option<layout.Rect> = for op in state.tabs[0].display_list.ops {
+        if op is .HitRegion { rect, dom_id, .. } && dom_id == btn_inc.raw { break .Some(rect) }
+    } else { .None }
+    let .Some(r) = btn_rect else { assert false; return }
+    assert state.dispatch_dom_click_at(r.x + r.width * 0.5, r.y + r.height * 0.5)
+    assert state.tabs[0].dom.text_content(count_val) == "1" && state.tabs[0].doc.dump_text().contains("Count: 1")
+
+    assert !state.set_viewport_width(860.4) && state.set_viewport_width(1280.0) && state.viewport_width == 1280.0 && state.tabs[0].dom.text_content(count_val) == "1"
+    assert state.set_viewport_width(100.0) && state.viewport_width == 320.0 && !state.set_viewport_width(200.0) && state.set_viewport_width(1280.0) && state.tabs[0].dom.text_content(count_val) == "1"
+
+    assert state.tabs[0].doc.canvas_background == .Some(css.Rgba.rgb(9, 9, 11))
+    state.toggle_theme()
+    assert !state.dark_mode && state.tabs[0].dom.text_content(count_val) == "1" && state.tabs[0].doc.canvas_background == .Some(css.Rgba.rgb(255, 255, 255))
+
+    let _ = state.new_tab(); assert state.tabs.len() == 2
+    state.close_tab(1); assert state.tabs.len() == 1 && state.tabs[0].dom.text_content(count_val) == "1"
+
+    state.toggle_scripting()
+    assert !state.policy.default_scripting && state.tabs[0].vm.is_none() && !state.active_tab_has_pending_work()
+    assert state.tabs[0].dom.text_content(must_el(state.tabs[0], "count-val")) == "0"
+}
+
+test "dispatch_dom_event_live and tick_active_tab_live execute live BrowserJsFetch requests" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = State.new(860.0, true)
+        let html = """
+            <html><head><title>Live Fetch Events</title></head><body><button id="go">Fetch</button><p id="out">idle</p><p id="timed">waiting</p><script>
+            document.getElementById("go").addEventListener("click", () => { fetch("/api/info").then(r => r.json()).then(d => { document.getElementById("out").textContent = "click:" + d.msg; }); });
+            const iv = setInterval(() => { clearInterval(iv); fetch("/api/info").then(r => r.json()).then(d => { document.getElementById("timed").textContent = "timer:" + d.msg; }); }, 50);
+        </script></body></html>
+        """
+        state.commit_page(web_cap.Url.parse("https://example.org/live-interactive")?, move html, true, 0)
+        assert state.active_tab_has_pending_work()
+        let go_id = must_el(state.tabs[0], "go")
+        assert state.dispatch_dom_event_live(go_id.raw, "click", "", "") && state.tabs[0].metrics.js_errors.is_empty() && state.tabs[0].doc.dump_text().contains("click:hello-from-live-fetch")
+        assert state.tick_active_tab_live(50) && state.tabs[0].metrics.js_errors.is_empty() && state.tabs[0].doc.dump_text().contains("timer:hello-from-live-fetch") && !state.active_tab_has_pending_work()
+    }
+}
+
+test "apply_settings updates theme, JS, zoom, and search engine" {
+    let state = State.new(860.0, true)
+    state.apply_settings(web_storage.Settings { dark_mode: false, default_scripting: false, homepage: "https://example.org/", default_zoom: 1.25, render_compositor: false, search_engine: "https://search.example/?q=" })
+    assert !state.dark_mode && !state.settings.dark_mode && !state.policy.default_scripting && !state.settings.default_scripting && state.tabs[0].zoom == 1.25 && state.settings.default_zoom == 1.25
+    state.toggle_theme(); assert state.dark_mode && state.settings.dark_mode
+    state.toggle_scripting(); assert state.policy.default_scripting && state.settings.default_scripting
+    state.adjust_zoom(0.25); assert state.tabs[0].zoom == 1.5 && state.settings.default_zoom == 1.5
+    state.reset_zoom(); assert state.tabs[0].zoom == 1.0 && state.settings.default_zoom == 1.0
+}
+
+test "State.set_timezone flows into newly created and active page JS VMs" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("tz.html", """
+            <html><head><title>TZ Test</title></head><body><p id="tz-out">pending</p><button id="refresh">Refresh</button><script>function readTz() { const off = new Date().getTimezoneOffset(); const tz = Intl.DateTimeFormat().resolvedOptions().timeZone; document.getElementById("tz-out").textContent = tz + "|" + off; } readTz(); document.getElementById("refresh").addEventListener("click", readTz);</script></body></html>
+        """)?
+        let state = State.new(860.0, true)
+        state.set_timezone("Asia/Singapore", -480)
+        assert state.tz_name == "Asia/Singapore" && state.tz_offset_minutes == -480
+        navigate_test(mut state, "tz.html", true)?
+        let out_id = must_el(state.tabs[0], "tz-out")
+        assert state.tabs[0].metrics.js_errors.is_empty() && state.tabs[0].dom.text_content(out_id) == "Asia/Singapore|-480"
+        state.set_timezone("America/New_York", 300)
+        assert state.dispatch_dom_event(must_el(state.tabs[0], "refresh").raw, "click", "", "") && state.tabs[0].metrics.js_errors.is_empty() && state.tabs[0].dom.text_content(out_id) == "America/New_York|300"
+    }
+}
+
+test "view-source: resolves, fetches, and syntax-highlights with line numbers" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        assert (web_cap.Url.parse("view-source:https://example.org/hello")?).scheme == "view-source"
+        let state = State.new(860.0, true)
+        navigate_test(mut state, "view-source:https://example.org/hello", true)?
+        let tab = state.tabs[0]
+        assert tab.title.contains("View Source") && tab.title.contains("https://example.org/hello") && tab.metrics.js_instructions == 0 && tab.display_list.is_balanced()
+        assert tab.raw_html.contains("class=\"src-ln\"") && tab.raw_html.contains("class=\"tok-string\"")
+        let dump = tab.doc.dump_text()
+        assert dump.contains("<title>Hi</title>") && dump.contains("1 ")
+    }
+}
+
+test "render_pdf_viewer_html and fetch_url parse valid PDFs and render error cards on corrupt bytes" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let valid_pdf = build_test_pdf()
+        let html = render_pdf_viewer_html("https://example.org/spec.pdf", valid_pdf.view_of())
+        assert html.contains("Blood Engine PDF") && html.contains("PDF • 2 pages") && html.contains("Page 1") && html.contains("Hello from Blood PDF page 1") && html.contains("Page 2") && html.contains("Second page text")
+        let err_html = render_pdf_viewer_html("https://example.org/broken.pdf", std.bytes.of_str("not a valid pdf header at all").view_of())
+        assert err_html.contains("Unable to Open PDF") && err_html.contains("PDF Parse Error")
+
+        std.sys.Fs.write("sample.pdf", valid_pdf)?
+        let state = State.new(860.0, true)
+        navigate_test(mut state, "sample.pdf", true)?
+        assert state.tabs[0].title.contains("Blood Engine PDF") && state.tabs[0].doc.dump_text().contains("PDF • 2 pages") && state.tabs[0].doc.dump_text().contains("Hello from Blood PDF page 1") && state.tabs[0].display_list.is_balanced()
+
+        navigate_test(mut state, "https://example.org/doc.pdf", true)?
+        assert state.tabs[0].doc.dump_text().contains("PDF • 2 pages") && state.tabs[0].doc.dump_text().contains("Second page text") && state.tabs[0].display_list.is_balanced()
+    }
+}
+
+test "@font-face resolution prefers woff2, resolves relative and file URLs, and updates on live rerender" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = State.new(860.0, true)
+        navigate_test(mut state, "https://example.org/fonts/page", true)?
+        let faces = state.tabs[state.active_tab].font_face_urls()
+        assert faces == state.tabs[state.active_tab].font_faces && faces.len() == 3
+        assert faces[0] == ResolvedFontFace { family: "Mono External", bold: true, italic: false, url: "https://cdn.example.org/mono.woff2" }
+        assert faces[1] == ResolvedFontFace { family: "Inter", bold: false, italic: false, url: "https://example.org/fonts/inter-regular.woff2?v=2" }
+        assert faces[2] == ResolvedFontFace { family: "DataFallback", bold: true, italic: true, url: "https://example.org/fonts/fallback.woff" }
+
+        state.toggle_theme()
+        let light_faces = state.tabs[state.active_tab].font_face_urls()
+        assert light_faces.len() == 4 && light_faces[3] == ResolvedFontFace { family: "LightOnly", bold: false, italic: false, url: "https://example.org/assets/light.woff2" }
+
+        std.sys.Fs.make_dir_all("site")?
+        std.sys.write_text("site/index.html", "<html><head><style>@font-face { font-family: \"LocalSans\"; src: url(\"fonts/local.ttf\"), url(\"fonts/local.woff2\"); }</style></head><body><p>Local</p></body></html>")?
+        navigate_test(mut state, "file:///site/index.html", true)?
+        let local_faces = state.tabs[state.active_tab].font_face_urls()
+        assert local_faces.len() == 1 && local_faces[0] == ResolvedFontFace { family: "LocalSans", bold: false, italic: false, url: "file:///site/fonts/local.woff2" }
+    }
+}
+
+test "State.prepare_form_submission builds both GET query URLs and POST payloads" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = State.new(860.0, true)
+        navigate_test(mut state, "https://example.org/forms-demo", true)?
+        assert state.tabs[state.active_tab].forms.len() == 2
+        let get_ov: Map<str, str> = Map.new(); get_ov.insert("q", "woff2 fonts")
+        let get_sub = state.prepare_form_submission(0, get_ov)?
+        assert get_sub.method == "GET" && get_sub.url.to_string() == "https://example.org/search?q=woff2+fonts&lang=en" && get_sub.content_type == "" && get_sub.body == ""
+        let post_ov: Map<str, str> = Map.new(); post_ov.insert("user", "ada lovelace"); post_ov.insert("note", "a & b=c")
+        let post_sub = state.prepare_form_submission(1, post_ov)?
+        assert post_sub.method == "POST" && post_sub.url.to_string() == "https://example.org/api/submit" && post_sub.content_type == "application/x-www-form-urlencoded" && post_sub.body == "user=ada+lovelace&agree=yes&note=a+%26+b%3Dc&token=t42"
+        assert (try state.prepare_form_submission(9, Map.new())).is_err()
+    }
+}
+
+test "executes scripts in spec order (immediate -> async -> defer/module) with document.currentScript" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = State.new(860.0, true)
+        let resp = fetch_url(web_cap.Url.parse("https://realweb.test/scripts")?, mut state.policy)?
+        let ext_map = fetch_external_scripts(resp.final_url, resp.body, mut state.policy)
+        let helper = fetch_url(web_cap.Url.parse("https://realweb.test/helper.mjs")?, mut state.policy)?
+        ext_map.insert("/helper.mjs", move helper.body)
+        state.commit_page_with_resources(resp.final_url, move resp.body, [], move ext_map, true, 0)
+        let txt = state.tabs[state.active_tab].doc.dump_text()
+        assert txt.contains("i1:I1,s1:S1,i2:I2,a1:A1,d1:D1,mod:M1:true,d2:D2") && !txt.contains("NOMODULE_BUG") && state.tabs[state.active_tab].metrics.js_errors.is_empty()
+    }
+}
+
+test "honors base href, CSS @import recursion + cycle protection, and link media filtering" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = State.new(860.0, true)
+        navigate_test(mut state, "https://realweb.test/base-demo", true)?
+        let tab = state.tabs[state.active_tab]
+        assert tab.doc.dump_text().contains("base-script-ok") && !tab.doc.links.is_empty() && tab.doc.links[0].href == "https://cdn.realweb.test/v2/app/docs/guide.html"
+        assert !tab.doc.images.is_empty() && tab.doc.images[0].src == "https://cdn.realweb.test/v2/app/img/logo.png"
+        assert (state.prepare_form_submission(0, Map.new())?).url.to_string() == "https://cdn.realweb.test/v2/app/submit?k=v"
+        let joined_css = std.text.join(tab.external_sheets, "\n")
+        assert joined_css.contains("--accent: #3366ff") && joined_css.contains(".cycled") && joined_css.contains("margin: 8px") && joined_css.contains(".dark-rule") && tab.external_sheets.len() == 4
+    }
+}
+
+test "follows immediate meta refresh (delay=0) and exposes delayed meta refresh metadata" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = State.new(860.0, true)
+        navigate_test(mut state, "https://realweb.test/meta-redir", true)?
+        let tab = state.tabs[state.active_tab]
+        assert tab.url.to_string() == "https://realweb.test/meta-dest" && tab.title == "Meta Destination" && tab.doc.dump_text().contains("Arrived via Meta Refresh")
+        let .Some(mr) = tab.meta_refresh else { assert false; return }
+        let .Some(u) = mr.target_url else { assert false; return }
+        assert mr.delay_secs == 30 && u.to_string() == "https://realweb.test/later"
+    }
+}
+
+test "selects best responsive image candidate for picture/source/img srcset and sizes" {
+    let media_dark_narrow = css.MediaContext { viewport_width: 500.0, dark_mode: true }
+    let media_light_wide = css.MediaContext { viewport_width: 1100.0, dark_mode: false }
+    let cloud_ss = "https://cdn.test/w_400,q_auto/pic.jpg 400w, https://cdn.test/w_800,q_auto/pic.jpg 800w, https://cdn.test/w_1200,q_auto/pic.jpg 1200w"
+    let sizes = "(max-width: 600px) 400px, 800px"
+    assert select_srcset_candidate(cloud_ss, sizes, media_dark_narrow, 1.0) == .Some("https://cdn.test/w_400,q_auto/pic.jpg")
+    assert select_srcset_candidate(cloud_ss, sizes, media_light_wide, 1.0) == .Some("https://cdn.test/w_800,q_auto/pic.jpg")
+    assert select_srcset_candidate(cloud_ss, sizes, media_dark_narrow, 2.0) == .Some("https://cdn.test/w_800,q_auto/pic.jpg")
+    assert select_srcset_candidate("icon.png 1x, icon@2x.png 2x", "", media_dark_narrow, 1.0) == .Some("icon.png")
+    assert select_srcset_candidate("icon.png 1x, icon@2x.png 2x", "", media_dark_narrow, 2.0) == .Some("icon@2x.png")
+
+    let html_doc = """
+        <html><body><picture><source type="image/avif" srcset="/hero.avif"><source media="(prefers-color-scheme: dark)" srcset="/hero-dark-sm.webp 500w, /hero-dark-lg.webp 1000w" sizes="100vw"><img src="/hero-light.png" alt="Hero"></picture><img src="/fallback.png" srcset="/small.png 480w, /large.png 1000w" sizes="100vw" alt="Responsive"></body></html>
+    """
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = State.new(500.0, true)
+        state.commit_page(web_cap.Url.parse("https://pics.test/")?, html_doc, true, 0)
+        assert state.tabs[0].doc.images.len() == 2 && state.tabs[0].doc.images[0].src == "https://pics.test/hero-dark-sm.webp" && state.tabs[0].doc.images[1].src == "https://pics.test/large.png"
+        state.toggle_theme()
+        assert state.tabs[0].doc.images[0].src == "https://pics.test/hero-light.png"
+    }
+}
+
+test "reads non-UTF-8 Windows-1252 local file:// HTML cleanly" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("<html><head><meta charset=\"ISO-8859-1\"><title>Caf"); raw.push_byte(0xE9u8)
+        raw.push_str("</title></head><body><p>Price: "); raw.push_byte(0x80u8); raw.push_str("12</p></body></html>")
+        std.sys.Fs.write("/legacy.html", std.bytes.Bytes.into_vec(move raw))?
+        let state = State.new(860.0, true)
+        navigate_test(mut state, "file:///legacy.html", true)?
+        assert state.tabs[0].title == "Café" && state.tabs[0].doc.dump_text().contains("€12")
+    }
+}
+
+priv fn make_s19_large_page(card_count: u64) -> (str, str) {
+    let sheet = """
+        .hdr { background: #161b22; padding: 12px; margin-bottom: 10px; } .card { background: #1e2430; border: 1px solid #30363d; border-radius: 6px; padding: 8px; margin-bottom: 6px; } .card.active { background: #1d4ed8; padding: 20px; color: #f8fafc; } .card.active > .badge { background: #facc15; color: #0f172a; padding: 6px; } .card.active + .card { border-color: #ef4444; padding: 14px; } .card.selected { background: #0f766e; padding: 18px; color: #f8fafc; } .card.selected > .badge { background: #fde047; color: #0f172a; padding: 5px; } .badge { display: block; background: #27272a; color: #a1a1aa; padding: 2px; font-size: 12px; } .meta { color: #94a3b8; font-size: 13px; } [data-state="open"] { opacity: 0.85; border-color: #22c55e; }
+    """
+    let sb = std.bytes.Bytes.with_capacity(card_count * 180 + 512)
+    sb.push_str("<!doctype html><html><head><title>S19 Bench</title><style>.inline-note { font-size: 13px; }</style></head><body><div class=\"hdr\"><h1>Dashboard</h1></div>")
+    let target_idx = card_count / 2
+    for i in 0..card_count {
+        if i == target_idx { sb.push_str("<div id=\"target-card\" class=\"card\"><span id=\"target-badge\" class=\"badge\">Status</span><p class=\"meta\">Target item</p></div>") }
+        else if i == target_idx + 1 { sb.push_str("<div id=\"next-card\" class=\"card\"><span class=\"badge\">Sibling</span><p class=\"meta\">Following item</p></div>") }
+        else if i == 5 { sb.push_str("<div id=\"paint-card\" class=\"card\"><span class=\"badge\">Paint</span><p class=\"meta\">Color item</p></div>") }
+        else { sb.push_str("<div class=\"card\"><span class=\"badge\">Tag</span><p class=\"meta\">Item "); sb.push_u64(i); sb.push_str("</p></div>") }
+    }
+    sb.push_str("</body></html>")
+    (sb.to_str() ?? "<html><body></body></html>", sheet)
+}
+
+priv fn assert_tabs_render_equal(a: TabState, b: TabState) {
+    assert a.styles.styles == b.styles.styles && a.doc.viewport_width == b.doc.viewport_width && a.doc.content_height == b.doc.content_height && a.doc.blocks.len() == b.doc.blocks.len()
+    for i in 0..a.doc.blocks.len() { assert a.doc.blocks[i].rect == b.doc.blocks[i].rect && a.doc.blocks[i].style == b.doc.blocks[i].style }
+    assert a.display_list.viewport_width == b.display_list.viewport_width && a.display_list.content_height == b.display_list.content_height && a.display_list.background == b.display_list.background && a.display_list.ops == b.display_list.ops
+}
+
+test "s19 incremental RuleIndex + FragmentTree tab re-render matches full tab re-render bit-for-bit" {
+    let (page_html, ext_css) = make_s19_large_page(80)
+    let url = web_cap.Url.parse("https://example.org/s19-inc")?
+    let inc = State.new(860.0, true); inc.commit_page_with_sheets(url, page_html.clone(), [ext_css.clone()], true, 0)
+    let full = State.new(860.0, true); full.commit_page_with_sheets(url, page_html.clone(), [ext_css.clone()], true, 0)
+    assert inc.tabs[0].rule_index.is_some()
+    assert_tabs_render_equal(inc.tabs[0], full.tabs[0])
+
+    let target = must_el(inc.tabs[0], "target-card"); let target_f = must_el(full.tabs[0], "target-card")
+    let next_card = must_el(inc.tabs[0], "next-card"); let paint_card = must_el(inc.tabs[0], "paint-card"); let paint_card_f = must_el(full.tabs[0], "paint-card")
+
+    inc.tabs[0].dom.set_element_attr(target, "class", "card active"); full.tabs[0].dom.set_element_attr(target_f, "class", "card active")
+    let s1 = inc.restyle_and_relayout_mutation(.Class { node: target, class_name: "active" }); full.relayout_active()
+    assert s1.incremental_style && s1.incremental_layout && s1.full_rebuilds == 0 && s1.reused_subtrees >= 50 && s1.dirty_nodes < inc.tabs[0].dom.nodes.len()
+    assert_tabs_render_equal(inc.tabs[0], full.tabs[0])
+    assert inc.tabs[0].bounding_box(target) == full.tabs[0].bounding_box(target_f) && inc.tabs[0].bounding_box(next_card) == full.tabs[0].bounding_box(next_card)
+
+    inc.tabs[0].dom.set_element_attr(paint_card, "style", "color: #ef4444; opacity: 0.75;"); full.tabs[0].dom.set_element_attr(paint_card_f, "style", "color: #ef4444; opacity: 0.75;")
+    let s2 = inc.restyle_and_relayout_mutation(.Attr { node: paint_card, attr_name: "style" }); full.relayout_active()
+    assert s2.incremental_style && s2.incremental_layout && s2.full_rebuilds == 0 && s2.relaid_out_blocks == 0 && s2.paint_only_skips >= 1
+    assert_tabs_render_equal(inc.tabs[0], full.tabs[0])
+
+    inc.tabs[0].dom.set_element_attr(target, "class", "card"); full.tabs[0].dom.set_element_attr(target_f, "class", "card")
+    let s3 = inc.restyle_and_relayout_dirty([target, next_card]); full.relayout_active()
+    assert s3.incremental_style && s3.incremental_layout && s3.full_rebuilds == 0
+    assert_tabs_render_equal(inc.tabs[0], full.tabs[0])
+
+    assert inc.set_viewport_width(640.0) && full.set_viewport_width(640.0)
+    assert_tabs_render_equal(inc.tabs[0], full.tabs[0])
+
+    let style_id: Option<web_html.NodeId> = for n in inc.tabs[0].dom.nodes { if n.kind is .Element(el) && el.tag == "style" { break .Some(n.id) } } else { .None }
+    if style_id is .Some(sid) && inc.tabs[0].dom.nodes[sid.index()].first_child is .Some(txt_id) {
+        inc.tabs[0].dom.nodes[txt_id.index()].kind = .Text(".card { padding: 15px; }")
+        full.tabs[0].dom.nodes[txt_id.index()].kind = .Text(".card { padding: 15px; }")
+        let s5 = inc.restyle_and_relayout_dirty([sid]); full.relayout_active()
+        assert s5.full_rebuilds == 1
+        assert_tabs_render_equal(inc.tabs[0], full.tabs[0])
+    }
+}
+
+test "s19 tick_incremental incrementally restyles and relayouts JS timer mutations with bit-for-bit parity" {
+    let sb = std.bytes.Bytes.with_capacity(16 * 1024)
+    sb.push_str("<!doctype html><html><head><title>Tick Inc</title><style>.card { background: #1e2430; padding: 8px; margin-bottom: 6px; } .card.active { background: #2563eb; padding: 22px; color: #ffffff; } .card.active + .card { padding: 14px; } .badge { font-size: 12px; color: #94a3b8; }</style></head><body>")
+    for i in 0..80 {
+        if i == 40 { sb.push_str("<div id=\"t-card\" class=\"card\"><span class=\"badge\">Target</span></div>") }
+        else { sb.push_str("<div class=\"card\"><span class=\"badge\">Row "); sb.push_u64(i); sb.push_str("</span></div>") }
+    }
+    sb.push_str("""
+        <script>let step = 0; setInterval(() => { step = step + 1; let el = document.getElementById("t-card"); if (step === 1) { el.setAttribute("class", "card active"); } else if (step === 2) { el.setAttribute("class", "card"); } else if (step === 3) { let p = document.createElement("p"); p.textContent = "Appended"; document.body.appendChild(p); } }, 50);</script></body></html>
+    """)
+    let markup = sb.to_str() ?? "<html><body></body></html>"
+    let url = web_cap.Url.parse("https://example.org/tick-inc")?
+    let inc = State.new(860.0, true); inc.commit_page(url, markup.clone(), true, 0)
+    let full = State.new(860.0, true); full.commit_page(url, markup, true, 0)
+
+    assert inc.tick_incremental(50) && full.tick_active_tab(50)
+    assert inc.tabs[0].last_render_stats.incremental_style && inc.tabs[0].last_render_stats.incremental_layout && inc.tabs[0].last_render_stats.full_rebuilds == 0 && inc.tabs[0].last_render_stats.reused_subtrees >= 50
+    assert_tabs_render_equal(inc.tabs[0], full.tabs[0])
+
+    assert inc.tick_incremental(100) && full.tick_active_tab(100)
+    assert inc.tabs[0].last_render_stats.incremental_style && inc.tabs[0].last_render_stats.incremental_layout && inc.tabs[0].last_render_stats.full_rebuilds == 0
+    assert_tabs_render_equal(inc.tabs[0], full.tabs[0])
+
+    assert inc.tick_incremental(150) && full.tick_active_tab(150) && inc.tabs[0].last_render_stats.full_rebuilds == 1
+    assert_tabs_render_equal(inc.tabs[0], full.tabs[0])
+}
+
+test "s19 headless_no_paint and HitTestOnly preserve full DOM, CSSOM, JS, and FragmentTree geometry/hit-testing" {
+    let html_doc = """
+        <!doctype html><html><head><title>Headless Test</title><style>body { background: #111827; color: #f8fafc; padding: 12px; } .card { background: #1f2937; padding: 10px; margin-bottom: 8px; } .card.hot { background: #dc2626; padding: 24px; } #action-btn { display: block; width: 140px; height: 36px; padding: 6px; background: #2563eb; }</style></head><body><div id="hero" class="card"><p id="status">Initial</p></div><button id="action-btn">Click Me</button><script>document.getElementById("action-btn").addEventListener("click", () => { document.getElementById("status").textContent = "Clicked"; });</script></body></html>
+    """
+    let url = web_cap.Url.parse("https://example.org/headless")?
+    let full = State.new(860.0, true); full.commit_page(url, html_doc.clone(), true, 0)
+    let headless = State.new_headless(860.0, true); headless.commit_page(url, html_doc.clone(), true, 0)
+    let hit_only = State.new(860.0, true); hit_only.set_paint_mode(.HitTestOnly); hit_only.commit_page(url, html_doc, true, 0)
+
+    assert headless.headless_no_paint && headless.paint_mode == .HeadlessNoPaint && headless.tabs[0].display_list.ops.is_empty() && !full.tabs[0].display_list.ops.is_empty()
+    assert headless.tabs[0].display_list.viewport_width == full.tabs[0].display_list.viewport_width && headless.tabs[0].display_list.content_height == full.tabs[0].display_list.content_height && headless.tabs[0].display_list.background == full.tabs[0].display_list.background && headless.tabs[0].display_list.is_balanced()
+    assert headless.tabs[0].styles.styles == full.tabs[0].styles.styles && headless.tabs[0].doc.content_height == full.tabs[0].doc.content_height && headless.tabs[0].doc.dump_text() == full.tabs[0].doc.dump_text()
+
+    let btn = must_el(headless.tabs[0], "action-btn"); let hero = must_el(headless.tabs[0], "hero")
+    let .Some(btn_box_h) = headless.tabs[0].bounding_box(btn) else { assert false; return }
+    assert full.tabs[0].bounding_box(btn) == .Some(btn_box_h) && headless.tabs[0].element_box_metrics(btn) == full.tabs[0].element_box_metrics(btn)
+    let cx = btn_box_h.x + btn_box_h.width * 0.5; let cy = btn_box_h.y + btn_box_h.height * 0.5
+    assert headless.tabs[0].hit_test(cx, cy) == .Some(btn) && hit_only.tabs[0].display_list.ops.len() < full.tabs[0].display_list.ops.len()
+    assert hit_only.tabs[0].display_list.hit_test_dom_id(cx, cy) == full.tabs[0].display_list.hit_test_dom_id(cx, cy)
+    assert headless.dispatch_dom_click_at(cx, cy) && headless.tabs[0].doc.dump_text().contains("Clicked") && headless.tabs[0].display_list.ops.is_empty()
+
+    headless.tabs[0].dom.set_element_attr(hero, "class", "card hot")
+    let inv = match headless.tabs[0].rule_index { .Some(ri) => ri.invalidation_for_class("hot"), .None => css.InvalidationSet.empty() }
+    let hstats = headless.restyle_and_relayout_headless_invalidation(hero, inv)
+    assert hstats.incremental_style && hstats.incremental_layout && hstats.paint_mode == .HeadlessNoPaint && headless.tabs[0].display_list.ops.is_empty()
+    let .Some(hero_box_after) = headless.tabs[0].bounding_box(hero) else { assert false; return }
+    headless.sync_active_doc()
+    assert headless.tabs[0].doc.content_height == headless.tabs[0].display_list.content_height && hero_box_after.height > 40.0
+}
+
+priv fn make_s19_parallel_fixture() -> (str, str) {
+    let sheet = "@layer base, components; @layer base { :root { --fg: #e5e7eb; --accent: #3b82f6; } body { color: var(--fg); font-size: 16px; } } @layer components { .sec { padding: 8px; } .card { display: flex; flex-direction: column; padding: 10px; background: #1e293b; margin-bottom: 6px; } .card > .title { font-size: 18px; font-weight: bold; color: var(--accent); } .card.active { padding: 20px; background: #1d4ed8; } .card:nth-child(odd) { border-color: #475569; } }"
+    let sb = std.bytes.Bytes.with_capacity(8 * 1024)
+    sb.push_str("<!doctype html><html><head><title>Parallel Page</title></head><body><div id=\"root\">")
+    for s in 0..4 {
+        sb.push_str("<section class=\"sec\">")
+        for c in 0..13 {
+            let id_a = if s == 2 && c == 6 { " id=\"par-target\"" } else { "" }
+            let lbl = if id_a.is_empty() { "Card" } else { "Target" }
+            sb.push_str("<div$id_a class=\"card\"><span class=\"title\">$lbl</span><p>Body</p></div>")
+        }
+        sb.push_str("</section>")
+    }
+    sb.push_str("</div></body></html>")
+    (sb.to_str() ?? "<html><body></body></html>", sheet)
+}
+
+test "s19 State.commit_page_parallel matches serial pipeline bit-for-bit and retains RuleIndex" {
+    let (markup, sheet) = make_s19_parallel_fixture()
+    let url = web_cap.Url.parse("https://example.org/parallel")?
+    let serial = State.new(900.0, true); serial.commit_page_with_sheets(url, markup.clone(), [sheet.clone()], true, 0)
+    let parallel = State.new(900.0, true)
+    provide { std.tasks.PoolTasks } { parallel.commit_page_parallel(url, markup, [sheet], Map.new(), true, 0) }
+    assert parallel.tabs[0].dom.nodes.len() >= 256 && parallel.tabs[0].rule_index.is_some()
+    assert_tabs_render_equal(parallel.tabs[0], serial.tabs[0])
+
+    let pt = must_el(parallel.tabs[0], "par-target")
+    parallel.tabs[0].dom.set_element_attr(pt, "class", "card active")
+    let pstats = parallel.restyle_and_relayout_mutation(.Class { node: pt, class_name: "active" })
+    assert pstats.incremental_style && pstats.incremental_layout && pstats.full_rebuilds == 0 && parallel.tabs[0].styles.get(pt).padding.top == 20.0
+}
+
+test "s19 render_page_parallel HeadlessNoPaint matches serial geometry bit-for-bit" {
+    let (markup, sheet) = make_s19_parallel_fixture()
+    let url = web_cap.Url.parse("https://example.org/parallel-headless")?
+    let policy_s = web_cap.PermissionPolicy.reading_default(); let storage_s: Map<str, Map<str, str>> = Map.new()
+    let ser = run_pipeline_with_mode(url, markup, [sheet.clone()], 900.0, true, mut policy_s, mut storage_s, 0, .HeadlessNoPaint)
+    let policy_p = web_cap.PermissionPolicy.reading_default(); let storage_p: Map<str, Map<str, str>> = Map.new()
+    let par = provide { std.tasks.PoolTasks } { render_page_parallel(url, markup, [sheet], Map.new(), 900.0, true, layout.FontMetricsSpec {}, mut policy_p, mut storage_p, 0, .HeadlessNoPaint) }
+    assert par.dom.nodes.len() >= 256 && par.display_list.ops.is_empty() && par.rule_index.is_some()
+    assert par.styles.styles == ser.styles.styles && par.doc.content_height == ser.doc.content_height && par.doc.blocks.len() == ser.doc.blocks.len()
+}
+
+priv fn bench_s19_url() -> web_cap.Url {
+    (try web_cap.Url.parse("https://example.org/bench-s19")).ok() ?? web_cap.Url { scheme: "https", host: "example.org", has_host: true, path: "/bench-s19" }
+}
+
+priv fn bench_s19_loop(mut b: std.perf.Bencher, headless: bool, mode: u8) -> u64 {
+    let (html, css_s) = make_s19_large_page(320)
+    let state = if headless { State.new_headless(1024.0, true) } else { State.new(1024.0, true) }
+    state.commit_page_with_sheets(bench_s19_url(), html, [css_s], true, 0)
+    let target = state.tabs[0].dom.get_element_by_id("target-card") ?? web_html.ROOT_NODE
+    let cls_name = if mode == 3u8 { "selected" } else { "active" }
+    let inv = match state.tabs[0].rule_index { .Some(ri) => ri.invalidation_for_class(cls_name), .None => css.InvalidationSet.empty() }
+    let on = false; let acc: u64 = 0
+    while b.step() {
+        on = !on
+        state.tabs[0].dom.set_element_attr(target, "class", if on { "card $cls_name" } else { "card" })
+        if mode == 0u8 { state.relayout_active() }
+        else if mode == 3u8 { let _ = state.restyle_and_relayout_headless_invalidation(target, inv) }
+        else { let _ = state.restyle_and_relayout_invalidation(target, inv) }
+        let h = if mode == 3u8 { state.tabs[0].display_list.content_height } else { state.tabs[0].doc.content_height }
+        acc = acc.wrapping_add(h.to_u64() | 1u64)
+    }
+    acc
+}
+
+pub fn bench_browser_tab_rerender_full_1500(mut b: std.perf.Bencher) -> u64 { bench_s19_loop(mut b, false, 0u8) }
+pub fn bench_browser_tab_rerender_incremental_full_paint_1500(mut b: std.perf.Bencher) -> u64 { bench_s19_loop(mut b, false, 1u8) }
+pub fn bench_browser_tab_rerender_incremental_headless_sync_1500(mut b: std.perf.Bencher) -> u64 { bench_s19_loop(mut b, true, 2u8) }
+pub fn bench_browser_tab_rerender_incremental_headless_frag_1500(mut b: std.perf.Bencher) -> u64 { bench_s19_loop(mut b, true, 3u8) }
+
+priv fn make_w4l_1000_node_page() -> (str, str) {
+    let sheet = "body { margin: 0; font-size: 16px; } .row { display: block; padding: 6px; margin-bottom: 4px; background: #1e293b; } #target-row { display: block; padding: 6px; margin-bottom: 4px; background: #0f172a; } .lbl { font-weight: bold; } .txt { margin: 0; } .unused-w4l { padding: 12px; }"
+    let sb = std.bytes.Bytes.with_capacity(32 * 1024)
+    sb.push_str("<!doctype html><html><head><title>W4L 1000</title></head><body><main id=\"root\">")
+    for i in 0..200u64 {
+        if i == 100 { sb.push_str("<div id=\"target-row\" class=\"row\"><span class=\"lbl\">Target</span><p id=\"target-p\" class=\"txt\">Target item text</p></div>") }
+        else if i == 101 { sb.push_str("<div id=\"after-row\" class=\"row\"><span class=\"lbl\">After</span><p class=\"txt\">Following item text</p></div>") }
+        else { sb.push_str("<div class=\"row\"><span class=\"lbl\">Row "); sb.push_u64(i); sb.push_str("</span><p class=\"txt\">Body text "); sb.push_u64(i); sb.push_str("</p></div>") }
+    }
+    sb.push_str("</main></body></html>")
+    (sb.to_str() ?? "<html><body></body></html>", sheet)
+}
+
+test "w4l apply_inline_style_mutation matches full reload bit-for-bit and updates computed styles" {
+    let (page_html, ext_css) = make_s19_large_page(80)
+    let url = web_cap.Url.parse("https://example.org/w4l-inline")?
+    let inc = State.new(860.0, true); inc.commit_page_with_sheets(url, page_html.clone(), [ext_css.clone()], true, 0)
+    let full = State.new(860.0, true); full.commit_page_with_sheets(url, page_html.clone(), [ext_css.clone()], true, 0)
+    let target = must_el(inc.tabs[0], "target-card"); let target_f = must_el(full.tabs[0], "target-card")
+    let paint_card = must_el(inc.tabs[0], "paint-card"); let paint_card_f = must_el(full.tabs[0], "paint-card")
+
+    let st1 = inc.apply_inline_style_mutation(target, "padding", "24px")
+    assert st1.incremental_style && st1.incremental_layout && st1.full_rebuilds == 0 && st1.reused_subtrees >= 50 && st1.relaid_out_blocks > 0 && inc.last_frame_stats() == st1 && inc.tabs[0].last_frame_stats() == st1
+    let cmap = inc.get_computed_style_map(target)
+    assert cmap.lookup("padding-top") == .Some("24px") && cmap.lookup("padding-bottom") == .Some("24px") && cmap.lookup("display") == .Some("block")
+    full.tabs[0].dom.set_element_attr(target_f, "style", el_style_attr(inc.tabs[0].dom, target)); full.relayout_active()
+    assert_tabs_render_equal(inc.tabs[0], full.tabs[0])
+
+    let st2 = inc.apply_inline_style_mutation(paint_card, "color", "#ef4444")
+    assert st2.incremental_style && st2.incremental_layout && st2.full_rebuilds == 0 && st2.relaid_out_blocks == 0 && st2.paint_only_skips >= 1
+    assert inc.get_computed_style_map(paint_card).lookup("color") == .Some("rgb(239, 68, 68)")
+    full.tabs[0].dom.set_element_attr(paint_card_f, "style", el_style_attr(inc.tabs[0].dom, paint_card)); full.relayout_active()
+    assert_tabs_render_equal(inc.tabs[0], full.tabs[0])
+
+    let st3 = inc.apply_inline_style_mutation(target, "padding", "")
+    assert st3.incremental_style && st3.incremental_layout && st3.full_rebuilds == 0
+    let _ = remove_dom_attr_in_place(mut full.tabs[0].dom, target_f, "style"); full.relayout_active()
+    assert_tabs_render_equal(inc.tabs[0], full.tabs[0])
+}
+
+test "w4l apply_stylesheet_rule_mutation splices RuleIndex in place and matches full reload bit-for-bit" {
+    let html_src = "<!doctype html><html><head><title>Rule Splice</title></head><body><div id=\"a\" class=\"card\"><p>Alpha</p></div><div id=\"b\" class=\"card\"><p>Beta</p></div><div id=\"c\" class=\"solo\"><p>Solo</p></div></body></html>"
+    let initial_css = ".card { padding: 8px; background: #1e293b; margin-bottom: 6px; } .solo { padding: 10px; color: #e2e8f0; } .unused-rule { margin: 20px; }"
+    let expected_css = ".card { padding: 24px; background: #1e293b; margin-bottom: 6px; } .solo { padding: 10px; color: #22c55e; } .unused-rule { margin: 40px; }"
+    let url = web_cap.Url.parse("https://example.org/w4l-splice")?
+    let inc = State.new(860.0, true); inc.commit_page_with_sheets(url, html_src.clone(), [initial_css], true, 0)
+    let a_id = must_el(inc.tabs[0], "a"); let c_id = must_el(inc.tabs[0], "c")
+
+    let s1 = inc.apply_stylesheet_rule_mutation(0, "padding", "24px")
+    assert s1.incremental_style && s1.incremental_layout && s1.full_rebuilds == 0 && s1.relaid_out_blocks > 0 && inc.get_computed_style_map(a_id).lookup("padding-top") == .Some("24px")
+
+    let s2 = inc.apply_stylesheet_rule_mutation(1, "color", "#22c55e")
+    assert s2.incremental_style && s2.incremental_layout && s2.full_rebuilds == 0 && s2.relaid_out_blocks == 0 && s2.paint_only_skips >= 1 && inc.get_computed_style_map(c_id).lookup("color") == .Some("rgb(34, 197, 94)")
+
+    let s3 = inc.apply_stylesheet_rule_mutation(2, "margin", "40px")
+    assert s3.incremental_style && s3.incremental_layout && s3.full_rebuilds == 0 && s3.dirty_nodes == 0 && s3.relaid_out_blocks == 0
+
+    let full = State.new(860.0, true); full.commit_page_with_sheets(url, html_src, [expected_css], true, 0)
+    assert_tabs_render_equal(inc.tabs[0], full.tabs[0])
+
+    let s4 = inc.apply_stylesheet_decl_block(0, 1, css.parse_inline_style("padding: 16px; color: #f59e0b;"))
+    assert s4.incremental_style && s4.incremental_layout && s4.full_rebuilds == 0
+    assert inc.get_computed_style_map(c_id).lookup("padding-top") == .Some("16px") && inc.get_computed_style_map(c_id).lookup("color") == .Some("rgb(245, 158, 11)")
+}
+
+test "w4l HeadlessNoPaint 1000-node incremental inline style, text mutation, and timed stats" {
+    let (html, css_s) = make_w4l_1000_node_page()
+    let st = State.new_headless(1024.0, false)
+    st.commit_page_with_sheets(web_cap.Url.parse("https://example.org/w4l-1000")?, html, [css_s], true, 0)
+    assert st.tabs[0].dom.nodes.len() >= 1000
+    let target = must_el(st.tabs[0], "target-row"); let after = must_el(st.tabs[0], "after-row"); let target_p = must_el(st.tabs[0], "target-p")
+    let .Some(before_t) = st.tabs[0].bounding_box(target) else { assert false; return }
+    let .Some(before_a) = st.tabs[0].bounding_box(after) else { assert false; return }
+
+    let r1 = st.apply_inline_style_mutation(target, "padding-top", "22px")
+    assert r1.incremental_style && r1.incremental_layout && r1.full_rebuilds == 0 && r1.reused_subtrees >= 150
+    let .Some(after_t) = st.tabs[0].bounding_box(target) else { assert false; return }
+    let .Some(after_a) = st.tabs[0].bounding_box(after) else { assert false; return }
+    assert std.f32.abs((after_t.height - before_t.height) - 16.0) < 0.5 && std.f32.abs((after_a.y - before_a.y) - 16.0) < 0.5
+
+    let r2 = st.apply_text_mutation(target_p, "Updated text via incremental path")
+    assert r2.incremental_style && r2.incremental_layout && r2.full_rebuilds == 0 && st.tabs[0].dom.text_content(target_p) == "Updated text via incremental path"
+
+    provide { std.sys.Clock.Fixed } {
+        let r3 = st.apply_inline_style_mutation_timed(target, "padding-top", "6px")
+        assert r3.incremental_layout && r3.full_rebuilds == 0 && st.last_frame_stats() == r3
+    }
+}
+
+priv fn bench_w4l_loop(mut b: std.perf.Bencher, mode: u8) -> u64 {
+    let (html, css_s) = make_w4l_1000_node_page()
+    let state = State.new_headless(1024.0, false)
+    state.commit_page_with_sheets(bench_s19_url(), html, [css_s], true, 0)
+    let target = state.tabs[0].dom.get_element_by_id("target-row") ?? web_html.ROOT_NODE
+    let on = false; let acc: u64 = 0
+    while b.step() {
+        on = !on
+        let val = if on { "22px" } else { "6px" }
+        if mode == 0u8 { state.tabs[0].dom.set_element_attr(target, "style", "padding-top: $val;"); state.relayout_active() }
+        else if mode == 1u8 { let _ = state.apply_inline_style_mutation(target, "padding-top", val) }
+        else { let _ = state.apply_stylesheet_rule_mutation(2, "padding-top", val) }
+        let bh = match state.tabs[0].bounding_box(target) { .Some(r) => r.height.to_u64(), .None => 1u64 }
+        acc = acc.wrapping_add(bh | 1u64)
+    }
+    acc
+}
+
+pub fn bench_browser_incremental_full_reload_1000(mut b: std.perf.Bencher) -> u64 { bench_w4l_loop(mut b, 0u8) }
+pub fn bench_browser_incremental_mutation_1000(mut b: std.perf.Bencher) -> u64 { bench_w4l_loop(mut b, 1u8) }
+pub fn bench_browser_incremental_rule_splice_1000(mut b: std.perf.Bencher) -> u64 { bench_w4l_loop(mut b, 2u8) }
+
+test "IncrementalLayoutState and browser tabs keep incremental path with custom calibrated FontMetricsSpec" {
+    let (page_html, ext_css) = make_s19_large_page(80)
+    let url = web_cap.Url.parse("https://example.org/custom-metrics-inc")?
+    let custom = layout.FontMetricsSpec { char_width_ratio: 0.52, mono_width_ratio: 0.60, ascent_ratio: 1.40, descent_ratio: 0.50, leading_ratio: 0.60 }
+    let custom2 = layout.FontMetricsSpec { char_width_ratio: 0.58, mono_width_ratio: 0.66, ascent_ratio: 1.00, descent_ratio: 0.30, leading_ratio: 0.25 }
+
+    let dom = web_html.parse_html(page_html)
+    let styles = css.resolve_styles(dom, css.Palette.dark())
+    let st = layout.IncrementalLayoutState.with_url_and_font_metrics(url.to_std_url(), custom)
+    assert st.font_metrics == custom && st.layout(dom, styles, layout.Viewport { width: 860.0, height: 0.0 }).full_rebuilds == 1u64
+    let doc1 = st.to_display_doc(); assert doc1.font_metrics == custom
+    let .Some(target0) = dom.get_element_by_id("target-card") else { assert false; return }
+    let p2 = st.relayout_dirty_subtrees(dom, styles, layout.Viewport { width: 860.0, height: 0.0 }, [target0])
+    assert p2.full_rebuilds == 0u64 && p2.reused_subtrees >= 50 && !st.set_font_metrics(custom)
+    assert st.relayout_dirty_subtrees(dom, styles, layout.Viewport { width: 860.0, height: 0.0 }, [target0]).full_rebuilds == 0u64
+    assert st.set_font_metrics(custom2) && st.relayout_dirty_subtrees(dom, styles, layout.Viewport { width: 860.0, height: 0.0 }, []).full_rebuilds == 1u64
+    let doc2 = st.to_display_doc(); assert doc2.font_metrics == custom2 && doc2.content_height != doc1.content_height
+
+    let tab = State.new(860.0, true); tab.font_metrics = custom
+    tab.commit_page_with_sheets(url, page_html.clone(), [ext_css.clone()], true, 0)
+    assert tab.tabs[0].doc.font_metrics == custom && tab.tabs[0].layout_state.font_metrics == custom
+    let target = must_el(tab.tabs[0], "target-card")
+    tab.tabs[0].dom.set_element_attr(target, "class", "card active")
+    let s1 = tab.restyle_and_relayout_mutation(.Class { node: target, class_name: "active" })
+    assert s1.incremental_style && s1.incremental_layout && s1.full_rebuilds == 0u64 && s1.reused_subtrees >= 50 && tab.tabs[0].doc.font_metrics == custom
+
+    tab.font_metrics = custom2
+    let _ = tab.restyle_and_relayout_mutation(.DirtyNode { node: must_el(tab.tabs[0], "target-card") })
+    assert tab.tabs[0].doc.font_metrics == custom2 && tab.tabs[0].layout_state.font_metrics == custom2
+    let target_c = must_el(tab.tabs[0], "target-card")
+    tab.tabs[0].dom.set_element_attr(target_c, "class", "card active")
+    let s3 = tab.restyle_and_relayout_mutation(.Class { node: target_c, class_name: "active" })
+    assert s3.incremental_style && s3.incremental_layout && s3.full_rebuilds == 0u64 && s3.reused_subtrees >= 50
+}
+
+priv fn count_dl_op_kind(dl: paint.DisplayList, kind: u64) -> u64 {
+    let n: u64 = 0
+    for op in dl.ops {
+        match op {
+            .LinearGradientRect { .. } => if kind == 1u64 { n += 1 }
+            .RadialGradientRect { .. } => if kind == 2u64 { n += 1 }
+            .BoxShadow { .. } => if kind == 3u64 { n += 1 }
+            .OutlineRect { .. } => if kind == 4u64 { n += 1 }
+            .StyledBorderRect { radii, .. } => if kind == 5u64 && radii.max_radius() > 0.0 { n += 1 }
+            _ => {}
+        }
+    }
+    n
+}
+
+test "live page commit and incremental repaint emit rich CSS decorations (gradients, shadows, outlines, radii)" {
+    let html = """
+        <!doctype html><html><head><title>Live Rich</title><style>body { margin: 0; background: #0f172a; color: #f8fafc; } .card { background: linear-gradient(90deg, #1d4ed8, #7c3aed); box-shadow: 0 4px 12px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.2); border: 2px dashed #475569; border-radius: 12px; outline: 2px solid #f59e0b; padding: 12px; margin: 10px; } .glow { background: radial-gradient(circle at 30% 40%, #22c55e, #0f172a); width: 120px; height: 80px; }</style></head><body><div id="card" class="card"><h2>Rich title</h2><p>Some <a href="/x">link</a> text.</p></div><div id="glow" class="glow"></div></body></html>
+    """
+    let state = State.new(860.0, true)
+    state.commit_page(web_cap.Url.parse("https://example.org/live-rich")?, move html, true, 0)
+    let dl0 = state.tabs[0].display_list
+    assert dl0.is_balanced() && count_dl_op_kind(dl0, 1u64) >= 1u64 && count_dl_op_kind(dl0, 2u64) >= 1u64 && count_dl_op_kind(dl0, 3u64) >= 2u64 && count_dl_op_kind(dl0, 4u64) >= 1u64 && count_dl_op_kind(dl0, 5u64) >= 1u64
+
+    let stats = state.apply_inline_style_mutation(must_el(state.tabs[0], "card"), "padding", "20px")
+    let dl1 = state.tabs[0].display_list
+    assert stats.incremental_style && stats.incremental_layout && stats.full_rebuilds == 0u64 && dl1.is_balanced()
+    assert count_dl_op_kind(dl1, 1u64) >= 1u64 && count_dl_op_kind(dl1, 2u64) >= 1u64 && count_dl_op_kind(dl1, 3u64) >= 2u64 && count_dl_op_kind(dl1, 4u64) >= 1u64 && count_dl_op_kind(dl1, 5u64) >= 1u64
+    let dec = try paint.DisplayList.from_binary(dl1.to_binary().view_of())
+    assert dec.is_ok() && (dec.ok() ?? dl1).ops == dl1.ops
+}
+
+test "dispatch_dom_event_incremental_live and tick_incremental_live fetch incrementally with custom metrics" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let custom = layout.FontMetricsSpec { char_width_ratio: 0.55, mono_width_ratio: 0.63, ascent_ratio: 1.10, descent_ratio: 0.35, leading_ratio: 0.40 }
+        let html = """
+            <html><head><title>Live Incremental Fetch</title><style>.card { padding: 8px; background: #1e293b; border-radius: 8px; } .card.hot { padding: 24px; background: linear-gradient(90deg, #1d4ed8, #7c3aed); box-shadow: 0 4px 10px rgba(0,0,0,0.4); } .glow { background: radial-gradient(circle at 50% 50%, #22c55e, #0f172a); }</style></head><body><button id="go">Fetch</button><div id="card" class="card glow"><p id="out">idle</p></div><p id="timed">waiting</p><script>
+            document.getElementById("go").addEventListener("click", () => { fetch("/api/info").then(r => r.json()).then(d => { document.getElementById("out").firstChild.nodeValue = "click:" + d.msg; document.getElementById("card").className = "card hot"; }); });
+            const iv = setInterval(() => { clearInterval(iv); fetch("/api/info").then(r => r.json()).then(d => { document.getElementById("timed").firstChild.nodeValue = "timer:" + d.msg; document.getElementById("card").setAttribute("style", "padding: 30px;"); }); }, 50);
+        </script></body></html>
+        """
+        let state = State.new(860.0, true); state.font_metrics = custom
+        state.commit_page(web_cap.Url.parse("https://example.org/live-inc-fetch")?, move html, true, 0)
+        assert state.tabs[0].doc.font_metrics == custom && state.tabs[0].layout_state.font_metrics == custom && state.active_tab_has_pending_work()
+
+        assert state.dispatch_dom_event_incremental_live(must_el(state.tabs[0], "go").raw, "click", "", "")
+        let ev_stats = state.tabs[0].last_render_stats
+        assert state.tabs[0].metrics.js_errors.is_empty() && state.tabs[0].doc.dump_text().contains("click:hello-from-live-fetch")
+        assert ev_stats.incremental_style && ev_stats.incremental_layout && ev_stats.full_rebuilds == 0u64 && ev_stats.reused_subtrees > 0u64 && state.tabs[0].doc.font_metrics == custom
+        assert count_dl_op_kind(state.tabs[0].display_list, 1u64) >= 1u64 && count_dl_op_kind(state.tabs[0].display_list, 3u64) >= 1u64
+
+        assert state.tick_incremental_live(50)
+        let tick_stats = state.tabs[0].last_render_stats
+        assert state.tabs[0].metrics.js_errors.is_empty() && state.tabs[0].doc.dump_text().contains("timer:hello-from-live-fetch")
+        assert tick_stats.incremental_style && tick_stats.incremental_layout && tick_stats.full_rebuilds == 0u64 && tick_stats.reused_subtrees > 0u64 && state.tabs[0].doc.font_metrics == custom && !state.active_tab_has_pending_work()
+    }
+}
+
+test "commit_fetched_page_for_tab_live_parallel leverages Tasks CSS cascade and stays incremental" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let (markup, sheet) = make_s19_parallel_fixture()
+        let url = web_cap.Url.parse("https://example.org/live-parallel-tab")?
+        let serial = State.new(900.0, true)
+        serial.commit_fetched_page_live(FetchedPage { final_url: url.clone(), html: markup.clone(), external_sheets: [sheet.clone()], external_scripts: Map.new(), load_ms: 0 }, true)
+        let parallel = State.new(900.0, true)
+        assert parallel.commit_fetched_page_for_tab_live_parallel(parallel.tabs[0].id, FetchedPage { final_url: url, html: markup, external_sheets: [sheet], external_scripts: Map.new(), load_ms: 0 }, true)
+        assert parallel.tabs[0].dom.nodes.len() >= 256 && parallel.tabs[0].rule_index.is_some()
+        assert_tabs_render_equal(parallel.tabs[0], serial.tabs[0])
+
+        let pt = must_el(parallel.tabs[0], "par-target")
+        parallel.tabs[0].dom.set_element_attr(pt, "class", "card active")
+        let pstats = parallel.restyle_and_relayout_mutation(.Class { node: pt, class_name: "active" })
+        assert pstats.incremental_style && pstats.incremental_layout && pstats.full_rebuilds == 0u64 && parallel.tabs[0].styles.get(pt).padding.top == 20.0
+    }
+}
+
+test "fragment_paint direct FragmentTree DisplayList and TileCache incremental rasterization parity" {
+    let html = "<!doctype html><html><head><style>body { margin: 0; padding: 0; background: #101418; } .card { display: block; width: 200px; height: 48px; margin: 4px; background: #223344; color: #ffffff; }</style></head><body><div id=\"c0\" class=\"card\">Card 0</div><div id=\"c1\" class=\"card\">Card 1</div><div id=\"c2\" class=\"card\">Card 2</div><div id=\"c3\" class=\"card\">Card 3</div><div id=\"c4\" class=\"card\">Card 4</div><div id=\"c5\" class=\"card\">Card 5</div></body></html>"
+    let state = State.new(320.0, true); state.set_fragment_paint(true)
+    state.commit_page(web_cap.Url.parse("https://example.org/frag-tile")?, move html, true, 0)
+    let c2_id = must_el(state.tabs[0], "c2")
+    let st1 = state.apply_inline_style_mutation(c2_id, "background-color", "#cc3311")
+    assert st1.fragment_paint && st1.incremental_style && st1.incremental_layout && st1.full_rebuilds == 0u64 && st1.reused_subtrees > 0u64 && !state.tabs[0].display_list.ops.is_empty()
+
+    let .Some(r1) = state.rasterize_active_tab_incremental(320u32, 320u32, []) else { assert false; return }
+    assert r1.stats.total_tiles > 1u64 && r1.stats.tiles_repainted == r1.stats.total_tiles && r1.stats.tiles_reused == 0u64 && !r1.damage_rects.is_empty()
+    assert state.tabs[0].tile_cache.framebuffer.rgba() == paint.rasterize_display_list(state.tabs[0].display_list, 320u32, 320u32).rgba()
+
+    let .Some(r2) = state.rasterize_active_tab_incremental(320u32, 320u32, []) else { assert false; return }
+    assert r2.stats.tiles_repainted == 0u64 && r2.stats.tiles_reused == r2.stats.total_tiles && r2.damage_rects.is_empty()
+
+    let st2 = state.apply_inline_style_mutation(c2_id, "background-color", "#11cc66")
+    assert st2.fragment_paint && st2.full_rebuilds == 0u64
+    let .Some(r3) = state.rasterize_active_tab_incremental(320u32, 320u32, []) else { assert false; return }
+    assert r3.stats.tiles_repainted > 0u64 && r3.stats.tiles_repainted < r3.stats.total_tiles && r3.stats.tiles_reused > 0u64 && !r3.damage_rects.is_empty()
+    assert state.tabs[0].tile_cache.framebuffer.rgba() == paint.rasterize_display_list(state.tabs[0].display_list, 320u32, 320u32).rgba()
+
+    state.tabs[0].invalidate_tile_cache()
+    let .Some(r4) = state.rasterize_active_tab_incremental(320u32, 320u32, []) else { assert false; return }
+    assert r4.stats.tiles_repainted == r4.stats.total_tiles
+}
+
+test "CSSOM stylesheet splicing (insert, replace, delete, disable) stays incremental with full-reload parity" {
+    let base_css = ".a { color: #112233; } .b { color: #445566; } .pad { padding: 4px; }"
+    let body_html = "<div id=\"a\" class=\"a\">Alpha</div><div id=\"b\" class=\"b\">Beta</div><div class=\"pad\">P1</div><div class=\"pad\">P2</div><div class=\"pad\">P3</div><div class=\"pad\">P4</div><div class=\"pad\">P5</div><div class=\"pad\">P6</div>"
+    let url = web_cap.Url.parse("https://example.org/cssom-splice")?
+    let state = State.new(800.0, false)
+    state.commit_page(url, "<!doctype html><html><head><style>$base_css</style></head><body>$body_html</body></html>", true, 0)
+    let a_id = must_el(state.tabs[0], "a"); let b_id = must_el(state.tabs[0], "b")
+    let orig_a = css.Rgba { r: 17, g: 34, b: 51, a: 255 }
+    assert state.tabs[0].styles.styles[a_id.index()].color == orig_a
+
+    let ins = state.insert_stylesheet_rule(0, 3, ".a { color: #ff0000; }")
+    assert ins.incremental_style && ins.incremental_layout && ins.full_rebuilds == 0u64 && ins.reused_subtrees > 0u64
+    assert state.tabs[0].styles.styles[a_id.index()].color == css.Rgba { r: 255, g: 0, b: 0, a: 255 } && state.tabs[0].styles.styles[b_id.index()].color == css.Rgba { r: 68, g: 85, b: 102, a: 255 }
+
+    let rep = state.replace_stylesheet_rule(0, 3, ".a { color: #00aa55; }")
+    assert rep.incremental_style && rep.incremental_layout && rep.full_rebuilds == 0u64 && state.tabs[0].styles.styles[a_id.index()].color == css.Rgba { r: 0, g: 170, b: 85, a: 255 }
+
+    let fresh_rep = State.new(800.0, false)
+    fresh_rep.commit_page(url, "<!doctype html><html><head><style>$base_css .a { color: #00aa55; }</style></head><body>$body_html</body></html>", true, 0)
+    assert state.tabs[0].styles.styles[a_id.index()] == fresh_rep.tabs[0].styles.styles[must_el(fresh_rep.tabs[0], "a").index()]
+
+    let del = state.delete_stylesheet_rule(0, 3)
+    assert del.incremental_style && del.full_rebuilds == 0u64 && state.tabs[0].styles.styles[a_id.index()].color == orig_a
+
+    let dis = state.set_stylesheet_disabled(0, true)
+    assert dis.incremental_style && dis.full_rebuilds == 0u64 && state.tabs[0].styles.styles[a_id.index()].color != orig_a
+
+    let ena = state.set_stylesheet_disabled(0, false)
+    assert ena.incremental_style && ena.full_rebuilds == 0u64 && state.tabs[0].styles.styles[a_id.index()].color == orig_a
+}
+
+test "streaming ParseSession supports document.write, parser-order visibility, and declarative shadow DOM" {
+    let html = """
+        <!doctype html><html><head><title>StreamParse</title></head><body><div id="before">B</div><script>window.__seenBefore = !!document.getElementById("before"); window.__seenAfter = !!document.getElementById("after"); document.write("<p id='dw'>streamed-write</p>");</script><div id="after">A</div><div id="host"><template shadowrootmode="open"><span id="sh">shadow-ok</span></template></div><script>var host = document.getElementById("host"); document.getElementById("after").textContent = String(window.__seenBefore) + ":" + String(window.__seenAfter) + ":" + String(!!document.getElementById("dw")) + ":" + String(host.shadowRoot !== null);</script></body></html>
+    """
+    let state = State.new(800.0, true)
+    state.commit_page(web_cap.Url.parse("https://example.org/stream-parse")?, move html, true, 0)
+    let dump = state.tabs[0].doc.dump_text()
+    assert state.tabs[0].metrics.js_errors.is_empty() && dump.contains("streamed-write") && dump.contains("true:false:true:true")
+}
+
+test "ES module graph resolves relative imports from base_url, settles top-level await, and validates MIME/HTTP status" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = State.new(800.0, true)
+        navigate_test(mut state, "https://mod.test/app/index.html", true)?
+        let dump = state.tabs[0].doc.dump_text()
+        assert dump.contains("leaf-dep:fetch404") && dump.contains("untouched") && !dump.contains("BAD_MIME_EXECUTED")
+        let saw_mime_err = false; let saw_404_err = false
+        for e in state.tabs[0].metrics.js_errors {
+            if e.contains("unsupported MIME type") { saw_mime_err = true }
+            if e.contains("HTTP 404") { saw_404_err = true }
+        }
+        assert saw_mime_err && saw_404_err
+    }
+}
+
+test "b3 browser.State StyleSheetCache (pkg/cache) and EngineTelemetry (pkg/metrics) track hits, tabs, commits, and Prometheus/OpenMetrics exposition" {
+    let state = State.new_headless(960.0, true)
+    assert state.telemetry.active_tabs == 1i64 && state.telemetry.commits == 1u64
+    let shared_css = "body { color: #112233; font-size: 16px; } .card { padding: 8px; }"
+    let u1 = web_cap.Url.parse("https://example.test/page1")?; let u2 = web_cap.Url.parse("https://example.test/page2")?
+
+    state.commit_page_with_sheets(u1, "<!doctype html><html><body><div class=\"card\">One</div></body></html>", [shared_css.clone()], true, 12u64)
+    let st1 = state.style_cache_stats()
+    assert st1.misses >= 1u64 && st1.hits == 0u64 && state.telemetry.style_cache_misses >= 1u64 && state.telemetry.style_cache_hits == 0u64 && state.telemetry.commits == 2u64 && state.telemetry.commit_durations_ms.len() == 1u64
+
+    state.commit_page_with_sheets(u2, "<!doctype html><html><body><div class=\"card\">Two</div></body></html>", [shared_css.clone()], true, 4u64)
+    let st2 = state.style_cache_stats()
+    assert st2.hits == 1u64 && state.telemetry.style_cache_hits == 1u64 && state.telemetry.commits == 3u64 && state.telemetry.commit_durations_ms.len() == 2u64
+
+    let _ = state.new_tab(); assert state.telemetry.active_tabs == 2i64
+    state.close_tab(1u64); assert state.telemetry.active_tabs == 1i64
+
+    let prom = state.export_metrics_prometheus()
+    assert prom.contains("vixen_browser_commits") && prom.contains("vixen_browser_style_cache_hits") && prom.contains("vixen_browser_active_tabs 1") && prom.contains("vixen_browser_commit_duration_ms_count 2")
+    let om = state.export_metrics_openmetrics()
+    assert om.contains("vixen_browser_commits_total") && om.contains("# EOF")
+
+    state.clear_style_cache(); assert state.style_cache.len() == 0u64
+    let pol = web_cap.PermissionPolicy.reading_default(); let storage: Map<str, Map<str, str>> = Map.new()
+    assert run_pipeline_with_resources(u1, "<!doctype html><html><body><p>Standalone</p></body></html>", [shared_css], Map.new(), 800.0, false, layout.FontMetricsSpec {}, mut pol, mut storage, 5u64).parsed_sheets.len() >= 1u64
+}

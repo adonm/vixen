@@ -1,0 +1,166 @@
+/// Pure-Blood P-256 local Root CA and multi-host SNI leaf certificate generator.
+namespace tls_ca
+
+@derive(Eq, Show)
+pub struct LocalCaBundle {
+    pub ca_pem: str,
+    pub leaf_chain_pem: str,
+    pub leaf_key_pem: str,
+    pub docker_host_chain_pem: str = "",
+    pub docker_host_key_pem: str = "",
+    pub podman_host_chain_pem: str = "",
+    pub podman_host_key_pem: str = "",
+}
+
+@derive(Copy, Eq, Show)
+pub enum CaError {
+    CertWrite,
+    ServerConfig,
+    InvalidKeyAlgorithm,
+    InvalidDomain,
+    InvalidIssuer,
+    InvalidValidity,
+    KeyGeneration,
+    Encoding,
+}
+
+@derive(Eq, Show)
+pub struct CaBundle {
+    pub leaf_pem: str,
+    pub ca_pem: str,
+    pub leaf_key_pem: str,
+    pub serial_hex: str,
+    pub subject: str,
+    pub issuer: str,
+    pub signature_algorithm: str,
+    pub not_before: i64,
+    pub not_after: i64,
+    pub key_algorithm: x509.KeyAlgorithm,
+}
+
+@derive(Copy)
+priv struct SeedRng { state: u64 }
+
+@overflow(wrap)
+priv fn SeedRng.next_u64(mut r: SeedRng) -> u64 {
+    r.state = r.state + 0x9E37_79B9_7F4A_7C15u64
+    let z = (r.state ^ (r.state >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn SeedRng.fill(mut r: SeedRng, mut out: [u8]) {
+    let i = 0u64
+    while i < out.len {
+        let v = r.next_u64()
+        let shift = 0u64
+        while shift < 64u64 && i < out.len {
+            out[i] = ((v >> shift) & 0xFFu64).to_u8()
+            i += 1u64; shift += 8u64
+        }
+    }
+}
+
+priv fn make_valid_p256_scalar(mut rng: SeedRng) -> [u8; 32] {
+    let key: [u8; 32] = [0u8; 32]
+    rng.fill(mut key)
+    key[0u64] = 0u8; key[31u64] = key[31u64] | 1u8
+    key
+}
+
+priv fn make_serial(mut rng: SeedRng) -> [u8; 16] {
+    let serial: [u8; 16] = [0u8; 16]
+    rng.fill(mut serial)
+    serial[0u64] = (serial[0u64] & 0x7Fu8) | 0x01u8
+    serial
+}
+
+priv fn sign_leaf_pem(
+    host: str, validity: tls.CertValidity, ca_der: [u8], ca_pem: str, ca_key: [u8; 32], mut rng: SeedRng,
+) -> (str, str) fails { CaError } {
+    let leaf_key = make_valid_p256_scalar(mut rng)
+    let leaf_der = tls.cert_leaf_p256(host, validity, ca_der, ca_key, leaf_key, make_serial(mut rng)) catch { e => fail CaError.CertWrite }
+    let leaf_pem = std.text.from_utf8_slice(tls.cert_pem(leaf_der)) catch { e => fail CaError.CertWrite }
+    let key_pem_bytes = tls.p256_pkcs8_pem(leaf_key) catch { e => fail CaError.CertWrite }
+    let leaf_key_pem = std.text.from_utf8_slice(key_pem_bytes) catch { e => fail CaError.CertWrite }
+    ("$leaf_pem$ca_pem", leaf_key_pem)
+}
+
+pub fn generate_local_ca(seed: u64, now_epoch_ms: i64, common_name: str = "blood Local Root CA") -> LocalCaBundle fails { CaError } {
+    let rng = SeedRng { state: seed ^ 0x9E37_79B9_7F4A_7C15u64 }
+    let ca_key = make_valid_p256_scalar(mut rng)
+    let ca_serial = make_serial(mut rng)
+    let now_secs = now_epoch_ms / 1000i64
+    let validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: (now_secs - 86_400i64) * 1_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: (now_secs + 10i64 * 365i64 * 86_400i64) * 1_000_000_000i64 },
+    }
+    let ca_auth = tls.CertAuthority { common_name: common_name.clone(), key: ca_key, serial: ca_serial, validity }
+    let ca_der = tls.cert_ca_p256(move ca_auth) catch { e => fail CaError.CertWrite }
+    let ca_pem = std.text.from_utf8_slice(tls.cert_pem(ca_der)) catch { e => fail CaError.CertWrite }
+    let (leaf_chain_pem, leaf_key_pem) = sign_leaf_pem("localhost", validity, ca_der, ca_pem, ca_key, mut rng)?
+    let (docker_host_chain_pem, docker_host_key_pem) = sign_leaf_pem("host.docker.internal", validity, ca_der, ca_pem, ca_key, mut rng)?
+    let (podman_host_chain_pem, podman_host_key_pem) = sign_leaf_pem("host.containers.internal", validity, ca_der, ca_pem, ca_key, mut rng)?
+    LocalCaBundle { ca_pem, leaf_chain_pem, leaf_key_pem, docker_host_chain_pem, docker_host_key_pem, podman_host_chain_pem, podman_host_key_pem }
+}
+
+priv fn wipe_identities(move ids: Vec<tls.ServerIdentity>) {
+    for id in move ids { tls.ServerIdentity.wipe(move id) }
+}
+
+priv fn build_tls_identities(bundle: LocalCaBundle) -> Vec<tls.ServerIdentity> fails { CaError } {
+    let entries: Vec<(str, str, str, bool)> = [
+        ("localhost", bundle.leaf_chain_pem.clone(), bundle.leaf_key_pem.clone(), true),
+        ("host.docker.internal", bundle.docker_host_chain_pem.clone(), bundle.docker_host_key_pem.clone(), false),
+        ("host.containers.internal", bundle.podman_host_chain_pem.clone(), bundle.podman_host_key_pem.clone(), false),
+    ]
+    let ids: Vec<tls.ServerIdentity> = []
+    for (host, chain, key, required) in entries {
+        if !required && (chain.is_empty() || key.is_empty()) { continue }
+        let id = tls.ServerIdentity.from_pem(std.bytes.of_str(chain), std.bytes.of_str(key), [host.clone()]) catch {
+            e => { wipe_identities(move ids); fail CaError.ServerConfig },
+        }
+        ids.push(move id)
+    }
+    ids
+}
+
+pub fn build_tls_server(bundle: LocalCaBundle, alpn: Vec<str> = []) -> tls.TlsServer fails { CaError } {
+    let cfg = tls.ServerConfig { identities: build_tls_identities(bundle)?, fallback: .Some(0u64), alpn: alpn.clone() }
+    tls.TlsServer.from_config(move cfg) catch { e => fail CaError.ServerConfig }
+}
+
+pub fn build_mux_tls_server(bundle: LocalCaBundle) -> tls.TlsServer fails { CaError } {
+    build_tls_server(bundle, ["http/1.1", "h2"])?
+}
+
+pub fn build_pg_tls_server(bundle: LocalCaBundle) -> tls.TlsServer fails { CaError } {
+    build_tls_server(bundle, [])?
+}
+
+pub fn generate_cert_bundle(
+    mut rng: x509.Rng64, domain_name: str, sans: Vec<str>, key_algorithm: str, now_epoch_secs: i64,
+    issuer_cn: str = "Blood Issuing CA", issuer_org: str = "Blood",
+) -> CaBundle fails { CaError } {
+    let b = x509.generate_cert_bundle(mut rng, domain_name, sans, key_algorithm, now_epoch_secs, issuer_cn, issuer_org) catch {
+        e => match e {
+            x509.CaError.InvalidKeyAlgorithm => fail CaError.InvalidKeyAlgorithm,
+            x509.CaError.InvalidDomain => fail CaError.InvalidDomain,
+            x509.CaError.InvalidIssuer => fail CaError.InvalidIssuer,
+            x509.CaError.InvalidValidity => fail CaError.InvalidValidity,
+            x509.CaError.KeyGeneration => fail CaError.KeyGeneration,
+            x509.CaError.InvalidKeyMaterial => fail CaError.KeyGeneration,
+            x509.CaError.Encoding => fail CaError.Encoding,
+        },
+    }
+    CaBundle {
+        leaf_pem: b.leaf_pem, ca_pem: b.ca_pem, leaf_key_pem: b.leaf_key_pem,
+        serial_hex: b.serial_hex, subject: b.subject, issuer: b.issuer,
+        signature_algorithm: b.signature_algorithm, not_before: b.not_before,
+        not_after: b.not_after, key_algorithm: b.key_algorithm,
+    }
+}
+
+pub fn write_ca_bundle_file(ca_pem: str, path: str) -> bool needs { std.sys.Fs } {
+    !ca_pem.is_empty() && !path.is_empty() && ((try std.sys.write_text(path, ca_pem)) is .Ok(_))
+}

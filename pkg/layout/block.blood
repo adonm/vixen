@@ -1,0 +1,1752 @@
+namespace layout
+
+@derive(Copy, Eq)
+priv struct FloatBox { top: f32, left: f32, right: f32, bottom: f32 }
+
+@derive(Copy, Eq)
+priv enum ClearMode { None, Left, Right, Both }
+
+priv struct VStackState {
+    left_floats: Vec<FloatBox> = [], right_floats: Vec<FloatBox> = [],
+    cursor_y: f32, prev_mb: f32 = 0.0, prev_pos_mb: f32 = 0.0, prev_neg_mb: f32 = 0.0,
+    has_prev: bool = false, max_float_bottom: f32, last_float_top: f32,
+}
+
+priv struct BlockSizingSpecs {
+    eff_w_intrinsic: IntrinsicSize, eff_max_w_intrinsic: IntrinsicSize, eff_min_w_intrinsic: IntrinsicSize,
+    eff_min_h_intrinsic: IntrinsicSize, eff_max_h_intrinsic: IntrinsicSize,
+    blk_w_cs: bool, blk_h_cs: bool, blk_minh_cs: bool, blk_maxh_cs: bool,
+    table_fixed_min_opt: Option<f32>, eff_w_math: Option<f32>, eff_min_w_math: Option<f32>, eff_max_w_math: Option<f32>,
+    eff_h_math: Option<f32>, eff_min_h_math: Option<f32>, eff_max_h_math: Option<f32>,
+    eff_w_pct: Option<f32>, eff_max_w_pct: Option<f32>, eff_h_pct: Option<f32>,
+    is_inline_blk_stf: bool, auto_ml: bool, auto_mr: bool,
+}
+
+priv struct BlockContainerCtx {
+    bid: BlockId, dom_id: web_html.NodeId,
+    is_table: bool, is_grid: bool, is_fieldset: bool, is_inline_row: bool, is_bb: bool, is_bfc: bool,
+    is_table_cell_or_root: bool, has_def_width_spec: bool, eff_flex_reverse: bool,
+    eff_align_content: Option<css.JustifyContent>, forced_width: Option<f32>, forced_height: Option<f32>,
+    eff_height_px: Option<f32>, eff_min_height_px: Option<f32>, eff_max_height_px: Option<f32>,
+    box_x: f32, box_y: f32, content_x: f32, content_y: f32, cb_h: Option<f32>,
+    definite_inner_h: Option<f32>, min_inner_h: f32, child_cb_h: Option<f32>,
+}
+
+@derive(Copy)
+priv struct BlockGeomState {
+    bl: f32, br: f32, bt: f32, bb: f32, h_extras: f32, v_extras: f32, box_w: f32, inner_w: f32,
+    table_any_row_collapsed: bool = false, vert_table_min_h: f32 = 0.0, inner_collapsed_mb: f32 = 0.0,
+}
+
+priv fn parse_clear_value(raw: str) -> Option<ClearMode> {
+    match strip_css_important(raw) {
+        "left" | "inline-start" => .Some(.Left)
+        "right" | "inline-end" => .Some(.Right)
+        "both" | "all" => .Some(.Both)
+        "none" => .Some(.None)
+        _ => .None
+    }
+}
+
+priv fn clear_mode_from_style(raw_style: str) -> ClearMode {
+    let found: Option<ClearMode> = .None
+    for decl in raw_style.split(";") {
+        if (try decl.find(":")).ok() is .Some(ci) {
+            let kv: view str = decl[0..ci]
+            if web_html.ascii_lower(kv.to_owned().trim()) == "clear" {
+                let vv: view str = decl[(ci + 1)..decl.len()]
+                if parse_clear_value(vv.to_owned()) is .Some(cm) { found = .Some(cm) }
+            }
+        }
+    }
+    found ?? .None
+}
+
+priv fn left_exclusion_edge(left_floats: Vec<FloatBox>, base_x: f32, y: f32) -> f32 {
+    let edge = base_x
+    for fb in left_floats { if fb.top <= y + 0.001 && fb.bottom > y + 0.001 && fb.right > edge { edge = fb.right } }
+    edge
+}
+
+priv fn right_exclusion_edge(right_floats: Vec<FloatBox>, base_right: f32, y: f32) -> f32 {
+    let edge = base_right
+    for fb in right_floats { if fb.top <= y + 0.001 && fb.bottom > y + 0.001 && fb.left < edge { edge = fb.left } }
+    edge
+}
+
+priv fn min_active_float_bottom(floats: Vec<FloatBox>, y: f32, init: Option<f32>) -> Option<f32> {
+    let best = init
+    for fb in floats {
+        if fb.top <= y + 0.001 && fb.bottom > y + 0.001 {
+            best = match best { .Some(b) => .Some(f32_min(b, fb.bottom)), .None => .Some(fb.bottom) }
+        }
+    }
+    best
+}
+
+priv fn max_float_bottom_of(floats: Vec<FloatBox>, y: f32) -> f32 {
+    let res = y
+    for fb in floats { if fb.bottom > res { res = fb.bottom } }
+    res
+}
+
+priv fn apply_clear_y(y: f32, clr: ClearMode, left_floats: Vec<FloatBox>, right_floats: Vec<FloatBox>) -> f32 {
+    match clr {
+        .None => y
+        .Left => max_float_bottom_of(left_floats, y)
+        .Right => max_float_bottom_of(right_floats, y)
+        .Both => f32_max(max_float_bottom_of(left_floats, y), max_float_bottom_of(right_floats, y))
+    }
+}
+
+priv fn can_collapse_first_top_margin(blocks: Vec<BlockNode>, extras: LayoutExtras, bid: BlockId) -> bool {
+    let idx = bid.index()
+    let st = blocks[idx].style
+    let tag = blocks[idx].tag
+    if tag == "table" || tag == "td" || tag == "th" || tag == "body" || tag == "html" { return false }
+    if st.display == .Flex || st.overflow != .Visible || st.float_mode != .None
+        || st.position == .Absolute || st.position == .Fixed || st.writing_mode != .HorizontalTb
+        || st.padding.top > 0.0 || style_border_top(st) > 0.0 { return false }
+    let ex = get_layout_extra(extras, blocks[idx].dom_id)
+    if is_grid_container(st, ex) || ex.contain.layout || ex.contain.paint || ex.contain.size || ex.contain.inline_size { return false }
+    if blocks[idx].image.is_some() || blocks[idx].svg_markup.is_some() || blocks[idx].is_canvas || blocks[idx].form_control.is_some() { return false }
+    blocks[idx].kind is .Container { .. }
+}
+
+priv fn opt_or_f32(a: Option<f32>, b: Option<f32>) -> Option<f32> { if a.is_some() { a } else { b } }
+
+priv fn effective_collapsed_top_margin(blocks: Vec<BlockNode>, extras: LayoutExtras, bid: BlockId, avail_w: f32, depth: u32) -> f32 {
+    let idx = bid.index()
+    let st = blocks[idx].style
+    let ex = get_layout_extra(extras, blocks[idx].dom_id)
+    let own_mt = resolve_margin_side(extras, ex.str_slot, 8, ex.margin_top_pct, avail_w, st.font_size, st.margin.top)
+    if depth >= 16 || !can_collapse_first_top_margin(blocks, extras, bid) { return own_mt }
+    if blocks[idx].kind is .Container { children } {
+        for c in children {
+            let cst = blocks[c.index()].style
+            if cst.position == .Absolute || cst.position == .Fixed { continue }
+            if cst.float_mode != .None || cst.clear_mode != .None { return own_mt }
+            return collapse_margins(own_mt, effective_collapsed_top_margin(blocks, extras, c, avail_w, depth + 1))
+        }
+    }
+    own_mt
+}
+
+priv fn find_float_exclusion_slot(
+    left_floats: Vec<FloatBox>, right_floats: Vec<FloatBox>, base_x: f32, base_right: f32, start_y: f32, needed_w: f32,
+) -> (f32, f32, f32) {
+    let y = start_y
+    loop {
+        let le = left_exclusion_edge(left_floats, base_x, y)
+        let re = right_exclusion_edge(right_floats, base_right, y)
+        if !(le > base_x + 0.001 || re < base_right - 0.001) || re - le >= needed_w - 0.001 { return (y, le, re) }
+        let next_y_opt = min_active_float_bottom(right_floats, y, min_active_float_bottom(left_floats, y, .None))
+        if next_y_opt is .Some(ny) { y = ny } else { return (y, le, re) }
+    }
+}
+
+priv fn measure_float_outer_width(
+    blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, child: BlockId, cst: css.ComputedStyle,
+    avail_width: f32, metrics: FontMetricsSpec, mut cache: Cache,
+) -> f32 {
+    let cidx = child.index()
+    let hm = f32_max(cst.margin.left, 0.0) + f32_max(cst.margin.right, 0.0)
+    let ctag = blocks[cidx].tag.clone()
+    let cextra = get_layout_extra(extras, blocks[cidx].dom_id)
+    let float_spec_w: Option<f32> = if eval_ex_math(extras, cextra.str_slot, 1, .Some(avail_width), cst.font_size) is .Some(wm) && wm >= 0.0 { .Some(wm) }
+    else if cst.width is .Some(w) && w > 0.0 { .Some(w) }
+    else if style_width_pct(cst) is .Some(wp) && wp >= 0.0 { .Some(f32_max(avail_width * wp / 100.0, 0.0)) }
+    else { .None }
+    if float_spec_w is .Some(w) {
+        let eff = resolve_box_width(ctag, cst, w)
+        if cst.max_width is .Some(mw) && mw > 0.0 { eff = f32_min(eff, resolve_box_width(ctag, cst, mw)) }
+        if cst.min_width is .Some(mnw) && mnw > 0.0 { eff = f32_max(eff, resolve_box_width(ctag, cst, mnw)) }
+        return f32_min(eff + hm, avail_width)
+    }
+    let iw = measure_intrinsic_widths(blocks, dom, extras, child, metrics, mut cache)
+    if iw.max_w > 0.0 { f32_min(iw.max_w, f32_max(f32_max(iw.min_w, 0.0), avail_width)) }
+    else { measure_natural_width(blocks, extras, child, avail_width, metrics, mut cache) }
+}
+
+priv fn place_vertical_stack_float(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, child: BlockId, is_left: bool,
+    clr: ClearMode, base_fy: f32, base_x: f32, base_right: f32, avail_width: f32, metrics: FontMetricsSpec,
+    mut vs: VStackState, mut cache: Cache, mut abs_queue: Vec<DeferredPos>, mut fixed_queue: Vec<DeferredPos>,
+) {
+    let cidx = child.index()
+    let cst = blocks[cidx].style.clone()
+    let outer_w = measure_float_outer_width(blocks, dom, extras, child, cst, avail_width, metrics, mut cache)
+    let (fy, l_edge, r_edge) = find_float_exclusion_slot(vs.left_floats, vs.right_floats, base_x, base_right, apply_clear_y(base_fy, clr, vs.left_floats, vs.right_floats), outer_w)
+    let used_w = f32_max(outer_w, 0.0)
+    let box_y = fy + cst.margin.top
+    if is_left {
+        let btm = solve_block_at_opts(mut blocks, dom, extras, child, l_edge, box_y, used_w, .None, .None, avail_width, .None, metrics, mut cache, mut abs_queue, mut fixed_queue).bottom
+        let f_bottom = btm + f32_max(cst.margin.bottom, 0.0)
+        vs.left_floats.push(FloatBox { top: fy, left: l_edge, right: l_edge + f32_max(cst.margin.left, 0.0) + blocks[cidx].rect.width + f32_max(cst.margin.right, 0.0), bottom: f_bottom })
+        vs.max_float_bottom = f32_max(vs.max_float_bottom, f_bottom)
+    } else {
+        let abs_mark = abs_queue.len()
+        let place_x = r_edge - used_w
+        let btm = solve_block_at_opts(mut blocks, dom, extras, child, place_x, box_y, used_w, .None, .None, avail_width, .None, metrics, mut cache, mut abs_queue, mut fixed_queue).bottom
+        let shift_x = r_edge - (place_x + cst.margin.left + blocks[cidx].rect.width + f32_max(cst.margin.right, 0.0))
+        if shift_x > 0.01 || shift_x < -0.01 {
+            offset_block_subtree(mut blocks, child, shift_x, 0.0)
+            for k in abs_mark..abs_queue.len() { abs_queue[k].static_x += shift_x; abs_queue[k].flex_x += shift_x }
+        }
+        let f_left = r_edge - blocks[cidx].rect.width - f32_max(cst.margin.left, 0.0) - f32_max(cst.margin.right, 0.0)
+        let f_bottom = btm + f32_max(cst.margin.bottom, 0.0)
+        vs.right_floats.push(FloatBox { top: fy, left: f_left, right: r_edge, bottom: f_bottom })
+        vs.max_float_bottom = f32_max(vs.max_float_bottom, f_bottom)
+    }
+    vs.last_float_top = f32_max(vs.last_float_top, fy)
+}
+
+priv fn resolve_flow_child_float_slot(
+    blocks: Vec<BlockNode>, cidx: u64, vs: VStackState, base_x: f32, base_right: f32, avail_width: f32, start_y: f32,
+) -> (f32, f32, f32) {
+    let cst = blocks[cidx].style
+    let hm = f32_max(cst.margin.left, 0.0) + f32_max(cst.margin.right, 0.0)
+    let needed_w = f32_min(80.0, avail_width) + hm
+    if cst.width is .Some(w) && w > 0.0 {
+        let eo = resolve_box_width(blocks[cidx].tag, cst, w) + hm
+        if eo <= avail_width + 0.001 { needed_w = eo }
+    } else if cst.width_mode == .Percent && cst.width_percent is .Some(wp) && wp > 0.0 {
+        let eo = resolve_box_width(blocks[cidx].tag, cst, avail_width * wp / 100.0) + hm
+        if eo <= avail_width + 0.001 { needed_w = f32_max(needed_w, eo) }
+    }
+    find_float_exclusion_slot(vs.left_floats, vs.right_floats, base_x, base_right, start_y, needed_w)
+}
+
+priv fn resolve_block_clear_mode(blocks: Vec<BlockNode>, extras: LayoutExtras, cidx: u64) -> ClearMode {
+    match blocks[cidx].style.clear_mode {
+        .Left => .Left, .Right => .Right, .Both => .Both, .None => get_clear_mode(extras, blocks[cidx].dom_id),
+    }
+}
+
+priv fn align_rtl_block_child(mut blocks: Vec<BlockNode>, child: BlockId, base_right: f32) {
+    let cidx = child.index()
+    if blocks[cidx].tag == "__inline_row" {
+        let rkids: Vec<BlockId> = match blocks[cidx].kind { .FlexRow { children } => children.clone(), _ => [] }
+        for rk in rkids {
+            let rki = rk.index()
+            let rst = blocks[rki].style
+            if rst.position == .Absolute || rst.position == .Fixed { continue }
+            let dx = (base_right - rst.margin.right) - ((blocks[rki].rect.x - blocks[rki].rel_dx) + blocks[rki].rect.width)
+            if dx > 0.001 || dx < -0.001 { offset_block_subtree(mut blocks, rk, dx, 0.0) }
+        }
+        return
+    }
+    let cst = blocks[cidx].style
+    if cst.margin_left_auto || cst.margin_right_auto { return }
+    let dx = (base_right - cst.margin.right) - ((blocks[cidx].rect.x - blocks[cidx].rel_dx) + blocks[cidx].rect.width)
+    if dx > 0.001 || dx < -0.001 { offset_block_subtree(mut blocks, child, dx, 0.0) }
+}
+
+priv fn advance_vertical_stack_cursor(
+    mut blocks: Vec<BlockNode>, child: BlockId, cidx: u64, child_mt: f32, res_bottom: f32,
+    res_collapsed_mb: f32, has_floats: bool, clr: ClearMode, mut vs: VStackState,
+) {
+    if vs.has_prev && blocks[cidx].is_self_collapsing && !has_floats && clr == .None {
+        let p2 = f32_max(f32_max(vs.prev_pos_mb, child_mt), res_collapsed_mb)
+        let n2 = f32_min(f32_min(vs.prev_neg_mb, child_mt), res_collapsed_mb)
+        vs.prev_pos_mb = p2; vs.prev_neg_mb = n2; vs.prev_mb = p2 + n2
+        let sc_dy = vs.cursor_y - (blocks[cidx].rect.y - blocks[cidx].rel_dy)
+        if sc_dy > 0.001 || sc_dy < -0.001 { offset_block_subtree(mut blocks, child, 0.0, sc_dy) }
+        blocks[cidx].inflow_collapsed_mb = vs.prev_mb
+        blocks[cidx].has_inflow_collapsed_mb = true
+    } else {
+        vs.cursor_y = res_bottom; vs.prev_mb = res_collapsed_mb
+        vs.prev_pos_mb = f32_max(res_collapsed_mb, 0.0); vs.prev_neg_mb = f32_min(res_collapsed_mb, 0.0)
+        vs.has_prev = true
+    }
+}
+
+priv fn resolve_vstack_child_slot(
+    blocks: Vec<BlockNode>, cidx: u64, clr: ClearMode, vs: VStackState, has_floats: bool,
+    collapse_first_mt: bool, child_mt: f32, base_x: f32, base_right: f32, avail_width: f32,
+) -> (f32, f32, f32) {
+    let gap = if vs.has_prev { collapse_margins(vs.prev_mb, child_mt) } else if collapse_first_mt && !has_floats && clr == .None { 0.0 } else { child_mt }
+    if !has_floats { return (vs.cursor_y + gap, base_x, base_right) }
+    resolve_flow_child_float_slot(blocks, cidx, vs, base_x, base_right, avail_width, apply_clear_y(vs.cursor_y + gap, clr, vs.left_floats, vs.right_floats))
+}
+
+priv fn solve_vertical_stack(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, children: Vec<BlockId>, x: f32,
+    start_y: f32, avail_width: f32, cb_h: Option<f32>, enclose_floats: bool, collapse_last_mb: bool,
+    collapse_first_mt: bool, metrics: FontMetricsSpec, mut cache: Cache, mut abs_queue: Vec<DeferredPos>,
+    mut fixed_queue: Vec<DeferredPos>, container_rtl: bool = false,
+) -> StackResult {
+    if children.is_empty() { return StackResult { end_y: start_y, collapsed_mb: 0.0 } }
+    let (base_x, base_right) = (x, x + avail_width)
+    let vs = VStackState { cursor_y: start_y, max_float_bottom: start_y, last_float_top: start_y }
+    for child in children {
+        let cidx = child.index()
+        let cpos = blocks[cidx].style.position
+        if cpos == .Absolute || cpos == .Fixed {
+            let dp = DeferredPos { bid: child, static_x: base_x, static_y: if vs.has_prev { vs.cursor_y + vs.prev_mb } else { vs.cursor_y } }
+            if cpos == .Absolute { abs_queue.push(dp) } else { fixed_queue.push(dp) }
+            continue
+        }
+        let clr = resolve_block_clear_mode(blocks, extras, cidx)
+        let cfloat = blocks[cidx].style.float_mode
+        if cfloat == .Left || cfloat == .Right {
+            let base_fy = f32_max(if vs.has_prev { vs.cursor_y + vs.prev_mb } else { vs.cursor_y }, vs.last_float_top)
+            place_vertical_stack_float(mut blocks, dom, extras, child, cfloat == .Left, clr, base_fy, base_x, base_right, avail_width, metrics, mut vs, mut cache, mut abs_queue, mut fixed_queue)
+            continue
+        }
+        let child_mt = effective_collapsed_top_margin(blocks, extras, child, avail_width, 0)
+        let has_floats = !vs.left_floats.is_empty() || !vs.right_floats.is_empty()
+        let (child_y, l_edge, r_edge) = resolve_vstack_child_slot(blocks, cidx, clr, vs, has_floats, collapse_first_mt, child_mt, base_x, base_right, avail_width)
+        let res = solve_block_at_opts(mut blocks, dom, extras, child, l_edge, child_y, f32_max(r_edge - l_edge, 0.0), .None, .None, avail_width, cb_h, metrics, mut cache, mut abs_queue, mut fixed_queue)
+        if container_rtl && !has_floats { align_rtl_block_child(mut blocks, child, base_right) }
+        advance_vertical_stack_cursor(mut blocks, child, cidx, child_mt, res.bottom, res.collapsed_mb, has_floats, clr, mut vs)
+    }
+    if collapse_last_mb && !enclose_floats {
+        return StackResult { end_y: if vs.has_prev { vs.cursor_y } else { start_y }, collapsed_mb: if vs.has_prev { vs.prev_mb } else { 0.0 } }
+    }
+    let flow_end = if vs.has_prev { vs.cursor_y + vs.prev_mb } else { start_y }
+    StackResult { end_y: if enclose_floats { f32_max(flow_end, vs.max_float_bottom) } else { flow_end }, collapsed_mb: 0.0 }
+}
+
+priv fn solve_block_at(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, bid: BlockId, x: f32, box_y: f32,
+    avail_width: f32, forced_height: Option<f32>, metrics: FontMetricsSpec, mut cache: Cache,
+    mut abs_queue: Vec<DeferredPos>, mut fixed_queue: Vec<DeferredPos>,
+) -> f32 {
+    solve_block_at_opts(mut blocks, dom, extras, bid, x, box_y, avail_width, .None, forced_height, avail_width, .None, metrics, mut cache, mut abs_queue, mut fixed_queue).bottom
+}
+
+priv fn find_clamped_paragraph_end(b: BlockNode, mut rem: u32, horiz_axis: bool) -> Option<f32> {
+    if b.lines.is_empty() { return .None }
+    let nlines = b.lines.len().to_u32()
+    let take = if nlines < rem { nlines } else { rem }
+    rem -= take
+    if !horiz_axis {
+        let ln = b.lines[(take - 1).to_u64()]
+        return .Some(ln.y + ln.height)
+    }
+    let r = b.rect
+    let st = b.style
+    let bdr_l = style_border_left(st) + f32_max(st.padding.left, 0.0)
+    let bdr_r = style_border_right(st) + f32_max(st.padding.right, 0.0)
+    let cw = f32_max(r.width - bdr_l - bdr_r, 0.0)
+    let lh = if nlines > 0 && cw > 0.0 { cw / nlines.to_f32() } else { st.font_size }
+    .Some(if st.writing_mode == .VerticalRl { r.x + r.width - bdr_r - take.to_f32() * lh } else { r.x + bdr_l + take.to_f32() * lh })
+}
+
+priv fn find_clamped_block_end(blocks: Vec<BlockNode>, bid: BlockId, mut rem: u32, horiz_axis: bool) -> Option<f32> {
+    if rem == 0 || bid.index() >= blocks.len() { return .None }
+    let b = blocks[bid.index()]
+    match b.kind {
+        .Paragraph { .. } => find_clamped_paragraph_end(b, mut rem, horiz_axis)
+        .Container { children } | .FlexRow { children } => {
+            if b.tag == "__inline_row" {
+                rem -= 1
+                return .Some(if horiz_axis { if b.style.writing_mode == .VerticalRl { b.rect.x } else { b.rect.x + b.rect.width } } else { b.rect.y + b.rect.height })
+            }
+            let last_end: Option<f32> = .None
+            for c in children {
+                if rem == 0 { break }
+                let cp = blocks[c.index()].style.position
+                if cp == .Absolute || cp == .Fixed { continue }
+                if find_clamped_block_end(blocks, c, mut rem, horiz_axis) is .Some(v) { last_end = .Some(v) }
+            }
+            last_end
+        }
+        _ => .None
+    }
+}
+
+priv fn strip_trailing_ellipsis_spaces(text: str, line_start: u64, end_in: u64) -> u64 {
+    let e = end_in
+    while e > line_start {
+        let b = text.byte(e - 1)
+        if b == ' ' || b == '\t' { e -= 1; continue }
+        if e >= line_start + 3 && text.byte(e - 3) == 0xE1u8 && text.byte(e - 2) == 0x9Au8 && b == 0x80u8 { e -= 3; continue }
+        break
+    }
+    e
+}
+
+priv fn append_ellipsis_to_paragraph_last_line(
+    mut blocks: Vec<BlockNode>, bid: BlockId, metrics: FontMetricsSpec, mut measurer: TextMeasurer,
+) {
+    let idx = bid.index()
+    if idx >= blocks.len() || blocks[idx].lines.is_empty() { return }
+    let li = blocks[idx].lines.len() - 1
+    let (line_start, line_end) = (blocks[idx].lines[li].start, blocks[idx].lines[li].end)
+    let st = blocks[idx].style
+    let base_style = TextMeasureStyle {
+        font_size: st.font_size, bold: st.font_weight == .Bold, italic: st.italic,
+        monospace: st.monospace, ahem: st.ahem, font_family: st.font_family.clone(),
+    }
+    let taken = std.mem.replace(mut blocks[idx].kind, BlockKind.Rule)
+    match move taken {
+        .Paragraph { text, runs, links, list_marker } => {
+            let raw_end = if line_end <= text.len() && text.is_char_boundary(line_end) { line_end } else { text.len() }
+            if raw_end >= line_start + 3 && text.byte(raw_end - 3) == 0xE2u8 && text.byte(raw_end - 2) == 0x80u8 && text.byte(raw_end - 1) == 0xA6u8 {
+                blocks[idx].kind = .Paragraph { text: move text, runs: move runs, links: move links, list_marker: move list_marker }
+                return
+            }
+            let safe_end = strip_trailing_ellipsis_spaces(text, line_start, raw_end)
+            let prefix: view str = text[0..safe_end]
+            let new_text = "${prefix.to_owned()}…"
+            let lead_w: f32 = if li == 0 {
+                match list_marker { .Some(m) if !m.is_empty() => measure_text_width_with(mut measurer, "$m ", base_style, metrics), _ => 0.0 }
+            } else { 0.0 }
+            let line_body_w = if safe_end > line_start { measure_runs_range_width_with(mut measurer, text, runs, line_start, safe_end, base_style, metrics) } else { 0.0 }
+            let ell_w = measure_text_width_with(mut measurer, "…", base_style, metrics)
+            let clamped_runs: Vec<TextRun> = []
+            for r in runs {
+                if r.start < safe_end {
+                    let cr = r.clone()
+                    if cr.end > safe_end { cr.end = safe_end }
+                    if cr.end > cr.start { clamped_runs.push(move cr) }
+                }
+            }
+            blocks[idx].lines[li].end = safe_end + 3
+            blocks[idx].lines[li].width = lead_w + line_body_w + ell_w
+            blocks[idx].kind = .Paragraph { text: move new_text, runs: move clamped_runs, links: move links, list_marker: move list_marker }
+        }
+        other => { blocks[idx].kind = move other }
+    }
+}
+
+priv fn hide_clamped_inflow_subtree(mut blocks: Vec<BlockNode>, bid: BlockId) {
+    let idx = bid.index()
+    if idx >= blocks.len() { return }
+    let pos = blocks[idx].style.position
+    if pos == .Absolute || pos == .Fixed { return }
+    blocks[idx].style.clip_zero = true; blocks[idx].lines = []; blocks[idx].link_boxes = []; blocks[idx].inline_bg_boxes = []
+    let kids: Vec<BlockId> = match blocks[idx].kind { .Container { children } | .FlexRow { children } => children.clone(), _ => [] }
+    for c in kids { hide_clamped_inflow_subtree(mut blocks, c) }
+}
+
+priv fn apply_horiz_line_clamp_para(
+    mut blocks: Vec<BlockNode>, bid: BlockId, idx: u64, is_root: bool, mut rem: u32, mut did_clamp: bool, mut last_para: Option<BlockId>,
+) -> Option<f32> {
+    let nlines = blocks[idx].lines.len().to_u32()
+    if nlines == 0 { return .None }
+    last_para = .Some(bid)
+    if nlines <= rem {
+        rem -= nlines
+        let last_ln = blocks[idx].lines[(nlines - 1).to_u64()]
+        return .Some(last_ln.y + last_ln.height)
+    }
+    let take = rem
+    rem = 0; did_clamp = true
+    blocks[idx].lines.truncate(take.to_u64())
+    let end_y = blocks[idx].lines[(take - 1).to_u64()].y + blocks[idx].lines[(take - 1).to_u64()].height
+    if !is_root {
+        let st = blocks[idx].style
+        blocks[idx].rect.height = f32_max(end_y - blocks[idx].rect.y + style_border_bottom(st) + f32_max(st.padding.bottom, 0.0), 0.0)
+        return .Some(blocks[idx].rect.y + blocks[idx].rect.height)
+    }
+    .Some(end_y)
+}
+
+priv fn apply_horiz_line_clamp_walk(
+    mut blocks: Vec<BlockNode>, bid: BlockId, is_root: bool, mut rem: u32, mut did_clamp: bool, mut last_para: Option<BlockId>,
+) -> Option<f32> {
+    let idx = bid.index()
+    if idx >= blocks.len() { return .None }
+    if !is_root && (blocks[idx].style.position == .Absolute || blocks[idx].style.position == .Fixed) { return .None }
+    if rem == 0 {
+        if !is_root { hide_clamped_inflow_subtree(mut blocks, bid); did_clamp = true }
+        return .None
+    }
+    match blocks[idx].kind {
+        .Paragraph { .. } => apply_horiz_line_clamp_para(mut blocks, bid, idx, is_root, mut rem, mut did_clamp, mut last_para)
+        .Container { children } | .FlexRow { children } => {
+            if !is_root && blocks[idx].tag == "__inline_row" { rem -= 1; return .Some(blocks[idx].rect.y + blocks[idx].rect.height) }
+            let kids = children.clone()
+            let last_end: Option<f32> = .None
+            for c in kids {
+                let cidx = c.index()
+                if cidx >= blocks.len() || blocks[cidx].style.position == .Absolute || blocks[cidx].style.position == .Fixed { continue }
+                if rem == 0 { hide_clamped_inflow_subtree(mut blocks, c); did_clamp = true; continue }
+                if apply_horiz_line_clamp_walk(mut blocks, c, false, mut rem, mut did_clamp, mut last_para) is .Some(v) { last_end = .Some(v) }
+            }
+            if !is_root && did_clamp && last_end is .Some(ey) {
+                let st = blocks[idx].style
+                blocks[idx].rect.height = f32_max(ey - blocks[idx].rect.y + style_border_bottom(st) + f32_max(st.padding.bottom, 0.0), 0.0)
+                return .Some(blocks[idx].rect.y + blocks[idx].rect.height)
+            }
+            last_end
+        }
+        _ => .Some(blocks[idx].rect.y + blocks[idx].rect.height)
+    }
+}
+
+priv fn apply_horiz_line_clamp(
+    mut blocks: Vec<BlockNode>, bid: BlockId, line_clamp: u32, no_ellipsis: bool, content_y: f32, cur_h: f32,
+    metrics: FontMetricsSpec, mut measurer: TextMeasurer,
+) -> f32 {
+    let rem = line_clamp
+    let did_clamp = false
+    let last_para: Option<BlockId> = .None
+    let end_opt = apply_horiz_line_clamp_walk(mut blocks, bid, true, mut rem, mut did_clamp, mut last_para)
+    if did_clamp && !no_ellipsis && last_para is .Some(pbid) { append_ellipsis_to_paragraph_last_line(mut blocks, pbid, metrics, mut measurer) }
+    if did_clamp && end_opt is .Some(cend) {
+        let clamped_h = f32_max(cend - content_y, 0.0)
+        if clamped_h < cur_h { return clamped_h }
+    }
+    cur_h
+}
+
+priv fn collapse_sr_only_subtree(mut blocks: Vec<BlockNode>, bid: BlockId, x: f32, y: f32, w: f32, h: f32) {
+    let idx = bid.index()
+    blocks[idx].rect = Rect { x, y, width: w, height: f32_max(h, 1.0) }
+    blocks[idx].lines = []; blocks[idx].link_boxes = []; blocks[idx].inline_bg_boxes = []
+    let kids: Vec<BlockId> = match blocks[idx].kind { .Container { children } | .FlexRow { children } => children.clone(), _ => [] }
+    for c in kids { collapse_sr_only_subtree(mut blocks, c, x, y, w, h) }
+}
+
+priv fn subtree_has_pct_height(blocks: Vec<BlockNode>, extras: LayoutExtras, bid: BlockId) -> bool {
+    subtree_has_pct_height_depth(blocks, extras, bid, 0)
+}
+
+priv fn subtree_has_pct_height_depth(blocks: Vec<BlockNode>, extras: LayoutExtras, bid: BlockId, depth: u32) -> bool {
+    if depth >= 8 { return false }
+    match blocks[bid.index()].kind {
+        .Container { children } | .FlexRow { children } => {
+            for c in children {
+                let ci = c.index()
+                let cst = blocks[ci].style
+                let cex = get_layout_extra(extras, blocks[ci].dom_id)
+                if cst.height_mode == .Percent || cst.height_percent.is_some() || cex.min_height_pct.is_some()
+                    || cex.max_height_pct.is_some() || cex.top_pct.is_some() || cex.bottom_pct.is_some() || cex.height_stretch
+                    || subtree_has_pct_height_depth(blocks, extras, c, depth + 1) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn solve_block_at_opts(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, bid: BlockId, x: f32, box_y: f32,
+    avail_width: f32, forced_width: Option<f32>, forced_height: Option<f32>, cb_w: f32, cb_h: Option<f32>,
+    metrics: FontMetricsSpec, mut cache: Cache, mut abs_queue: Vec<DeferredPos>, mut fixed_queue: Vec<DeferredPos>,
+) -> BlockSolveResult {
+    solve_block_at_opts_ex(mut blocks, dom, extras, bid, x, box_y, avail_width, forced_width, forced_height, cb_w, cb_h, false, metrics, mut cache, mut abs_queue, mut fixed_queue)
+}
+
+priv fn solve_block_at_opts_ex(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, bid: BlockId, x: f32, box_y: f32,
+    avail_width: f32, forced_width: Option<f32>, forced_height: Option<f32>, cb_w: f32, cb_h: Option<f32>,
+    is_bfc: bool, metrics: FontMetricsSpec, mut cache: Cache, mut abs_queue: Vec<DeferredPos>,
+    mut fixed_queue: Vec<DeferredPos>, cb_is_vert: bool = false,
+) -> BlockSolveResult {
+    solve_block_at_opts_core(mut blocks, dom, extras, bid, x, box_y, avail_width, forced_width, forced_height, true, cb_w, cb_h, is_bfc, metrics, mut cache, mut abs_queue, mut fixed_queue, cb_is_vert)
+}
+
+priv fn resolve_block_edge_val(
+    extras: LayoutExtras, ex_slot: u32, slot_id: u8, pct_opt: Option<f32>, base: f32, font_size: f32, cur: f32, clamp_nonneg: bool,
+) -> f32 {
+    let raw = if ex_slot > 0 && eval_ex_math(extras, ex_slot, slot_id, .Some(base), font_size) is .Some(v) { v }
+    else if pct_opt is .Some(p) { base * p / 100.0 }
+    else { return cur }
+    if clamp_nonneg { f32_max(raw, 0.0) } else { raw }
+}
+
+priv fn resolve_block_style_edges(
+    extras: LayoutExtras, ex_slot: u32, extra: LayoutExtra, is_table: bool, cb_w: f32,
+    cb_h: Option<f32>, cb_is_vert: bool, mut st: css.ComputedStyle,
+) -> (f32, f32, f32, f32) {
+    let pad_pct_base = if cb_is_vert { match cb_h { .Some(ch) => if ch < 0.0 { 0.0 - ch } else { ch }, .None => 0.0 } } else { cb_w }
+    let fs = st.font_size
+    st.margin.left = resolve_block_edge_val(extras, ex_slot, 11, extra.margin_left_pct, pad_pct_base, fs, st.margin.left, false)
+    st.margin.right = resolve_block_edge_val(extras, ex_slot, 9, extra.margin_right_pct, pad_pct_base, fs, st.margin.right, false)
+    st.margin.top = resolve_block_edge_val(extras, ex_slot, 8, extra.margin_top_pct, pad_pct_base, fs, st.margin.top, false)
+    st.margin.bottom = resolve_block_edge_val(extras, ex_slot, 10, extra.margin_bottom_pct, pad_pct_base, fs, st.margin.bottom, false)
+    st.padding.left = resolve_block_edge_val(extras, ex_slot, 15, extra.padding_left_pct, pad_pct_base, fs, st.padding.left, true)
+    st.padding.right = resolve_block_edge_val(extras, ex_slot, 13, extra.padding_right_pct, pad_pct_base, fs, st.padding.right, true)
+    st.padding.top = resolve_block_edge_val(extras, ex_slot, 12, extra.padding_top_pct, pad_pct_base, fs, st.padding.top, true)
+    st.padding.bottom = resolve_block_edge_val(extras, ex_slot, 14, extra.padding_bottom_pct, pad_pct_base, fs, st.padding.bottom, true)
+    let bc_half_w = is_table && st.border_collapse && (st.width.is_some() || st.width_mode == .Percent)
+    let bc_half_h = is_table && st.border_collapse && (st.height.is_some() || st.height_mode == .Percent)
+    let bl = if bc_half_w { style_border_left(st) * 0.5 } else { style_border_left(st) }
+    let br = if bc_half_w { style_border_right(st) * 0.5 } else { style_border_right(st) }
+    let bt = if bc_half_h { style_border_top(st) * 0.5 } else { style_border_top(st) }
+    let bb = if bc_half_h { style_border_bottom(st) * 0.5 } else { style_border_bottom(st) }
+    if is_table && st.border_collapse { st.padding.left = 0.0; st.padding.right = 0.0; st.padding.top = 0.0; st.padding.bottom = 0.0 }
+    (bl, br, bt, bb)
+}
+
+priv fn compute_block_calc_size_w_bases(
+    blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, bid: BlockId, st: css.ComputedStyle,
+    is_bb: bool, is_stf_box: bool, h_extras: f32, max_box_w: f32, table_fixed_min_opt: Option<f32>,
+    blk_w_cs: bool, metrics: FontMetricsSpec, mut cache: Cache,
+) -> (f32, f32, f32, f32, f32) {
+    let stretch_b = f32_max(max_box_w - (if is_bb { 0.0 } else { h_extras }), 0.0)
+    let sz_ex_w: f32 = if is_bb { h_extras } else { 0.0 }
+    let (c_min, c_max) = if table_fixed_min_opt is .Some(fmw) && blk_w_cs { (fmw, fmw) }
+    else {
+        let iw_c = measure_intrinsic_widths_opts(blocks, dom, extras, bid, metrics, true, true, mut cache)
+        (f32_max(iw_c.min_w - st.margin.left - st.margin.right - h_extras, 0.0), f32_max(iw_c.max_w - st.margin.left - st.margin.right - h_extras, 0.0))
+    }
+    let c_fit = f32_min(c_max, f32_max(c_min, f32_max(max_box_w - h_extras, 0.0)))
+    let fit_b = c_fit + sz_ex_w
+    (if is_stf_box { fit_b } else { stretch_b }, c_min + sz_ex_w, c_max + sz_ex_w, fit_b, stretch_b)
+}
+
+priv fn resolve_block_w_math(
+    extras: LayoutExtras, ex_slot: u32, fs: f32, cb_w: f32, w_cs: bool, mn_cs: bool, mx_cs: bool,
+    cs_a: f32, cs_mn: f32, cs_mx: f32, cs_f: f32, cs_s: f32,
+) -> (Option<f32>, Option<f32>, Option<f32>) {
+    if ex_slot == 0 { return (.None, .None, .None) }
+    let ew = if w_cs { eval_ex_calc_size(extras, ex_slot, 1, .Some(cb_w), fs, .Some(cs_a), .Some(cs_mn), .Some(cs_mx), .Some(cs_f), .Some(cs_s)) } else { eval_ex_math(extras, ex_slot, 1, .Some(cb_w), fs) }
+    let emn = if mn_cs { eval_ex_calc_size(extras, ex_slot, 2, .Some(cb_w), fs, .Some(0.0), .Some(cs_mn), .Some(cs_mx), .Some(cs_f), .Some(cs_s)) } else { eval_ex_math(extras, ex_slot, 2, .Some(cb_w), fs) }
+    let emx = if mx_cs { eval_ex_calc_size(extras, ex_slot, 3, .Some(cb_w), fs, .None, .Some(cs_mn), .Some(cs_mx), .Some(cs_f), .Some(cs_s)) } else { eval_ex_math(extras, ex_slot, 3, .Some(cb_w), fs) }
+    (ew, emn, emx)
+}
+
+priv fn resolve_block_h_math(
+    b: BlockNode, extras: LayoutExtras, ex_slot: u32, fs: f32, is_bb: bool, v_extras: f32,
+    cb_h: Option<f32>, h_cs: bool, mn_cs: bool, mx_cs: bool,
+) -> (Option<f32>, Option<f32>, Option<f32>) {
+    if ex_slot == 0 { return (.None, .None, .None) }
+    let eh: Option<f32> = if h_cs {
+        if b.image is .Some(img_h) {
+            let hb = img_h.height + (if is_bb { v_extras } else { 0.0 })
+            eval_ex_calc_size(extras, ex_slot, 4, cb_h, fs, .Some(hb), .Some(hb), .Some(hb), .Some(hb), .None)
+        } else { .None }
+    } else { eval_ex_math(extras, ex_slot, 4, cb_h, fs) }
+    let emn = if mn_cs { eval_ex_calc_size(extras, ex_slot, 5, cb_h, fs, .Some(0.0), .None, .None, .None, .None) } else { eval_ex_math(extras, ex_slot, 5, cb_h, fs) }
+    let emx: Option<f32> = if mx_cs { .None } else { eval_ex_math(extras, ex_slot, 6, cb_h, fs) }
+    (eh, emn, emx)
+}
+
+priv fn resolve_block_sizing_specs(
+    blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, bid: BlockId, dom_id: web_html.NodeId,
+    st: css.ComputedStyle, extra: LayoutExtra, is_table: bool, is_button: bool, is_bb: bool,
+    h_extras: f32, v_extras: f32, max_box_w: f32, cb_w: f32, cb_h: Option<f32>,
+    metrics: FontMetricsSpec, mut cache: Cache,
+) -> BlockSizingSpecs {
+    let idx = bid.index()
+    let ex_slot = extra.str_slot
+    let wf: Option<f32> = if ex_slot > 0 { eval_ex_fit(extras, ex_slot, 1, .Some(cb_w), st.font_size) } else { .None }
+    let mnwf: Option<f32> = if ex_slot > 0 { eval_ex_fit(extras, ex_slot, 2, .Some(cb_w), st.font_size) } else { .None }
+    let mxwf: Option<f32> = if ex_slot > 0 { eval_ex_fit(extras, ex_slot, 3, .Some(cb_w), st.font_size) } else { .None }
+    let eff_w_intrinsic = match wf { .Some(px) => IntrinsicSize.FitContentPx(px), .None => size_mode_to_intrinsic(st.width_mode, st.fit_content_width, st.width_percent) }
+    let eff_min_w_intrinsic = match mnwf { .Some(px) => IntrinsicSize.FitContentPx(px), .None => size_mode_to_intrinsic(st.min_width_mode, .None, .None) }
+    let eff_max_w_intrinsic = match mxwf { .Some(px) => IntrinsicSize.FitContentPx(px), .None => size_mode_to_intrinsic(st.max_width_mode, extra.max_width_fit_limit, extra.max_width_fit_pct) }
+    let (blk_w_cs, blk_minw_cs, blk_maxw_cs) = (ex_slot > 0 && ex_math_is_calc_size(extras, ex_slot, 1), ex_slot > 0 && ex_math_is_calc_size(extras, ex_slot, 2), ex_slot > 0 && ex_math_is_calc_size(extras, ex_slot, 3))
+    let (blk_h_cs, blk_minh_cs, blk_maxh_cs) = (ex_slot > 0 && ex_math_is_calc_size(extras, ex_slot, 4), ex_slot > 0 && ex_math_is_calc_size(extras, ex_slot, 5), ex_slot > 0 && ex_math_is_calc_size(extras, ex_slot, 6))
+    let is_inline_blk_stf = extra.display_inline_block
+    let is_stf_box = extra.display_inline_grid || st.inline_grid || st.inline_flex || is_inline_blk_stf || is_button || blocks[idx].image.is_some() || blocks[idx].form_control.is_some()
+    let table_fixed_min_opt: Option<f32> = if is_table && st.writing_mode == .HorizontalTb && st.table_layout_fixed && (blk_w_cs || (eff_w_intrinsic != .None && eff_w_intrinsic != .MaxContent)) {
+        let tkids: Vec<BlockId> = match blocks[idx].kind { .Container { children } | .FlexRow { children } => children.clone(), _ => [] }
+        .Some(measure_table_fixed_min_width(blocks, dom, extras, bid, dom_id, blocks[idx].tag, st, extra, tkids))
+    } else { .None }
+    let (cs_a, cs_mn, cs_mx, cs_f, cs_s) = if blk_w_cs || blk_minw_cs || blk_maxw_cs {
+        compute_block_calc_size_w_bases(blocks, dom, extras, bid, st, is_bb, is_stf_box, h_extras, max_box_w, table_fixed_min_opt, blk_w_cs, metrics, mut cache)
+    } else {
+        let sb = f32_max(max_box_w - (if is_bb { 0.0 } else { h_extras }), 0.0)
+        (sb, 0.0f32, 0.0f32, 0.0f32, sb)
+    }
+    let (eff_w_math, eff_min_w_math, eff_max_w_math) = resolve_block_w_math(extras, ex_slot, st.font_size, cb_w, blk_w_cs, blk_minw_cs, blk_maxw_cs, cs_a, cs_mn, cs_mx, cs_f, cs_s)
+    let (eff_h_math, eff_min_h_math, eff_max_h_math) = resolve_block_h_math(blocks[idx], extras, ex_slot, st.font_size, is_bb, v_extras, cb_h, blk_h_cs, blk_minh_cs, blk_maxh_cs)
+    let eff_max_w_pct: Option<f32> = if extra.max_width_pct.is_some() { extra.max_width_pct } else if st.max_width_mode == .Percent { .Some(100.0) } else { .None }
+    BlockSizingSpecs {
+        eff_w_intrinsic, eff_max_w_intrinsic, eff_min_w_intrinsic,
+        eff_min_h_intrinsic: size_mode_to_intrinsic(st.min_height_mode, .None, .None),
+        eff_max_h_intrinsic: size_mode_to_intrinsic(st.max_height_mode, .None, .None),
+        blk_w_cs, blk_h_cs, blk_minh_cs, blk_maxh_cs, table_fixed_min_opt,
+        eff_w_math, eff_min_w_math, eff_max_w_math, eff_h_math, eff_min_h_math, eff_max_h_math,
+        eff_w_pct: style_width_pct(st), eff_max_w_pct, eff_h_pct: style_height_pct(st),
+        is_inline_blk_stf, auto_ml: st.margin_left_auto || extra.margin_left_auto, auto_mr: st.margin_right_auto || extra.margin_right_auto,
+    }
+}
+
+priv fn clamp_block_box_width_bounds(
+    blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, bid: BlockId, st: css.ComputedStyle,
+    extra: LayoutExtra, sz: BlockSizingSpecs, is_bb: bool, h_extras: f32,
+    avail_width: f32, cb_w: f32, init_w: f32, metrics: FontMetricsSpec, mut cache: Cache,
+) -> f32 {
+    let w_val = init_w
+    if sz.eff_max_w_math is .Some(mw) { w_val = f32_min(w_val, resolve_box_w_fast(is_bb, h_extras, f32_max(mw, 0.0))) }
+    else if st.max_width is .Some(mw) { w_val = f32_min(w_val, resolve_box_w_fast(is_bb, h_extras, mw)) }
+    else if sz.eff_max_w_pct is .Some(mwp) { w_val = f32_min(w_val, resolve_box_w_fast(is_bb, h_extras, f32_max(cb_w * mwp / 100.0, 0.0))) }
+    else if sz.eff_max_w_intrinsic != .None {
+        if resolve_intrinsic_box_width(blocks, dom, extras, bid, sz.eff_max_w_intrinsic, avail_width, metrics, mut cache) is .Some(iw) { w_val = f32_min(w_val, iw) }
+    }
+    if sz.eff_min_w_math is .Some(mnw) { w_val = f32_max(w_val, resolve_box_w_fast(is_bb, h_extras, f32_max(mnw, 0.0))) }
+    else if st.min_width is .Some(mnw) { w_val = f32_max(w_val, resolve_box_w_fast(is_bb, h_extras, mnw)) }
+    else if extra.min_width_pct is .Some(mnp) { w_val = f32_max(w_val, resolve_box_w_fast(is_bb, h_extras, f32_max(cb_w * mnp / 100.0, 0.0))) }
+    else if sz.eff_min_w_intrinsic != .None {
+        if resolve_intrinsic_box_width(blocks, dom, extras, bid, sz.eff_min_w_intrinsic, avail_width, metrics, mut cache) is .Some(iw) { w_val = f32_max(w_val, iw) }
+    }
+    w_val
+}
+
+priv fn resolve_block_box_width(
+    blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, bid: BlockId, dom_id: web_html.NodeId,
+    st: css.ComputedStyle, extra: LayoutExtra, sz: BlockSizingSpecs, is_table: bool, is_button: bool, is_bb: bool,
+    h_extras: f32, avail_width: f32, max_box_w: f32, forced_width: Option<f32>, cb_w: f32,
+    metrics: FontMetricsSpec, mut cache: Cache,
+) -> f32 {
+    if forced_width is .Some(fw) {
+        return if st.position == .Absolute || st.position == .Fixed { f32_max(fw, h_extras) } else { f32_max(fw, 0.0) }
+    }
+    let idx = bid.index()
+    let w_val = f32_max(max_box_w, 0.0)
+    let is_css_table_box = st.table_display == .Table || st.table_display == .InlineTable
+    let (table_min_b, table_max_b, measured_table_iw) = if is_table && st.writing_mode == .HorizontalTb && (is_css_table_box || extras.keep_all_elements) {
+        if block_size_containment_applies(st, extra) && (extra.contain.size || extra.contain.inline_size) { (h_extras, h_extras, true) }
+        else {
+            let tkids: Vec<BlockId> = match blocks[idx].kind { .Container { children } | .FlexRow { children } => children.clone(), _ => [] }
+            let tiw = measure_table_intrinsic_widths(blocks, dom, extras, bid, dom_id, blocks[idx].tag, st, extra, tkids, metrics, mut cache)
+            (tiw.min_w + h_extras, tiw.max_w + h_extras, true)
+        }
+    } else { (0.0f32, 0.0f32, false) }
+    if sz.eff_w_math is .Some(wm) { w_val = resolve_box_w_fast(is_bb, h_extras, f32_max(wm, 0.0)) }
+    else if st.width is .Some(w) { w_val = resolve_box_w_fast(is_bb, h_extras, f32_max(w, 0.0)) }
+    else if sz.eff_w_intrinsic != .None {
+        if sz.table_fixed_min_opt is .Some(fmw) { w_val = fmw + h_extras }
+        else if resolve_intrinsic_box_width(blocks, dom, extras, bid, sz.eff_w_intrinsic, avail_width, metrics, mut cache) is .Some(iw) { w_val = iw }
+    } else if sz.eff_w_pct is .Some(wp) { w_val = resolve_box_w_fast(is_bb, h_extras, f32_max(cb_w * wp / 100.0, 0.0)) }
+    else if extra.width_stretch { w_val = max_box_w }
+    else if is_table && st.writing_mode == .HorizontalTb && (st.table_display == .InlineTable || extras.keep_all_elements) {
+        w_val = f32_max(table_min_b, f32_min(table_max_b, max_box_w))
+    } else if extra.display_inline_grid || st.inline_grid || st.inline_flex || sz.is_inline_blk_stf || is_button {
+        if resolve_intrinsic_box_width(blocks, dom, extras, bid, .FitContent, avail_width, metrics, mut cache) is .Some(iw) { w_val = iw }
+    }
+    w_val = clamp_block_box_width_bounds(blocks, dom, extras, bid, st, extra, sz, is_bb, h_extras, avail_width, cb_w, w_val, metrics, mut cache)
+    if measured_table_iw && is_css_table_box && !st.table_layout_fixed { w_val = f32_max(w_val, table_min_b) }
+    f32_max(w_val, h_extras)
+}
+
+priv fn resolve_block_eff_height_px(
+    st: css.ComputedStyle, extra: LayoutExtra, eff_h_math: Option<f32>, eff_h_pct: Option<f32>,
+    real_cb_h_opt: Option<f32>, abs_cb_h_opt: Option<f32>, table_intrinsic_pct_mode: bool, is_non_replaced: bool,
+) -> (Option<f32>, bool) {
+    if eff_h_math is .Some(hm) { return (.Some(f32_max(hm, 0.0)), false) }
+    if st.height is .Some(h) { return (.Some(h), false) }
+    if extra.height_stretch {
+        return match real_cb_h_opt { .Some(ch) => (.Some(f32_max(ch - st.margin.top - st.margin.bottom, 0.0)), true), .None => (.None, false) }
+    }
+    let .Some(hp) = eff_h_pct else { return (.None, false) }
+    if abs_cb_h_opt is .Some(ch) && ch >= 0.0 { return (.Some(ch * hp / 100.0), false) }
+    if table_intrinsic_pct_mode && is_non_replaced && (st.overflow == .Auto || st.overflow == .Scroll) { return (.Some(0.0), false) }
+    (.None, false)
+}
+
+priv fn resolve_block_height_bound_px(math_opt: Option<f32>, px_opt: Option<f32>, pct_opt: Option<f32>, abs_cb_h_opt: Option<f32>) -> Option<f32> {
+    if math_opt is .Some(m) { return .Some(f32_max(m, 0.0)) }
+    if px_opt is .Some(m) { return .Some(m) }
+    if pct_opt is .Some(p) && abs_cb_h_opt is .Some(ch) && ch > 0.0 { return .Some(ch * p / 100.0) }
+    .None
+}
+
+priv fn clamp_block_aspect_or_vert_width(
+    raw_w: f32, st: css.ComputedStyle, eff_max_w_math: Option<f32>, eff_min_w_math: Option<f32>, is_bb: bool, h_extras: f32,
+) -> f32 {
+    let cw = raw_w
+    if eff_max_w_math is .Some(mw) { cw = f32_min(cw, resolve_box_w_fast(is_bb, h_extras, f32_max(mw, 0.0))) }
+    else if st.max_width is .Some(mw) { cw = f32_min(cw, resolve_box_w_fast(is_bb, h_extras, mw)) }
+    if eff_min_w_math is .Some(mnw) { cw = f32_max(cw, resolve_box_w_fast(is_bb, h_extras, f32_max(mnw, 0.0))) }
+    else if st.min_width is .Some(mnw) { cw = f32_max(cw, resolve_box_w_fast(is_bb, h_extras, mnw)) }
+    cw
+}
+
+priv fn resolve_block_target_heights(
+    st: css.ComputedStyle, is_bb: bool, is_canvas: bool, is_table_cell_box: bool, is_grid: bool, is_table: bool,
+    is_inline_row: bool, is_quirks_mode: bool, table_intrinsic_pct_mode: bool, has_def_width_spec: bool,
+    box_w: f32, v_extras: f32, eff_height_px: Option<f32>, eff_height_is_border_box: bool,
+    eff_min_height_px: Option<f32>, eff_min_h_intrinsic: IntrinsicSize, forced_height: Option<f32>,
+    forced_h_definite: bool, cb_h: Option<f32>, abs_cb_h_opt: Option<f32>,
+) -> (f32, f32, Option<f32>, Option<f32>) {
+    let target_outer_h: f32 = 0.0
+    let definite_outer_h: Option<f32> = .None
+    if eff_height_px is .Some(h) && h >= 0.0 {
+        let rh = if eff_height_is_border_box { h } else { resolve_box_h_fast(is_bb, v_extras, h) }
+        target_outer_h = f32_max(target_outer_h, rh); definite_outer_h = .Some(rh)
+    } else if st.aspect_ratio is .Some(ar) && (!is_canvas || has_def_width_spec) && ar > 0.0 {
+        let rh = resolve_box_h_fast(is_bb, v_extras, box_w / ar)
+        target_outer_h = f32_max(target_outer_h, rh); definite_outer_h = .Some(rh)
+    }
+    if forced_height is .Some(fh) {
+        let cfh = f32_max(fh, 0.0)
+        target_outer_h = cfh
+        let is_zero_auto = cfh <= 0.0 && st.flex_basis.is_some() && st.height.is_none()
+            && (eff_min_h_intrinsic != .None || (st.min_height.is_none() && st.min_height_mode == .Auto && st.overflow == .Visible))
+        definite_outer_h = if forced_h_definite && !is_zero_auto { .Some(cfh) } else { .None }
+    }
+    if eff_min_height_px is .Some(mh) && mh > 0.0 { target_outer_h = f32_max(target_outer_h, resolve_box_h_fast(is_bb, v_extras, mh)) }
+    let definite_inner_h: Option<f32> = if is_table_cell_box && table_intrinsic_pct_mode { .None }
+    else { match definite_outer_h { .Some(dh) => .Some(f32_max(dh - v_extras, 0.0)), .None => .None } }
+    let child_cb_h: Option<f32> = match definite_inner_h {
+        .Some(dih) => .Some(dih)
+        .None => if st.display == .Inline { cb_h }
+        else if is_quirks_mode && !is_grid && !is_table && (st.display != .Flex || is_inline_row) {
+            match abs_cb_h_opt { .Some(ach) => .Some(0.0 - ach), .None => .None }
+        } else { .None }
+    }
+    (target_outer_h, f32_max(target_outer_h - v_extras, 0.0), definite_inner_h, child_cb_h)
+}
+
+priv fn img_content_bound(math_v: Option<f32>, st_v: Option<f32>, pct_v: Option<f32>, cb_w: f32, is_bb: bool, extras_dim: f32) -> Option<f32> {
+    let raw: Option<f32> = if math_v is .Some(v) && v >= 0.0 { .Some(v) }
+    else if st_v is .Some(v) && v >= 0.0 { .Some(v) }
+    else if pct_v is .Some(p) && p >= 0.0 { .Some(cb_w * p / 100.0) }
+    else { .None }
+    match raw { .Some(v) => .Some(f32_max(resolve_box_w_fast(is_bb, extras_dim, v) - extras_dim, 0.0)), .None => .None }
+}
+
+priv fn img_ar_width(st: css.ComputedStyle, img: ImageMeta, img_has_ar: bool, draw_h: f32, cur_w: f32) -> f32 {
+    if st.aspect_ratio is .Some(ar) && ar > 0.0 { draw_h * ar }
+    else if img_has_ar && img.height > 0.0 { img.width * (draw_h / img.height) }
+    else { cur_w }
+}
+
+priv fn clamp_image_auto_width_bound(
+    is_max: bool, math_v: Option<f32>, st_v: Option<f32>, img_has_ar: bool, has_exp_h_img: bool,
+    is_bb: bool, h_extras: f32, mut draw_w: f32, mut draw_h: f32,
+) {
+    let .Some(lim) = img_content_bound(math_v, st_v, .None, 0.0, is_bb, h_extras) else { return }
+    if (is_max && draw_w > lim) || (!is_max && draw_w < lim) {
+        if !has_exp_h_img && img_has_ar && draw_w > 0.0 { draw_h = draw_h * (lim / draw_w) }
+        draw_w = lim
+    }
+}
+
+priv fn clamp_image_explicit_bounds(
+    img: ImageMeta, img_has_ar: bool, has_exp_w: bool, has_exp_h: bool, st: css.ComputedStyle, sz: BlockSizingSpecs,
+    is_bb: bool, h_extras: f32, v_extras: f32, eff_min_height_px: Option<f32>, eff_max_height_px: Option<f32>,
+    mut draw_w: f32, mut draw_h: f32,
+) {
+    if !has_exp_h {
+        if eff_max_height_px is .Some(mxh) && mxh >= 0.0 { draw_h = f32_min(draw_h, f32_max(resolve_box_h_fast(is_bb, v_extras, mxh) - v_extras, 0.0)) }
+        if eff_min_height_px is .Some(mnh) && mnh >= 0.0 { draw_h = f32_max(draw_h, f32_max(resolve_box_h_fast(is_bb, v_extras, mnh) - v_extras, 0.0)) }
+        if !has_exp_w && (eff_max_height_px.is_some() || eff_min_height_px.is_some()) { draw_w = img_ar_width(st, img, img_has_ar, draw_h, draw_w) }
+    } else if !has_exp_w { draw_w = img_ar_width(st, img, img_has_ar, draw_h, draw_w) }
+    if !has_exp_w {
+        clamp_image_auto_width_bound(true, sz.eff_max_w_math, st.max_width, img_has_ar, has_exp_h, is_bb, h_extras, mut draw_w, mut draw_h)
+        clamp_image_auto_width_bound(false, sz.eff_min_w_math, st.min_width, img_has_ar, has_exp_h, is_bb, h_extras, mut draw_w, mut draw_h)
+    }
+}
+
+priv fn layout_image_block(
+    img: ImageMeta, img_has_ar: bool, st: css.ComputedStyle, extra: LayoutExtra, sz: BlockSizingSpecs,
+    is_bb: bool, keep_all_elements: bool, h_extras: f32, v_extras: f32, inner_w: f32, max_box_w: f32, cb_w: f32,
+    forced_width: Option<f32>, forced_height: Option<f32>, eff_height_px: Option<f32>,
+    eff_min_height_px: Option<f32>, eff_max_height_px: Option<f32>, mut box_w: f32,
+) -> f32 {
+    let has_exp_w = forced_width.is_some() || st.width.is_some() || sz.eff_w_math.is_some() || sz.eff_w_pct.is_some()
+    let has_exp_h = forced_height.is_some() || eff_height_px.is_some()
+    let draw_w = if forced_width is .Some(fw) { f32_max(fw - h_extras, 0.0) } else if has_exp_w { inner_w } else { img.width }
+    let draw_h = if forced_height is .Some(fh) { f32_max(fh - v_extras, 0.0) }
+    else if eff_height_px is .Some(eh) { f32_max(resolve_box_h_fast(is_bb, v_extras, eh) - v_extras, 0.0) }
+    else if has_exp_w && st.aspect_ratio is .Some(ar) && ar > 0.0 { draw_w / ar }
+    else if has_exp_w && img_has_ar && img.width > 0.0 { img.height * (draw_w / img.width) }
+    else { img.height }
+    if !has_exp_w && has_exp_h { draw_w = img_ar_width(st, img, img_has_ar, draw_h, draw_w) }
+    if !has_exp_w && !has_exp_h && img_has_ar {
+        let min_wc = img_content_bound(sz.eff_min_w_math, st.min_width, extra.min_width_pct, cb_w, is_bb, h_extras)
+        let max_wc = img_content_bound(sz.eff_max_w_math, st.max_width, sz.eff_max_w_pct, cb_w, is_bb, h_extras)
+        let min_hc = img_content_bound(.None, eff_min_height_px, .None, 0.0, is_bb, v_extras)
+        let max_hc = img_content_bound(.None, eff_max_height_px, .None, 0.0, is_bb, v_extras)
+        let (rw, rh) = resolve_replaced_aspect_constraints(draw_w, draw_h, min_wc, max_wc, min_hc, max_hc)
+        draw_w = rw; draw_h = rh
+    } else {
+        clamp_image_explicit_bounds(img, img_has_ar, has_exp_w, has_exp_h, st, sz, is_bb, h_extras, v_extras, eff_min_height_px, eff_max_height_px, mut draw_w, mut draw_h)
+    }
+    if !keep_all_elements && forced_width.is_none() && draw_w > inner_w && draw_w > 0.0 {
+        if !has_exp_h && img_has_ar { draw_h = draw_h * (inner_w / draw_w) }
+        draw_w = inner_w
+    }
+    if !has_exp_w { box_w = if keep_all_elements { draw_w + h_extras } else { f32_min(f32_max(max_box_w, 1.0), draw_w + h_extras) } }
+    f32_max(draw_h, 0.0)
+}
+
+priv fn layout_svg_or_canvas_block(
+    dom: web_html.Arena, dom_id: web_html.NodeId, has_svg: bool, is_canvas: bool, canvas_w: f32, canvas_h: f32,
+    st: css.ComputedStyle, eff_w_pct: Option<f32>, is_bb: bool, h_extras: f32, v_extras: f32, max_box_w: f32, cb_w: f32,
+    forced_width: Option<f32>, forced_height: Option<f32>, eff_height_px: Option<f32>, mut box_w: f32,
+) -> f32 {
+    let max_inner_w = f32_max(f32_max(max_box_w, 1.0) - h_extras, 1.0)
+    if st.max_width is .Some(mw) && mw > 0.0 { max_inner_w = f32_min(max_inner_w, f32_max(resolve_box_w_fast(is_bb, h_extras, mw) - h_extras, 1.0)) }
+    let draw_w = if forced_width is .Some(fw) { f32_max(fw - h_extras, 1.0) }
+    else if st.width is .Some(sw) { sw }
+    else if eff_w_pct is .Some(wp) { f32_max(cb_w * wp / 100.0, 1.0) }
+    else if is_canvas && canvas_w > 0.0 { canvas_w } else { 300.0 }
+    let draw_h = if forced_height is .Some(fh) { f32_max(fh - v_extras, 1.0) }
+    else if eff_height_px is .Some(eh) { eh }
+    else if st.aspect_ratio is .Some(ar) && ar > 0.0 { draw_w / ar }
+    else if has_svg {
+        let vb_opt: Option<SvgSize> = match dom.get_element_attr(dom_id, "viewBox") { .Some(rv) => parse_svg_viewbox(rv), .None => .None }
+        match vb_opt {
+            .Some(vb) if vb.width > 0.0 && vb.height > 0.0 => draw_w * (vb.height / vb.width)
+            _ => 150.0
+        }
+    } else if is_canvas && canvas_h > 0.0 { canvas_h } else { 150.0 }
+    if forced_width.is_none() && draw_w > max_inner_w && draw_w > 0.0 {
+        if forced_height.is_none() && eff_height_px.is_none() { draw_h = draw_h * (max_inner_w / draw_w) }
+        draw_w = max_inner_w
+    }
+    if forced_width.is_none() { box_w = f32_min(f32_max(max_box_w, 1.0), draw_w + h_extras) }
+    f32_max(draw_h, 1.0)
+}
+
+priv fn layout_form_control_block(
+    dom: web_html.Arena, dom_id: web_html.NodeId, fc: FormControlMeta, st: css.ComputedStyle, kind: BlockKind,
+    sz: BlockSizingSpecs, h_extras: f32, max_box_w: f32, forced_width: Option<f32>, metrics: FontMetricsSpec,
+    mut measurer: TextMeasurer, mut box_w: f32,
+) -> f32 {
+    let line_h = resolved_line_height(st.font_size, st.line_height, metrics, st.has_author_line_height)
+    let fc_pref_w = form_control_intrinsic_width(dom, dom_id, fc, st, kind, metrics, mut measurer)
+    let fc_has_exp_w = forced_width.is_some() || st.width.is_some() || sz.eff_w_pct.is_some() || sz.eff_w_math.is_some()
+    if fc.tag == "input" && (fc.input_type == "checkbox" || fc.input_type == "radio") {
+        let s = f32_max(st.font_size + 4.0, 20.0)
+        if !fc_has_exp_w { box_w = f32_min(f32_max(max_box_w, 1.0), s + h_extras) }
+        return s
+    }
+    if !fc_has_exp_w { box_w = f32_min(f32_max(max_box_w, 1.0), fc_pref_w + h_extras) }
+    if fc.tag == "textarea" { line_h * 3.0 + 12.0 } else { f32_max(line_h + 8.0, 32.0) }
+}
+
+priv fn layout_vert_paragraph_block(
+    mut blocks: Vec<BlockNode>, idx: u64, st: css.ComputedStyle, base_bold: bool, has_def_width_spec: bool,
+    sz: BlockSizingSpecs, is_bb: bool, content_y: f32, metrics: FontMetricsSpec, mut measurer: TextMeasurer, mut g: BlockGeomState,
+) -> f32 {
+    let v_res: (Vec<LineBox>, f32, f32) = match blocks[idx].kind {
+        .Paragraph { text, runs, .. } => {
+            let base_style = TextMeasureStyle { font_size: st.font_size, bold: base_bold, italic: st.italic, monospace: st.monospace, font_family: st.font_family.clone() }
+            let lh = st.font_size * st.line_height
+            let (n, pos, max_inline): (u64, u64, f32) = (text.len(), 0, 0.0)
+            let vlines: Vec<LineBox> = []
+            while pos <= n {
+                let end = pos
+                while end < n && text.byte(end) != '\n' { end += 1 }
+                let seg_len = measure_runs_range_width_with(mut measurer, text, runs, pos, end, base_style, metrics)
+                if seg_len > max_inline { max_inline = seg_len }
+                vlines.push(LineBox { y: content_y, height: seg_len, width: lh, start: pos, end })
+                if end >= n { break }
+                pos = end + 1
+            }
+            (vlines, f32_max(vlines.len().to_f32() * lh, 0.0), max_inline)
+        }
+        _ => ([], 0.0, 0.0)
+    }
+    blocks[idx].lines = move v_res.0; blocks[idx].link_boxes = []; blocks[idx].inline_bg_boxes = []
+    if !has_def_width_spec {
+        g.box_w = clamp_block_aspect_or_vert_width(v_res.1 + g.h_extras, st, sz.eff_max_w_math, sz.eff_min_w_math, is_bb, g.h_extras)
+        g.inner_w = f32_max(g.box_w - g.h_extras, 0.0)
+    }
+    v_res.2
+}
+
+priv fn layout_paragraph_block_with_clamp(
+    mut blocks: Vec<BlockNode>, bid: BlockId, idx: u64, st: css.ComputedStyle, extra: LayoutExtra,
+    is_bold_el: bool, has_def_width_spec: bool, sz: BlockSizingSpecs, is_bb: bool, content_x: f32, content_y: f32,
+    metrics: FontMetricsSpec, mut measurer: TextMeasurer, mut g: BlockGeomState,
+) -> f32 {
+    let base_bold = st.font_weight == .Bold || is_bold_el
+    if st.writing_mode != .HorizontalTb {
+        return layout_vert_paragraph_block(mut blocks, idx, st, base_bold, has_def_width_spec, sz, is_bb, content_y, metrics, mut measurer, mut g)
+    }
+    let is_empty_cell = (blocks[idx].tag == "td" || blocks[idx].tag == "th" || st.table_display == .TableCell) && match blocks[idx].kind {
+        .Paragraph { text, list_marker, .. } => text.is_empty() && list_marker.is_none(), _ => false
+    }
+    let ph: f32 = if is_empty_cell {
+        blocks[idx].lines = []; blocks[idx].link_boxes = []; blocks[idx].inline_bg_boxes = []; 0.0
+    } else {
+        let laid_opt: Option<ParagraphLayout> = match blocks[idx].kind {
+            .Paragraph { text, runs, links, list_marker } => .Some(layout_paragraph_lines(
+                text, runs, links, list_marker, content_x, content_y, f32_max(g.inner_w, 1.0),
+                st.font_size, st.line_height, base_bold, st.italic, st.monospace, st.ahem, st.font_family, st.text_align, metrics, mut measurer, st.has_author_line_height,
+            ))
+            _ => .None
+        }
+        match move laid_opt {
+            .Some(laid) => { let h = laid.height; blocks[idx].lines = move laid.lines; blocks[idx].link_boxes = move laid.link_boxes; blocks[idx].inline_bg_boxes = move laid.inline_bg_boxes; h }
+            .None => 0.0
+        }
+    }
+    if extra.line_clamp > 0 { apply_horiz_line_clamp(mut blocks, bid, extra.line_clamp, extra.line_clamp_no_ellipsis, content_y, ph, metrics, mut measurer) } else { ph }
+}
+
+priv fn reorder_fieldset_legend_first(blocks: Vec<BlockNode>, children: Vec<BlockId>, skip_oof: bool) -> Option<Vec<BlockId>> {
+    if children.len() <= 1 { return .None }
+    let leg_idx: Option<u64> = .None
+    for li in 0..children.len() {
+        let ci = children[li].index()
+        if blocks[ci].tag == "legend" && !(skip_oof && (blocks[ci].style.position == .Absolute || blocks[ci].style.position == .Fixed)) {
+            leg_idx = .Some(li); break
+        }
+    }
+    let .Some(li) = leg_idx else { return .None }
+    if li == 0 { return .None }
+    let reord: Vec<BlockId> = Vec.with_capacity(children.len())
+    reord.push(children[li])
+    for ri in 0..children.len() { if ri != li { reord.push(children[ri]) } }
+    .Some(move reord)
+}
+
+priv fn partition_inflow_and_queue_oof(
+    blocks: Vec<BlockNode>, children: Vec<BlockId>, sx: f32, sy: f32, mut eff_abs: Vec<DeferredPos>, mut eff_fixed: Vec<DeferredPos>,
+) -> Vec<BlockId> {
+    let inflow: Vec<BlockId> = []
+    for c in children {
+        let p = blocks[c.index()].style.position
+        if p == .Absolute { eff_abs.push(DeferredPos { bid: c, static_x: sx, static_y: sy }) }
+        else if p == .Fixed { eff_fixed.push(DeferredPos { bid: c, static_x: sx, static_y: sy }) }
+        else { inflow.push(c) }
+    }
+    inflow
+}
+
+priv fn layout_vert_table_row(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, cid: BlockId, st: css.ComputedStyle,
+    tn: u64, has_def_width_spec: bool, forced_width: Option<f32>, cur_x: f32, content_y: f32, inner_w: f32,
+    definite_inner_h: Option<f32>, bsp_h: f32, bsp_v: f32, metrics: FontMetricsSpec, mut cache: Cache,
+    mut eff_abs: Vec<DeferredPos>, mut eff_fixed: Vec<DeferredPos>, mut vert_table_min_h: f32,
+) -> (f32, f32) {
+    let cidx = cid.index()
+    let row_cells: Vec<BlockId> = match blocks[cidx].kind { .FlexRow { children: rcs } => rcs.clone(), _ => [] }
+    let (cell_y, row_w, row_intrinsic_h) = (content_y + bsp_v, 0.0f32, bsp_v)
+    for cell_id in row_cells {
+        let cell_idx = cell_id.index()
+        let cres = solve_block_at_opts_ex(mut blocks, dom, extras, cell_id, cur_x, cell_y, f32_max(inner_w, 1.0), .None, .None, inner_w, .None, false, metrics, mut cache, mut eff_abs, mut eff_fixed)
+        if blocks[cell_idx].rect.width > row_w { row_w = blocks[cell_idx].rect.width }
+        let cell_c_h: f32 = match blocks[cell_idx].kind {
+            .Container { children: ckids } => {
+                let sum_ch: f32 = 0.0
+                for ckb in ckids {
+                    let ckst = blocks[ckb.index()].style
+                    if ckst.position != .Absolute && ckst.position != .Fixed { sum_ch += blocks[ckb.index()].rect.height + ckst.margin.top + ckst.margin.bottom }
+                }
+                sum_ch + style_v_extras(blocks[cell_idx].style)
+            }
+            _ => blocks[cell_idx].rect.height
+        }
+        row_intrinsic_h += cell_c_h + bsp_v
+        cell_y = cres.bottom + bsp_v
+    }
+    if row_intrinsic_h > vert_table_min_h { vert_table_min_h = row_intrinsic_h }
+    if tn == 1 && (has_def_width_spec || forced_width.is_some()) { row_w = f32_max(row_w, f32_max(inner_w - bsp_h * 2.0, 0.0)) }
+    let single_cell_h: Option<f32> = if row_cells.len() == 1 { match definite_inner_h { .Some(dh) => .Some(f32_max(dh - bsp_v * 2.0, 0.0)), .None => .None } } else { .None }
+    for cell_id in row_cells {
+        let cell_idx = cell_id.index()
+        let cw = blocks[cell_idx].rect.width
+        if row_w > cw + 0.001 {
+            if st.writing_mode == .VerticalRl { offset_block_subtree(mut blocks, cell_id, row_w - cw, 0.0); blocks[cell_idx].rect.x = cur_x }
+            blocks[cell_idx].rect.width = row_w
+        }
+        if single_cell_h is .Some(th_tgt) && th_tgt > blocks[cell_idx].rect.height + 0.001 { blocks[cell_idx].rect.height = th_tgt }
+    }
+    let row_h = f32_max(cell_y - content_y, 0.0)
+    blocks[cidx].rect = Rect { x: cur_x, y: content_y + bsp_v, width: row_w, height: f32_max(row_h - bsp_v * 2.0, 0.0) }
+    (row_w, row_h)
+}
+
+priv fn layout_vert_table_container(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, ctx: BlockContainerCtx,
+    st: css.ComputedStyle, extra: LayoutExtra, children: Vec<BlockId>, metrics: FontMetricsSpec, mut cache: Cache,
+    mut eff_abs: Vec<DeferredPos>, mut eff_fixed: Vec<DeferredPos>, mut g: BlockGeomState,
+) -> f32 {
+    let def_bsp = if blocks[ctx.bid.index()].tag == "table" && extras.keep_all_elements { 2.0 } else { 0.0 }
+    let bsp_h: f32 = if extra.border_collapse { 0.0 } else { extra.border_spacing_h ?? def_bsp }
+    let bsp_v: f32 = if extra.border_collapse { 0.0 } else { extra.border_spacing_v ?? def_bsp }
+    let inflow_t = partition_inflow_and_queue_oof(blocks, children, ctx.content_x, ctx.content_y, mut eff_abs, mut eff_fixed)
+    let (cur_x, max_h, tn) = (ctx.content_x + bsp_h, 0.0f32, inflow_t.len())
+    for step in 0..tn {
+        let cid = inflow_t[if st.writing_mode == .VerticalRl { tn - 1 - step } else { step }]
+        let cidx = cid.index()
+        if blocks[cidx].tag == "tr" || blocks[cidx].tag == "__anon_tr" {
+            let (rw, rh) = layout_vert_table_row(mut blocks, dom, extras, cid, st, tn, ctx.has_def_width_spec, ctx.forced_width, cur_x, ctx.content_y, g.inner_w, ctx.definite_inner_h, bsp_h, bsp_v, metrics, mut cache, mut eff_abs, mut eff_fixed, mut g.vert_table_min_h)
+            if rh > max_h { max_h = rh }; cur_x += rw
+        } else {
+            let m = blocks[cidx].style.margin
+            let cap_w: Option<f32> = if blocks[cidx].style.width.is_none() && blocks[cidx].style.width_mode == .Auto && blocks[cidx].style.writing_mode == .HorizontalTb {
+                .Some(f32_max(measure_intrinsic_widths(blocks, dom, extras, cid, metrics, mut cache).max_w - m.left - m.right, 0.0))
+            } else { .None }
+            let cres = solve_block_at_opts_ex(mut blocks, dom, extras, cid, cur_x + m.left, ctx.content_y + m.top, f32_max(g.inner_w, 1.0), cap_w, .None, g.inner_w, .None, false, metrics, mut cache, mut eff_abs, mut eff_fixed)
+            let c_oh = (cres.bottom + m.bottom) - ctx.content_y
+            if c_oh > max_h { max_h = c_oh }
+            cur_x += blocks[cidx].rect.width + m.left + m.right
+        }
+    }
+    let used_w = f32_max((cur_x - ctx.content_x) + bsp_h, 0.0)
+    if !ctx.has_def_width_spec || used_w > g.inner_w { g.box_w = used_w + g.h_extras; g.inner_w = used_w }
+    else if st.writing_mode == .VerticalRl {
+        let shift_r = g.inner_w - used_w
+        if shift_r > 0.001 || shift_r < -0.001 { for cid in inflow_t { offset_block_subtree(mut blocks, cid, shift_r, 0.0) } }
+    }
+    max_h
+}
+
+priv fn layout_horiz_multicol_container(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, children: Vec<BlockId>, column_count: u32,
+    content_x: f32, content_y: f32, inner_w: f32, child_cb_h: Option<f32>, metrics: FontMetricsSpec, mut cache: Cache,
+    mut eff_abs: Vec<DeferredPos>, mut eff_fixed: Vec<DeferredPos>,
+) -> f32 {
+    let (cur_y, ci, nkids, col_w) = (content_y, 0u64, children.len(), f32_max(inner_w / column_count.to_f32(), 1.0))
+    while ci < nkids {
+        let cid = children[ci]
+        let cidx = cid.index()
+        let cpos = blocks[cidx].style.position
+        if cpos == .Absolute || cpos == .Fixed {
+            let dp = DeferredPos { bid: cid, static_x: content_x, static_y: cur_y }
+            if cpos == .Absolute { eff_abs.push(dp) } else { eff_fixed.push(dp) }
+            ci += 1; continue
+        }
+        if get_layout_extra(extras, blocks[cidx].dom_id).column_span_all {
+            let m = blocks[cidx].style.margin
+            let cres = solve_block_at_opts_ex(mut blocks, dom, extras, cid, content_x, cur_y + m.top, f32_max(inner_w, 1.0), .None, .None, inner_w, child_cb_h, false, metrics, mut cache, mut eff_abs, mut eff_fixed)
+            cur_y = cres.bottom + m.bottom; ci += 1; continue
+        }
+        let (run_h, col_i) = (0.0f32, 0u64)
+        while ci < nkids {
+            let rcid = children[ci]
+            let rcidx = rcid.index()
+            let rpos = blocks[rcidx].style.position
+            if rpos == .Absolute || rpos == .Fixed { ci += 1; continue }
+            if get_layout_extra(extras, blocks[rcidx].dom_id).column_span_all { break }
+            let m = blocks[rcidx].style.margin
+            let cres = solve_block_at_opts_ex(mut blocks, dom, extras, rcid, content_x + col_i.to_f32() * col_w, cur_y + m.top, col_w, .None, .None, col_w, child_cb_h, false, metrics, mut cache, mut eff_abs, mut eff_fixed)
+            let ch_v = (cres.bottom + m.bottom) - cur_y
+            if ch_v > run_h { run_h = ch_v }
+            col_i += 1; ci += 1
+        }
+        cur_y += run_h
+    }
+    f32_max(cur_y - content_y, 0.0)
+}
+
+priv fn layout_vert_stack_slice(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, items: Vec<BlockId>,
+    start_i: u64, end_i: u64, cur_x: f32, start_y: f32, inner_w: f32, child_cb_h: Option<f32>,
+    metrics: FontMetricsSpec, mut cache: Cache, mut eff_abs: Vec<DeferredPos>, mut eff_fixed: Vec<DeferredPos>,
+) -> (f32, f32) {
+    let (max_w, cur_y) = (0.0f32, start_y)
+    for k in start_i..end_i {
+        let cid = items[k]
+        let cidx = cid.index()
+        let m = blocks[cidx].style.margin
+        let cres = solve_block_at_opts_ex(mut blocks, dom, extras, cid, cur_x, cur_y + m.top, f32_max(inner_w, 1.0), .None, .None, inner_w, child_cb_h, false, metrics, mut cache, mut eff_abs, mut eff_fixed)
+        let c_ow = blocks[cidx].rect.width + m.left + m.right
+        if c_ow > max_w { max_w = c_ow }
+        cur_y = cres.bottom + m.bottom
+    }
+    (max_w, cur_y)
+}
+
+priv fn layout_vert_multicol_container(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, st: css.ComputedStyle,
+    children: Vec<BlockId>, ctx: BlockContainerCtx, metrics: FontMetricsSpec, mut cache: Cache,
+    mut eff_abs: Vec<DeferredPos>, mut eff_fixed: Vec<DeferredPos>, mut g: BlockGeomState,
+) -> f32 {
+    let inflow_m = partition_inflow_and_queue_oof(blocks, children, ctx.content_x, ctx.content_y, mut eff_abs, mut eff_fixed)
+    let run_starts: Vec<u64> = []
+    let run_ends: Vec<u64> = []
+    let mi: u64 = 0
+    while mi < inflow_m.len() {
+        let s = mi
+        if get_layout_extra(extras, blocks[inflow_m[mi].index()].dom_id).column_span_all { mi += 1 }
+        else { while mi < inflow_m.len() && !get_layout_extra(extras, blocks[inflow_m[mi].index()].dom_id).column_span_all { mi += 1 } }
+        run_starts.push(s); run_ends.push(mi)
+    }
+    let (cur_x, max_h, nruns) = (ctx.content_x, 0.0f32, run_starts.len())
+    for step in 0..nruns {
+        let ri = if st.writing_mode == .VerticalRl { nruns - 1 - step } else { step }
+        let (rs, re) = (run_starts[ri], run_ends[ri])
+        let (run_w, run_y) = layout_vert_stack_slice(mut blocks, dom, extras, inflow_m, rs, re, cur_x, ctx.content_y, g.inner_w, ctx.child_cb_h, metrics, mut cache, mut eff_abs, mut eff_fixed)
+        if st.writing_mode == .VerticalRl {
+            for k in rs..re {
+                let cidx = inflow_m[k].index()
+                let dx = run_w - (blocks[cidx].rect.width + blocks[cidx].style.margin.left + blocks[cidx].style.margin.right)
+                if dx > 0.001 { offset_block_subtree(mut blocks, inflow_m[k], dx, 0.0) }
+            }
+        }
+        if f32_max(run_y - ctx.content_y, 0.0) > max_h { max_h = f32_max(run_y - ctx.content_y, 0.0) }
+        cur_x += run_w
+    }
+    let used_w = f32_max(cur_x - ctx.content_x, 0.0)
+    if !ctx.has_def_width_spec { g.box_w = used_w + g.h_extras; g.inner_w = used_w }
+    else if st.writing_mode == .VerticalRl {
+        let shift_r = g.inner_w - used_w
+        if shift_r > 0.001 || shift_r < -0.001 { for cid in inflow_m { offset_block_subtree(mut blocks, cid, shift_r, 0.0) } }
+    }
+    max_h
+}
+
+priv fn relayout_vert_block_pct_padding(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, inflow_c: Vec<BlockId>,
+    inner_w: f32, max_h: f32, metrics: FontMetricsSpec, mut cache: Cache,
+) {
+    for cid in inflow_c {
+        let cidx = cid.index()
+        let cex_p = get_layout_extra(extras, blocks[cidx].dom_id)
+        if !(cex_p.padding_left_pct.is_some() || cex_p.padding_right_pct.is_some() || cex_p.padding_top_pct.is_some() || cex_p.padding_bottom_pct.is_some()) { continue }
+        let da_v: Vec<DeferredPos> = []
+        let df_v: Vec<DeferredPos> = []
+        let _ = solve_block_at_opts_ex(mut blocks, dom, extras, cid, blocks[cidx].rect.x, blocks[cidx].rect.y, f32_max(inner_w, 1.0), .None, .None, inner_w, .Some(max_h), false, metrics, mut cache, mut da_v, mut df_v, true)
+        if blocks[cidx].rect.height < max_h { blocks[cidx].rect.height = max_h }
+    }
+}
+
+priv fn apply_vert_block_line_clamp(
+    mut blocks: Vec<BlockNode>, bid: BlockId, st: css.ComputedStyle, line_clamp: u32,
+    move children: Vec<BlockId>, inflow_c: Vec<BlockId>, content_x: f32, mut used_w: f32,
+) -> Vec<BlockId> {
+    let idx = bid.index()
+    blocks[idx].kind = .Container { children: move children }
+    let rem_w = line_clamp
+    let clamped_end_opt = find_clamped_block_end(blocks, bid, mut rem_w, true)
+    let restored_kids: Vec<BlockId> = match std.mem.replace(mut blocks[idx].kind, BlockKind.Rule) { .Container { children: rk } => rk, _ => [] }
+    if clamped_end_opt is .Some(cend) {
+        let clamped_w = if st.writing_mode == .VerticalRl { f32_max((content_x + used_w) - cend, 0.0) } else { f32_max(cend - content_x, 0.0) }
+        if clamped_w < used_w - 0.001 {
+            if st.writing_mode == .VerticalRl { for cid in inflow_c { offset_block_subtree(mut blocks, cid, clamped_w - used_w, 0.0) } }
+            used_w = clamped_w
+        }
+    }
+    restored_kids
+}
+
+priv fn resolve_vert_ortho_child_width(blocks: Vec<BlockNode>, extras: LayoutExtras, cidx: u64) -> Option<f32> {
+    let cst_o = blocks[cidx].style
+    if cst_o.writing_mode != .HorizontalTb || cst_o.width.is_some() || cst_o.width_mode != .Auto
+        || get_layout_extra(extras, blocks[cidx].dom_id).has_width_str || blocks[cidx].tag == "__inline_row" { return .None }
+    let (mw, found_c) = (0.0f32, false)
+    if blocks[cidx].kind is .Container { children: gkids } {
+        for gk in gkids {
+            let gki = gk.index()
+            let gst = blocks[gki].style
+            if gst.position == .Absolute || gst.position == .Fixed { continue }
+            if gst.width is .Some(gw) {
+                let ow = resolve_box_width(blocks[gki].tag, gst, gw) + gst.margin.left + gst.margin.right
+                if !found_c || ow > mw { mw = ow; found_c = true }
+            }
+        }
+    }
+    if found_c { .Some(f32_max(mw, 0.0) + style_h_extras(cst_o)) } else { .None }
+}
+
+priv fn queue_vert_block_oof(
+    blocks: Vec<BlockNode>, is_vrl: bool, inflow_c: Vec<BlockId>, child_ws: Vec<f32>,
+    vert_oof: Vec<(BlockId, bool, u64)>, content_x: f32, content_y: f32, cur_x: f32,
+    mut eff_abs: Vec<DeferredPos>, mut eff_fixed: Vec<DeferredPos>,
+) {
+    let ic_count = inflow_c.len()
+    for (oof_bid, is_fix, after_k) in vert_oof {
+        let sx = if is_vrl {
+            if after_k > 0 && after_k <= ic_count { blocks[inflow_c[after_k - 1].index()].rect.x } else { cur_x }
+        } else {
+            let acc = content_x
+            for k in 0..std.num.min(after_k, child_ws.len()) { acc += child_ws[k] }
+            acc
+        }
+        let dp = DeferredPos { bid: oof_bid, static_x: sx, static_y: content_y }
+        if is_fix { eff_fixed.push(dp) } else { eff_abs.push(dp) }
+    }
+}
+
+priv fn finalize_vert_block_width(
+    mut blocks: Vec<BlockNode>, st: css.ComputedStyle, sz: BlockSizingSpecs, is_bb: bool, has_def_width_spec: bool,
+    used_w: f32, inflow_c: Vec<BlockId>, abs_start: u64, fix_start: u64, mut eff_abs: Vec<DeferredPos>,
+    mut eff_fixed: Vec<DeferredPos>, mut g: BlockGeomState,
+) {
+    if !has_def_width_spec {
+        g.box_w = clamp_block_aspect_or_vert_width(used_w + g.h_extras, st, sz.eff_max_w_math, sz.eff_min_w_math, is_bb, g.h_extras)
+        g.inner_w = f32_max(g.box_w - g.h_extras, 0.0)
+        return
+    }
+    if st.writing_mode != .VerticalRl { return }
+    let shift_r = g.inner_w - used_w
+    if shift_r > 0.001 || shift_r < -0.001 {
+        for cid in inflow_c { offset_block_subtree(mut blocks, cid, shift_r, 0.0) }
+        for ai in abs_start..eff_abs.len() { eff_abs[ai].static_x += shift_r }
+        for fi in fix_start..eff_fixed.len() { eff_fixed[fi].static_x += shift_r }
+    }
+}
+
+priv fn layout_vert_block_container(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, ctx: BlockContainerCtx,
+    st: css.ComputedStyle, extra: LayoutExtra, sz: BlockSizingSpecs, move children: Vec<BlockId>,
+    metrics: FontMetricsSpec, mut cache: Cache, mut eff_abs: Vec<DeferredPos>, mut eff_fixed: Vec<DeferredPos>,
+    mut g: BlockGeomState,
+) -> (f32, Vec<BlockId>) {
+    let (cur_x, max_h, abs_start, fix_start) = (ctx.content_x, 0.0f32, eff_abs.len(), eff_fixed.len())
+    let child_ws: Vec<f32> = []
+    let inflow_c: Vec<BlockId> = []
+    let vert_oof: Vec<(BlockId, bool, u64)> = []
+    for c in children {
+        let p = blocks[c.index()].style.position
+        if p == .Absolute { vert_oof.push((c, false, inflow_c.len())) }
+        else if p == .Fixed { vert_oof.push((c, true, inflow_c.len())) }
+        else { inflow_c.push(c) }
+    }
+    if ctx.is_fieldset { if reorder_fieldset_legend_first(blocks, inflow_c, false) is .Some(reord) { inflow_c = move reord } }
+    let (ic_count, fs_ov) = (inflow_c.len(), 0.0f32)
+    let is_vrl = st.writing_mode == .VerticalRl
+    for step in 0..ic_count {
+        let cid = inflow_c[if is_vrl { ic_count - 1 - step } else { step }]
+        let cidx = cid.index()
+        let m = blocks[cidx].style.margin
+        let cres = solve_block_at_opts_ex(mut blocks, dom, extras, cid, cur_x, ctx.content_y + m.top, f32_max(g.inner_w, 1.0), resolve_vert_ortho_child_width(blocks, extras, cidx), .None, g.inner_w, ctx.child_cb_h, false, metrics, mut cache, mut eff_abs, mut eff_fixed, true)
+        if st.direction == .Rtl && ctx.child_cb_h is .Some(ih) {
+            let rtl_dy = (ctx.content_y + ih - m.bottom) - ((blocks[cidx].rect.y - blocks[cidx].rel_dy) + blocks[cidx].rect.height)
+            if rtl_dy > 0.001 || rtl_dy < -0.001 { offset_block_subtree(mut blocks, cid, 0.0, rtl_dy) }
+        }
+        let c_ow = blocks[cidx].rect.width + m.left + m.right
+        if ctx.is_fieldset && blocks[cidx].tag == "legend" && fs_ov == 0.0 { fs_ov = f32_min(if is_vrl { g.br } else { g.bl }, c_ow) }
+        if (cres.bottom + m.bottom) - ctx.content_y > max_h { max_h = (cres.bottom + m.bottom) - ctx.content_y }
+        child_ws.push(c_ow); cur_x += c_ow
+    }
+    if ctx.child_cb_h.is_none() && max_h > 0.0 { relayout_vert_block_pct_padding(mut blocks, dom, extras, inflow_c, g.inner_w, max_h, metrics, mut cache) }
+    queue_vert_block_oof(blocks, is_vrl, inflow_c, child_ws, vert_oof, ctx.content_x, ctx.content_y, cur_x, mut eff_abs, mut eff_fixed)
+    if fs_ov > 0.0 && !is_vrl { for cid in inflow_c { offset_block_subtree(mut blocks, cid, 0.0 - fs_ov, 0.0) } }
+    let used_w = f32_max((cur_x - ctx.content_x) - fs_ov, 0.0)
+    let kids_out = if extra.line_clamp > 0 && !ctx.is_inline_row { apply_vert_block_line_clamp(mut blocks, ctx.bid, st, extra.line_clamp, move children, inflow_c, ctx.content_x, mut used_w) } else { move children }
+    finalize_vert_block_width(mut blocks, st, sz, ctx.is_bb, ctx.has_def_width_spec, used_w, inflow_c, abs_start, fix_start, mut eff_abs, mut eff_fixed, mut g)
+    (max_h, move kids_out)
+}
+
+priv fn apply_fieldset_legend_overlap_y(mut blocks: Vec<BlockNode>, children: Vec<BlockId>, bt: f32, stack_h: f32) -> f32 {
+    let leg_ov: f32 = 0.0
+    for c in children {
+        let ci = c.index()
+        if blocks[ci].tag == "legend" && blocks[ci].style.position != .Absolute && blocks[ci].style.position != .Fixed {
+            leg_ov = f32_min(bt, blocks[ci].rect.height + blocks[ci].style.margin.top + blocks[ci].style.margin.bottom)
+            break
+        }
+    }
+    if leg_ov <= 0.0 { return stack_h }
+    for c in children {
+        let cp = blocks[c.index()].style.position
+        if cp != .Absolute && cp != .Fixed { offset_block_subtree(mut blocks, c, 0.0, 0.0 - leg_ov) }
+    }
+    f32_max(stack_h - leg_ov, 0.0)
+}
+
+priv fn layout_horiz_table_container(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, ctx: BlockContainerCtx,
+    st: css.ComputedStyle, extra: LayoutExtra, sz: BlockSizingSpecs, kids_cur: Vec<BlockId>,
+    metrics: FontMetricsSpec, mut cache: Cache, mut eff_abs: Vec<DeferredPos>, mut eff_fixed: Vec<DeferredPos>,
+    mut g: BlockGeomState,
+) -> f32 {
+    let saved_tipm = cache.table_intrinsic_pct_mode
+    cache.table_intrinsic_pct_mode = false
+    let (th, used_tw, row_col_flag) = solve_table_children(
+        mut blocks, dom, extras, ctx.bid, ctx.dom_id, blocks[ctx.bid.index()].tag, st, extra,
+        ctx.has_def_width_spec && (sz.blk_w_cs || sz.eff_w_intrinsic != .MaxContent), kids_cur,
+        ctx.box_x, ctx.box_y, ctx.content_x, ctx.content_y, g.inner_w, ctx.min_inner_h, metrics, mut cache, mut eff_abs, mut eff_fixed,
+    )
+    cache.table_intrinsic_pct_mode = saved_tipm
+    if used_tw != g.inner_w { g.inner_w = used_tw; g.box_w = used_tw + g.h_extras }
+    if st.border_collapse && !ctx.has_def_width_spec && ctx.definite_inner_h.is_none() && th == 0.0 && used_tw == 0.0 {
+        g.bl = 0.0; g.br = 0.0; g.bt = 0.0; g.bb = 0.0; g.h_extras = 0.0; g.v_extras = 0.0; g.box_w = 0.0; g.inner_w = 0.0
+    }
+    g.table_any_row_collapsed = row_col_flag
+    th
+}
+
+priv fn layout_flex_col_container(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, ctx: BlockContainerCtx,
+    st: css.ComputedStyle, extra: LayoutExtra, sz: BlockSizingSpecs, eff_flex_gaps: (f32, f32), kids_cur: Vec<BlockId>,
+    metrics: FontMetricsSpec, mut cache: Cache, mut eff_abs: Vec<DeferredPos>, mut eff_fixed: Vec<DeferredPos>, mut g: BlockGeomState,
+) -> f32 {
+    let has_exp_h = ctx.eff_height_px.is_some() || ctx.forced_height.is_some()
+    let has_exp_w = if st.writing_mode != .HorizontalTb { ctx.has_def_width_spec }
+    else { st.width.is_some() || st.max_width.is_some() || ctx.forced_width.is_some() || sz.eff_w_pct.is_some() || sz.eff_w_math.is_some() || sz.eff_max_w_math.is_some() }
+    let col_res = solve_flex_column(
+        mut blocks, dom, extras, st, has_exp_w, st.flex_wrap, extra.flex_wrap_mode, ctx.eff_flex_reverse, has_exp_h,
+        ctx.eff_align_content, extra.align_content_physical, kids_cur, ctx.content_x, ctx.content_y, f32_max(g.inner_w, 0.0),
+        eff_flex_gaps.0, eff_flex_gaps.1, st.justify_content, st.align_items,
+        ctx.definite_inner_h, if ctx.is_fieldset && !has_exp_h { 0.0 } else { ctx.min_inner_h },
+        ctx.eff_max_height_px, metrics, mut cache, mut eff_abs, mut eff_fixed,
+    )
+    if st.writing_mode != .HorizontalTb && !ctx.has_def_width_spec {
+        g.box_w = clamp_block_aspect_or_vert_width(col_res.1 + g.h_extras, st, sz.eff_max_w_math, sz.eff_min_w_math, ctx.is_bb, g.h_extras)
+        g.inner_w = f32_max(g.box_w - g.h_extras, 0.0)
+    }
+    col_res.0
+}
+
+priv fn layout_horiz_block_stack_container(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, ctx: BlockContainerCtx,
+    st: css.ComputedStyle, enclose: bool, kids_cur: Vec<BlockId>, metrics: FontMetricsSpec, mut cache: Cache,
+    mut eff_abs: Vec<DeferredPos>, mut eff_fixed: Vec<DeferredPos>, mut g: BlockGeomState,
+) -> f32 {
+    let collapse_bottom = !enclose && ctx.eff_height_px.is_none() && ctx.forced_height.is_none() && ctx.eff_min_height_px.is_none() && st.padding.bottom <= 0.0 && g.bb <= 0.0
+    let collapse_first = !enclose && st.padding.top <= 0.0 && g.bt <= 0.0
+    let reord_opt: Option<Vec<BlockId>> = if ctx.is_fieldset { reorder_fieldset_legend_first(blocks, kids_cur, true) } else { .None }
+    let is_rtl_c = st.writing_mode == .HorizontalTb && st.direction == .Rtl
+    let sres = match move reord_opt {
+        .Some(rk) => solve_vertical_stack(mut blocks, dom, extras, rk, ctx.content_x, ctx.content_y, f32_max(g.inner_w, 0.0), ctx.child_cb_h, enclose, collapse_bottom, collapse_first, metrics, mut cache, mut eff_abs, mut eff_fixed, is_rtl_c)
+        .None => solve_vertical_stack(mut blocks, dom, extras, kids_cur, ctx.content_x, ctx.content_y, f32_max(g.inner_w, 0.0), ctx.child_cb_h, enclose, collapse_bottom, collapse_first, metrics, mut cache, mut eff_abs, mut eff_fixed, is_rtl_c)
+    }
+    g.inner_collapsed_mb = sres.collapsed_mb
+    let stack_h = f32_max(sres.end_y - ctx.content_y, 0.0)
+    if ctx.is_fieldset && g.bt > 0.0 { apply_fieldset_legend_overlap_y(mut blocks, kids_cur, g.bt, stack_h) } else { stack_h }
+}
+
+priv fn layout_block_container_children(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, ctx: BlockContainerCtx,
+    st: css.ComputedStyle, extra: LayoutExtra, sz: BlockSizingSpecs, move children: Vec<BlockId>,
+    metrics: FontMetricsSpec, mut cache: Cache, mut eff_abs: Vec<DeferredPos>, mut eff_fixed: Vec<DeferredPos>, mut g: BlockGeomState,
+) -> f32 {
+    let idx = ctx.bid.index()
+    let enclose = ctx.is_bfc || sz.is_inline_blk_stf || st.overflow != .Visible || st.float_mode != .None
+        || st.position == .Absolute || st.position == .Fixed || extra.contain.layout || extra.contain.paint || ctx.is_table_cell_or_root
+    let eff_flex_gaps = grid_effective_gaps(st, extra, extras, .Some(f32_max(g.inner_w, 1.0)), ctx.definite_inner_h)
+    let kids_cur = move children
+    let ch: f32 = if ctx.is_table && st.writing_mode != .HorizontalTb {
+        layout_vert_table_container(mut blocks, dom, extras, ctx, st, extra, kids_cur, metrics, mut cache, mut eff_abs, mut eff_fixed, mut g)
+    } else if ctx.is_table {
+        layout_horiz_table_container(mut blocks, dom, extras, ctx, st, extra, sz, kids_cur, metrics, mut cache, mut eff_abs, mut eff_fixed, mut g)
+    } else if ctx.is_grid {
+        solve_grid_2d(mut blocks, dom, extras, ctx.dom_id, st, kids_cur, ctx.content_x, ctx.content_y, f32_max(g.inner_w, 0.0), ctx.definite_inner_h, ctx.min_inner_h, metrics, mut cache, mut eff_abs, mut eff_fixed)
+    } else if st.display == .Flex {
+        layout_flex_col_container(mut blocks, dom, extras, ctx, st, extra, sz, eff_flex_gaps, kids_cur, metrics, mut cache, mut eff_abs, mut eff_fixed, mut g)
+    } else if extra.column_count > 1 && st.writing_mode == .HorizontalTb {
+        layout_horiz_multicol_container(mut blocks, dom, extras, kids_cur, extra.column_count, ctx.content_x, ctx.content_y, g.inner_w, ctx.child_cb_h, metrics, mut cache, mut eff_abs, mut eff_fixed)
+    } else if extra.column_count > 1 {
+        layout_vert_multicol_container(mut blocks, dom, extras, st, kids_cur, ctx, metrics, mut cache, mut eff_abs, mut eff_fixed, mut g)
+    } else if st.writing_mode != .HorizontalTb && ctx.is_inline_row {
+        let (max_w, cur_y) = layout_vert_stack_slice(mut blocks, dom, extras, kids_cur, 0, kids_cur.len(), ctx.content_x, ctx.content_y, g.inner_w, ctx.child_cb_h, metrics, mut cache, mut eff_abs, mut eff_fixed)
+        if !ctx.has_def_width_spec { g.box_w = max_w + g.h_extras; g.inner_w = max_w }
+        f32_max(cur_y - ctx.content_y, 0.0)
+    } else if st.writing_mode != .HorizontalTb {
+        let (vh, restored) = layout_vert_block_container(mut blocks, dom, extras, ctx, st, extra, sz, move kids_cur, metrics, mut cache, mut eff_abs, mut eff_fixed, mut g)
+        kids_cur = move restored; vh
+    } else {
+        layout_horiz_block_stack_container(mut blocks, dom, extras, ctx, st, enclose, kids_cur, metrics, mut cache, mut eff_abs, mut eff_fixed, mut g)
+    }
+    blocks[idx].kind = .Container { children: move kids_cur }
+    if extra.line_clamp > 0 && !ctx.is_inline_row && st.writing_mode == .HorizontalTb {
+        ch = apply_horiz_line_clamp(mut blocks, ctx.bid, extra.line_clamp, extra.line_clamp_no_ellipsis, ctx.content_y, ch, metrics, mut cache.measurer)
+    }
+    ch
+}
+
+priv fn layout_block_non_para_kind(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, ctx: BlockContainerCtx,
+    st: css.ComputedStyle, extra: LayoutExtra, sz: BlockSizingSpecs, metrics: FontMetricsSpec,
+    mut cache: Cache, mut eff_abs: Vec<DeferredPos>, mut eff_fixed: Vec<DeferredPos>, mut g: BlockGeomState,
+) -> f32 {
+    let idx = ctx.bid.index()
+    match std.mem.replace(mut blocks[idx].kind, BlockKind.Rule) {
+        .Paragraph { text, runs, links, list_marker } => {
+            blocks[idx].kind = .Paragraph { text: move text, runs: move runs, links: move links, list_marker: move list_marker }; 0.0
+        }
+        .CodeBlock { text } => {
+            let ls = text.lines()
+            let cnt = if ls.is_empty() { 1 } else { ls.len() }
+            blocks[idx].kind = .CodeBlock { text: move text }
+            cnt.to_f32() * resolved_line_height(st.font_size, st.line_height, metrics, st.has_author_line_height)
+        }
+        .Rule => 1.0
+        .Container { children } => layout_block_container_children(mut blocks, dom, extras, ctx, st, extra, sz, move children, metrics, mut cache, mut eff_abs, mut eff_fixed, mut g)
+        .FlexRow { children } => {
+            let eff_flex_gaps = grid_effective_gaps(st, extra, extras, .Some(f32_max(g.inner_w, 1.0)), ctx.definite_inner_h)
+            let fh = if ctx.is_grid {
+                solve_grid_2d(mut blocks, dom, extras, ctx.dom_id, st, children, ctx.content_x, ctx.content_y, f32_max(g.inner_w, 0.0), ctx.definite_inner_h, ctx.min_inner_h, metrics, mut cache, mut eff_abs, mut eff_fixed)
+            } else {
+                let has_exp_w = st.width.is_some() || st.max_width.is_some() || ctx.forced_width.is_some() || sz.eff_w_pct.is_some() || sz.eff_w_math.is_some() || sz.eff_max_w_math.is_some()
+                solve_flex_row(
+                    mut blocks, dom, extras, if ctx.is_inline_row { "__inline_row" } else { "" }, st, has_exp_w, st.flex_wrap, extra.flex_wrap_mode,
+                    ctx.eff_flex_reverse, ctx.eff_align_content, extra.align_content_physical, children, ctx.content_x, ctx.content_y,
+                    f32_max(g.inner_w, 0.0), eff_flex_gaps.1, eff_flex_gaps.0, st.justify_content, st.align_items,
+                    if ctx.is_inline_row { ctx.cb_h } else { ctx.definite_inner_h }, ctx.min_inner_h, metrics, mut cache, mut eff_abs, mut eff_fixed,
+                )
+            }
+            blocks[idx].kind = .FlexRow { children: move children }
+            fh
+        }
+    }
+}
+
+priv fn compute_vert_min_content_height(blocks: Vec<BlockNode>, idx: u64) -> f32 {
+    let min_v_h: f32 = 0.0
+    if blocks[idx].kind is .Container { children } {
+        for cbid in children {
+            let ci = cbid.index()
+            if blocks[ci].style.height is .Some(ch) && ch > min_v_h { min_v_h = ch }
+            if blocks[ci].tag == "__inline_row" {
+                match blocks[ci].kind {
+                    .Container { children: rkids } | .FlexRow { children: rkids } => {
+                        for gc in rkids { if blocks[gc.index()].style.height is .Some(gh) && gh > min_v_h { min_v_h = gh } }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    min_v_h
+}
+
+priv fn clamp_block_final_min_max_h(
+    extras: LayoutExtras, ex_slot: u32, st: css.ComputedStyle, sz: BlockSizingSpecs, is_bb: bool, v_extras: f32,
+    natural_box_h: f32, nat_h_basis: f32, abs_cb_h_opt: Option<f32>, stretch_h_basis: Option<f32>,
+    eff_min_height_px: Option<f32>, eff_max_height_px: Option<f32>, init_h: f32,
+) -> f32 {
+    let box_h = init_h
+    if sz.blk_maxh_cs {
+        if eval_ex_calc_size(extras, ex_slot, 6, abs_cb_h_opt, st.font_size, .None, .Some(nat_h_basis), .Some(nat_h_basis), .Some(nat_h_basis), stretch_h_basis) is .Some(cs_mxh) {
+            box_h = f32_min(box_h, resolve_box_h_fast(is_bb, v_extras, f32_max(cs_mxh, 0.0)))
+        }
+    } else if eff_max_height_px is .Some(mxh) && mxh >= 0.0 { box_h = f32_min(box_h, resolve_box_h_fast(is_bb, v_extras, mxh)) }
+    else if sz.eff_max_h_intrinsic == .MaxContent || sz.eff_max_h_intrinsic == .MinContent || sz.eff_max_h_intrinsic == .FitContent { box_h = f32_min(box_h, natural_box_h) }
+    if sz.blk_minh_cs {
+        if eval_ex_calc_size(extras, ex_slot, 5, abs_cb_h_opt, st.font_size, .Some(0.0), .Some(nat_h_basis), .Some(nat_h_basis), .Some(nat_h_basis), stretch_h_basis) is .Some(cs_mnh) {
+            box_h = f32_max(box_h, resolve_box_h_fast(is_bb, v_extras, f32_max(cs_mnh, 0.0)))
+        }
+    } else if eff_min_height_px is .Some(mh) && mh > 0.0 { box_h = f32_max(box_h, resolve_box_h_fast(is_bb, v_extras, mh)) }
+    else if sz.eff_min_h_intrinsic == .MaxContent || sz.eff_min_h_intrinsic == .MinContent || sz.eff_min_h_intrinsic == .FitContent { box_h = f32_max(box_h, natural_box_h) }
+    box_h
+}
+
+priv fn resolve_explicit_non_replaced_h(
+    blocks: Vec<BlockNode>, extras: LayoutExtras, idx: u64, st: css.ComputedStyle, sz: BlockSizingSpecs,
+    is_bb: bool, is_table: bool, is_table_cell_box: bool, table_intrinsic_pct_mode: bool, v_extras: f32,
+    natural_box_h: f32, h: f32, eff_height_is_border_box: bool, fallback_h: f32,
+) -> f32 {
+    let cell_exp = is_table_cell_box && !(blocks[idx].kind is .Paragraph { .. }) && (table_intrinsic_pct_mode || st.overflow == .Visible)
+    let min_h_box = (is_table && st.writing_mode == .HorizontalTb) || cell_exp
+    let eff_bb = eff_height_is_border_box || is_bb || (extras.is_quirks_mode && (blocks[idx].tag == "td" || blocks[idx].tag == "th"))
+    if h > 0.0 || sz.eff_min_h_intrinsic == .None {
+        let rh = resolve_box_h_fast(eff_bb, v_extras, if h > 0.0 { h } else { 0.0 })
+        if min_h_box { f32_max(rh, natural_box_h) } else { rh }
+    } else { fallback_h }
+}
+
+priv fn resolve_non_replaced_block_height(
+    blocks: Vec<BlockNode>, extras: LayoutExtras, idx: u64, st: css.ComputedStyle, extra: LayoutExtra,
+    sz: BlockSizingSpecs, ctx: BlockContainerCtx, g: BlockGeomState, is_table_cell_box: bool,
+    table_intrinsic_pct_mode: bool, content_h: f32, natural_box_h: f32, eff_height_is_border_box: bool,
+    real_cb_h_opt: Option<f32>, abs_cb_h_opt: Option<f32>,
+) -> f32 {
+    let box_h = natural_box_h
+    let nat_h_basis: f32 = if ctx.is_bb { natural_box_h } else { content_h }
+    let stretch_h_basis: Option<f32> = match real_cb_h_opt {
+        .Some(ch) => .Some(f32_max(ch - st.margin.top - st.margin.bottom - (if ctx.is_bb { 0.0 } else { g.v_extras }), 0.0)), .None => .None
+    }
+    if sz.blk_h_cs {
+        if eval_ex_calc_size(extras, extra.str_slot, 4, abs_cb_h_opt, st.font_size, .Some(nat_h_basis), .Some(nat_h_basis), .Some(nat_h_basis), .Some(nat_h_basis), stretch_h_basis) is .Some(cs_h) {
+            box_h = resolve_box_h_fast(ctx.is_bb, g.v_extras, f32_max(cs_h, 0.0))
+        }
+    } else if ctx.eff_height_px is .Some(h) && !(ctx.is_table && g.table_any_row_collapsed) {
+        box_h = resolve_explicit_non_replaced_h(blocks, extras, idx, st, sz, ctx.is_bb, ctx.is_table, is_table_cell_box, table_intrinsic_pct_mode, g.v_extras, natural_box_h, h, eff_height_is_border_box, box_h)
+    } else if st.writing_mode != .HorizontalTb && st.height_mode == .MinContent {
+        let min_v_h = compute_vert_min_content_height(blocks, idx)
+        if min_v_h > 0.0 { box_h = min_v_h + g.v_extras }
+    } else if st.aspect_ratio is .Some(ar) && ar > 0.0 { box_h = resolve_box_h_fast(ctx.is_bb, g.v_extras, g.box_w / ar) }
+    if ctx.forced_height is .Some(fh) {
+        let preserve_nat = (ctx.is_table && st.writing_mode == .HorizontalTb && !g.table_any_row_collapsed)
+            || (st.flex_basis.is_some() && st.height.is_none() && st.min_height.is_none() && st.min_height_mode == .Auto && st.overflow == .Visible)
+        box_h = if preserve_nat { f32_max(f32_max(fh, 0.0), natural_box_h) } else if fh > 0.0 { fh } else { 0.0 }
+    }
+    clamp_block_final_min_max_h(extras, extra.str_slot, st, sz, ctx.is_bb, g.v_extras, natural_box_h, nat_h_basis, abs_cb_h_opt, stretch_h_basis, ctx.eff_min_height_px, ctx.eff_max_height_px, box_h)
+}
+
+priv fn resolve_final_block_height(
+    blocks: Vec<BlockNode>, extras: LayoutExtras, idx: u64, st: css.ComputedStyle, extra: LayoutExtra,
+    sz: BlockSizingSpecs, ctx: BlockContainerCtx, g: BlockGeomState, is_table_cell_box: bool,
+    is_replaced_visual: bool, is_sr_only_clipped: bool, table_intrinsic_pct_mode: bool,
+    content_h: f32, eff_height_is_border_box: bool, real_cb_h_opt: Option<f32>, abs_cb_h_opt: Option<f32>,
+) -> f32 {
+    let contain_h = block_size_containment_applies(st, extra) && (extra.contain.size || (extra.contain.inline_size && st.writing_mode != .HorizontalTb))
+    let natural_box_h = if contain_h { g.v_extras } else { g.v_extras + content_h }
+    let box_h = if !is_replaced_visual {
+        resolve_non_replaced_block_height(blocks, extras, idx, st, extra, sz, ctx, g, is_table_cell_box, table_intrinsic_pct_mode, content_h, natural_box_h, eff_height_is_border_box, real_cb_h_opt, abs_cb_h_opt)
+    } else {
+        let h = natural_box_h
+        if ctx.eff_max_height_px is .Some(mxh) && mxh >= 0.0 { h = f32_min(h, resolve_box_h_fast(ctx.is_bb, g.v_extras, mxh)) }
+        if ctx.eff_min_height_px is .Some(mh) && mh > 0.0 { h = f32_max(h, resolve_box_h_fast(ctx.is_bb, g.v_extras, mh)) }
+        h
+    }
+    if ctx.is_table && st.writing_mode == .HorizontalTb && !is_sr_only_clipped { box_h = f32_max(box_h, natural_box_h) }
+    else if ctx.is_table && st.writing_mode != .HorizontalTb && !is_sr_only_clipped && g.vert_table_min_h > 0.0 { box_h = f32_max(box_h, g.vert_table_min_h + g.v_extras) }
+    if !is_sr_only_clipped && (st.position == .Absolute || st.position == .Fixed || ctx.forced_height.is_none()) { box_h = f32_max(box_h, g.v_extras) }
+    box_h
+}
+
+priv fn resolve_rel_axis_offset(s_px: Option<f32>, s_pct: Option<f32>, e_px: Option<f32>, e_pct: Option<f32>, cb_span: Option<f32>) -> f32 {
+    if s_px is .Some(v) { return v }
+    if s_pct is .Some(p) { return match cb_span { .Some(c) => c * p / 100.0, .None => 0.0 } }
+    if e_px is .Some(v) { return 0.0 - v }
+    if e_pct is .Some(p) { return match cb_span { .Some(c) => 0.0 - (c * p / 100.0), .None => 0.0 } }
+    0.0
+}
+
+priv fn solve_block_local_oof_queues(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, bid: BlockId, st: css.ComputedStyle,
+    extra: LayoutExtra, is_cb: bool, is_fixed_cb: bool, cb_w: f32, real_cb_h_opt: Option<f32>,
+    box_x: f32, box_y: f32, box_w: f32, box_h: f32, g: BlockGeomState, metrics: FontMetricsSpec,
+    mut cache: Cache, mut local_abs: Vec<DeferredPos>, mut local_fixed: Vec<DeferredPos>, mut fixed_queue: Vec<DeferredPos>,
+) {
+    let my_cb_rtl = st.direction == .Rtl
+    let my_cb_vert = st.writing_mode == .VerticalLr || st.writing_mode == .VerticalRl
+    let my_cb_vrl = st.writing_mode == .VerticalRl
+    if is_cb && !local_abs.is_empty() {
+        let (cb_x, cb_y, abs_cb_w, abs_cb_h) = (box_x + g.bl, box_y + g.bt, f32_max(box_w - g.bl - g.br, 0.0), f32_max(box_h - g.bt - g.bb, 0.0))
+        for dp in local_abs {
+            if is_fixed_cb { solve_out_of_flow(mut blocks, dom, extras, dp, cb_x, cb_y, abs_cb_w, abs_cb_h, my_cb_rtl, my_cb_vert, metrics, mut cache, mut local_fixed, my_cb_vrl) }
+            else { solve_out_of_flow(mut blocks, dom, extras, dp, cb_x, cb_y, abs_cb_w, abs_cb_h, my_cb_rtl, my_cb_vert, metrics, mut cache, mut fixed_queue, my_cb_vrl) }
+            if cache.record_fragments { record_oof_fragment(blocks, mut cache, dp.bid) }
+        }
+    }
+    if st.position == .Relative {
+        let rel_dx = resolve_rel_axis_offset(st.left, extra.left_pct, st.right, extra.right_pct, .Some(cb_w))
+        let rel_dy = resolve_rel_axis_offset(st.top, extra.top_pct, st.bottom, extra.bottom_pct, real_cb_h_opt)
+        blocks[bid.index()].rel_dx = rel_dx; blocks[bid.index()].rel_dy = rel_dy
+        if rel_dx != 0.0 || rel_dy != 0.0 { offset_block_subtree(mut blocks, bid, rel_dx, rel_dy) }
+    }
+    if st.position != .Absolute && st.position != .Fixed {
+        let (tr_dx, tr_dy) = (st.translate_x + (st.translate_x_pct / 100.0) * box_w, st.translate_y + (st.translate_y_pct / 100.0) * box_h)
+        if tr_dx != 0.0 || tr_dy != 0.0 { offset_block_subtree(mut blocks, bid, tr_dx, tr_dy) }
+    }
+    if is_fixed_cb && !local_fixed.is_empty() {
+        let fr = blocks[bid.index()].rect
+        let (cb_x, cb_y, fw, fh) = (fr.x + g.bl, fr.y + g.bt, f32_max(fr.width - g.bl - g.br, 0.0), f32_max(fr.height - g.bt - g.bb, 0.0))
+        while !local_fixed.is_empty() {
+            for dp in std.mem.take(mut local_fixed) {
+                solve_out_of_flow(mut blocks, dom, extras, dp, cb_x, cb_y, fw, fh, my_cb_rtl, my_cb_vert, metrics, mut cache, mut local_fixed, my_cb_vrl)
+                if cache.record_fragments { record_oof_fragment(blocks, mut cache, dp.bid) }
+            }
+        }
+    }
+}
+
+priv fn compute_block_box_x(x: f32, margin_left: f32, unforced_w: bool, auto_ml: bool, auto_mr: bool, max_box_w: f32, box_w: f32) -> f32 {
+    if unforced_w && (auto_ml || auto_mr) && max_box_w > box_w + 0.001 {
+        let free_x = max_box_w - box_w
+        if auto_ml && auto_mr { return x + margin_left + free_x * 0.5 }
+        if auto_ml { return x + margin_left + free_x }
+    }
+    x + margin_left
+}
+
+priv fn check_block_sr_only_and_overflow(
+    mut blocks: Vec<BlockNode>, idx: u64, st: css.ComputedStyle, extra: LayoutExtra, is_bb: bool,
+    v_extras: f32, box_w: f32, eff_height_px: Option<f32>, forced_height: Option<f32>, eff_max_height_px: Option<f32>,
+) -> (bool, bool) {
+    if extra.contain.paint && st.overflow == .Visible { blocks[idx].style.overflow = .Hidden }
+    let is_clip_zero = st.clip_zero || extra.clip_zero
+    let tiny_h = if eff_height_px is .Some(h) { h >= 0.0 && resolve_box_h_fast(is_bb, v_extras, h) <= 2.0 }
+    else if forced_height is .Some(fh) { fh >= 0.0 && fh <= 2.0 }
+    else if eff_max_height_px is .Some(mxh) { mxh >= 0.0 && resolve_box_h_fast(is_bb, v_extras, mxh) <= 2.0 }
+    else { false }
+    if is_clip_zero && st.overflow == .Visible { blocks[idx].style.overflow = .Hidden }
+    (is_clip_zero, is_clip_zero || (st.overflow != .Visible && box_w <= 2.0 && tiny_h))
+}
+
+priv fn layout_sr_only_block(
+    mut blocks: Vec<BlockNode>, idx: u64, is_clip_zero: bool, box_x: f32, box_y: f32, target_outer_h: f32, mut g: BlockGeomState,
+) -> f32 {
+    let clamp_w = if is_clip_zero { f32_min(g.box_w, 1.0) } else { g.box_w }
+    let clamp_h = if is_clip_zero { 1.0 } else { f32_max(target_outer_h, 1.0) }
+    g.box_w = clamp_w
+    blocks[idx].lines = []; blocks[idx].link_boxes = []; blocks[idx].inline_bg_boxes = []
+    let sr_kids: Vec<BlockId> = match blocks[idx].kind { .Container { children } | .FlexRow { children } => children.clone(), _ => [] }
+    for ck in sr_kids { collapse_sr_only_subtree(mut blocks, ck, box_x, box_y, clamp_w, clamp_h) }
+    f32_max(clamp_h - g.v_extras, 0.0)
+}
+
+priv fn apply_block_aspect_ratio_width(
+    has_def_width_spec: bool, eff_height_px: Option<f32>, st: css.ComputedStyle, sz: BlockSizingSpecs, is_bb: bool, mut g: BlockGeomState,
+) {
+    if has_def_width_spec { return }
+    let .Some(dh) = eff_height_px else { return }
+    if dh <= 0.0 { return }
+    let .Some(ar) = st.aspect_ratio else { return }
+    if ar <= 0.0 { return }
+    let rh = resolve_box_h_fast(is_bb, g.v_extras, dh)
+    let derived_w = if is_bb { rh * ar } else { f32_max(rh - g.v_extras, 0.0) * ar + g.h_extras }
+    g.box_w = clamp_block_aspect_or_vert_width(f32_max(derived_w, g.h_extras), st, sz.eff_max_w_math, sz.eff_min_w_math, is_bb, g.h_extras)
+    g.inner_w = f32_max(g.box_w - g.h_extras, 0.0)
+}
+
+priv fn solve_block_at_opts_core(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, bid: BlockId, x: f32, box_y: f32,
+    avail_width: f32, forced_width: Option<f32>, forced_height: Option<f32>, forced_h_definite: bool, cb_w: f32,
+    cb_h: Option<f32>, is_bfc: bool, metrics: FontMetricsSpec, mut cache: Cache,
+    mut abs_queue: Vec<DeferredPos>, mut fixed_queue: Vec<DeferredPos>, cb_is_vert: bool = false,
+) -> BlockSolveResult {
+    if cache.inc_active {
+        if try_reuse_cached_fragment(mut blocks, mut cache, bid, x, box_y, avail_width, forced_width, forced_height, forced_h_definite, cb_w, cb_h, is_bfc, cb_is_vert) is .Some(reused) {
+            return reused
+        }
+    }
+    let idx = bid.index()
+    let st = blocks[idx].style.clone()
+    let tag = blocks[idx].tag.clone()
+    let is_table = is_table_el(tag, st)
+    let (is_fieldset, is_button, is_inline_row) = (tag == "fieldset", tag == "button", tag == "__inline_row")
+    let is_bb = is_border_box_in(tag, st, extras.keep_all_elements)
+    let is_table_cell_box = tag == "td" || tag == "th" || st.table_display == .TableCell
+    let is_table_cell_or_root = is_table || is_table_cell_box || tag == "body" || tag == "html"
+    let dom_id = blocks[idx].dom_id
+    let extra = get_layout_extra(extras, dom_id)
+    let (bl, br, bt, bb) = resolve_block_style_edges(extras, extra.str_slot, extra, is_table, cb_w, cb_h, cb_is_vert, mut st)
+    let h_extras = f32_max(st.padding.left, 0.0) + f32_max(st.padding.right, 0.0) + bl + br
+    let v_extras = f32_max(st.padding.top, 0.0) + f32_max(st.padding.bottom, 0.0) + bt + bb
+    let max_box_w = f32_max(avail_width - st.margin.left - st.margin.right, 0.0)
+    let sz = resolve_block_sizing_specs(blocks, dom, extras, bid, dom_id, st, extra, is_table, is_button, is_bb, h_extras, v_extras, max_box_w, cb_w, cb_h, metrics, mut cache)
+    let box_w = resolve_block_box_width(blocks, dom, extras, bid, dom_id, st, extra, sz, is_table, is_button, is_bb, h_extras, avail_width, max_box_w, forced_width, cb_w, metrics, mut cache)
+    let (sb_gutter, sb_gutter_l) = if st.scrollbar_gutter == 0u8 || st.scrollbar_width_none || !st.overflow_y_scroll_container { (0.0f32, 0.0f32) } else if st.scrollbar_gutter == 2u8 { (30.0f32, 15.0f32) } else { (15.0f32, 0.0f32) }
+    let g = BlockGeomState { bl, br, bt, bb, h_extras, v_extras, box_w, inner_w: f32_max(box_w - h_extras - sb_gutter, 0.0) }
+    let box_x = compute_block_box_x(x, st.margin.left, forced_width.is_none(), sz.auto_ml, sz.auto_mr, max_box_w, g.box_w)
+    let content_x = box_x + f32_max(st.padding.left, 0.0) + bl + sb_gutter_l
+    let content_y = box_y + f32_max(st.padding.top, 0.0) + bt
+    let img_opt: Option<ImageMeta> = if blocks[idx].image.is_some() { blocks[idx].image.clone() } else { .None }
+    let (has_svg, is_canvas) = (blocks[idx].svg_markup.is_some(), blocks[idx].is_canvas)
+    let fc_opt: Option<FormControlMeta> = if blocks[idx].form_control.is_some() { blocks[idx].form_control.clone() } else { .None }
+    let (abs_cb_h_opt, real_cb_h_opt): (Option<f32>, Option<f32>) = match cb_h { .Some(ch) if ch < 0.0 => (.Some(0.0 - ch), .None), .Some(ch) => (.Some(ch), .Some(ch)), .None => (.None, .None) }
+    let is_replaced_visual = img_opt.is_some() || has_svg || is_canvas
+    let (eff_height_px, eff_height_is_border_box) = resolve_block_eff_height_px(st, extra, sz.eff_h_math, sz.eff_h_pct, real_cb_h_opt, abs_cb_h_opt, cache.table_intrinsic_pct_mode, !is_replaced_visual && fc_opt.is_none())
+    let has_def_width_spec = forced_width.is_some() || sz.eff_w_math.is_some() || st.width.is_some() || sz.eff_w_intrinsic != .None || sz.eff_w_pct.is_some() || extra.width_stretch
+    apply_block_aspect_ratio_width(has_def_width_spec, eff_height_px, st, sz, is_bb, mut g)
+    let eff_min_height_px: Option<f32> = if is_table_cell_box { .None } else { resolve_block_height_bound_px(sz.eff_min_h_math, st.min_height, extra.min_height_pct, abs_cb_h_opt) }
+    let eff_max_height_px = resolve_block_height_bound_px(sz.eff_max_h_math, st.max_height, extra.max_height_pct, abs_cb_h_opt)
+    let is_grid = is_grid_container(st, extra)
+    let (target_outer_h, min_inner_h, definite_inner_h, child_cb_h) = resolve_block_target_heights(
+        st, is_bb, is_canvas, is_table_cell_box, is_grid, is_table, is_inline_row, extras.is_quirks_mode,
+        cache.table_intrinsic_pct_mode, has_def_width_spec, g.box_w, g.v_extras, eff_height_px, eff_height_is_border_box,
+        eff_min_height_px, sz.eff_min_h_intrinsic, forced_height, forced_h_definite, cb_h, abs_cb_h_opt,
+    )
+    let is_fixed_cb = is_fixed_cb_style(st, extra)
+    let is_cb = st.position != .Static || is_fixed_cb
+    let local_abs: Vec<DeferredPos> = []
+    let local_fixed: Vec<DeferredPos> = []
+    let (is_clip_zero, is_sr_only_clipped) = check_block_sr_only_and_overflow(mut blocks, idx, st, extra, is_bb, g.v_extras, g.box_w, eff_height_px, forced_height, eff_max_height_px)
+    let cctx = BlockContainerCtx {
+        bid, dom_id, is_table, is_grid, is_fieldset, is_inline_row, is_bb, is_bfc, is_table_cell_or_root,
+        has_def_width_spec, eff_flex_reverse: st.flex_reverse || extra.flex_reverse, eff_align_content: align_content_to_justify(st.align_content),
+        forced_width, forced_height, eff_height_px, eff_min_height_px, eff_max_height_px, box_x, box_y, content_x, content_y,
+        cb_h, definite_inner_h, min_inner_h, child_cb_h,
+    }
+    let content_h: f32 = if is_sr_only_clipped && !is_replaced_visual && fc_opt.is_none() {
+        layout_sr_only_block(mut blocks, idx, is_clip_zero, box_x, box_y, target_outer_h, mut g)
+    } else if img_opt is .Some(img) {
+        layout_image_block(img, blocks[idx].image_has_aspect_ratio, st, extra, sz, is_bb, extras.keep_all_elements, g.h_extras, g.v_extras, g.inner_w, max_box_w, cb_w, forced_width, forced_height, eff_height_px, eff_min_height_px, eff_max_height_px, mut g.box_w)
+    } else if has_svg || is_canvas {
+        layout_svg_or_canvas_block(dom, dom_id, has_svg, is_canvas, blocks[idx].canvas_intrinsic_w, blocks[idx].canvas_intrinsic_h, st, sz.eff_w_pct, is_bb, g.h_extras, g.v_extras, max_box_w, cb_w, forced_width, forced_height, eff_height_px, mut g.box_w)
+    } else if fc_opt is .Some(fc) {
+        layout_form_control_block(dom, dom_id, fc, st, blocks[idx].kind, sz, g.h_extras, max_box_w, forced_width, metrics, mut cache.measurer, mut g.box_w)
+    } else if blocks[idx].kind is .Paragraph { .. } {
+        layout_paragraph_block_with_clamp(mut blocks, bid, idx, st, extra, is_bold_tag(tag), has_def_width_spec, sz, is_bb, content_x, content_y, metrics, mut cache.measurer, mut g)
+    } else if is_fixed_cb {
+        layout_block_non_para_kind(mut blocks, dom, extras, cctx, st, extra, sz, metrics, mut cache, mut local_abs, mut local_fixed, mut g)
+    } else if is_cb {
+        layout_block_non_para_kind(mut blocks, dom, extras, cctx, st, extra, sz, metrics, mut cache, mut local_abs, mut fixed_queue, mut g)
+    } else {
+        layout_block_non_para_kind(mut blocks, dom, extras, cctx, st, extra, sz, metrics, mut cache, mut abs_queue, mut fixed_queue, mut g)
+    }
+    let box_h = resolve_final_block_height(blocks, extras, idx, st, extra, sz, cctx, g, is_table_cell_box, is_replaced_visual, is_sr_only_clipped, cache.table_intrinsic_pct_mode, content_h, eff_height_is_border_box, real_cb_h_opt, abs_cb_h_opt)
+    blocks[idx].rect = Rect { x: box_x, y: box_y, width: g.box_w, height: box_h }
+    let normal_bottom = box_y + box_h
+    solve_block_local_oof_queues(mut blocks, dom, extras, bid, st, extra, is_cb, is_fixed_cb, cb_w, real_cb_h_opt, box_x, box_y, g.box_w, box_h, g, metrics, mut cache, mut local_abs, mut local_fixed, mut fixed_queue)
+    let out_mb = if g.inner_collapsed_mb != 0.0 { collapse_margins(st.margin.bottom, g.inner_collapsed_mb) } else { st.margin.bottom }
+    blocks[idx].inflow_collapsed_mb = out_mb; blocks[idx].has_inflow_collapsed_mb = true
+    blocks[idx].is_self_collapsing = box_h <= 0.0 && st.padding.top <= 0.0 && st.padding.bottom <= 0.0 && g.bt <= 0.0 && g.bb <= 0.0 && eff_height_px.is_none() && forced_height.is_none() && !is_replaced_visual && fc_opt.is_none() && !(blocks[idx].kind is .Paragraph { .. }) && st.overflow == .Visible
+    if cache.record_fragments {
+        record_solved_fragment(blocks, mut cache, bid, x, box_y, avail_width, forced_width, forced_height, forced_h_definite, cb_w, cb_h, is_bfc, cb_is_vert, normal_bottom, out_mb)
+    }
+    BlockSolveResult { bottom: normal_bottom, collapsed_mb: out_mb }
+}

@@ -1,0 +1,494 @@
+namespace web_js
+
+// ============================================================================
+// Tier-0.5 `num_loop` SIMD Vector Kernels (f64x4 / i32x4)
+// ============================================================================
+
+priv const SV_NONE: u8 = 0u8
+priv const SV_F64: u8 = 1u8
+priv const SV_I32: u8 = 2u8
+
+priv struct NumSimdPlan {
+    pub has_acc: bool = false, pub acc_slot: u8 = 255u8, pub acc_kind: u8 = 0u8, pub acc_sub: bool = false,
+    pub n_slots: u8 = 0u8, pub kinds: [u8; 64] = [0u8; 64], pub valid: [bool; 64] = [false; 64],
+}
+
+priv struct SimdTypeState {
+    kinds: [u8; 64] = [0u8; 64], valid: [bool; 64] = [false; 64],
+    lo: [i64; 64] = [0i64; 64], hi: [i64; 64] = [0i64; 64],
+}
+
+@derive(Copy)
+priv struct NumFastKernelDesc {
+    dot_a: u8 = 0u8, dot_b: u8 = 0u8, has_axpy: bool = false, axpy_ti: u8 = 255u8, axpy_delta: f64 = 0.0,
+    has_u8: bool = false, u8_ti: u8 = 255u8, u8_mask: i32 = 0i32, u8_add: i32 = 0i32, u8_adds: bool = false,
+}
+
+@inline(always)
+priv fn num_simd_tag_ok(tag: u8) -> bool {
+    (tag >= NOP_LOAD_SMI && tag <= NOP_DIV_RR) || (tag >= NOP_BIT_AND_RR && tag <= NOP_BIT_NOT_R)
+        || tag == NOP_TA_GET || tag == NOP_TA_SET
+}
+
+@inline(always)
+priv fn num_simd_reads_slot(op: NumInstr, s: u8) -> bool {
+    match op.tag {
+        3u8 | 5u8 | 7u8 | 8u8 | 10u8 | 12u8 | 16u8 | 18u8 | 23u8 | 24u8 | 25u8 => op.b == s
+        4u8 | 6u8 | 9u8 | 11u8 | 13u8 | 15u8 | 17u8 | 19u8 | 20u8 | 21u8 | 22u8 => op.b == s || op.c == s
+        28u8 => op.c == s
+        29u8 => op.b == s || op.c == s
+        _ => false
+    }
+}
+
+@inline(always)
+priv fn num_simd_writes_slot(op: NumInstr, s: u8) -> bool {
+    num_simd_tag_ok(op.tag) && op.tag != NOP_TA_SET && op.a == s
+}
+
+@inline(always) @overflow(wrap)
+priv fn num_i32x4_mul(a: simd<i32, 4>, b: simd<i32, 4>) -> simd<i32, 4> {
+    let xa: [i32; 4] = std.simd.i32x4.to_array(a); let xb: [i32; 4] = std.simd.i32x4.to_array(b)
+    std.simd.i32x4.from_array([
+        std.u32.cast_signed(std.i32.cast_unsigned(xa[0]) * std.i32.cast_unsigned(xb[0])),
+        std.u32.cast_signed(std.i32.cast_unsigned(xa[1]) * std.i32.cast_unsigned(xb[1])),
+        std.u32.cast_signed(std.i32.cast_unsigned(xa[2]) * std.i32.cast_unsigned(xb[2])),
+        std.u32.cast_signed(std.i32.cast_unsigned(xa[3]) * std.i32.cast_unsigned(xb[3])),
+    ])
+}
+
+@inline(always)
+priv fn num_i32_bin1(a: i32, b: i32, mode: u8) -> i32 {
+    if mode == 1u8 { a & b } else if mode == 2u8 { a | b } else if mode == 3u8 { a ^ b }
+    else if mode == 4u8 { std.u32.cast_signed(std.i32.cast_unsigned(a) << (std.i32.cast_unsigned(b) & 31u32)) }
+    else if mode == 5u8 { a >> (std.i32.cast_unsigned(b) & 31u32).to_i32() }
+    else { std.u32.cast_signed(std.i32.cast_unsigned(a) >> (std.i32.cast_unsigned(b) & 31u32)) }
+}
+
+@inline(always)
+priv fn num_i32x4_binop(a: simd<i32, 4>, b: simd<i32, 4>, mode: u8) -> simd<i32, 4> {
+    let xa: [i32; 4] = std.simd.i32x4.to_array(a); let xb: [i32; 4] = std.simd.i32x4.to_array(b)
+    std.simd.i32x4.from_array([num_i32_bin1(xa[0], xb[0], mode), num_i32_bin1(xa[1], xb[1], mode), num_i32_bin1(xa[2], xb[2], mode), num_i32_bin1(xa[3], xb[3], mode)])
+}
+
+@inline(always)
+priv fn num_i32x4_riop(a: simd<i32, 4>, imm: i32, mode: u8) -> simd<i32, 4> {
+    let xa: [i32; 4] = std.simd.i32x4.to_array(a); let m = std.i32.cast_unsigned(imm) & 31u32
+    if mode == 1u8 { std.simd.i32x4.from_array([xa[0] & imm, xa[1] & imm, xa[2] & imm, xa[3] & imm]) }
+    else { std.simd.i32x4.from_array([std.u32.cast_signed(std.i32.cast_unsigned(xa[0]) >> m), std.u32.cast_signed(std.i32.cast_unsigned(xa[1]) >> m), std.u32.cast_signed(std.i32.cast_unsigned(xa[2]) >> m), std.u32.cast_signed(std.i32.cast_unsigned(xa[3]) >> m)]) }
+}
+
+@inline(always)
+priv fn num_i32x4_to_f64x4(a: simd<i32, 4>) -> simd<f64, 4> {
+    let xa: [i32; 4] = std.simd.i32x4.to_array(a)
+    std.simd.f64x4.from_array([xa[0].to_f64(), xa[1].to_f64(), xa[2].to_f64(), xa[3].to_f64()])
+}
+
+@inline(always) priv fn num_ta_kind_sv(kind: u8) -> u8 { if kind == NTA_F64 { SV_F64 } else if kind == NTA_I32 || kind == NTA_U8 { SV_I32 } else { SV_NONE } }
+
+@inline(always) priv fn num_simd_load_f64x4(ti: u8, b0: [u8], b1: [u8], b2: [u8], b3: [u8], p: u64) -> simd<f64, 4> {
+    match ti { 0u8 => std.simd.f64x4.load(b0, p), 1u8 => std.simd.f64x4.load(b1, p), 2u8 => std.simd.f64x4.load(b2, p), _ => std.simd.f64x4.load(b3, p) }
+}
+@inline(always) priv fn num_simd_store_f64x4(ti: u8, vv: simd<f64, 4>, mut b0: Vec<u8>, mut b1: Vec<u8>, mut b2: Vec<u8>, mut b3: Vec<u8>, p: u64) {
+    match ti { 0u8 => std.simd.f64x4.store(vv, mut b0, p), 1u8 => std.simd.f64x4.store(vv, mut b1, p), 2u8 => std.simd.f64x4.store(vv, mut b2, p), _ => std.simd.f64x4.store(vv, mut b3, p) }
+}
+@inline(always) priv fn num_simd_load_i32x4(ti: u8, b0: [u8], b1: [u8], b2: [u8], b3: [u8], p: u64) -> simd<i32, 4> {
+    match ti { 0u8 => std.simd.i32x4.load(b0, p), 1u8 => std.simd.i32x4.load(b1, p), 2u8 => std.simd.i32x4.load(b2, p), _ => std.simd.i32x4.load(b3, p) }
+}
+@inline(always) priv fn num_simd_store_i32x4(ti: u8, vv: simd<i32, 4>, mut b0: Vec<u8>, mut b1: Vec<u8>, mut b2: Vec<u8>, mut b3: Vec<u8>, p: u64) {
+    match ti { 0u8 => std.simd.i32x4.store(vv, mut b0, p), 1u8 => std.simd.i32x4.store(vv, mut b1, p), 2u8 => std.simd.i32x4.store(vv, mut b2, p), _ => std.simd.i32x4.store(vv, mut b3, p) }
+}
+@inline(always) priv fn num_simd_load_u8x4(ti: u8, b0: [u8], b1: [u8], b2: [u8], b3: [u8], p: u64) -> simd<i32, 4> {
+    let b: [u8] = match ti { 0u8 => b0, 1u8 => b1, 2u8 => b2, _ => b3 }
+    std.simd.i32x4.from_array([b[p].to_i32(), b[p + 1u64].to_i32(), b[p + 2u64].to_i32(), b[p + 3u64].to_i32()])
+}
+@inline(always) priv fn num_simd_store_u8x4_buf(mut buf: Vec<u8>, p: u64, xs: [i32; 4]) {
+    buf[p] = (xs[0] & 255).to_u8(); buf[p + 1u64] = (xs[1] & 255).to_u8(); buf[p + 2u64] = (xs[2] & 255).to_u8(); buf[p + 3u64] = (xs[3] & 255).to_u8()
+}
+@inline(always) priv fn num_simd_store_u8x4(ti: u8, xs: [i32; 4], mut b0: Vec<u8>, mut b1: Vec<u8>, mut b2: Vec<u8>, mut b3: Vec<u8>, p: u64) {
+    match ti { 0u8 => num_simd_store_u8x4_buf(mut b0, p, xs), 1u8 => num_simd_store_u8x4_buf(mut b1, p, xs), 2u8 => num_simd_store_u8x4_buf(mut b2, p, xs), _ => num_simd_store_u8x4_buf(mut b3, p, xs) }
+}
+
+// ============================================================================
+// SIMD Plan Builder
+// ============================================================================
+
+@inline(always)
+priv fn num_simd_check_input_slot(ops: [NumInstr], su: u8, mut acc_slot: u8, mut acc_sub: bool) -> bool {
+    let reads: u64 = 0u64; let writes: u64 = 0u64; let red_k: u64 = 0u64; let is_sub = false; let red_other: u8 = 255u8
+    for k in 0u64..ops.len {
+        let op = ops[k]
+        if num_simd_reads_slot(op, su) { reads += 1u64 }
+        if num_simd_writes_slot(op, su) { writes += 1u64 }
+        if op.tag == NOP_ADD_RR && op.a == su && (op.b == su || op.c == su) { red_k = k; is_sub = false; red_other = if op.b == su { op.c } else { op.b } }
+        else if op.tag == NOP_SUB_RR && op.a == su && op.b == su { red_k = k; is_sub = true; red_other = op.c }
+    }
+    if reads == 0u64 && writes == 0u64 { return true }
+    if reads != 1u64 || writes != 1u64 || acc_slot != 255u8 || red_other == 255u8 { return false }
+    if !(num_simd_reads_slot(ops[red_k], su) && num_simd_writes_slot(ops[red_k], su)) { return false }
+    acc_slot = su; acc_sub = is_sub; true
+}
+
+@inline(always)
+priv fn SimdTypeState.set_i32(mut ts: SimdTypeState, a: u64, rlo: i64, rhi: i64) -> bool {
+    if rlo < -2147483648i64 || rhi > 2147483647i64 { return false }
+    ts.valid[a] = true; ts.kinds[a] = SV_I32; ts.lo[a] = rlo; ts.hi[a] = rhi; true
+}
+
+@inline(always)
+priv fn num_simd_prop_arith(op: NumInstr, a: u64, b: u64, c: u64, mut ts: SimdTypeState) -> bool {
+    if op.tag == NOP_ADD_RR || op.tag == NOP_SUB_RR || op.tag == NOP_MUL_RR || op.tag == NOP_DIV_RR {
+        if !ts.valid[b] || !ts.valid[c] { return false }
+        if ts.kinds[b] == SV_F64 || ts.kinds[c] == SV_F64 || op.tag == NOP_DIV_RR {
+            if op.tag == NOP_DIV_RR && ts.kinds[b] == SV_I32 && ts.kinds[c] == SV_I32 { return false }
+            ts.valid[a] = true; ts.kinds[a] = SV_F64; return true
+        }
+        if op.tag == NOP_ADD_RR { return ts.set_i32(a, ts.lo[b] + ts.lo[c], ts.hi[b] + ts.hi[c]) }
+        if op.tag == NOP_SUB_RR { return ts.set_i32(a, ts.lo[b] - ts.hi[c], ts.hi[b] - ts.lo[c]) }
+        if ts.lo[b] < 0i64 || ts.lo[c] < 0i64 { return false }
+        return ts.set_i32(a, ts.lo[b] * ts.lo[c], ts.hi[b] * ts.hi[c])
+    }
+    if !ts.valid[b] { return false }
+    if ts.kinds[b] == SV_F64 { ts.valid[a] = true; ts.kinds[a] = SV_F64; return true }
+    let imm = op.imm0.to_i64()
+    if op.tag == NOP_ADD_RI { return ts.set_i32(a, ts.lo[b] + imm, ts.hi[b] + imm) }
+    if op.tag == NOP_SUB_RI { return ts.set_i32(a, ts.lo[b] - imm, ts.hi[b] - imm) }
+    if ts.lo[b] < 0i64 || imm < 0i64 { return false }
+    ts.set_i32(a, ts.lo[b] * imm, ts.hi[b] * imm)
+}
+
+@inline(always)
+priv fn num_simd_prop_bit_unary(op: NumInstr, a: u64, b: u64, c: u64, mut ts: SimdTypeState) -> bool {
+    let tag = op.tag
+    if tag == NOP_ADD_I32_RR || tag == NOP_BIT_AND_RR || tag == NOP_BIT_OR_RR || tag == NOP_BIT_XOR_RR || tag == NOP_SHL_RR || tag == NOP_SHR_RR || tag == NOP_USHR_RR {
+        if !ts.valid[b] || !ts.valid[c] || ts.kinds[b] != SV_I32 || ts.kinds[c] != SV_I32 { return false }
+        return ts.set_i32(a, if tag == NOP_USHR_RR || tag == NOP_BIT_AND_RR { 0i64 } else { -2147483648i64 }, 2147483647i64)
+    }
+    if tag == NOP_ADD_I32_RI || tag == NOP_MUL_ADD_I32_RI || tag == NOP_BIT_NOT_R {
+        if !ts.valid[b] || ts.kinds[b] != SV_I32 { return false }
+        return ts.set_i32(a, -2147483648i64, 2147483647i64)
+    }
+    if tag == NOP_BIT_AND_RI || tag == NOP_BIT_OR_RI || tag == NOP_USHR_RI {
+        if !ts.valid[b] || ts.kinds[b] != SV_I32 { return false }
+        if tag == NOP_BIT_AND_RI && op.imm0 >= 0 { return ts.set_i32(a, 0i64, op.imm0.to_i64()) }
+        return ts.set_i32(a, if tag == NOP_USHR_RI { 0i64 } else { -2147483648i64 }, 2147483647i64)
+    }
+    if tag == NOP_NEG_R && ts.valid[b] {
+        if ts.kinds[b] == SV_F64 { ts.valid[a] = true; ts.kinds[a] = SV_F64; return true }
+        if ts.lo[b] != -2147483648i64 { return ts.set_i32(a, -ts.hi[b], -ts.lo[b]) }
+    }
+    false
+}
+
+@inline(always)
+priv fn num_simd_prop_op(op: NumInstr, tas: [NumTaMeta], acc_slot: u8, mut acc_kind: u8, mut ts: SimdTypeState) -> bool {
+    let a = (op.a & 63u8).to_u64(); let b = (op.b & 63u8).to_u64(); let c = (op.c & 63u8).to_u64()
+    if op.tag == NOP_LOAD_SMI { return ts.set_i32(a, op.imm0.to_i64(), op.imm0.to_i64()) }
+    if op.tag == NOP_LOAD_F64 { ts.valid[a] = true; ts.kinds[a] = SV_F64; return true }
+    if op.tag == NOP_MOV { if !ts.valid[b] { return false }; ts.valid[a] = true; ts.kinds[a] = ts.kinds[b]; ts.lo[a] = ts.lo[b]; ts.hi[a] = ts.hi[b]; return true }
+    if op.tag == NOP_TA_GET {
+        if op.b >= 4u8 { return false }
+        let tk = tas[op.b.to_u64()].kind; let sv = num_ta_kind_sv(tk)
+        if sv == SV_NONE { return false }
+        ts.valid[a] = true; ts.kinds[a] = sv
+        if tk == NTA_U8 { ts.lo[a] = 0i64; ts.hi[a] = 255i64 } else if tk == NTA_I32 { ts.lo[a] = -2147483648i64; ts.hi[a] = 2147483647i64 }
+        return true
+    }
+    if op.tag == NOP_TA_SET { return op.a < 4u8 && ts.valid[c] && ts.kinds[c] == num_ta_kind_sv(tas[op.a.to_u64()].kind) }
+    if acc_slot != 255u8 && op.a == acc_slot {
+        if op.tag != NOP_ADD_RR && op.tag != NOP_SUB_RR { return false }
+        let other = if op.tag == NOP_SUB_RR || op.b == acc_slot { op.c } else { op.b }
+        if other == acc_slot || !ts.valid[other.to_u64()] || ts.kinds[other.to_u64()] != SV_F64 { return false }
+        if acc_kind == SV_NONE { acc_kind = SV_F64 }
+        return true
+    }
+    if op.tag == NOP_ADD_RR || op.tag == NOP_SUB_RR || op.tag == NOP_MUL_RR || op.tag == NOP_DIV_RR || op.tag == NOP_ADD_RI || op.tag == NOP_SUB_RI || op.tag == NOP_MUL_RI {
+        return num_simd_prop_arith(op, a, b, c, mut ts)
+    }
+    num_simd_prop_bit_unary(op, a, b, c, mut ts)
+}
+
+priv fn num_build_simd_plan(prog: NumProgram, tas: [NumTaMeta]) -> Option<NumSimdPlan> {
+    if !prog.lim_invariant || prog.has_arr || prog.num_slots.to_u64() > 64u64 || prog.ops.is_empty() { return .None }
+    for op in prog.ops {
+        if !num_simd_tag_ok(op.tag) || (op.tag == NOP_TA_GET && op.c != prog.idx_slot) || (op.tag == NOP_TA_SET && op.b != prog.idx_slot) { return .None }
+    }
+    let ts = SimdTypeState {}
+    let acc_slot: u8 = 255u8; let acc_sub = false
+    for s in 0u64..prog.num_slots.to_u64() {
+        let su = s.to_u8()
+        if su == prog.idx_slot || !prog.slot_is_input[s] { continue }
+        if !num_simd_check_input_slot(prog.ops, su, mut acc_slot, mut acc_sub) { return .None }
+        if acc_slot == su { ts.lo[s] = -2147483648i64; ts.hi[s] = 2147483647i64 }
+    }
+    let _ = ts.set_i32(prog.idx_slot.to_u64(), -2147483648i64, 2147483647i64)
+    let acc_kind: u8 = SV_NONE
+    for op in prog.ops { if !num_simd_prop_op(op, tas, acc_slot, mut acc_kind, mut ts) { return .None } }
+    if acc_slot != 255u8 && acc_kind == SV_NONE { return .None }
+    .Some(NumSimdPlan { has_acc: acc_slot != 255u8, acc_slot, acc_kind, acc_sub, n_slots: prog.num_slots, kinds: ts.kinds, valid: ts.valid })
+}
+
+// ============================================================================
+// Generic 4-Lane SIMD Prefix Executor
+// ============================================================================
+
+@inline(always)
+priv fn num_simd_calc_chunks(prog: NumProgram, tas: [NumTaMeta], vi: [i64], max_iters: u64) -> u64 {
+    let idx_s = (prog.idx_slot & 63u8).to_u64(); let lim_s = (prog.lim_slot & 63u8).to_u64()
+    let lim_i: i64 = if prog.lim_kind == 0u8 { prog.lim_imm.to_i64() } else if prog.lim_kind == 1u8 { vi[lim_s] } else { return 0u64 }
+    let start_i = vi[idx_s]
+    if start_i < -2147483648i64 || start_i >= lim_i { return 0u64 }
+    let fuel_cap = std.num.min(max_iters, (lim_i - start_i).to_u64())
+    if fuel_cap < 4u64 { return 0u64 }
+    let min_ta_len: u64 = 9223372036854775807u64
+    for op in prog.ops {
+        if op.tag == NOP_TA_GET && op.b < 4u8 { min_ta_len = std.num.min(min_ta_len, tas[op.b.to_u64()].len) }
+        else if op.tag == NOP_TA_SET && op.a < 4u8 { min_ta_len = std.num.min(min_ta_len, tas[op.a.to_u64()].len) }
+    }
+    let max_end: i64 = if min_ta_len > 2147483647u64 { 2147483647i64 } else { min_ta_len.to_i64() }
+    if start_i >= max_end { return 0u64 }
+    std.num.min(fuel_cap, (max_end - start_i).to_u64()) / 4u64
+}
+
+@inline(always)
+priv fn num_simd_step_arith_rr(plan: NumSimdPlan, kind: u8, a: u64, b: u64, c: u64, mut vfr: Vec<simd<f64, 4>>, mut vir: Vec<simd<i32, 4>>) {
+    if plan.kinds[a] == SV_F64 || kind == 3u8 {
+        let va = if plan.kinds[b] == SV_F64 { vfr[b] } else { num_i32x4_to_f64x4(vir[b]) }
+        let vb = if plan.kinds[c] == SV_F64 { vfr[c] } else { num_i32x4_to_f64x4(vir[c]) }
+        vfr[a] = if kind == 0u8 { std.simd.f64x4.add(va, vb) } else if kind == 1u8 { std.simd.f64x4.sub(va, vb) }
+            else if kind == 2u8 { std.simd.f64x4.mul(va, vb) } else { std.simd.f64x4.div(va, vb) }
+    } else {
+        vir[a] = if kind == 0u8 { std.simd.i32x4.wrapping_add(vir[b], vir[c]) }
+            else if kind == 1u8 { std.simd.i32x4.wrapping_sub(vir[b], vir[c]) }
+            else { num_i32x4_mul(vir[b], vir[c]) }
+    }
+}
+
+@inline(always)
+priv fn num_simd_step_arith_ri(plan: NumSimdPlan, kind: u8, a: u64, b: u64, imm: i32, mut vfr: Vec<simd<f64, 4>>, mut vir: Vec<simd<i32, 4>>) {
+    if plan.kinds[a] == SV_F64 {
+        let va = if plan.kinds[b] == SV_F64 { vfr[b] } else { num_i32x4_to_f64x4(vir[b]) }
+        let vb = std.simd.f64x4.splat(imm.to_f64())
+        vfr[a] = if kind == 0u8 { std.simd.f64x4.add(va, vb) } else if kind == 1u8 { std.simd.f64x4.sub(va, vb) } else { std.simd.f64x4.mul(va, vb) }
+    } else {
+        let vb = std.simd.i32x4.splat(imm)
+        vir[a] = if kind == 0u8 { std.simd.i32x4.wrapping_add(vir[b], vb) } else if kind == 1u8 { std.simd.i32x4.wrapping_sub(vir[b], vb) } else { num_i32x4_mul(vir[b], vb) }
+    }
+}
+
+@inline(always)
+priv fn num_simd_step_op(op: NumInstr, prog: NumProgram, plan: NumSimdPlan, tas: [NumTaMeta], i_u: u64, mut b0: Vec<u8>, mut b1: Vec<u8>, mut b2: Vec<u8>, mut b3: Vec<u8>, mut vfr: Vec<simd<f64, 4>>, mut vir: Vec<simd<i32, 4>>) {
+    let a = (op.a & 63u8).to_u64(); let b = (op.b & 63u8).to_u64(); let c = (op.c & 63u8).to_u64()
+    match op.tag {
+        1u8 => { vir[a] = std.simd.i32x4.splat(op.imm0); vfr[a] = std.simd.f64x4.splat(op.imm0.to_f64()) }
+        2u8 => vfr[a] = std.simd.f64x4.splat(prog.fconsts[op.imm0.to_u64()])
+        3u8 => if plan.kinds[a] == SV_F64 { vfr[a] = vfr[b] } else { vir[a] = vir[b] }
+        4u8 => num_simd_step_arith_rr(plan, 0u8, a, b, c, mut vfr, mut vir)
+        5u8 => num_simd_step_arith_ri(plan, 0u8, a, b, op.imm0, mut vfr, mut vir)
+        6u8 => vir[a] = std.simd.i32x4.wrapping_add(vir[b], vir[c])
+        7u8 => vir[a] = std.simd.i32x4.wrapping_add(vir[b], std.simd.i32x4.splat(op.imm0))
+        8u8 => vir[a] = std.simd.i32x4.wrapping_add(num_i32x4_mul(vir[b], std.simd.i32x4.splat(op.imm0)), std.simd.i32x4.splat(op.imm1))
+        9u8 => num_simd_step_arith_rr(plan, 1u8, a, b, c, mut vfr, mut vir)
+        10u8 => num_simd_step_arith_ri(plan, 1u8, a, b, op.imm0, mut vfr, mut vir)
+        11u8 => num_simd_step_arith_rr(plan, 2u8, a, b, c, mut vfr, mut vir)
+        12u8 => num_simd_step_arith_ri(plan, 2u8, a, b, op.imm0, mut vfr, mut vir)
+        13u8 => num_simd_step_arith_rr(plan, 3u8, a, b, c, mut vfr, mut vir)
+        15u8 => vir[a] = num_i32x4_binop(vir[b], vir[c], 1u8)
+        16u8 => vir[a] = num_i32x4_riop(vir[b], op.imm0, 1u8)
+        17u8 => vir[a] = num_i32x4_binop(vir[b], vir[c], 2u8)
+        18u8 => vir[a] = num_i32x4_binop(vir[b], std.simd.i32x4.splat(op.imm0), 2u8)
+        19u8 => vir[a] = num_i32x4_binop(vir[b], vir[c], 3u8)
+        20u8 => vir[a] = num_i32x4_binop(vir[b], vir[c], 4u8)
+        21u8 => vir[a] = num_i32x4_binop(vir[b], vir[c], 5u8)
+        22u8 => vir[a] = num_i32x4_binop(vir[b], vir[c], 6u8)
+        23u8 => vir[a] = num_i32x4_riop(vir[b], op.imm0, 5u8)
+        24u8 => if plan.kinds[a] == SV_F64 { vfr[a] = std.simd.f64x4.neg(vfr[b]) } else {
+            let xs: [i32; 4] = std.simd.i32x4.to_array(vir[b])
+            vir[a] = std.simd.i32x4.from_array([std.u32.cast_signed(0u32.wrapping_sub(std.i32.cast_unsigned(xs[0]))), std.u32.cast_signed(0u32.wrapping_sub(std.i32.cast_unsigned(xs[1]))), std.u32.cast_signed(0u32.wrapping_sub(std.i32.cast_unsigned(xs[2]))), std.u32.cast_signed(0u32.wrapping_sub(std.i32.cast_unsigned(xs[3])))])
+        }
+        25u8 => { let xs: [i32; 4] = std.simd.i32x4.to_array(vir[b]); vir[a] = std.simd.i32x4.from_array([~xs[0], ~xs[1], ~xs[2], ~xs[3]]) }
+        28u8 => {
+            let ta = tas[op.b.to_u64()]
+            if ta.kind == NTA_F64 { vfr[a] = num_simd_load_f64x4(op.b, b0, b1, b2, b3, ta.off + i_u * 8u64) }
+            else if ta.kind == NTA_I32 { vir[a] = num_simd_load_i32x4(op.b, b0, b1, b2, b3, ta.off + i_u * 4u64) }
+            else { vir[a] = num_simd_load_u8x4(op.b, b0, b1, b2, b3, ta.off + i_u) }
+        }
+        29u8 => {
+            let ta = tas[op.a.to_u64()]
+            if ta.kind == NTA_F64 { num_simd_store_f64x4(op.a, vfr[c], mut b0, mut b1, mut b2, mut b3, ta.off + i_u * 8u64) }
+            else if ta.kind == NTA_I32 { num_simd_store_i32x4(op.a, vir[c], mut b0, mut b1, mut b2, mut b3, ta.off + i_u * 4u64) }
+            else { num_simd_store_u8x4(op.a, std.simd.i32x4.to_array(vir[c]), mut b0, mut b1, mut b2, mut b3, ta.off + i_u) }
+        }
+        _ => {}
+    }
+}
+
+priv fn num_exec_simd_prefix(prog: NumProgram, plan: NumSimdPlan, tas: [NumTaMeta], mut b0: Vec<u8>, mut b1: Vec<u8>, mut b2: Vec<u8>, mut b3: Vec<u8>, mut vi: [i64; 64], mut vf: [f64; 64], mut vk: [u8; 64], max_iters: u64) -> u64 {
+    let n_chunks = num_simd_calc_chunks(prog, tas, vi, max_iters)
+    if n_chunks == 0u64 { return 0u64 }
+    let idx_s = (prog.idx_slot & 63u8).to_u64(); let start_i = vi[idx_s]; let nsl = plan.n_slots.to_u64()
+    let vfr: Vec<simd<f64, 4>> = Vec.with_capacity(nsl); let vir: Vec<simd<i32, 4>> = Vec.with_capacity(nsl)
+    for _ in 0u64..nsl { vfr.push(std.simd.f64x4.splat(0.0)); vir.push(std.simd.i32x4.splat(0)) }
+    let acc_f: f64 = if plan.has_acc { num_slot_f64(vi, vf, vk, plan.acc_slot.to_u64()) } else { 0.0 }
+    let idx_now = start_i
+    for _ in 0u64..n_chunks {
+        let i_u = idx_now.to_u64()
+        vi[idx_s] = idx_now
+        vir[idx_s] = std.simd.i32x4.from_array([idx_now.to_i32(), (idx_now + 1i64).to_i32(), (idx_now + 2i64).to_i32(), (idx_now + 3i64).to_i32()])
+        for op in prog.ops {
+            if plan.has_acc && op.a == plan.acc_slot && (op.tag == NOP_ADD_RR || op.tag == NOP_SUB_RR) {
+                let other = if op.tag == NOP_SUB_RR || op.b == plan.acc_slot { op.c } else { op.b }
+                let lanes: [f64; 4] = std.simd.f64x4.to_array(vfr[other.to_u64()])
+                acc_f = if op.tag == NOP_SUB_RR { (((acc_f - lanes[0]) - lanes[1]) - lanes[2]) - lanes[3] } else { (((acc_f + lanes[0]) + lanes[1]) + lanes[2]) + lanes[3] }
+            } else {
+                num_simd_step_op(op, prog, plan, tas, i_u, mut b0, mut b1, mut b2, mut b3, mut vfr, mut vir)
+            }
+        }
+        idx_now += 4i64
+    }
+    vi[idx_s] = idx_now; vk[idx_s] = NSLOT_I64
+    for s in 0u64..nsl {
+        if !plan.valid[s] || s == idx_s || (plan.has_acc && s == plan.acc_slot.to_u64()) { continue }
+        if plan.kinds[s] == SV_F64 { let l: [f64; 4] = std.simd.f64x4.to_array(vfr[s]); vf[s] = l[3]; vk[s] = NSLOT_F64 }
+        else if plan.kinds[s] == SV_I32 { let l: [i32; 4] = std.simd.i32x4.to_array(vir[s]); vi[s] = l[3].to_i64(); vk[s] = NSLOT_I64 }
+    }
+    if plan.has_acc { let asu = plan.acc_slot.to_u64(); vf[asu] = acc_f; vk[asu] = NSLOT_F64 }
+    (idx_now - start_i).to_u64()
+}
+
+// ============================================================================
+// Hand-Specialized f64x4 Dot / AXPY / U8-Map Fast Kernel
+// ============================================================================
+
+@inline(always)
+priv fn num_find_def_before(ops: [NumInstr], slot: u8, before: u64) -> Option<(u64, NumInstr)> {
+    let k = if before < ops.len() { before } else { ops.len() }
+    while k > 0u64 { k -= 1u64; if num_simd_writes_slot(ops[k], slot) { return .Some((k, ops[k])) } }
+    .None
+}
+
+priv fn num_trace_const_f64(prog: NumProgram, slot: u8, before: u64, depth: u8) -> Option<f64> {
+    if depth > 4u8 { return .None }
+    let (k, op) = num_find_def_before(prog.ops, slot, before)?
+    if op.tag == NOP_LOAD_F64 { if op.imm0.to_u64() < prog.fconsts.len() { .Some(prog.fconsts[op.imm0.to_u64()]) } else { .None } }
+    else if op.tag == NOP_LOAD_SMI { .Some(op.imm0.to_f64()) }
+    else if op.tag == NOP_MOV { num_trace_const_f64(prog, op.b, k, depth + 1u8) } else { .None }
+}
+
+priv fn num_trace_ta_load(prog: NumProgram, slot: u8, ti: u8, idx_s: u8, before: u64) -> bool {
+    num_find_def_before(prog.ops, slot, before) is .Some((_, op)) && op.tag == NOP_TA_GET && op.b == ti && op.c == idx_s
+}
+
+priv fn num_trace_idx_mask(prog: NumProgram, slot: u8, idx_s: u8, before: u64) -> Option<i32> {
+    let (k, op) = num_find_def_before(prog.ops, slot, before)?
+    if op.tag == NOP_BIT_AND_RI && op.b == idx_s { .Some(op.imm0) } else if op.tag == NOP_MOV { num_trace_idx_mask(prog, op.b, idx_s, k) } else { .None }
+}
+
+@inline(always)
+priv fn num_match_fast_dot(prog: NumProgram, plan: NumSimdPlan, tas: [NumTaMeta]) -> Option<(u8, u8)> {
+    if !plan.has_acc || plan.acc_kind != SV_F64 { return .None }
+    let (red_k, red_op) = num_find_def_before(prog.ops, plan.acc_slot, prog.ops.len())?
+    if red_op.tag != NOP_ADD_RR && red_op.tag != NOP_SUB_RR { return .None }
+    let prod_slot = if red_op.tag == NOP_SUB_RR || red_op.b == plan.acc_slot { red_op.c } else { red_op.b }
+    let (mul_k, mul_op) = num_find_def_before(prog.ops, prod_slot, red_k)?
+    if mul_op.tag != NOP_MUL_RR { return .None }
+    let (_, op_a) = num_find_def_before(prog.ops, mul_op.b, mul_k)?
+    let (_, op_b) = num_find_def_before(prog.ops, mul_op.c, mul_k)?
+    if op_a.tag != NOP_TA_GET || op_b.tag != NOP_TA_GET || op_a.c != prog.idx_slot || op_b.c != prog.idx_slot
+        || op_a.b >= 4u8 || op_b.b >= 4u8 || op_a.b == op_b.b || tas[op_a.b.to_u64()].kind != NTA_F64 || tas[op_b.b.to_u64()].kind != NTA_F64
+    { return .None }
+    .Some((op_a.b, op_b.b))
+}
+
+@inline(always)
+priv fn num_match_fast_axpy(prog: NumProgram, k: u64, ta_idx: u8, val_slot: u8, idx_s: u8) -> Option<f64> {
+    let (v_k, vop) = num_find_def_before(prog.ops, val_slot, k)?
+    if vop.tag == NOP_ADD_RR {
+        if num_trace_ta_load(prog, vop.b, ta_idx, idx_s, v_k) { return num_trace_const_f64(prog, vop.c, v_k, 0u8) }
+        if num_trace_ta_load(prog, vop.c, ta_idx, idx_s, v_k) { return num_trace_const_f64(prog, vop.b, v_k, 0u8) }
+        return .None
+    }
+    if vop.tag == NOP_ADD_RI && num_trace_ta_load(prog, vop.b, ta_idx, idx_s, v_k) { .Some(vop.imm0.to_f64()) } else { .None }
+}
+
+@inline(always)
+priv fn num_match_fast_u8(prog: NumProgram, k: u64, ta_idx: u8, val_slot: u8, idx_s: u8) -> Option<(i32, i32, bool)> {
+    let (b_k, vop) = num_find_def_before(prog.ops, val_slot, k)?
+    if vop.tag != NOP_BIT_AND_RI || vop.imm0 != 255 { return .None }
+    let (a_k, aop) = num_find_def_before(prog.ops, vop.b, b_k)?
+    if aop.tag != NOP_ADD_RR { return .None }
+    let other: u8 = if num_trace_ta_load(prog, aop.b, ta_idx, idx_s, a_k) { aop.c } else if num_trace_ta_load(prog, aop.c, ta_idx, idx_s, a_k) { aop.b } else { return .None }
+    if num_trace_idx_mask(prog, other, idx_s, a_k) is .Some(mk) { return .Some((mk, 0i32, false)) }
+    .Some((0i32, num_trace_const_f64(prog, other, a_k, 0u8)?.to_i32(), true))
+}
+
+@inline(always)
+priv fn num_match_fast_kernel(prog: NumProgram, plan: NumSimdPlan, tas: [NumTaMeta]) -> Option<NumFastKernelDesc> {
+    let (dot_a, dot_b) = num_match_fast_dot(prog, plan, tas)?
+    let desc = NumFastKernelDesc { dot_a, dot_b }
+    for k in 0u64..prog.ops.len() {
+        let op = prog.ops[k]
+        if op.tag != NOP_TA_SET { continue }
+        if op.a >= 4u8 { return .None }
+        let tk = tas[op.a.to_u64()].kind
+        if tk == NTA_F64 {
+            if desc.has_axpy { return .None }
+            desc.axpy_delta = num_match_fast_axpy(prog, k, op.a, op.c, prog.idx_slot)?
+            desc.has_axpy = true; desc.axpy_ti = op.a
+        } else if tk == NTA_U8 {
+            if desc.has_u8 { return .None }
+            let (mk, add_v, adds) = num_match_fast_u8(prog, k, op.a, op.c, prog.idx_slot)?
+            desc.has_u8 = true; desc.u8_ti = op.a; desc.u8_mask = mk; desc.u8_add = add_v; desc.u8_adds = adds
+        } else { return .None }
+    }
+    .Some(desc)
+}
+
+@inline(always)
+priv fn num_fast_u8_update_buf(mut buf: Vec<u8>, p: u64, iu: u64, m32: i64, add_c: i64) {
+    for d in 0u64..4u64 { buf[p + d] = ((buf[p + d].to_i64() + (((iu + d).to_i64() & m32) + add_c)) & 255i64).to_u8() }
+}
+
+priv fn num_try_simd_fast_kernel(prog: NumProgram, plan: NumSimdPlan, tas: [NumTaMeta], mut b0: Vec<u8>, mut b1: Vec<u8>, mut b2: Vec<u8>, mut b3: Vec<u8>, mut vi: [i64; 64], mut vf: [f64; 64], mut vk: [u8; 64], max_iters: u64) -> Option<u64> {
+    let desc = num_match_fast_kernel(prog, plan, tas)?
+    let lim_i: i64 = if prog.lim_kind == 0u8 { prog.lim_imm.to_i64() } else if prog.lim_kind == 1u8 { vi[(prog.lim_slot & 63u8).to_u64()] } else { return .Some(0u64) }
+    let idx_u = (prog.idx_slot & 63u8).to_u64(); let start_i = vi[idx_u]
+    if start_i < 0i64 || start_i >= lim_i || lim_i > 2147483647i64 { return .Some(0u64) }
+    let min_len = std.num.min(tas[desc.dot_a.to_u64()].len, tas[desc.dot_b.to_u64()].len)
+    if desc.has_axpy { min_len = std.num.min(min_len, tas[desc.axpy_ti.to_u64()].len) }
+    if desc.has_u8 { min_len = std.num.min(min_len, tas[desc.u8_ti.to_u64()].len) }
+    if start_i.to_u64() >= min_len { return .Some(0u64) }
+    let cap = std.num.min(std.num.min(lim_i.to_u64() - start_i.to_u64(), min_len - start_i.to_u64()), max_iters)
+    if cap <= 4u64 { return .Some(0u64) }
+    let simd_n = ((cap - 4u64) / 4u64) * 4u64
+    let end_i = start_i + simd_n.to_i64(); let acc_u = (plan.acc_slot & 63u8).to_u64()
+    let acc_f = num_slot_f64(vi, vf, vk, acc_u)
+    let off_a = tas[desc.dot_a.to_u64()].off; let off_b = tas[desc.dot_b.to_u64()].off
+    let off_x = if desc.has_axpy { tas[desc.axpy_ti.to_u64()].off } else { 0u64 }
+    let off_u = if desc.has_u8 { tas[desc.u8_ti.to_u64()].off } else { 0u64 }
+    let delta_v = std.simd.f64x4.splat(desc.axpy_delta)
+    let m32 = desc.u8_mask.to_i64(); let add_c = if desc.u8_adds { desc.u8_add.to_i64() } else { 0i64 }
+    let i = start_i
+    while i < end_i {
+        let iu = i.to_u64()
+        let va = num_simd_load_f64x4(desc.dot_a, b0, b1, b2, b3, off_a + iu * 8u64)
+        let vb = num_simd_load_f64x4(desc.dot_b, b0, b1, b2, b3, off_b + iu * 8u64)
+        let lanes: [f64; 4] = std.simd.f64x4.to_array(std.simd.f64x4.mul(va, vb))
+        acc_f = (((acc_f + lanes[0]) + lanes[1]) + lanes[2]) + lanes[3]
+        if desc.has_axpy {
+            let p = off_x + iu * 8u64
+            num_simd_store_f64x4(desc.axpy_ti, std.simd.f64x4.add(num_simd_load_f64x4(desc.axpy_ti, b0, b1, b2, b3, p), delta_v), mut b0, mut b1, mut b2, mut b3, p)
+        }
+        if desc.has_u8 {
+            match desc.u8_ti {
+                0u8 => num_fast_u8_update_buf(mut b0, off_u + iu, iu, m32, add_c)
+                1u8 => num_fast_u8_update_buf(mut b1, off_u + iu, iu, m32, add_c)
+                2u8 => num_fast_u8_update_buf(mut b2, off_u + iu, iu, m32, add_c)
+                _ => num_fast_u8_update_buf(mut b3, off_u + iu, iu, m32, add_c)
+            }
+        }
+        i += 4i64
+    }
+    vi[idx_u] = end_i; vk[idx_u] = NSLOT_I64; vf[acc_u] = acc_f; vk[acc_u] = NSLOT_F64
+    .Some(simd_n)
+}

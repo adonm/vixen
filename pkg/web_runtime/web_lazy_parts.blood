@@ -1,0 +1,805 @@
+namespace web_runtime
+
+// Lazy self-hosted JS Part registry. Built-in Web API parts compile/run only on
+// first access to one of their globals; precompiled ChunkBundle blobs can be
+// attached ahead of time for zero-parse activation once blood-js exposes them.
+
+@derive(Copy, Eq, Show)
+pub enum PartLoadMode {
+    Source
+    PrecompiledBundle
+}
+
+pub struct LazyPartSpec {
+    pub name: str
+    pub globals: Vec<str>
+    pub source: str
+    pub bytecode: Vec<u8>
+}
+
+pub struct LazyPartRegistry {
+    pub parts: Vec<LazyPartSpec> = []
+    pub global_to_part: Map<str, u64> = Map.new()
+    pub loaded_parts: Vec<bool> = []
+    pub load_count: u64 = 0
+    pub bundle_hits: u64 = 0
+}
+
+pub fn LazyPartRegistry.new() -> LazyPartRegistry {
+    let reg = LazyPartRegistry {}
+    for spec in builtin_lazy_part_specs() { reg.register_part(spec) }
+    reg
+}
+
+pub fn LazyPartRegistry.register_part(mut reg: LazyPartRegistry, spec: LazyPartSpec) {
+    let idx = reg.parts.len()
+    for g in spec.globals { reg.global_to_part.insert(g.clone(), idx) }
+    reg.parts.push(LazyPartSpec { name: spec.name.clone(), globals: spec.globals.clone(), source: spec.source.clone(), bytecode: spec.bytecode.clone() })
+    reg.loaded_parts.push(false)
+}
+
+pub fn LazyPartRegistry.attach_bytecode(mut reg: LazyPartRegistry, part_name: str, move bytes: Vec<u8>) -> bool {
+    let i = 0u64
+    while i < reg.parts.len() {
+        if reg.parts[i].name == part_name {
+            reg.parts[i].bytecode = move bytes
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn LazyPartRegistry.part_for_global(reg: LazyPartRegistry, global_name: str) -> Option<u64> {
+    reg.global_to_part.lookup(global_name)
+}
+
+pub fn LazyPartRegistry.is_loaded(reg: LazyPartRegistry, part_idx: u64) -> bool {
+    if part_idx >= reg.loaded_parts.len() { return false }
+    reg.loaded_parts[part_idx]
+}
+
+pub fn LazyPartRegistry.all_loaded(reg: LazyPartRegistry) -> bool {
+    for loaded in reg.loaded_parts { if !loaded { return false } }
+    true
+}
+
+pub fn LazyPartRegistry.part_load_mode(reg: LazyPartRegistry, part_idx: u64) -> PartLoadMode {
+    if part_idx < reg.parts.len() && !reg.parts[part_idx].bytecode.is_empty() { .PrecompiledBundle } else { .Source }
+}
+
+/// Register a custom lazy JS part on this runtime before its globals are touched.
+pub fn WebRuntime.register_lazy_part(mut rt: WebRuntime, spec: LazyPartSpec) {
+    rt.web.lazy_parts.register_part(spec)
+}
+
+/// Attach a precompiled ChunkBundle bytecode blob to a registered lazy part.
+pub fn WebRuntime.attach_part_bytecode(mut rt: WebRuntime, part_name: str, move bytes: Vec<u8>) -> bool {
+    rt.web.lazy_parts.attach_bytecode(part_name, move bytes)
+}
+
+/// Number of lazy JS parts that have been activated on this runtime.
+pub fn WebRuntime.lazy_part_load_count(rt: WebRuntime) -> u64 { rt.web.lazy_parts.load_count }
+
+/// Number of lazy part activations that used an attached precompiled bundle.
+pub fn LazyPartRegistry.precompile_all(mut reg: LazyPartRegistry) -> u64 {
+    let compiled = 0u64
+    let i = 0u64
+    while i < reg.parts.len() {
+        if !reg.loaded_parts[i] && reg.parts[i].bytecode.is_empty() && !reg.parts[i].source.is_empty() {
+            let source_name = "lazy_part_${reg.parts[i].name}.js"
+            let res = try web_js.compile_source_to_bundle(reg.parts[i].source, source_name)
+            if res is .Ok(bundle) {
+                reg.parts[i].bytecode = move bundle.bytes
+                compiled += 1
+            }
+        }
+        i += 1
+    }
+    compiled
+}
+
+pub fn WebRuntime.precompile_lazy_parts(mut rt: WebRuntime) -> u64 { rt.web.lazy_parts.precompile_all() }
+
+pub fn WebRuntime.lazy_part_bundle_hits(rt: WebRuntime) -> u64 { rt.web.lazy_parts.bundle_hits }
+
+priv fn lazy_part_sync_globals(mut vm: web_js.Vm, globals: Vec<str>) {
+    let meta = web_js.PropMeta { writable: true, enumerable: false, configurable: true }
+    for g in globals {
+        let val_opt: Option<web_js.Value> = match vm.heap.env_get(vm.global_env, g) { .Some(v) => .Some(v), .None => vm.heap.get_own_prop(vm.global_obj, g) }
+        if val_opt is .Some(v) {
+            if vm.heap.get_own_prop(vm.global_obj, g).is_none() { vm.heap.set_prop(vm.global_obj, g, v); vm.heap.set_prop_meta(vm.global_obj, g, meta) }
+            if vm.heap.env_get(vm.global_env, g).is_none() { vm.heap.env_define(vm.global_env, g, v) }
+        }
+    }
+}
+
+/// Single activation hook for a lazy JS part. Prefers precompiled BJCB bytecode
+/// via `web_js.install_chunk_bundle` for zero-parse activation, falling back to
+/// `compile_source_named` if no valid bundle is attached.
+priv fn run_lazy_part_payload(mut vm: web_js.Vm, mut web: WebState, spec: LazyPartSpec, mut dom: web_html.Arena) -> bool needs { web_js.HostBridge, WebHostSlot } {
+    let cid_opt: Option<u32> = .None
+    let from_bundle = false
+    if !spec.bytecode.is_empty() {
+        let inst_res = try web_js.install_chunk_bundle(mut vm, spec.bytecode)
+        if inst_res is .Ok(cid_u64) {
+            cid_opt = .Some(cid_u64.to_u32())
+            from_bundle = true
+        }
+    }
+    if cid_opt.is_none() && !spec.source.is_empty() {
+        let source_name = "lazy_part_${spec.name}.js"
+        let comp_res = try web_js.compile_source_named(spec.source, source_name, mut vm.ast, mut vm.chunks, mut vm.heap)
+        if comp_res is .Ok(cid) { cid_opt = .Some(cid) }
+    }
+    let .Some(cid) = cid_opt else { return false }
+    let gle = vm.global_lex_env
+    let ge = vm.global_env
+    let run_res = try dom_run_chunk(mut vm, mut web, mut dom, cid, gle, ge)
+    match move run_res {
+        .Ok(_) => {
+            lazy_part_sync_globals(mut vm, spec.globals)
+            if from_bundle { web.lazy_parts.bundle_hits += 1 }
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn ensure_lazy_part_for_global(mut vm: web_js.Vm, mut web: WebState, name: str, mut dom: web_html.Arena, has_dom: bool) -> bool needs { web_js.HostBridge, WebHostSlot } {
+    let .Some(pidx) = web.lazy_parts.part_for_global(name) else { return false }
+    if web.lazy_parts.is_loaded(pidx) || pidx >= web.lazy_parts.parts.len() { return false }
+    // Mark loaded before executing so re-entrant lookups cannot loop.
+    web.lazy_parts.loaded_parts[pidx] = true
+    web.lazy_parts.load_count += 1
+    let spec = LazyPartSpec {
+        name: web.lazy_parts.parts[pidx].name.clone()
+        globals: web.lazy_parts.parts[pidx].globals.clone()
+        source: web.lazy_parts.parts[pidx].source.clone()
+        bytecode: web.lazy_parts.parts[pidx].bytecode.clone()
+    }
+    let saved_inst = vm.instructions
+    let ok = run_lazy_part_payload(mut vm, mut web, spec, mut dom)
+    vm.instructions = saved_inst
+    let _ = has_dom
+    ok
+}
+
+priv fn builtin_lazy_part_specs() -> Vec<LazyPartSpec> {
+    let specs: Vec<LazyPartSpec> = []
+    specs.push(LazyPartSpec {
+        name: "part_scheduler"
+        globals: ["scheduler", "Scheduler", "TaskController", "TaskSignal", "TaskPriorityChangeEvent"]
+        source: LAZY_PART_SCHEDULER_JS
+        bytecode: []
+    })
+    specs.push(LazyPartSpec {
+        name: "part_reporting"
+        globals: ["ReportingObserver", "Report"]
+        source: LAZY_PART_REPORTING_JS
+        bytecode: []
+    })
+    specs.push(LazyPartSpec {
+        name: "part_idle"
+        globals: ["requestIdleCallback", "cancelIdleCallback", "IdleDeadline"]
+        source: LAZY_PART_IDLE_JS
+        bytecode: []
+    })
+    specs.push(LazyPartSpec {
+        name: "part_web_compression"
+        globals: ["CompressionStream", "DecompressionStream"]
+        source: LAZY_PART_COMPRESSION_JS
+        bytecode: []
+    })
+    specs
+}
+
+priv const LAZY_PART_SCHEDULER_JS: str = """
+(function() {
+  var G = globalThis;
+  var TypeErrorCtor = G.TypeError;
+  var EventCtor = G.Event;
+  var AbortControllerCtor = G.AbortController;
+  var AbortSignalCtor = G.AbortSignal;
+  var DOMExceptionCtor = G.DOMException;
+  var setTimeoutFn = G.setTimeout;
+  var EventProto = EventCtor.prototype;
+  var PRIORITIES = ['user-blocking', 'user-visible', 'background'];
+  function isPriority(v) { return v === 'user-blocking' || v === 'user-visible' || v === 'background'; }
+  function normalizePriority(v, dflt) {
+    if (v === undefined) return dflt;
+    if (!isPriority(v)) throw new TypeErrorCtor('Invalid TaskPriority: ' + String(v));
+    return v;
+  }
+  var signalState = new WeakMap();
+  var controllerState = new WeakMap();
+  function TaskPriorityChangeEvent(type, init) {
+    if (!(this instanceof TaskPriorityChangeEvent)) throw new TypeErrorCtor('Please use the new operator');
+    if (arguments.length < 2 || init === null || typeof init !== 'object') throw new TypeErrorCtor('TaskPriorityChangeEventInit is required');
+    if (!isPriority(init.previousPriority)) throw new TypeErrorCtor('Invalid previousPriority');
+    var ev = new EventCtor(String(type), init);
+    Object.setPrototypeOf(ev, TaskPriorityChangeEvent.prototype);
+    Object.defineProperty(ev, '_previousPriority', { value: init.previousPriority, writable: false, enumerable: false, configurable: false });
+    return ev;
+  }
+  TaskPriorityChangeEvent.prototype = Object.create(EventProto);
+  Object.defineProperty(TaskPriorityChangeEvent.prototype, 'constructor', { value: TaskPriorityChangeEvent, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(TaskPriorityChangeEvent.prototype, 'previousPriority', { get: function() { return this._previousPriority; }, enumerable: true, configurable: true });
+  Object.defineProperty(TaskPriorityChangeEvent.prototype, Symbol.toStringTag, { value: 'TaskPriorityChangeEvent', configurable: true });
+  function TaskSignal() { throw new TypeErrorCtor('Illegal constructor'); }
+  TaskSignal.prototype = Object.create(AbortSignalCtor.prototype);
+  Object.defineProperty(TaskSignal.prototype, 'constructor', { value: TaskSignal, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(TaskSignal.prototype, Symbol.toStringTag, { value: 'TaskSignal', configurable: true });
+  Object.defineProperty(TaskSignal.prototype, 'priority', {
+    get: function() { var st = signalState.get(this); return st ? st.priority : 'user-visible'; },
+    enumerable: true, configurable: true
+  });
+  Object.defineProperty(TaskSignal.prototype, 'onprioritychange', {
+    get: function() { var st = signalState.get(this); return st && st.onhandler ? st.onhandler : null; },
+    set: function(v) {
+      var st = signalState.get(this);
+      if (!st) return;
+      if (st.listener) { try { this.removeEventListener('prioritychange', st.listener); } catch (e) {} st.listener = null; st.onhandler = null; }
+      if (typeof v === 'function') {
+        var self = this;
+        var fn = function(ev) { return v.call(self, ev); };
+        st.listener = fn; st.onhandler = v;
+        try { this.addEventListener('prioritychange', fn); } catch (e) {}
+      }
+    },
+    enumerable: true, configurable: true
+  });
+  function TaskController(init) {
+    if (!(this instanceof TaskController)) throw new TypeErrorCtor('Please use the new operator');
+    if (init !== undefined && init !== null && typeof init !== 'object') throw new TypeErrorCtor('TaskControllerInit must be an object');
+    var priority = normalizePriority(init && init.priority !== undefined ? init.priority : undefined, 'user-visible');
+    var ctrl = new AbortControllerCtor();
+    Object.setPrototypeOf(ctrl, TaskController.prototype);
+    var sig = ctrl.signal;
+    Object.setPrototypeOf(sig, TaskSignal.prototype);
+    signalState.set(sig, { priority: priority, onhandler: null, listener: null });
+    controllerState.set(ctrl, { signal: sig });
+    return ctrl;
+  }
+  TaskController.prototype = Object.create(AbortControllerCtor.prototype);
+  Object.defineProperty(TaskController.prototype, 'constructor', { value: TaskController, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(TaskController.prototype, Symbol.toStringTag, { value: 'TaskController', configurable: true });
+  Object.defineProperty(TaskController.prototype, 'setPriority', {
+    value: function(priority) {
+      if (arguments.length < 1) throw new TypeErrorCtor('1 argument required');
+      if (!isPriority(priority)) throw new TypeErrorCtor('Invalid TaskPriority: ' + String(priority));
+      var cs = controllerState.get(this);
+      if (!cs) throw new TypeErrorCtor('Illegal invocation');
+      var sig = cs.signal;
+      var st = signalState.get(sig);
+      if (!st || st.priority === priority) return priority;
+      var prev = st.priority;
+      st.priority = priority;
+      var ev = new TaskPriorityChangeEvent('prioritychange', { previousPriority: prev });
+      if (typeof sig.dispatchEvent === 'function') sig.dispatchEvent(ev);
+      return priority;
+    },
+    writable: true, enumerable: true, configurable: true
+  });
+  var pendingTasks = [];
+  var drainScheduled = false;
+  function abortReason(sig) {
+    if (sig && sig.reason !== undefined) return sig.reason;
+    return new DOMExceptionCtor('The operation was aborted.', 'AbortError');
+  }
+  function taskPriority(task) {
+    var st = task.signal ? signalState.get(task.signal) : null;
+    return st ? st.priority : task.priority;
+  }
+  function pickNext() {
+    var now = Date.now ? Date.now() : 0;
+    var bestIdx = -1;
+    var bestRank = 99;
+    var i = 0;
+    while (i < pendingTasks.length) {
+      var task = pendingTasks[i];
+      if (task.delayUntil > now) { i++; continue; }
+      if (task.signal && task.signal.aborted) {
+        pendingTasks.splice(i, 1);
+        task.reject(abortReason(task.signal));
+        continue;
+      }
+      var rank = PRIORITIES.indexOf(taskPriority(task));
+      if (rank < 0) rank = 1;
+      if (rank < bestRank) { bestRank = rank; bestIdx = i; }
+      i++;
+    }
+    if (bestIdx >= 0) return pendingTasks.splice(bestIdx, 1)[0];
+    return null;
+  }
+  function scheduleDrain() {
+    if (drainScheduled) return;
+    drainScheduled = true;
+    setTimeoutFn(function() { drainScheduled = false; drain(); }, 0);
+  }
+  function drain() {
+    var guard = 0;
+    while (guard < 1000) {
+      var task = pickNext();
+      if (!task) break;
+      guard++;
+      if (task.signal && task.signal.aborted) { task.reject(abortReason(task.signal)); continue; }
+      try {
+        var result = task.callback();
+        if (result && typeof result.then === 'function') { result.then(task.resolve, task.reject); }
+        else { task.resolve(result); }
+      } catch (e) { task.reject(e); }
+    }
+    if (pendingTasks.length > 0) {
+      var now = Date.now ? Date.now() : 0;
+      var delay = 0;
+      var j = 0;
+      while (j < pendingTasks.length) {
+        var d = pendingTasks[j].delayUntil - now;
+        if (j === 0 || d < delay) delay = d;
+        j++;
+      }
+      if (delay > 0) { setTimeoutFn(function() { scheduleDrain(); }, delay); }
+      else { scheduleDrain(); }
+    }
+  }
+  function postTask(callback, options) {
+    if (typeof callback !== 'function') return Promise.reject(new TypeErrorCtor('callback must be a function'));
+    if (options !== undefined && options !== null && typeof options !== 'object') return Promise.reject(new TypeErrorCtor('options must be an object'));
+    var opts = options || {};
+    var priority = 'user-visible';
+    var signal = null;
+    var delay = 0;
+    try {
+      if (opts.signal !== undefined && opts.signal !== null) {
+        if (!(opts.signal instanceof AbortSignalCtor)) throw new TypeErrorCtor('signal must be an AbortSignal');
+        signal = opts.signal;
+      }
+      if (opts.priority !== undefined) priority = normalizePriority(opts.priority, 'user-visible');
+      else if (signal) { var sst = signalState.get(signal); if (sst) priority = sst.priority; }
+      if (opts.delay !== undefined) {
+        delay = Number(opts.delay);
+        if (!(delay >= 0) || delay !== delay) throw new TypeErrorCtor('delay must be a non-negative number');
+      }
+    } catch (e) { return Promise.reject(e); }
+    return new Promise(function(resolve, reject) {
+      var task = { callback: callback, priority: priority, signal: signal, delayUntil: (Date.now ? Date.now() : 0) + delay, resolve: resolve, reject: reject };
+      if (signal && signal.aborted) { reject(abortReason(signal)); return; }
+      if (signal) {
+        try {
+          signal.addEventListener('abort', function() {
+            var idx = pendingTasks.indexOf(task);
+            if (idx >= 0) { pendingTasks.splice(idx, 1); task.reject(abortReason(signal)); }
+          });
+        } catch (e) {}
+      }
+      pendingTasks.push(task);
+      if (delay > 0) { setTimeoutFn(function() { scheduleDrain(); }, delay); }
+      else { scheduleDrain(); }
+    });
+  }
+  function yieldFn() {
+    return new Promise(function(resolve) { setTimeoutFn(function() { resolve(); }, 0); });
+  }
+  function Scheduler() { throw new TypeErrorCtor('Illegal constructor'); }
+  Object.defineProperty(Scheduler.prototype, 'postTask', { value: postTask, writable: true, enumerable: true, configurable: true });
+  Object.defineProperty(Scheduler.prototype, 'yield', { value: yieldFn, writable: true, enumerable: true, configurable: true });
+  Object.defineProperty(Scheduler.prototype, Symbol.toStringTag, { value: 'Scheduler', configurable: true });
+  var schedulerObj = Object.create(Scheduler.prototype);
+  G.scheduler = schedulerObj;
+  G.Scheduler = Scheduler;
+  G.TaskController = TaskController;
+  G.TaskSignal = TaskSignal;
+  G.TaskPriorityChangeEvent = TaskPriorityChangeEvent;
+})();
+"""
+
+priv const LAZY_PART_REPORTING_JS: str = """
+(function() {
+  var G = globalThis;
+  var TypeErrorCtor = G.TypeError;
+  function Report() { throw new TypeErrorCtor('Illegal constructor'); }
+  Object.defineProperty(Report.prototype, 'toJSON', {
+    value: function() { return { body: this.body, type: this.type, url: this.url, destination: this.destination }; },
+    writable: true, enumerable: true, configurable: true
+  });
+  Object.defineProperty(Report.prototype, Symbol.toStringTag, { value: 'Report', configurable: true });
+  var observerState = new WeakMap();
+  function ReportingObserver(callback, options) {
+    if (!(this instanceof ReportingObserver)) throw new TypeErrorCtor('Please use the new operator');
+    if (arguments.length < 1 || typeof callback !== 'function') throw new TypeErrorCtor('callback must be a function');
+    if (options !== undefined && options !== null && typeof options !== 'object') throw new TypeErrorCtor('options must be an object');
+    observerState.set(this, { callback: callback, observed: false, types: null, records: [] });
+  }
+  Object.defineProperty(ReportingObserver.prototype, 'observe', {
+    value: function(options) {
+      var st = observerState.get(this);
+      if (!st) throw new TypeErrorCtor('Illegal invocation');
+      if (options !== undefined && (options === null || typeof options !== 'object')) throw new TypeErrorCtor('options must be an object');
+      var opts = options || {};
+      var types = null;
+      if (opts.types !== undefined) {
+        if (!Array.isArray(opts.types)) throw new TypeErrorCtor('types must be a sequence of strings');
+        types = [];
+        for (var i = 0; i < opts.types.length; i++) types.push(String(opts.types[i]));
+      }
+      if (opts.buffered !== undefined && typeof opts.buffered !== 'boolean') throw new TypeErrorCtor('buffered must be a boolean');
+      st.types = types;
+      st.observed = true;
+    },
+    writable: true, enumerable: true, configurable: true
+  });
+  Object.defineProperty(ReportingObserver.prototype, 'disconnect', {
+    value: function() { var st = observerState.get(this); if (!st) throw new TypeErrorCtor('Illegal invocation'); st.observed = false; },
+    writable: true, enumerable: true, configurable: true
+  });
+  Object.defineProperty(ReportingObserver.prototype, 'takeRecords', {
+    value: function() { var st = observerState.get(this); if (!st) throw new TypeErrorCtor('Illegal invocation'); var out = st.records.slice(); st.records = []; return out; },
+    writable: true, enumerable: true, configurable: true
+  });
+  Object.defineProperty(ReportingObserver.prototype, Symbol.toStringTag, { value: 'ReportingObserver', configurable: true });
+  G.ReportingObserver = ReportingObserver;
+  G.Report = Report;
+})();
+"""
+
+priv const LAZY_PART_IDLE_JS: str = """
+(function() {
+  var G = globalThis;
+  var TypeErrorCtor = G.TypeError;
+  var setTimeoutFn = G.setTimeout;
+  var clearTimeoutFn = G.clearTimeout;
+  var nextId = 1;
+  var callbacks = {};
+  function nowMs() { return G.Date && G.Date.now ? G.Date.now() : 0; }
+  var deadlineState = new WeakMap();
+  function IdleDeadline() { throw new TypeErrorCtor('Illegal constructor'); }
+  Object.defineProperty(IdleDeadline.prototype, 'didTimeout', {
+    get: function() { var st = deadlineState.get(this); if (!st) throw new TypeErrorCtor('Illegal invocation'); return st.didTimeout; },
+    enumerable: true, configurable: true
+  });
+  Object.defineProperty(IdleDeadline.prototype, 'timeRemaining', {
+    value: function() {
+      var st = deadlineState.get(this);
+      if (!st) throw new TypeErrorCtor('Illegal invocation');
+      if (st.didTimeout) return 0;
+      var elapsed = nowMs() - st.start;
+      var rem = st.budget - elapsed;
+      return rem > 0 ? rem : 0;
+    },
+    writable: true, enumerable: true, configurable: true
+  });
+  Object.defineProperty(IdleDeadline.prototype, Symbol.toStringTag, { value: 'IdleDeadline', configurable: true });
+  function makeDeadline(didTimeout) {
+    var deadline = Object.create(IdleDeadline.prototype);
+    deadlineState.set(deadline, { didTimeout: didTimeout, start: nowMs(), budget: didTimeout ? 0 : 50 });
+    return deadline;
+  }
+  function requestIdleCallback(callback, options) {
+    if (arguments.length < 1) throw new TypeErrorCtor('1 argument required');
+    if (typeof callback !== 'function') throw new TypeErrorCtor('callback must be a function');
+    if (options !== undefined && options !== null && typeof options !== 'object') throw new TypeErrorCtor('options must be an object');
+    var timeout = 0;
+    if (options && options.timeout !== undefined) {
+      timeout = Number(options.timeout);
+      if (!(timeout >= 0) || timeout !== timeout) throw new TypeErrorCtor('timeout must be a non-negative number');
+    }
+    var id = nextId;
+    nextId += 1;
+    var timer = setTimeoutFn(function() {
+      var entry = callbacks[id];
+      if (!entry) return;
+      delete callbacks[id];
+      entry.callback(makeDeadline(false));
+    }, timeout > 0 ? timeout : 0);
+    callbacks[id] = { callback: callback, timer: timer };
+    return id;
+  }
+  function cancelIdleCallback(id) {
+    var entry = callbacks[id];
+    if (!entry) return;
+    delete callbacks[id];
+    try { clearTimeoutFn(entry.timer); } catch (e) {}
+  }
+  G.requestIdleCallback = requestIdleCallback;
+  G.cancelIdleCallback = cancelIdleCallback;
+  G.IdleDeadline = IdleDeadline;
+})();
+"""
+
+priv const LAZY_PART_COMPRESSION_JS: str = """
+(function() {
+  var G = globalThis;
+  var TypeErrorCtor = G.TypeError;
+  var Uint8ArrayCtor = G.Uint8Array;
+  var LBASE = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
+  var LEXT = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0];
+  var DBASE = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
+  var DEXT = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13];
+  function formatOf(v) {
+    if (v === undefined || v === null) throw new TypeErrorCtor('format is required');
+    var f = String(v);
+    if (f !== 'gzip' && f !== 'deflate' && f !== 'deflate-raw') throw new TypeErrorCtor('Unsupported compression format: ' + f);
+    return f;
+  }
+  function toBytes(chunk) {
+    if (chunk === undefined || chunk === null) throw new TypeErrorCtor('chunk must be a BufferSource');
+    if (ArrayBuffer.isView(chunk)) return new Uint8ArrayCtor(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    if (chunk instanceof ArrayBuffer) return new Uint8ArrayCtor(chunk);
+    if (G.SharedArrayBuffer && chunk instanceof G.SharedArrayBuffer) return new Uint8ArrayCtor(chunk);
+    throw new TypeErrorCtor('chunk must be a BufferSource');
+  }
+  function concatChunks(chunks) {
+    var total = 0;
+    for (var i = 0; i < chunks.length; i++) total += chunks[i].length;
+    var out = new Uint8ArrayCtor(total);
+    var off = 0;
+    for (var j = 0; j < chunks.length; j++) { out.set(chunks[j], off); off += chunks[j].length; }
+    return out;
+  }
+  function crc32(bytes) {
+    var crc = 0xFFFFFFFF;
+    for (var i = 0; i < bytes.length; i++) {
+      crc = (crc ^ bytes[i]) >>> 0;
+      for (var k = 0; k < 8; k++) {
+        if (crc & 1) crc = ((crc >>> 1) ^ 0xEDB88320) >>> 0;
+        else crc = (crc >>> 1) >>> 0;
+      }
+    }
+    return (crc ^ 0xFFFFFFFF) >>> 0;
+  }
+  function adler32(bytes) {
+    var a = 1;
+    var b = 0;
+    for (var i = 0; i < bytes.length; i++) {
+      a = (a + bytes[i]) % 65521;
+      b = (b + a) % 65521;
+    }
+    return ((b << 16) | a) >>> 0;
+  }
+  function deflateStored(data) {
+    var out = [];
+    var n = data.length;
+    var pos = 0;
+    if (n === 0) { out.push(1, 0, 0, 255, 255); return new Uint8ArrayCtor(out); }
+    while (pos < n) {
+      var len = n - pos;
+      if (len > 65535) len = 65535;
+      var final = pos + len >= n ? 1 : 0;
+      out.push(final, len & 255, (len >>> 8) & 255, (~len) & 255, ((~len) >>> 8) & 255);
+      for (var i = 0; i < len; i++) out.push(data[pos + i]);
+      pos += len;
+    }
+    return new Uint8ArrayCtor(out);
+  }
+  function compressBytes(format, data) {
+    if (format === 'deflate-raw') return deflateStored(data);
+    var body = deflateStored(data);
+    if (format === 'gzip') {
+      var out = new Uint8ArrayCtor(10 + body.length + 8);
+      var hdr = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+      for (var i = 0; i < 10; i++) out[i] = hdr[i];
+      out.set(body, 10);
+      var crc = crc32(data);
+      var dlen = data.length >>> 0;
+      var off = 10 + body.length;
+      out[off] = crc & 255; out[off + 1] = (crc >>> 8) & 255; out[off + 2] = (crc >>> 16) & 255; out[off + 3] = (crc >>> 24) & 255;
+      out[off + 4] = dlen & 255; out[off + 5] = (dlen >>> 8) & 255; out[off + 6] = (dlen >>> 16) & 255; out[off + 7] = (dlen >>> 24) & 255;
+      return out;
+    }
+    var zout = new Uint8ArrayCtor(2 + body.length + 4);
+    zout[0] = 0x78; zout[1] = 0x01;
+    zout.set(body, 2);
+    var ad = adler32(data);
+    var zoff = 2 + body.length;
+    zout[zoff] = (ad >>> 24) & 255; zout[zoff + 1] = (ad >>> 16) & 255; zout[zoff + 2] = (ad >>> 8) & 255; zout[zoff + 3] = ad & 255;
+    return zout;
+  }
+  function readBit(s) {
+    if (s.bitcnt === 0) {
+      if (s.pos >= s.bytes.length) throw new TypeErrorCtor('Unexpected end of compressed data');
+      s.bitbuf = s.bytes[s.pos++];
+      s.bitcnt = 8;
+    }
+    var bit = s.bitbuf & 1;
+    s.bitbuf >>>= 1;
+    s.bitcnt -= 1;
+    return bit;
+  }
+  function readBits(s, n) {
+    var v = 0;
+    for (var i = 0; i < n; i++) v |= (readBit(s) << i);
+    return v;
+  }
+  function buildHuffman(lengths) {
+    var maxBits = 0;
+    for (var i = 0; i < lengths.length; i++) { if (lengths[i] > maxBits) maxBits = lengths[i]; }
+    var blCount = [];
+    for (var b = 0; b <= maxBits; b++) blCount.push(0);
+    for (var j = 0; j < lengths.length; j++) { if (lengths[j] > 0) blCount[lengths[j]] += 1; }
+    var nextCode = [];
+    for (var c = 0; c <= maxBits; c++) nextCode.push(0);
+    var code = 0;
+    for (var bits = 1; bits <= maxBits; bits++) {
+      code = (code + blCount[bits - 1]) << 1;
+      nextCode[bits] = code;
+    }
+    var table = [];
+    for (var t = 0; t <= maxBits; t++) table.push({});
+    for (var sym = 0; sym < lengths.length; sym++) {
+      var len = lengths[sym];
+      if (!len) continue;
+      var cv = nextCode[len];
+      nextCode[len] += 1;
+      var rev = 0;
+      for (var k = 0; k < len; k++) { rev = (rev << 1) | (cv & 1); cv >>>= 1; }
+      table[len][String(rev)] = sym;
+    }
+    return { maxBits: maxBits, table: table };
+  }
+  function decodeSymbol(s, huff) {
+    var code = 0;
+    for (var len = 1; len <= huff.maxBits; len++) {
+      code |= (readBit(s) << (len - 1));
+      var sym = huff.table[len][String(code)];
+      if (sym !== undefined) return sym;
+    }
+    throw new TypeErrorCtor('Invalid Huffman code');
+  }
+  function inflateBlock(s, litHuff, distHuff, out) {
+    while (true) {
+      var sym = decodeSymbol(s, litHuff);
+      if (sym < 256) { out.push(sym); continue; }
+      if (sym === 256) return;
+      var li = sym - 257;
+      if (li < 0 || li >= LBASE.length) throw new TypeErrorCtor('Invalid length code');
+      var length = LBASE[li] + readBits(s, LEXT[li]);
+      var dsym = decodeSymbol(s, distHuff);
+      if (dsym >= DBASE.length) throw new TypeErrorCtor('Invalid distance code');
+      var dist = DBASE[dsym] + readBits(s, DEXT[dsym]);
+      if (dist > out.length) throw new TypeErrorCtor('Invalid back reference');
+      var start = out.length - dist;
+      for (var i = 0; i < length; i++) out.push(out[start + i]);
+    }
+  }
+  function readDynamic(s) {
+    var hlit = readBits(s, 5) + 257;
+    var hdist = readBits(s, 5) + 1;
+    var hclen = readBits(s, 4) + 4;
+    var order = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];
+    var clen = [];
+    for (var i = 0; i < 19; i++) clen.push(0);
+    for (var j = 0; j < hclen; j++) clen[order[j]] = readBits(s, 3);
+    var chuff = buildHuffman(clen);
+    var lengths = [];
+    var total = hlit + hdist;
+    while (lengths.length < total) {
+      var sym = decodeSymbol(s, chuff);
+      if (sym < 16) { lengths.push(sym); }
+      else if (sym === 16) {
+        if (!lengths.length) throw new TypeErrorCtor('Invalid code length repeat');
+        var prev = lengths[lengths.length - 1];
+        var rep = readBits(s, 2) + 3;
+        for (var k = 0; k < rep; k++) lengths.push(prev);
+      } else if (sym === 17) {
+        var rep17 = readBits(s, 3) + 3;
+        for (var k2 = 0; k2 < rep17; k2++) lengths.push(0);
+      } else if (sym === 18) {
+        var rep18 = readBits(s, 7) + 11;
+        for (var k3 = 0; k3 < rep18; k3++) lengths.push(0);
+      } else { throw new TypeErrorCtor('Invalid code length symbol'); }
+    }
+    return { litHuff: buildHuffman(lengths.slice(0, hlit)), distHuff: buildHuffman(lengths.slice(hlit)) };
+  }
+  function inflateRaw(data) {
+    var s = { bytes: data, pos: 0, bitbuf: 0, bitcnt: 0 };
+    var out = [];
+    var fixedLit = null;
+    var fixedDist = null;
+    var last = false;
+    while (!last) {
+      last = readBit(s) === 1;
+      var btype = readBits(s, 2);
+      if (btype === 0) {
+        s.bitcnt = 0; s.bitbuf = 0;
+        if (s.pos + 4 > s.bytes.length) throw new TypeErrorCtor('Truncated stored block');
+        var len = s.bytes[s.pos] | (s.bytes[s.pos + 1] << 8);
+        var nlen = s.bytes[s.pos + 2] | (s.bytes[s.pos + 3] << 8);
+        s.pos += 4;
+        if (((len ^ 0xFFFF) & 0xFFFF) !== nlen) throw new TypeErrorCtor('Invalid stored block length');
+        if (s.pos + len > s.bytes.length) throw new TypeErrorCtor('Truncated stored block data');
+        for (var i = 0; i < len; i++) out.push(s.bytes[s.pos + i]);
+        s.pos += len;
+      } else if (btype === 1) {
+        if (!fixedLit) {
+          var ll = [];
+          for (var a = 0; a < 144; a++) ll.push(8);
+          for (var a2 = 144; a2 < 256; a2++) ll.push(9);
+          for (var a3 = 256; a3 < 280; a3++) ll.push(7);
+          for (var a4 = 280; a4 < 288; a4++) ll.push(8);
+          var dl = [];
+          for (var d = 0; d < 32; d++) dl.push(5);
+          fixedLit = buildHuffman(ll);
+          fixedDist = buildHuffman(dl);
+        }
+        inflateBlock(s, fixedLit, fixedDist, out);
+      } else if (btype === 2) {
+        var tables = readDynamic(s);
+        inflateBlock(s, tables.litHuff, tables.distHuff, out);
+      } else {
+        throw new TypeErrorCtor('Invalid deflate block type');
+      }
+    }
+    return new Uint8ArrayCtor(out);
+  }
+  function readU32LE(b, off) { return (b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)) >>> 0; }
+  function readU32BE(b, off) { return ((b[off] << 24) | (b[off + 1] << 16) | (b[off + 2] << 8) | b[off + 3]) >>> 0; }
+  function decompressBytes(format, data) {
+    if (format === 'deflate-raw') return inflateRaw(data);
+    if (format === 'gzip') {
+      if (data.length < 18) throw new TypeErrorCtor('Invalid gzip stream');
+      if (data[0] !== 0x1f || data[1] !== 0x8b || data[2] !== 8) throw new TypeErrorCtor('Invalid gzip header');
+      var flg = data[3];
+      var pos = 10;
+      if (flg & 4) {
+        if (pos + 2 > data.length) throw new TypeErrorCtor('Truncated gzip extra field');
+        var xlen = data[pos] | (data[pos + 1] << 8);
+        pos += 2 + xlen;
+      }
+      if (flg & 8) { while (pos < data.length && data[pos] !== 0) pos++; pos++; }
+      if (flg & 16) { while (pos < data.length && data[pos] !== 0) pos++; pos++; }
+      if (flg & 2) pos += 2;
+      if (pos > data.length - 8) throw new TypeErrorCtor('Truncated gzip header');
+      var body = data.subarray(pos, data.length - 8);
+      var out = inflateRaw(body);
+      var expectedCrc = readU32LE(data, data.length - 8);
+      var expectedLen = readU32LE(data, data.length - 4);
+      if (crc32(out) !== expectedCrc || (out.length >>> 0) !== expectedLen) throw new TypeErrorCtor('Corrupt gzip data');
+      return out;
+    }
+    if (data.length < 6) throw new TypeErrorCtor('Invalid zlib stream');
+    var cmf = data[0];
+    var zflg = data[1];
+    if ((cmf & 15) !== 8) throw new TypeErrorCtor('Unsupported zlib compression method');
+    if (((cmf * 256 + zflg) % 31) !== 0) throw new TypeErrorCtor('Invalid zlib header checksum');
+    if (zflg & 32) throw new TypeErrorCtor('Preset dictionary is not supported');
+    var zout = inflateRaw(data.subarray(2, data.length - 4));
+    var expectedAdler = readU32BE(data, data.length - 4);
+    if (adler32(zout) !== expectedAdler) throw new TypeErrorCtor('Corrupt zlib data');
+    return zout;
+  }
+  var streamState = new WeakMap();
+  function CompressionStream(format) {
+    if (!(this instanceof CompressionStream)) throw new TypeErrorCtor('Please use the new operator');
+    var fmt = formatOf(format);
+    var TS = G.TransformStream;
+    if (typeof TS !== 'function') throw new TypeErrorCtor('TransformStream is not available');
+    var chunks = [];
+    var ts = new TS({
+      transform: function(chunk, controller) { chunks.push(toBytes(chunk)); },
+      flush: function(controller) { controller.enqueue(compressBytes(fmt, concatChunks(chunks))); }
+    });
+    streamState.set(this, { ts: ts });
+  }
+  Object.defineProperty(CompressionStream.prototype, 'readable', { get: function() { var st = streamState.get(this); return st.ts.readable; }, enumerable: true, configurable: true });
+  Object.defineProperty(CompressionStream.prototype, 'writable', { get: function() { var st = streamState.get(this); return st.ts.writable; }, enumerable: true, configurable: true });
+  Object.defineProperty(CompressionStream.prototype, Symbol.toStringTag, { value: 'CompressionStream', configurable: true });
+  function DecompressionStream(format) {
+    if (!(this instanceof DecompressionStream)) throw new TypeErrorCtor('Please use the new operator');
+    var fmt = formatOf(format);
+    var TS = G.TransformStream;
+    if (typeof TS !== 'function') throw new TypeErrorCtor('TransformStream is not available');
+    var chunks = [];
+    var ts = new TS({
+      transform: function(chunk, controller) { chunks.push(toBytes(chunk)); },
+      flush: function(controller) { controller.enqueue(decompressBytes(fmt, concatChunks(chunks))); }
+    });
+    streamState.set(this, { ts: ts });
+  }
+  Object.defineProperty(DecompressionStream.prototype, 'readable', { get: function() { var st = streamState.get(this); return st.ts.readable; }, enumerable: true, configurable: true });
+  Object.defineProperty(DecompressionStream.prototype, 'writable', { get: function() { var st = streamState.get(this); return st.ts.writable; }, enumerable: true, configurable: true });
+  Object.defineProperty(DecompressionStream.prototype, Symbol.toStringTag, { value: 'DecompressionStream', configurable: true });
+  G.CompressionStream = CompressionStream;
+  G.DecompressionStream = DecompressionStream;
+})();
+"""

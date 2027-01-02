@@ -1,0 +1,645 @@
+namespace web_js
+
+// ============================================================================
+// Tier-0.5 `num_loop`: Unboxed Numeric & TypedArray/Dense-Array Loop Sub-VM (P01)
+// ============================================================================
+
+pub const NUM_LOOP_NONE: u16 = 65535u16
+priv const NSLOT_I64: u8 = 1u8
+priv const NSLOT_F64: u8 = 2u8
+priv const NUM_MAX_SLOTS: u64 = 64u64
+priv const NUM_MAX_TAS: u64 = 4u64
+priv const NUM_MAX_OPS: u64 = 64u64
+
+priv const NTA_F64: u8 = 1u8
+priv const NTA_I32: u8 = 2u8
+priv const NTA_U8: u8 = 3u8
+
+priv const NOP_LOAD_SMI: u8 = 1u8
+priv const NOP_LOAD_F64: u8 = 2u8
+priv const NOP_MOV: u8 = 3u8
+priv const NOP_ADD_RR: u8 = 4u8
+priv const NOP_ADD_RI: u8 = 5u8
+priv const NOP_ADD_I32_RR: u8 = 6u8
+priv const NOP_ADD_I32_RI: u8 = 7u8
+priv const NOP_MUL_ADD_I32_RI: u8 = 8u8
+priv const NOP_SUB_RR: u8 = 9u8
+priv const NOP_SUB_RI: u8 = 10u8
+priv const NOP_MUL_RR: u8 = 11u8
+priv const NOP_MUL_RI: u8 = 12u8
+priv const NOP_DIV_RR: u8 = 13u8
+priv const NOP_REM_RR: u8 = 14u8
+priv const NOP_BIT_AND_RR: u8 = 15u8
+priv const NOP_BIT_AND_RI: u8 = 16u8
+priv const NOP_BIT_OR_RR: u8 = 17u8
+priv const NOP_BIT_OR_RI: u8 = 18u8
+priv const NOP_BIT_XOR_RR: u8 = 19u8
+priv const NOP_SHL_RR: u8 = 20u8
+priv const NOP_SHR_RR: u8 = 21u8
+priv const NOP_USHR_RR: u8 = 22u8
+priv const NOP_USHR_RI: u8 = 23u8
+priv const NOP_NEG_R: u8 = 24u8
+priv const NOP_BIT_NOT_R: u8 = 25u8
+priv const NOP_INC_R: u8 = 26u8
+priv const NOP_DEC_R: u8 = 27u8
+priv const NOP_TA_GET: u8 = 28u8
+priv const NOP_TA_SET: u8 = 29u8
+priv const NOP_ARR_GET: u8 = 30u8
+priv const NOP_ARR_SET: u8 = 31u8
+priv const NOP_ARR_PUSH: u8 = 32u8
+priv const NOP_SET_RESULT: u8 = 33u8
+
+@derive(Copy, Eq) pub struct NumInstr { pub tag: u8 = 0u8, pub a: u8 = 0u8, pub b: u8 = 0u8, pub c: u8 = 0u8, pub imm0: i32 = 0i32, pub imm1: i32 = 0i32, pub src_pc: u32 = 0u32 }
+@derive(Copy, Eq) pub struct NumEnvVar { pub slot: u8 = 255u8, pub container_idx: u8 = 255u8, pub read_ic: u16 = 0u16, pub write_ic: u16 = 0u16, pub is_written: bool = false }
+@derive(Copy, Eq) pub struct NumContainerReg { pub reg: u16 = 0u16, pub container_idx: u8 = 0u8 }
+
+pub struct NumProgram {
+    pub backedge_pc: u32 = 0u32, pub body_start_pc: u32 = 0u32, pub exit_pc: u32 = 0u32,
+    pub idx_slot: u8 = 0u8, pub lim_kind: u8 = 0u8, pub lim_slot: u8 = 0u8, pub lim_imm: i32 = 0i32, pub num_slots: u8 = 0u8,
+    pub slot_regs: Vec<u16> = [], pub slot_is_input: Vec<bool> = [], pub ta_regs: Vec<u16> = [], pub ta_writes: Vec<bool> = [],
+    pub has_arr: bool = false, pub arr_reg: u16 = NUM_LOOP_NONE, pub arr_has_push: bool = false, pub push_ic: u16 = 0u16,
+    pub env_vars: Vec<NumEnvVar> = [], pub container_temps: Vec<NumContainerReg> = [], pub fconsts: Vec<f64> = [], pub ops: Vec<NumInstr> = [],
+    pub body_ops_count: u64 = 1u64, pub hdr_ops_count: u64 = 0u64, pub prefer_mixed: bool = false,
+    pub has_set_result: bool = false, pub lim_invariant: bool = false, pub all_flush_mask: u64 = 0u64,
+}
+
+@derive(Copy) pub enum NumLoopYield { Skipped, Done(u64, u64, NanVal), Bail(u64, u64, NanVal) }
+@derive(Copy) priv struct NumTaMeta { kind: u8 = 0u8, buf_id: u32 = 0u32, off: u64 = 0u64, len: u64 = 0u64, nan: NanVal = NAN_UNDEF }
+@derive(Copy) priv struct NumEnvResolved { owner_idx: u64 = 0u64, slot_idx: u64 = 0u64, valid: bool = false }
+@derive(Copy) priv enum NumStepStop { Finished(u64), Widen(u64, u64), Bail(u32, u64, u64) }
+
+// ============================================================================
+// Runtime Helpers: Arithmetic, Buffer Load/Store, and Inner Loops
+// ============================================================================
+
+priv fn num_op_writes_slot_a(tag: u8) -> bool { tag != NOP_TA_SET && tag != NOP_ARR_SET && tag != NOP_SET_RESULT }
+@inline(always) priv fn num_i32_ok(v: i64) -> bool { v >= -2147483648i64 && v <= 2147483647i64 }
+@inline(always) @overflow(wrap) priv fn num_to_i32(v: i64) -> i32 { std.u32.cast_signed((v & 0xFFFF_FFFFi64).to_u32()) }
+@inline(always) priv fn num_slot_f64(vi: [i64], vf: [f64], vk: [u8], s: u64) -> f64 { if vk[s] == NSLOT_I64 { vi[s].to_f64() } else { vf[s] } }
+@inline(always) @overflow(wrap) priv fn num_slot_i32(vi: [i64], vf: [f64], vk: [u8], s: u64) -> i32 { if vk[s] == NSLOT_I64 { num_to_i32(vi[s]) } else { nan_f64_to_i32(vf[s]) } }
+@inline(always) priv fn num_slot_to_nan(vi: [i64], vf: [f64], vk: [u8], s: u64) -> NanVal { if vk[s] == NSLOT_I64 { NanVal.from_smi(num_to_i32(vi[s])) } else { NanVal.from_f64_raw(vf[s]) } }
+@inline(always) priv fn num_canonical_f64_bits(f: f64) -> u64 { if std.f64.is_nan(f) { 0x7FF8_0000_0000_0000u64 } else { std.f64.to_bits(f) } }
+
+@inline(always)
+priv fn num_validate_ta(heap: Heap, v: NanVal, need_write: bool) -> Option<NumTaMeta> {
+    if !v.is_uint8_array() { return .None }
+    let uidx = v.raw.to_u32().to_u64()
+    if uidx >= heap.uint8_arrays.len() { return .None }
+    let ta = heap.uint8_arrays[uidx]
+    if !ta.alive || ta.is_auto_length { return .None }
+    let ktag: u8 = match ta.kind { .Float64 => NTA_F64, .Int32 => NTA_I32, .Uint8 => NTA_U8, _ => return .None }
+    let elem_sz: u64 = if ktag == NTA_F64 { 8u64 } else if ktag == NTA_I32 { 4u64 } else { 1u64 }
+    let bidx = ta.buffer.raw.to_u64()
+    if bidx >= heap.array_buffers.len() || !heap.array_buffers[bidx].alive || heap.array_buffers[bidx].detached
+        || (need_write && heap.array_buffers[bidx].immutable) || ta.byte_offset + ta.length * elem_sz > heap.array_buffers[bidx].bytes.len()
+    { return .None }
+    .Some(NumTaMeta { kind: ktag, buf_id: ta.buffer.raw, off: ta.byte_offset, len: ta.length, nan: v })
+}
+
+@inline(always) @overflow(wrap)
+priv fn num_ta_read_i64(ta: NumTaMeta, bytes: [u8], idx: i64, mut out_i: i64, mut out_kind: u8) -> bool {
+    let iu = std.i64.cast_unsigned(idx)
+    if iu >= ta.len { return false }
+    if ta.kind == NTA_I32 { out_i = std.u32.cast_signed(std.bytes.load_u32_le(bytes, ta.off + iu * 4u64)).to_i64(); out_kind = NSLOT_I64 }
+    else if ta.kind == NTA_U8 { out_i = bytes[ta.off + iu].to_i64(); out_kind = NSLOT_I64 }
+    else { out_kind = NSLOT_F64 }
+    true
+}
+
+@inline(always) @overflow(wrap)
+priv fn num_ta_read_mixed(ta: NumTaMeta, bytes: [u8], idx: i64, a: u64, mut vi: [i64; 64], mut vf: [f64; 64]) -> u8 {
+    let iu = std.i64.cast_unsigned(idx)
+    if iu >= ta.len { return 0u8 }
+    if ta.kind == NTA_F64 { vf[a] = std.f64.from_bits(std.bytes.load_u64_le(bytes, ta.off + iu * 8u64)); NSLOT_F64 }
+    else if ta.kind == NTA_I32 { vi[a] = std.u32.cast_signed(std.bytes.load_u32_le(bytes, ta.off + iu * 4u64)).to_i64(); NSLOT_I64 }
+    else { vi[a] = bytes[ta.off + iu].to_i64(); NSLOT_I64 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn num_ta_write_one(ta: NumTaMeta, mut bytes: Vec<u8>, idx: i64, val_i: i64, val_f: f64, val_k: u8, allow_f64_to_int: bool) -> bool {
+    let iu = std.i64.cast_unsigned(idx)
+    if iu >= ta.len { return false }
+    if ta.kind == NTA_F64 {
+        bytes.put_u64_le(ta.off + iu * 8u64, num_canonical_f64_bits(if val_k == NSLOT_I64 { val_i.to_f64() } else { val_f }))
+        return true
+    }
+    if val_k != NSLOT_I64 && !allow_f64_to_int { return false }
+    let i32v = if val_k == NSLOT_I64 { num_to_i32(val_i) } else { nan_f64_to_i32(val_f) }
+    if ta.kind == NTA_I32 { bytes.put_u32_le(ta.off + iu * 4u64, std.i32.cast_unsigned(i32v)) } else { bytes[ta.off + iu] = (i32v & 255i32).to_u8() }
+    true
+}
+
+@inline(always)
+priv fn num_dispatch_ta_write(ta_idx: u8, tas: [NumTaMeta; 4], mut b0: Vec<u8>, mut b1: Vec<u8>, mut b2: Vec<u8>, mut b3: Vec<u8>, idx: i64, val_i: i64, val_f: f64, val_k: u8, allow_f64_to_int: bool) -> bool {
+    match ta_idx {
+        0u8 => num_ta_write_one(tas[0], mut b0, idx, val_i, val_f, val_k, allow_f64_to_int)
+        1u8 => num_ta_write_one(tas[1], mut b1, idx, val_i, val_f, val_k, allow_f64_to_int)
+        2u8 => num_ta_write_one(tas[2], mut b2, idx, val_i, val_f, val_k, allow_f64_to_int)
+        _ => num_ta_write_one(tas[3], mut b3, idx, val_i, val_f, val_k, allow_f64_to_int)
+    }
+}
+
+// ---- Pure-i64 micro-op helpers ----
+
+@inline(always) @overflow(wrap) priv fn num_i64_store_checked(mut vi: [i64; 64], a: u64, v: i64) -> u8 { if !num_i32_ok(v) { return 1u8 }; vi[a] = v; 0u8 }
+@inline(always) @overflow(wrap) priv fn num_i64_store_mul(mut vi: [i64; 64], a: u64, va: i64, vb: i64) -> u8 {
+    let p = va * vb; if (p == 0i64 && (va < 0i64 || vb < 0i64)) || !num_i32_ok(p) { return 1u8 }; vi[a] = p; 0u8
+}
+@inline(always) @overflow(wrap) priv fn num_i64_store_ushr(mut vi: [i64; 64], a: u64, vb: i64, sh: u32) -> u8 {
+    let u = std.i32.cast_unsigned(num_to_i32(vb)) >> sh; if u > 0x7FFF_FFFFu32 { return 1u8 }; vi[a] = u.to_i64(); 0u8
+}
+
+@inline(always)
+priv fn num_i64_op_ta_get(ta_idx: u8, tas: [NumTaMeta; 4], b0: Vec<u8>, b1: Vec<u8>, b2: Vec<u8>, b3: Vec<u8>, idx: i64, a: u64, mut vi: [i64; 64]) -> u8 {
+    let oi: i64 = 0i64; let ok: u8 = NSLOT_I64
+    let rd: bool = match ta_idx { 0u8 => num_ta_read_i64(tas[0], b0, idx, mut oi, mut ok), 1u8 => num_ta_read_i64(tas[1], b1, idx, mut oi, mut ok), 2u8 => num_ta_read_i64(tas[2], b2, idx, mut oi, mut ok), _ => num_ta_read_i64(tas[3], b3, idx, mut oi, mut ok) }
+    if !rd { return 2u8 }; if ok != NSLOT_I64 { return 1u8 }; vi[a] = oi; 0u8
+}
+
+@inline(always) @overflow(wrap)
+priv fn num_i64_store_rem(mut vi: [i64; 64], a: u64, x: i64, y: i64) -> u8 {
+    if x >= 0i64 && y > 0i64 { vi[a] = x % y; 0u8 } else { 1u8 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn num_i64_store_neg(mut vi: [i64; 64], a: u64, x: i64) -> u8 {
+    if x == 0i64 || x == -2147483648i64 { 1u8 } else { vi[a] = -x; 0u8 }
+}
+
+@inline(always)
+priv fn num_i64_op_ta_set(t: u8, tas: [NumTaMeta; 4], mut b0: Vec<u8>, mut b1: Vec<u8>, mut b2: Vec<u8>, mut b3: Vec<u8>, idx: i64, iv: i64) -> u8 {
+    if num_dispatch_ta_write(t, tas, mut b0, mut b1, mut b2, mut b3, idx, iv, 0.0, NSLOT_I64, false) { 0u8 } else { 2u8 }
+}
+
+@inline(always)
+priv fn num_i64_op_arr_get(arr_items: Vec<NanVal>, idx: i64, a: u64, mut vi: [i64; 64]) -> u8 {
+    if idx < 0i64 || idx.to_u64() >= arr_items.len() { return 2u8 }
+    let nv = arr_items[idx.to_u64()]
+    if nv.is_smi() { vi[a] = nv.as_smi().to_i64(); 0u8 } else if nv.is_f64() { 1u8 } else { 2u8 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn num_i64_op_arr_set(mut arr_items: Vec<NanVal>, idx: i64, v: i64) -> u8 {
+    if idx >= 0i64 && idx.to_u64() < arr_items.len() { arr_items[idx.to_u64()] = NanVal.from_smi(num_to_i32(v)); 0u8 } else { 2u8 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn num_i64_op_arr_push(mut arr_items: Vec<NanVal>, a: u64, v: i64, mut vi: [i64; 64]) -> u8 {
+    arr_items.push(NanVal.from_smi(num_to_i32(v)))
+    let nlen = arr_items.len()
+    if nlen > 2147483647u64 { 1u8 } else { vi[a] = nlen.to_i64(); 0u8 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn num_inv_bounds(prog: NumProgram, vi: [i64; 64], iters_done: u64, avail_fuel: u64) -> Option<(u64, u64)> {
+    let lim_i: i64 = if prog.lim_kind == 0u8 { prog.lim_imm.to_i64() } else { vi[(prog.lim_slot & 63u8).to_u64()] }
+    let cur_i = vi[(prog.idx_slot & 63u8).to_u64()]
+    if cur_i >= lim_i { return .None }
+    let rem = (lim_i - cur_i).to_u64()
+    let rem_fuel = if avail_fuel > iters_done { avail_fuel - iters_done } else { 0u64 }
+    .Some((iters_done + rem, iters_done + std.num.min(rem, rem_fuel)))
+}
+
+@inline(always) @overflow(wrap)
+priv fn num_i64_iter_stop(fast_inv: bool, idx_s: u64, lim_s: u64, lim_kind: u8, lim_imm_i: i64, body_start_pc: u32, inv_rem: u64, inv_cap: u64, iters_done: u64, avail_fuel: u64, vi: [i64; 64], arr_items: Vec<NanVal>) -> Option<NumStepStop> {
+    if fast_inv { return if iters_done >= inv_cap { .Some(if iters_done >= inv_rem { .Finished(iters_done) } else { .Bail(body_start_pc, iters_done, 0u64) }) } else { .None } }
+    let lim_i: i64 = if lim_kind == 0u8 { lim_imm_i } else if lim_kind == 1u8 { vi[lim_s] } else { arr_items.len().to_i64() }
+    if vi[idx_s] >= lim_i { return .Some(.Finished(iters_done)) }
+    if iters_done >= avail_fuel { return .Some(.Bail(body_start_pc, iters_done, 0u64)) }
+    .None
+}
+
+@overflow(wrap)
+priv fn num_loop_exec_i64(prog: NumProgram, ops: [NumInstr], mut vi: [i64; 64], tas: [NumTaMeta; 4], mut b0: Vec<u8>, mut b1: Vec<u8>, mut b2: Vec<u8>, mut b3: Vec<u8>, mut arr_items: Vec<NanVal>, avail_fuel: u64, mut res_val: NanVal, mut res_dirty: bool) -> NumStepStop {
+    let idx_s = (prog.idx_slot & 63u8).to_u64(); let lim_s = (prog.lim_slot & 63u8).to_u64()
+    let lim_kind = prog.lim_kind; let lim_imm_i = prog.lim_imm.to_i64()
+    let body_start_pc = prog.body_start_pc; let backedge_pc = prog.backedge_pc; let fast_inv = prog.lim_invariant
+    let inv_rem: u64 = 0u64; let inv_cap: u64 = 0u64
+    if fast_inv {
+        let .Some((rem, cap)) = num_inv_bounds(prog, vi, 0u64, avail_fuel) else { return .Finished(0u64) }
+        inv_rem = rem; inv_cap = cap
+    }
+    let ops_len = ops.len; let iters_done: u64 = 0u64
+    loop {
+        if num_i64_iter_stop(fast_inv, idx_s, lim_s, lim_kind, lim_imm_i, body_start_pc, inv_rem, inv_cap, iters_done, avail_fuel, vi, arr_items) is .Some(stop) { return stop }
+        for k in 0u64..ops_len {
+            let op = ops[k]; let a = (op.a & 63u8).to_u64(); let b = (op.b & 63u8).to_u64(); let c = (op.c & 63u8).to_u64()
+            let rc: u8 = match op.tag {
+                1u8 => { vi[a] = op.imm0.to_i64(); 0u8 }
+                3u8 => { vi[a] = vi[b]; 0u8 }
+                4u8 => num_i64_store_checked(mut vi, a, vi[b] + vi[c])
+                5u8 => num_i64_store_checked(mut vi, a, vi[b] + op.imm0.to_i64())
+                6u8 => { vi[a] = num_to_i32(vi[b] + vi[c]).to_i64(); 0u8 }
+                7u8 => { vi[a] = num_to_i32(vi[b] + op.imm0.to_i64()).to_i64(); 0u8 }
+                8u8 => { vi[a] = num_to_i32(vi[b] * op.imm0.to_i64() + op.imm1.to_i64()).to_i64(); 0u8 }
+                9u8 => num_i64_store_checked(mut vi, a, vi[b] - vi[c])
+                10u8 => num_i64_store_checked(mut vi, a, vi[b] - op.imm0.to_i64())
+                11u8 => num_i64_store_mul(mut vi, a, vi[b], vi[c])
+                12u8 => num_i64_store_mul(mut vi, a, vi[b], op.imm0.to_i64())
+                14u8 => num_i64_store_rem(mut vi, a, vi[b], vi[c])
+                15u8 => { vi[a] = (num_to_i32(vi[b]) & num_to_i32(vi[c])).to_i64(); 0u8 }
+                16u8 => { vi[a] = vi[b] & op.imm0.to_i64(); 0u8 }
+                17u8 => { vi[a] = vi[b] | vi[c]; 0u8 }
+                18u8 => { vi[a] = vi[b] | op.imm0.to_i64(); 0u8 }
+                19u8 => { vi[a] = vi[b] ^ vi[c]; 0u8 }
+                20u8 => { vi[a] = std.u32.cast_signed(std.i32.cast_unsigned(num_to_i32(vi[b])) << (std.i32.cast_unsigned(num_to_i32(vi[c])) & 31u32)).to_i64(); 0u8 }
+                21u8 => { vi[a] = (num_to_i32(vi[b]) >> (std.i32.cast_unsigned(num_to_i32(vi[c])) & 31u32).to_i32()).to_i64(); 0u8 }
+                22u8 => num_i64_store_ushr(mut vi, a, vi[b], std.i32.cast_unsigned(num_to_i32(vi[c])) & 31u32)
+                23u8 => num_i64_store_ushr(mut vi, a, vi[b], op.imm0.to_u32() & 31u32)
+                24u8 => num_i64_store_neg(mut vi, a, vi[b])
+                25u8 => { vi[a] = ~vi[b]; 0u8 }
+                26u8 => num_i64_store_checked(mut vi, a, vi[a] + 1i64)
+                27u8 => num_i64_store_checked(mut vi, a, vi[a] - 1i64)
+                28u8 => num_i64_op_ta_get(op.b, tas, b0, b1, b2, b3, vi[c], a, mut vi)
+                29u8 => num_i64_op_ta_set(op.a, tas, mut b0, mut b1, mut b2, mut b3, vi[b], vi[c])
+                30u8 => num_i64_op_arr_get(arr_items, vi[c], a, mut vi)
+                31u8 => num_i64_op_arr_set(mut arr_items, vi[b], vi[c])
+                32u8 => num_i64_op_arr_push(mut arr_items, a, vi[c], mut vi)
+                33u8 => { res_val = NanVal.from_smi(num_to_i32(vi[a])); res_dirty = true; 0u8 }
+                _ => 1u8
+            }
+            if rc != 0u8 { return if rc == 2u8 { .Bail(op.src_pc, iters_done, k) } else { .Widen(k, iters_done) } }
+        }
+        iters_done += 1u64
+        let next_i = vi[idx_s] + 1i64
+        if !fast_inv && !num_i32_ok(next_i) { return .Bail(backedge_pc, iters_done, ops_len) }
+        vi[idx_s] = next_i
+    }
+}
+
+// ---- Mixed i64/f64 cold slow-path dispatcher & inline fast helpers ----
+
+@overflow(wrap)
+priv fn num_mixed_slow_arith(op: NumInstr, a: u64, b: u64, c: u64, mut vi: [i64; 64], mut vf: [f64; 64], mut vk: [u8; 64]) -> bool {
+    match op.tag {
+        4u8 => { vf[a] = (vi[b] + vi[c]).to_f64(); vk[a] = NSLOT_F64; true }
+        5u8 => { vf[a] = (vi[b] + op.imm0.to_i64()).to_f64(); vk[a] = NSLOT_F64; true }
+        6u8 => { vi[a] = nan_f64_to_i32(num_slot_f64(vi, vf, vk, b) + num_slot_f64(vi, vf, vk, c)).to_i64(); vk[a] = NSLOT_I64; true }
+        7u8 => { vi[a] = nan_f64_to_i32(vf[b] + op.imm0.to_f64()).to_i64(); vk[a] = NSLOT_I64; true }
+        8u8 => { vi[a] = nan_f64_to_i32(vf[b] * op.imm0.to_f64() + op.imm1.to_f64()).to_i64(); vk[a] = NSLOT_I64; true }
+        9u8 => { vf[a] = (vi[b] - vi[c]).to_f64(); vk[a] = NSLOT_F64; true }
+        10u8 => { vf[a] = (vi[b] - op.imm0.to_i64()).to_f64(); vk[a] = NSLOT_F64; true }
+        11u8 => { let p = vi[b] * vi[c]; vf[a] = if p == 0i64 && (vi[b] < 0i64 || vi[c] < 0i64) { -0.0 } else { p.to_f64() }; vk[a] = NSLOT_F64; true }
+        12u8 => { let imm = op.imm0.to_i64(); let p = vi[b] * imm; vf[a] = if p == 0i64 && (vi[b] < 0i64 || imm < 0i64) { -0.0 } else { p.to_f64() }; vk[a] = NSLOT_F64; true }
+        14u8 => {
+            let lhs = num_slot_f64(vi, vf, vk, b); let rhs = num_slot_f64(vi, vf, vk, c)
+            vf[a] = if rhs == 0.0 || !std.f64.is_finite(lhs) { std.f64.from_bits(0x7FF8_0000_0000_0000u64) } else if !std.f64.is_finite(rhs) { lhs } else { lhs - std.f64.trunc(lhs / rhs) * rhs }
+            vk[a] = NSLOT_F64; true
+        }
+        24u8 => { vf[a] = -num_slot_f64(vi, vf, vk, b); vk[a] = NSLOT_F64; true }
+        26u8 => { vf[a] = num_slot_f64(vi, vf, vk, a) + 1.0; vk[a] = NSLOT_F64; true }
+        27u8 => { vf[a] = num_slot_f64(vi, vf, vk, a) - 1.0; vk[a] = NSLOT_F64; true }
+        _ => false
+    }
+}
+
+@overflow(wrap)
+priv fn num_mixed_slow_bit(op: NumInstr, a: u64, b: u64, c: u64, mut vi: [i64; 64], mut vf: [f64; 64], mut vk: [u8; 64]) -> bool {
+    match op.tag {
+        15u8 => { vi[a] = (num_slot_i32(vi, vf, vk, b) & num_slot_i32(vi, vf, vk, c)).to_i64(); vk[a] = NSLOT_I64; true }
+        16u8 => { vi[a] = (nan_f64_to_i32(vf[b]) & op.imm0).to_i64(); vk[a] = NSLOT_I64; true }
+        17u8 => { vi[a] = (num_slot_i32(vi, vf, vk, b) | num_slot_i32(vi, vf, vk, c)).to_i64(); vk[a] = NSLOT_I64; true }
+        18u8 => { vi[a] = (nan_f64_to_i32(vf[b]) | op.imm0).to_i64(); vk[a] = NSLOT_I64; true }
+        19u8 => { vi[a] = (num_slot_i32(vi, vf, vk, b) ^ num_slot_i32(vi, vf, vk, c)).to_i64(); vk[a] = NSLOT_I64; true }
+        20u8 => { vi[a] = std.u32.cast_signed(std.i32.cast_unsigned(num_slot_i32(vi, vf, vk, b)) << (std.i32.cast_unsigned(num_slot_i32(vi, vf, vk, c)) & 31u32)).to_i64(); vk[a] = NSLOT_I64; true }
+        21u8 => { vi[a] = (num_slot_i32(vi, vf, vk, b) >> (std.i32.cast_unsigned(num_slot_i32(vi, vf, vk, c)) & 31u32).to_i32()).to_i64(); vk[a] = NSLOT_I64; true }
+        22u8 | 23u8 => {
+            let sh = if op.tag == 22u8 { std.i32.cast_unsigned(num_slot_i32(vi, vf, vk, c)) & 31u32 } else { op.imm0.to_u32() & 31u32 }
+            let u = std.i32.cast_unsigned(num_slot_i32(vi, vf, vk, b)) >> sh
+            if u <= 0x7FFF_FFFFu32 { vi[a] = u.to_i64(); vk[a] = NSLOT_I64 } else { vf[a] = u.to_f64(); vk[a] = NSLOT_F64 }
+            true
+        }
+        25u8 => { vi[a] = (~nan_f64_to_i32(vf[b])).to_i64(); vk[a] = NSLOT_I64; true }
+        _ => false
+    }
+}
+
+@overflow(wrap)
+priv fn num_mixed_slow_mem(op: NumInstr, a: u64, b: u64, c: u64, mut vi: [i64; 64], mut vf: [f64; 64], mut vk: [u8; 64], tas: [NumTaMeta; 4], mut b0: Vec<u8>, mut b1: Vec<u8>, mut b2: Vec<u8>, mut b3: Vec<u8>, mut arr_items: Vec<NanVal>) -> bool {
+    match op.tag {
+        29u8 => vk[b] == NSLOT_I64 && num_dispatch_ta_write(op.a, tas, mut b0, mut b1, mut b2, mut b3, vi[b], vi[c], vf[c], vk[c], true)
+        30u8 => {
+            if vk[c] != NSLOT_I64 || vi[c] < 0i64 || vi[c].to_u64() >= arr_items.len() { return false }
+            let nv = arr_items[vi[c].to_u64()]
+            if nv.is_smi() { vi[a] = nv.as_smi().to_i64(); vk[a] = NSLOT_I64; true } else if nv.is_f64() { vf[a] = nv.as_f64(); vk[a] = NSLOT_F64; true } else { false }
+        }
+        31u8 => { if vk[b] != NSLOT_I64 || vi[b] < 0i64 || vi[b].to_u64() >= arr_items.len() { return false }; arr_items[vi[b].to_u64()] = num_slot_to_nan(vi, vf, vk, c); true }
+        32u8 => { arr_items.push(num_slot_to_nan(vi, vf, vk, c)); let nlen = arr_items.len(); if nlen <= 2147483647u64 { vi[a] = nlen.to_i64(); vk[a] = NSLOT_I64 } else { vf[a] = nlen.to_f64(); vk[a] = NSLOT_F64 }; true }
+        _ => false
+    }
+}
+
+@cold
+priv fn num_mixed_op_slow(op: NumInstr, mut vi: [i64; 64], mut vf: [f64; 64], mut vk: [u8; 64], tas: [NumTaMeta; 4], mut b0: Vec<u8>, mut b1: Vec<u8>, mut b2: Vec<u8>, mut b3: Vec<u8>, mut arr_items: Vec<NanVal>) -> bool {
+    let a = (op.a & 63u8).to_u64(); let b = (op.b & 63u8).to_u64(); let c = (op.c & 63u8).to_u64()
+    if op.tag >= 28u8 { return num_mixed_slow_mem(op, a, b, c, mut vi, mut vf, mut vk, tas, mut b0, mut b1, mut b2, mut b3, mut arr_items) }
+    if op.tag >= 15u8 && op.tag <= 25u8 && op.tag != 24u8 { return num_mixed_slow_bit(op, a, b, c, mut vi, mut vf, mut vk) }
+    num_mixed_slow_arith(op, a, b, c, mut vi, mut vf, mut vk)
+}
+
+@inline(always) @overflow(wrap)
+priv fn num_mixed_fast_arith_rr(kind: u8, mut vi: [i64; 64], mut vf: [f64; 64], vk: [u8; 64], a: u64, b: u64, c: u64) -> u8 {
+    let kb = vk[b]; let both = kb & vk[c]
+    if both == NSLOT_F64 {
+        vf[a] = if kind == 0u8 { vf[b] + vf[c] } else if kind == 1u8 { vf[b] - vf[c] } else { vf[b] * vf[c] }
+        return NSLOT_F64
+    }
+    if both == NSLOT_I64 {
+        let va = vi[b]; let vb = vi[c]
+        let r = if kind == 0u8 { va + vb } else if kind == 1u8 { va - vb } else { va * vb }
+        if (kind == 2u8 && r == 0i64 && (va < 0i64 || vb < 0i64)) || !num_i32_ok(r) { return 0u8 }
+        vi[a] = r; return NSLOT_I64
+    }
+    let fb = if kb == NSLOT_I64 { vi[b].to_f64() } else { vf[b] }
+    let fc = if kb == NSLOT_I64 { vf[c] } else { vi[c].to_f64() }
+    vf[a] = if kind == 0u8 { fb + fc } else if kind == 1u8 { fb - fc } else { fb * fc }
+    NSLOT_F64
+}
+
+@inline(always) @overflow(wrap)
+priv fn num_mixed_fast_arith_ri(kind: u8, mut vi: [i64; 64], mut vf: [f64; 64], vk: [u8; 64], a: u64, b: u64, imm: i32) -> u8 {
+    if vk[b] == NSLOT_I64 {
+        let va = vi[b]; let vb = imm.to_i64()
+        let r = if kind == 0u8 { va + vb } else if kind == 1u8 { va - vb } else { va * vb }
+        if (kind == 2u8 && r == 0i64 && (va < 0i64 || vb < 0i64)) || !num_i32_ok(r) { return 0u8 }
+        vi[a] = r; return NSLOT_I64
+    }
+    vf[a] = if kind == 0u8 { vf[b] + imm.to_f64() } else if kind == 1u8 { vf[b] - imm.to_f64() } else { vf[b] * imm.to_f64() }
+    NSLOT_F64
+}
+
+@inline(always) @overflow(wrap)
+priv fn num_mixed_fast_i32_bin(mut vi: [i64; 64], vk: [u8; 64], a: u64, b: u64, c: u64, op_kind: u8) -> u8 {
+    if (vk[b] & vk[c]) != NSLOT_I64 { return 0u8 }
+    vi[a] = match op_kind {
+        0u8 => num_to_i32(vi[b] + vi[c]).to_i64(), 1u8 => vi[b] & vi[c], 2u8 => vi[b] | vi[c], 3u8 => vi[b] ^ vi[c],
+        4u8 => std.u32.cast_signed(std.i32.cast_unsigned(num_to_i32(vi[b])) << (std.i32.cast_unsigned(num_to_i32(vi[c])) & 31u32)).to_i64(),
+        _ => (num_to_i32(vi[b]) >> (std.i32.cast_unsigned(num_to_i32(vi[c])) & 31u32).to_i32()).to_i64(),
+    }
+    NSLOT_I64
+}
+
+@inline(always) @overflow(wrap)
+priv fn num_mixed_fast_i32_ri(mut vi: [i64; 64], vk: [u8; 64], a: u64, b: u64, imm0: i32, imm1: i32, op_kind: u8) -> u8 {
+    if vk[b] != NSLOT_I64 { return 0u8 }
+    vi[a] = match op_kind {
+        0u8 => num_to_i32(vi[b] + imm0.to_i64()).to_i64(), 1u8 => num_to_i32(vi[b] * imm0.to_i64() + imm1.to_i64()).to_i64(),
+        2u8 => vi[b] & imm0.to_i64(), 3u8 => vi[b] | imm0.to_i64(), _ => ~vi[b],
+    }
+    NSLOT_I64
+}
+
+@inline(always) @overflow(wrap) priv fn num_mixed_fast_ushr(mut vi: [i64; 64], vk: [u8; 64], a: u64, b: u64, sh: u32) -> u8 {
+    if vk[b] != NSLOT_I64 { return 0u8 }
+    let u = std.i32.cast_unsigned(num_to_i32(vi[b])) >> sh; if u > 0x7FFF_FFFFu32 { return 0u8 }; vi[a] = u.to_i64(); NSLOT_I64
+}
+
+@inline(always) @overflow(wrap) priv fn num_mixed_fast_inc_dec(mut vi: [i64; 64], vk: [u8; 64], a: u64, is_inc: bool) -> u8 {
+    if vk[a] != NSLOT_I64 { return 0u8 }
+    if is_inc { if vi[a] >= 2147483647i64 { return 0u8 }; vi[a] += 1i64 } else { if vi[a] <= -2147483648i64 { return 0u8 }; vi[a] -= 1i64 }
+    3u8
+}
+
+@inline(always)
+priv fn num_mixed_fast_ta_get(ta_idx: u8, tas: [NumTaMeta; 4], b0: Vec<u8>, b1: Vec<u8>, b2: Vec<u8>, b3: Vec<u8>, a: u64, c: u64, mut vi: [i64; 64], mut vf: [f64; 64], vk: [u8; 64]) -> u8 {
+    if vk[c] != NSLOT_I64 { return 0u8 }
+    let bytes: [u8] = if (ta_idx & 2u8) == 0u8 { if (ta_idx & 1u8) == 0u8 { b0 } else { b1 } } else { if (ta_idx & 1u8) == 0u8 { b2 } else { b3 } }
+    num_ta_read_mixed(tas[(ta_idx & 3u8).to_u64()], bytes, vi[c], a, mut vi, mut vf)
+}
+
+@cold @overflow(wrap)
+priv fn num_mixed_iter_stop_slow(idx_s: u64, lim_s: u64, lim_kind: u8, lim_imm_f: f64, body_start_pc: u32, iters_done: u64, avail_fuel: u64, vi: [i64], vf: [f64], vk: [u8], arr_items: Vec<NanVal>) -> Option<NumStepStop> {
+    let lim_f: f64 = if lim_kind == 0u8 { lim_imm_f } else if lim_kind == 1u8 { num_slot_f64(vi, vf, vk, lim_s) } else { arr_items.len().to_f64() }
+    if !(num_slot_f64(vi, vf, vk, idx_s) < lim_f) { return .Some(.Finished(iters_done)) }
+    if iters_done >= avail_fuel { return .Some(.Bail(body_start_pc, iters_done, 0u64)) }
+    .None
+}
+
+@inline(always) @overflow(wrap)
+priv fn num_mixed_iter_stop(first_k: u64, fast_inv: bool, idx_s: u64, lim_s: u64, lim_kind: u8, lim_imm_f: f64, body_start_pc: u32, inv_rem: u64, inv_cap: u64, iters_done: u64, avail_fuel: u64, vi: [i64], vf: [f64], vk: [u8], arr_items: Vec<NanVal>) -> Option<NumStepStop> {
+    if first_k != 0u64 { return .None }
+    if fast_inv { return if iters_done >= inv_cap { .Some(if iters_done >= inv_rem { .Finished(iters_done) } else { .Bail(body_start_pc, iters_done, 0u64) }) } else { .None } }
+    num_mixed_iter_stop_slow(idx_s, lim_s, lim_kind, lim_imm_f, body_start_pc, iters_done, avail_fuel, vi, vf, vk, arr_items)
+}
+
+@inline(always) @overflow(wrap)
+priv fn num_mixed_fast_rem_rr(mut vi: [i64; 64], vk: [u8; 64], a: u64, b: u64, c: u64) -> u8 {
+    if (vk[b] & vk[c]) == NSLOT_I64 && vi[b] >= 0i64 && vi[c] > 0i64 { vi[a] = vi[b] % vi[c]; NSLOT_I64 } else { 0u8 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn num_mixed_fast_ushr_rr(mut vi: [i64; 64], vk: [u8; 64], a: u64, b: u64, c: u64) -> u8 {
+    if vk[c] == NSLOT_I64 { num_mixed_fast_ushr(mut vi, vk, a, b, std.i32.cast_unsigned(num_to_i32(vi[c])) & 31u32) } else { 0u8 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn num_mixed_fast_neg(mut vi: [i64; 64], vk: [u8; 64], a: u64, b: u64) -> u8 {
+    if vk[b] == NSLOT_I64 && vi[b] != 0i64 && vi[b] != -2147483648i64 { vi[a] = -vi[b]; NSLOT_I64 } else { 0u8 }
+}
+
+@inline(always)
+priv fn num_mixed_fast_ta_set(t: u8, tas: [NumTaMeta; 4], mut b0: Vec<u8>, mut b1: Vec<u8>, mut b2: Vec<u8>, mut b3: Vec<u8>, b: u64, c: u64, vi: [i64; 64], vf: [f64; 64], vk: [u8; 64]) -> u8 {
+    if vk[b] == NSLOT_I64 && num_dispatch_ta_write(t, tas, mut b0, mut b1, mut b2, mut b3, vi[b], vi[c], vf[c], vk[c], false) { 3u8 } else { 0u8 }
+}
+
+@cold @overflow(wrap)
+priv fn num_mixed_advance_idx_slow(idx_s: u64, mut vi: [i64; 64], mut vf: [f64; 64], mut vk: [u8; 64]) {
+    if vk[idx_s] == NSLOT_I64 && vi[idx_s] < 2147483647i64 { vi[idx_s] += 1i64 }
+    else { vf[idx_s] = num_slot_f64(vi, vf, vk, idx_s) + 1.0; vk[idx_s] = NSLOT_F64 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn num_mixed_advance_idx(fast_inv: bool, idx_s: u64, mut vi: [i64; 64], mut vf: [f64; 64], mut vk: [u8; 64]) {
+    if fast_inv { vi[idx_s] += 1i64 } else { num_mixed_advance_idx_slow(idx_s, mut vi, mut vf, mut vk) }
+}
+
+@overflow(wrap)
+priv fn num_loop_exec_mixed(prog: NumProgram, ops: [NumInstr], fconsts: [f64], start_op: u64, start_iters: u64, mut vi: [i64; 64], mut vf: [f64; 64], mut vk: [u8; 64], tas: [NumTaMeta; 4], mut b0: Vec<u8>, mut b1: Vec<u8>, mut b2: Vec<u8>, mut b3: Vec<u8>, mut arr_items: Vec<NanVal>, avail_fuel: u64, mut res_val: NanVal, mut res_dirty: bool) -> NumStepStop {
+    let idx_s = (prog.idx_slot & 63u8).to_u64(); let lim_s = (prog.lim_slot & 63u8).to_u64()
+    let lim_kind = prog.lim_kind; let lim_imm_f = prog.lim_imm.to_f64(); let body_start_pc = prog.body_start_pc
+    let ops_len = ops.len; let first_k = start_op; let iters_done = start_iters
+    let fast_inv = prog.lim_invariant && first_k == 0u64 && vk[idx_s] == NSLOT_I64 && (lim_kind == 0u8 || vk[lim_s] == NSLOT_I64)
+    let inv_rem: u64 = 0u64; let inv_cap: u64 = 0u64
+    if fast_inv {
+        let .Some((rem, cap)) = num_inv_bounds(prog, vi, iters_done, avail_fuel) else { return .Finished(iters_done) }
+        inv_rem = rem; inv_cap = cap
+    }
+    loop {
+        if num_mixed_iter_stop(first_k, fast_inv, idx_s, lim_s, lim_kind, lim_imm_f, body_start_pc, inv_rem, inv_cap, iters_done, avail_fuel, vi, vf, vk, arr_items) is .Some(stop) { return stop }
+        let start_k = first_k; first_k = 0u64
+        for k in start_k..ops_len {
+            let op = ops[k]; let a = (op.a & 63u8).to_u64(); let b = (op.b & 63u8).to_u64(); let c = (op.c & 63u8).to_u64()
+            let rk: u8 = match op.tag {
+                1u8 => { vi[a] = op.imm0.to_i64(); NSLOT_I64 }
+                2u8 => { vf[a] = fconsts[op.imm0.to_u64()]; NSLOT_F64 }
+                3u8 => { vk[a] = vk[b]; vi[a] = vi[b]; vf[a] = vf[b]; 3u8 }
+                4u8 => num_mixed_fast_arith_rr(0u8, mut vi, mut vf, vk, a, b, c)
+                5u8 => num_mixed_fast_arith_ri(0u8, mut vi, mut vf, vk, a, b, op.imm0)
+                6u8 => num_mixed_fast_i32_bin(mut vi, vk, a, b, c, 0u8)
+                7u8 => num_mixed_fast_i32_ri(mut vi, vk, a, b, op.imm0, 0i32, 0u8)
+                8u8 => num_mixed_fast_i32_ri(mut vi, vk, a, b, op.imm0, op.imm1, 1u8)
+                9u8 => num_mixed_fast_arith_rr(1u8, mut vi, mut vf, vk, a, b, c)
+                10u8 => num_mixed_fast_arith_ri(1u8, mut vi, mut vf, vk, a, b, op.imm0)
+                11u8 => num_mixed_fast_arith_rr(2u8, mut vi, mut vf, vk, a, b, c)
+                12u8 => num_mixed_fast_arith_ri(2u8, mut vi, mut vf, vk, a, b, op.imm0)
+                13u8 => { vf[a] = num_slot_f64(vi, vf, vk, b) / num_slot_f64(vi, vf, vk, c); NSLOT_F64 }
+                14u8 => num_mixed_fast_rem_rr(mut vi, vk, a, b, c)
+                15u8 => num_mixed_fast_i32_bin(mut vi, vk, a, b, c, 1u8)
+                16u8 => num_mixed_fast_i32_ri(mut vi, vk, a, b, op.imm0, 0i32, 2u8)
+                17u8 => num_mixed_fast_i32_bin(mut vi, vk, a, b, c, 2u8)
+                18u8 => num_mixed_fast_i32_ri(mut vi, vk, a, b, op.imm0, 0i32, 3u8)
+                19u8 => num_mixed_fast_i32_bin(mut vi, vk, a, b, c, 3u8)
+                20u8 => num_mixed_fast_i32_bin(mut vi, vk, a, b, c, 4u8)
+                21u8 => num_mixed_fast_i32_bin(mut vi, vk, a, b, c, 5u8)
+                22u8 => num_mixed_fast_ushr_rr(mut vi, vk, a, b, c)
+                23u8 => num_mixed_fast_ushr(mut vi, vk, a, b, op.imm0.to_u32() & 31u32)
+                24u8 => num_mixed_fast_neg(mut vi, vk, a, b)
+                25u8 => num_mixed_fast_i32_ri(mut vi, vk, a, b, 0i32, 0i32, 4u8)
+                26u8 => num_mixed_fast_inc_dec(mut vi, vk, a, true)
+                27u8 => num_mixed_fast_inc_dec(mut vi, vk, a, false)
+                28u8 => num_mixed_fast_ta_get(op.b, tas, b0, b1, b2, b3, a, c, mut vi, mut vf, vk)
+                29u8 => num_mixed_fast_ta_set(op.a, tas, mut b0, mut b1, mut b2, mut b3, b, c, vi, vf, vk)
+                33u8 => { res_val = num_slot_to_nan(vi, vf, vk, a); res_dirty = true; 3u8 }
+                _ => 0u8
+            }
+            if rk == 0u8 {
+                if !num_mixed_op_slow(ops[k], mut vi, mut vf, mut vk, tas, mut b0, mut b1, mut b2, mut b3, mut arr_items) { return .Bail(ops[k].src_pc, iters_done, k) }
+            } else if rk <= NSLOT_F64 { vk[a] = rk }
+        }
+        iters_done += 1u64
+        num_mixed_advance_idx(fast_inv, idx_s, mut vi, mut vf, mut vk)
+    }
+}
+
+@inline(always)
+priv fn num_load_slot_nan(v: NanVal, s: u64, mut vi: [i64; 64], mut vf: [f64; 64], mut vk: [u8; 64], mut all_smi: bool) -> bool {
+    if v.is_smi() { vi[s] = v.as_smi().to_i64(); vk[s] = NSLOT_I64; true }
+    else if v.is_f64() { vf[s] = v.as_f64(); vk[s] = NSLOT_F64; all_smi = false; true } else { false }
+}
+
+@inline(always)
+priv fn num_load_env_vars(prog: NumProgram, ics: [IcEntry], heap: Heap, cur_env: EnvId, mut env_res: [NumEnvResolved; 16], mut env_container_nans: [NanVal; 5], mut vi: [i64; 64], mut vf: [f64; 64], mut vk: [u8; 64], mut all_smi: bool) -> bool {
+    if prog.env_vars.len() > 16u64 { return false }
+    for e in 0u64..prog.env_vars.len() {
+        let ev = prog.env_vars[e]
+        let ic_u = if ev.is_written { ev.write_ic.to_u64() } else { ev.read_ic.to_u64() }
+        if ic_u >= ics.len { return false }
+        let ic = ics[ic_u]
+        if ic.target0 != cur_env.raw || ic.epoch != heap.env_epoch { return false }
+        let oidx = ic.shape0.to_u64(); let sidx = ic.slot0.to_u64()
+        if oidx >= heap.envs.len() || !heap.envs[oidx].alive { return false }
+        let vals = heap.envs[oidx].bindings.values_view()
+        if sidx >= vals.len || vals[sidx].is_uninit() { return false }
+        let v = vals[sidx]
+        env_res[e] = NumEnvResolved { owner_idx: oidx, slot_idx: sidx, valid: true }
+        if ev.container_idx < 5u8 { env_container_nans[ev.container_idx.to_u64()] = v }
+        else if !num_load_slot_nan(v, (ev.slot & 63u8).to_u64(), mut vi, mut vf, mut vk, mut all_smi) { return false }
+    }
+    true
+}
+
+@inline(always)
+priv fn num_validate_arr_binding(prog: NumProgram, ics: [IcEntry], heap: Heap, regs: [NanVal], bp: u64, env_container_nans: [NanVal; 5], array_proto: ObjId, has_exotic_arrays: bool, mut arr_idx: u64, mut arr_nan: NanVal) -> bool {
+    if !prog.has_arr { return true }
+    arr_nan = if prog.arr_reg != NUM_LOOP_NONE { regs[bp + prog.arr_reg.to_u64()] } else { env_container_nans[4] }
+    if !arr_nan.is_arr() || heap.array_proto_has_indices || has_exotic_arrays { return false }
+    let aidx = arr_nan.raw.to_u32().to_u64()
+    if !heap_is_plain_dense_array(heap, aidx) { return false }
+    arr_idx = aidx
+    if !prog.arr_has_push { return true }
+    let pic = prog.push_ic.to_u64()
+    pic < ics.len && ics[pic].kind == IC_KIND_NATIVE_CALL && ics[pic].shape0 == array_proto.raw && ics[pic].slot0 == NAT_ARRAY_PUSH && ics[pic].epoch == heap.proto_epoch
+}
+
+@inline(always)
+priv fn num_flush_outputs(prog: NumProgram, mut heap: Heap, mut regs: [NanVal], bp: u64, iters_done: u64, bail_k: u64, vi: [i64; 64], vf: [f64; 64], vk: [u8; 64], tas: [NumTaMeta; 4], arr_nan: NanVal, env_res: [NumEnvResolved; 16]) {
+    let flush_mask: u64 = if iters_done > 0u64 { prog.all_flush_mask } else if bail_k > 0u64 {
+        let m: u64 = 0u64
+        for k in 0u64..std.num.min(bail_k, prog.ops.len()) { if num_op_writes_slot_a(prog.ops[k].tag) { m |= 1u64 << (prog.ops[k].a & 63u8).to_u64() } }
+        m
+    } else { 0u64 }
+    for s in 0u64..prog.num_slots.to_u64() {
+        let r = prog.slot_regs[s]
+        if r != NUM_LOOP_NONE && (flush_mask & (1u64 << s)) != 0u64 { regs[bp + r.to_u64()] = num_slot_to_nan(vi, vf, vk, s) }
+    }
+    if iters_done > 0u64 || bail_k > 0u64 {
+        for ct in prog.container_temps { regs[bp + ct.reg.to_u64()] = if ct.container_idx < 4u8 { tas[ct.container_idx.to_u64()].nan } else { arr_nan } }
+    }
+    for e in 0u64..prog.env_vars.len() {
+        let ev = prog.env_vars[e]
+        if ev.is_written && ev.container_idx == 255u8 && env_res[e].valid {
+            let su = (ev.slot & 63u8).to_u64()
+            if (flush_mask & (1u64 << su)) != 0u64 { let vals = heap.envs[env_res[e].owner_idx].bindings.values_view_mut(); vals[env_res[e].slot_idx] = num_slot_to_nan(vi, vf, vk, su) }
+        }
+    }
+}
+
+@inline(always)
+priv fn num_exec_borrowed(prog: NumProgram, tas: [NumTaMeta; 4], mut b0: Vec<u8>, mut b1: Vec<u8>, mut b2: Vec<u8>, mut b3: Vec<u8>, mut arr_items: Vec<NanVal>, mut vi: [i64; 64], mut vf: [f64; 64], mut vk: [u8; 64], all_smi: bool, avail_fuel: u64, mut res_val: NanVal, mut res_dirty: bool) -> NumStepStop {
+    if prog.has_arr && prog.arr_has_push && prog.lim_kind == 0u8 {
+        let cur_i = vi[(prog.idx_slot & 63u8).to_u64()]; let lim_i = prog.lim_imm.to_i64()
+        if lim_i > cur_i { arr_items.reserve(std.num.min((lim_i - cur_i).to_u64(), 4096u64)) }
+    }
+    let simd_iters: u64 = 0u64
+    if prog.ta_regs.len() > 0u64 && !prog.has_arr && num_build_simd_plan(prog, tas) is .Some(splan) {
+        simd_iters = match num_try_simd_fast_kernel(prog, splan, tas, mut b0, mut b1, mut b2, mut b3, mut vi, mut vf, mut vk, avail_fuel) {
+            .Some(fast_n) => fast_n
+            .None => num_exec_simd_prefix(prog, splan, tas, mut b0, mut b1, mut b2, mut b3, mut vi, mut vf, mut vk, avail_fuel)
+        }
+    }
+    if simd_iters > 0u64 || !all_smi {
+        return num_loop_exec_mixed(prog, prog.ops, prog.fconsts, 0u64, simd_iters, mut vi, mut vf, mut vk, tas, mut b0, mut b1, mut b2, mut b3, mut arr_items, avail_fuel, mut res_val, mut res_dirty)
+    }
+    match num_loop_exec_i64(prog, prog.ops, mut vi, tas, mut b0, mut b1, mut b2, mut b3, mut arr_items, avail_fuel, mut res_val, mut res_dirty) {
+        .Widen(wop, wi) => {
+            for s in 0u64..prog.num_slots.to_u64() { vf[s] = vi[s].to_f64(); vk[s] = NSLOT_I64 }
+            num_loop_exec_mixed(prog, prog.ops, prog.fconsts, wop, wi, mut vi, mut vf, mut vk, tas, mut b0, mut b1, mut b2, mut b3, mut arr_items, avail_fuel, mut res_val, mut res_dirty)
+        }
+        other => other
+    }
+}
+
+/// Single-exit wrapper executing a `NumProgram` with `std.mem.take`-borrowed TypedArray & dense Array buffers.
+@inline(never)
+pub fn run_num_loop(prog: NumProgram, ics: [IcEntry], mut heap: Heap, mut regs: [NanVal], bp: u64, cur_env: EnvId, array_proto: ObjId, has_exotic_arrays: bool, ins_in: u64, max_ins: u64, result_slot_in: NanVal) -> NumLoopYield {
+    let vi: [i64; 64] = [0i64; 64]; let vf: [f64; 64] = [0.0; 64]; let vk: [u8; 64] = [NSLOT_I64; 64]
+    let all_smi = !prog.prefer_mixed
+    let env_res: [NumEnvResolved; 16] = [NumEnvResolved {}; 16]; let env_container_nans: [NanVal; 5] = [NAN_UNDEF; 5]
+    if prog.env_vars.len() > 0u64 && !num_load_env_vars(prog, ics, heap, cur_env, mut env_res, mut env_container_nans, mut vi, mut vf, mut vk, mut all_smi) { return .Skipped }
+    for s in 0u64..prog.num_slots.to_u64() {
+        let r = prog.slot_regs[s]
+        if r != NUM_LOOP_NONE && prog.slot_is_input[s] && !num_load_slot_nan(regs[bp + r.to_u64()], s, mut vi, mut vf, mut vk, mut all_smi) { return .Skipped }
+    }
+    let tas: [NumTaMeta; 4] = [NumTaMeta {}; 4]; let n_tas = prog.ta_regs.len()
+    for t in 0u64..n_tas {
+        let tr = prog.ta_regs[t]
+        let .Some(meta) = num_validate_ta(heap, if tr != NUM_LOOP_NONE { regs[bp + tr.to_u64()] } else { env_container_nans[t] }, prog.ta_writes[t]) else { return .Skipped }
+        for prev in 0u64..t { if tas[prev].buf_id == meta.buf_id { return .Skipped } }
+        if meta.kind == NTA_F64 { all_smi = false }
+        tas[t] = meta
+    }
+    let arr_idx: u64 = 0u64; let arr_nan: NanVal = NAN_UNDEF
+    if prog.has_arr && !num_validate_arr_binding(prog, ics, heap, regs, bp, env_container_nans, array_proto, has_exotic_arrays, mut arr_idx, mut arr_nan) { return .Skipped }
+    let b0: Vec<u8> = if n_tas > 0u64 { std.mem.take(mut heap.array_buffers[tas[0].buf_id.to_u64()].bytes) } else { [] }
+    let b1: Vec<u8> = if n_tas > 1u64 { std.mem.take(mut heap.array_buffers[tas[1].buf_id.to_u64()].bytes) } else { [] }
+    let b2: Vec<u8> = if n_tas > 2u64 { std.mem.take(mut heap.array_buffers[tas[2].buf_id.to_u64()].bytes) } else { [] }
+    let b3: Vec<u8> = if n_tas > 3u64 { std.mem.take(mut heap.array_buffers[tas[3].buf_id.to_u64()].bytes) } else { [] }
+    let arr_items: Vec<NanVal> = if prog.has_arr { std.mem.take(mut heap.arrays[arr_idx].items) } else { [] }
+    let avail_fuel: u64 = if max_ins >= ins_in && prog.body_ops_count > 0u64 { (max_ins - ins_in) / prog.body_ops_count } else { 0u64 }
+    let res_val = result_slot_in; let res_dirty = false
+    let stop = num_exec_borrowed(prog, tas, mut b0, mut b1, mut b2, mut b3, mut arr_items, mut vi, mut vf, mut vk, all_smi, avail_fuel, mut res_val, mut res_dirty)
+    if n_tas > 0u64 { heap.array_buffers[tas[0].buf_id.to_u64()].bytes = move b0 }
+    if n_tas > 1u64 { heap.array_buffers[tas[1].buf_id.to_u64()].bytes = move b1 }
+    if n_tas > 2u64 { heap.array_buffers[tas[2].buf_id.to_u64()].bytes = move b2 }
+    if n_tas > 3u64 { heap.array_buffers[tas[3].buf_id.to_u64()].bytes = move b3 }
+    if prog.has_arr { heap.arrays[arr_idx].items = move arr_items }
+    let (iters_done, bail_k): (u64, u64) = match stop { .Finished(it) => (it, 0u64), .Bail(_, it, bk) => (it, bk), .Widen(bk, it) => (it, bk) }
+    let ins = ins_in + iters_done * prog.body_ops_count + (if stop is .Finished(_) { prog.hdr_ops_count } else { 0u64 })
+    num_flush_outputs(prog, mut heap, mut regs, bp, iters_done, bail_k, vi, vf, vk, tas, arr_nan, env_res)
+    let final_res = if res_dirty { res_val } else { result_slot_in }
+    match stop {
+        .Finished(_) => .Done(prog.exit_pc.to_u64(), ins, final_res)
+        .Bail(bpc, _, _) => .Bail(bpc.to_u64(), ins, final_res)
+        .Widen(_, _) => .Bail(prog.body_start_pc.to_u64(), ins, final_res)
+    }
+}

@@ -1,0 +1,648 @@
+namespace web_runtime
+
+priv fn s6_css_register_property(mut vm: web_js.Vm, mut web: WebState, args: Vec<web_js.Value>, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if args.is_empty() || !(args[0] is .Object(_)) { fail webapi_idl_type_error(mut vm, "CSS.registerProperty requires a PropertyDefinition dictionary") }
+    let def = args[0]
+    let name_v = dom_get_member(mut vm, mut web, mut dom, def, "name")?
+    let inh_v = dom_get_member(mut vm, mut web, mut dom, def, "inherits")?
+    if (name_v is .Undefined) || (inh_v is .Undefined) { fail webapi_idl_type_error(mut vm, "PropertyDefinition requires 'name' and 'inherits'") }
+    let name = dom_to_string_vm(mut vm, mut web, mut dom, name_v)?
+    if css.parse_custom_property_name(name) is .None { fail web_dom_ex_err(mut vm, mut web, "SyntaxError", "Invalid custom property name '$name'") }
+    let syn_v = dom_get_member(mut vm, mut web, mut dom, def, "syntax")?
+    let syntax = if syn_v is .Undefined { "*" } else { dom_to_string_vm(mut vm, mut web, mut dom, syn_v)?.trim() }
+    let iv_v = dom_get_member(mut vm, mut web, mut dom, def, "initialValue")?
+    let iv_opt: Option<str> = if iv_v is .Undefined { .None } else { .Some(dom_to_string_vm(mut vm, mut web, mut dom, iv_v)?) }
+    if syntax != "*" && iv_opt.is_none() { fail web_dom_ex_err(mut vm, mut web, "SyntaxError", "initialValue is required for non-universal syntax") }
+    if iv_opt is .Some(iv) && syntax != "*" {
+        let iv_lw = std.text.ascii_lower_str(iv)
+        for u in ["cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax"] {
+            if iv_lw.contains(u) { fail web_dom_ex_err(mut vm, mut web, "SyntaxError", "initialValue '$iv' is not computationally independent") }
+        }
+        if css_validate_registered_prop_value(syntax, iv, CssMathCtx {}).is_none() {
+            fail web_dom_ex_err(mut vm, mut web, "SyntaxError", "initialValue '$iv' does not match syntax '$syntax'")
+        }
+    }
+    let reg_oid = css_ensure_global_obj(mut vm, "\0css_reg_props")
+    if vm.heap.get_own_prop(reg_oid, name).is_some() { fail web_dom_ex_err(mut vm, mut web, "InvalidModificationError", "Property '$name' is already registered") }
+    let entry = vm.heap.alloc_object()
+    webapi_idl_set_str(mut vm, entry, "syntax", syntax); vm.heap.set_prop(entry, "inherits", .Bool(inh_v.is_truthy(vm.heap)))
+    if iv_opt is .Some(iv) { webapi_idl_set_str(mut vm, entry, "initialValue", iv) }
+    vm.heap.set_prop(reg_oid, name, .Object(entry))
+    web.has_css_reg_props = true; web.style_epoch += 1; web.dom_mutation_epoch += 1
+    .Undefined
+}
+
+priv fn s6_own_decls_get_shorthand(cur_pairs: Vec<(str, str)>, k: str) -> str {
+    let keys: Vec<str> = match k { "inset" => ["top", "right", "bottom", "left"], "inset-block" => ["inset-block-start", "inset-block-end"], "inset-inline" => ["inset-inline-start", "inset-inline-end"], _ => ["align-self", "justify-self"] }
+    let first = ""
+    for side in keys {
+        let sv = ""; for (dk, dv) in cur_pairs { if dk == side { sv = css.strip_css_important(dv).0.trim() } }
+        if sv.is_empty() || (!first.is_empty() && sv != first) { return "" }
+        first = sv
+    }
+    first
+}
+
+priv fn s6_own_decls_get_prop(cur_pairs: Vec<(str, str)>, k: str) -> str {
+    let found_v = ""
+    for (dk, dv) in cur_pairs {
+        let (clean_v, _) = css.strip_css_important(dv)
+        let lw = std.text.ascii_lower_str(clean_v.trim())
+        if dk == k { found_v = clean_v }
+        else if dk == "animation" && k == "animation-name" && lw == "none" { found_v = "none" }
+        else if css.css_shorthand_covers_prop(dk, k) && css.cs_is_wide_keyword(lw) { found_v = lw }
+    }
+    if found_v.is_empty() && (k == "inset" || k == "inset-block" || k == "inset-inline" || k == "place-self") { return s6_own_decls_get_shorthand(cur_pairs, k) }
+    found_v
+}
+
+priv fn s6_parse_set_prop_args(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, args: Vec<web_js.Value>, trim_val: bool) -> Option<(str, str, str)> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let k_raw = if args.is_empty() { "" } else { css.css_prop_name(dom_to_string_vm(mut vm, mut web, mut dom, args[0])?) }
+    let v0 = if args.len() < 2 || args[1] is .Null { "" } else { dom_to_string_vm(mut vm, mut web, mut dom, args[1])? }
+    let v_raw = if trim_val { v0.trim() } else { v0 }
+    let prio = if args.len() >= 3 && !(args[2] is .Null) && !(args[2] is .Undefined) { std.text.ascii_lower_str(dom_to_string_vm(mut vm, mut web, mut dom, args[2])?.trim()) } else { "" }
+    if !prio.is_empty() && prio != "important" { return .None }
+    if !k_raw.is_empty() && !k_raw.starts_with("--") && !v_raw.trim().is_empty() && css.css_validate_and_canonicalize(k_raw, v_raw.trim()).is_none() { return .None }
+    .Some((k_raw, v_raw, prio))
+}
+
+priv fn s6_own_decls_disallowed(vm: web_js.Vm, st_oid: web_js.ObjId, k_raw: str, v_raw: str, prio: str) -> bool {
+    if heap_own_bool(vm.heap, st_oid, "\0is_pos_try", false) && (!css.css_is_position_try_prop(k_raw) || prio == "important" || v_raw.contains("!important")) { return true }
+    if heap_own_bool(vm.heap, st_oid, "\0is_page_rule", false) && css.anim_is_page_disallowed_prop(k_raw) { return true }
+    heap_own_bool(vm.heap, st_oid, "\0is_keyframe_rule", false) && (css.anim_is_disallowed_keyframe_prop(k_raw) || prio == "important" || v_raw.contains("!important"))
+}
+
+priv fn s6_own_decls_read(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, native_id: u32, cur_txt: str, cur_pairs: Vec<(str, str)>, args: Vec<web_js.Value>) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id == NAT_CSS_RULE_STYLE_CSSTEXT_GET { return .Some(webapi_idl_str_val(mut vm, cur_txt)) }
+    if native_id == NAT_CSS_RULE_STYLE_ITEM {
+        let idx = if args.is_empty() { 0u64 } else { web_js.js_to_uint32(dom_to_number_vm(mut vm, mut web, mut dom, args[0])?).to_u64() }
+        return .Some(webapi_idl_str_val(mut vm, if idx < cur_pairs.len() { cur_pairs[idx].0.clone() } else { "" }))
+    }
+    if native_id != NAT_CSS_RULE_STYLE_GET_PROP && native_id != NAT_CSS_RULE_STYLE_GET_PRIO { return .None }
+    let k = if args.is_empty() { "" } else { css.css_prop_name(args[0].to_display(vm.heap)) }
+    if native_id == NAT_CSS_RULE_STYLE_GET_PROP { return .Some(webapi_idl_str_val(mut vm, s6_own_decls_get_prop(cur_pairs, k))) }
+    let found = ""
+    for (dk, dv) in cur_pairs { if dk == k { let (_, imp) = css.strip_css_important(dv); found = if imp { "important" } else { "" } } }
+    .Some(webapi_idl_str_val(mut vm, found))
+}
+
+priv fn s6_own_decls_apply_set(cur_pairs: Vec<(str, str)>, k_raw: str, stored_v: str) -> Vec<(str, str)> {
+    let next_pairs: Vec<(str, str)> = []; let replaced = false
+    for (dk, dv) in cur_pairs {
+        if dk == k_raw { if !stored_v.is_empty() { next_pairs.push((dk.clone(), stored_v.clone())) }; replaced = true }
+        else { next_pairs.push((dk.clone(), dv.clone())) }
+    }
+    if !replaced && !k_raw.is_empty() && !stored_v.is_empty() { next_pairs.push((k_raw.clone(), stored_v.clone())) }
+    next_pairs
+}
+
+priv fn s6_rule_style_own_decls(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, native_id: u32, st_oid: web_js.ObjId, args: Vec<web_js.Value>, has_dom: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let cur_txt = heap_own_str(vm.heap, st_oid, "\0decls_text")
+    let cur_pairs = css.cs_parse_decl_block_pairs(cur_txt)
+    if s6_own_decls_read(mut vm, mut web, mut dom, native_id, cur_txt, cur_pairs, args)? is .Some(v) { return v }
+    if native_id == NAT_CSS_RULE_STYLE_CSSTEXT_SET {
+        let ct = webapi_idl_to_str_arg(mut vm, mut web, mut dom, args, 0)?
+        css_own_decls_set_csstext(mut vm, mut web, mut dom, has_dom, st_oid, ct)
+        return .Undefined
+    }
+    let next_pairs: Vec<(str, str)> = []; let removed_old = ""
+    if native_id == NAT_CSS_RULE_STYLE_SET_PROP {
+        let .Some((k_raw, v_raw, prio)) = s6_parse_set_prop_args(mut vm, mut web, mut dom, args, true)? else { return .Undefined }
+        if s6_own_decls_disallowed(vm, st_oid, k_raw, v_raw, prio) { return .Undefined }
+        let stored_v = if prio == "important" && !v_raw.is_empty() { "$v_raw !important" } else { v_raw }
+        next_pairs = s6_own_decls_apply_set(cur_pairs, k_raw, stored_v)
+    } else {
+        let k_raw = if args.is_empty() { "" } else { css.css_prop_name(args[0].to_display(vm.heap)) }
+        for (dk, dv) in cur_pairs { if dk == k_raw { removed_old = dv.clone() } else { next_pairs.push((dk.clone(), dv.clone())) } }
+    }
+    css_own_decls_commit(mut vm, mut web, mut dom, has_dom, st_oid, cur_pairs, next_pairs, true)
+    if native_id == NAT_CSS_RULE_STYLE_REM_PROP { webapi_idl_str_val(mut vm, removed_old) } else { .Undefined }
+}
+
+priv fn s6_style_rule_mutate_decls(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, native_id: u32, cur_decls: Vec<(str, str, bool)>, args: Vec<web_js.Value>) -> Option<(Vec<(str, str, bool)>, str)> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let next_decls: Vec<(str, str, bool)> = []; let removed_old = ""
+    if native_id == NAT_CSS_RULE_STYLE_SET_PROP {
+        let .Some((k_raw, v_raw, prio)) = s6_parse_set_prop_args(mut vm, mut web, mut dom, args, false)? else { return .None }
+        let is_imp = prio == "important"; let replaced = false
+        for (dk, dv, dimp) in cur_decls {
+            if dk == k_raw { if !v_raw.is_empty() { next_decls.push((dk.clone(), v_raw.clone(), is_imp)) }; replaced = true }
+            else { next_decls.push((dk.clone(), dv.clone(), dimp)) }
+        }
+        if !replaced && !k_raw.is_empty() && !v_raw.is_empty() { next_decls.push((k_raw, v_raw, is_imp)) }
+    } else if native_id == NAT_CSS_RULE_STYLE_REM_PROP {
+        let k_raw = if args.is_empty() { "" } else { css.css_prop_name(args[0].to_display(vm.heap)) }
+        for (dk, dv, dimp) in cur_decls { if dk == k_raw { removed_old = dv.clone() } else { next_decls.push((dk.clone(), dv.clone(), dimp)) } }
+    } else {
+        for d in parse_inline_style(webapi_idl_to_str_arg(mut vm, mut web, mut dom, args, 0)?) {
+            let (dv, dimp) = css.strip_css_important(d.value); next_decls.push((d.name.clone(), dv, dimp))
+        }
+    }
+    .Some((next_decls, removed_old))
+}
+
+priv fn s6_format_css_decls(decls: Vec<(str, str, bool)>) -> str {
+    let dparts: Vec<str> = []
+    for (dk, dv, dimp) in decls { dparts.push(if dimp { "$dk: $dv !important;" } else { "$dk: $dv;" }) }
+    std.text.join(dparts, " ")
+}
+
+priv fn s6_style_rule_read_prop(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, native_id: u32, cur_decls: Vec<(str, str, bool)>, args: Vec<web_js.Value>) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id == NAT_CSS_RULE_STYLE_CSSTEXT_GET { return .Some(webapi_idl_str_val(mut vm, s6_format_css_decls(cur_decls))) }
+    if native_id == NAT_CSS_RULE_STYLE_ITEM {
+        let idx = if args.is_empty() { 0u64 } else { web_js.js_to_uint32(dom_to_number_vm(mut vm, mut web, mut dom, args[0])?).to_u64() }
+        return .Some(webapi_idl_str_val(mut vm, if idx < cur_decls.len() { cur_decls[idx].0.clone() } else { "" }))
+    }
+    if native_id != NAT_CSS_RULE_STYLE_GET_PROP && native_id != NAT_CSS_RULE_STYLE_GET_PRIO { return .None }
+    let k = if args.is_empty() { "" } else { css.css_prop_name(args[0].to_display(vm.heap)) }
+    if native_id == NAT_CSS_RULE_STYLE_GET_PRIO {
+        for (dk, _, is_imp) in cur_decls { if dk == k { return .Some(webapi_idl_str_val(mut vm, if is_imp { "important" } else { "" })) } }
+        return .Some(webapi_idl_str_val(mut vm, ""))
+    }
+    let found_v = ""
+    for (dk, dv, _) in cur_decls {
+        if dk == k { found_v = dv.clone() }
+        else if css.css_shorthand_covers_prop(dk, k) { let lw = std.text.ascii_lower_str(dv.trim()); if css.cs_is_wide_keyword(lw) { found_v = lw } }
+    }
+    .Some(webapi_idl_str_val(mut vm, found_v))
+}
+
+priv fn s6_rule_style_dispatch(mut vm: web_js.Vm, mut web: WebState, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let st_oid = webapi_require_obj(mut vm, receiver, "Illegal invocation")?
+    if heap_own_bool(vm.heap, st_oid, "\0own_decls", false) { return s6_rule_style_own_decls(mut vm, mut web, mut dom, native_id, st_oid, args, has_dom)? }
+    let .Some(.Number(sn_f)) = vm.heap.get_own_prop(st_oid, "\0style_nid") else { return webapi_idl_str_val(mut vm, "") }
+    let .Some(.Number(ri_f)) = vm.heap.get_own_prop(st_oid, "\0rule_idx") else { return webapi_idl_str_val(mut vm, "") }
+    let snid = web_html.NodeId { raw: sn_f.to_u32() }; let ridx = ri_f.to_u64()
+    if !has_dom || snid.index() >= dom.nodes.len() { return webapi_idl_str_val(mut vm, "") }
+    let (rules_v, _) = css.parse_raw_css_rules(dom.text_content(snid), 0)
+    if ridx >= rules_v.len() { return webapi_idl_str_val(mut vm, "") }
+    if s6_style_rule_read_prop(mut vm, mut web, mut dom, native_id, rules_v[ridx].decls, args)? is .Some(v) { return v }
+    let .Some((next_decls, removed_old)) = s6_style_rule_mutate_decls(mut vm, mut web, mut dom, native_id, rules_v[ridx].decls, args)? else { return .Undefined }
+    vm.heap.set_prop(st_oid, "length", .Number(next_decls.len().to_f64()))
+    let rebuilt: Vec<str> = []
+    for i in 0..rules_v.len() {
+        let body = if i == ridx { s6_format_css_decls(next_decls) } else { s6_format_css_decls(rules_v[i].decls) }
+        rebuilt.push("${rules_v[i].selector} { $body }")
+    }
+    css.dom_set_text_content_simple(mut dom, snid, std.text.join(rebuilt, "\n"))
+    web.dom_mutation_epoch += 1; web.style_epoch += 1
+    if native_id == NAT_CSS_RULE_STYLE_REM_PROP { webapi_idl_str_val(mut vm, removed_old) } else { .Undefined }
+}
+
+priv fn s6_parse_font_face_block(body: str) -> (str, str, str, str) {
+    let ff_raw = ""; let ff_stretch = "normal"; let ff_weight = "normal"; let ff_style = "normal"
+    let block = parse_decl_block(body)
+    for d in block.entries {
+        let dk = d.name; let dv = d.value.trim()
+        if dk == "font-family" {
+            let quoted = dv.len() >= 2 && ((dv.starts_with("\"") && dv.ends_with("\"")) || (dv.starts_with("'") && dv.ends_with("'")))
+            ff_raw = if quoted { let v: view str = dv[1..(dv.len() - 1)]; v.to_owned().trim() } else { dv }
+        } else if dk == "font-stretch" || dk == "font-width" { ff_stretch = dv }
+        else if dk == "font-weight" { ff_weight = dv } else if dk == "font-style" { ff_style = dv }
+    }
+    (ff_raw, ff_stretch, ff_weight, ff_style)
+}
+
+priv fn s6_fonts_load(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let fslw = std.text.ascii_lower_str(webapi_idl_to_str_arg(mut vm, mut web, mut dom, args, 0)?)
+    let loaded_arr = vm.heap.alloc_array(); let matched_fams: Set<str> = Set.new()
+    let lf_opt = heap_own_obj(vm.heap, vm.global_obj, "\0loaded_fonts")
+    if receiver is .Object(ffs_oid) && heap_own_obj(vm.heap, ffs_oid, "\0added_fonts") is .Some(af_oid) && lf_opt is .Some(lf_oid) {
+        for fk in vm.heap.object_keys(af_oid) {
+            if !fslw.contains(fk) { continue }
+            vm.heap.set_prop(lf_oid, fk, .Bool(true)); let _ = matched_fams.insert(fk.clone())
+            if heap_own_obj(vm.heap, af_oid, fk) is .Some(ff_oid) {
+                webapi_idl_set_str(mut vm, ff_oid, "status", "loaded"); let _ = vm.heap.array_push(loaded_arr, .Object(ff_oid))
+            }
+            web.dom_mutation_epoch += 1; web.style_epoch += 1
+        }
+    }
+    if has_dom {
+        let lp_ff: Vec<str> = []; let na_ff: u32 = 1u32; let ord_ff: u64 = 0; let ff_blocks: Vec<css.CssLayeredAtBlock> = []
+        for stxt in css.dom_collect_style_texts(dom) { css.css_scan_layered_at_blocks(stxt, "", mut lp_ff, mut na_ff, mut ord_ff, mut ff_blocks) }
+        for b in ff_blocks {
+            if b.kind != "font-face" { continue }
+            let (ff_raw, ff_stretch, ff_weight, ff_style) = s6_parse_font_face_block(b.body)
+            let ff_lw = std.text.ascii_lower_str(ff_raw)
+            if ff_lw.is_empty() || !fslw.contains(ff_lw) || matched_fams.contains(ff_lw) { continue }
+            let _ = matched_fams.insert(ff_lw.clone())
+            if lf_opt is .Some(lf_oid) { vm.heap.set_prop(lf_oid, ff_lw, .Bool(true)) }
+            let ff_obj = vm.heap.alloc_object()
+            heap_set_strs(mut vm.heap, ff_obj, [("family", ff_raw), ("stretch", ff_stretch), ("weight", ff_weight), ("style", ff_style), ("status", "loaded")])
+            let _ = vm.heap.array_push(loaded_arr, .Object(ff_obj))
+            web.dom_mutation_epoch += 1; web.style_epoch += 1
+        }
+    }
+    let pid = vm.heap.alloc_promise(); web_js.resolve_promise(mut vm, pid, .Array(loaded_arr))
+    .Promise(pid)
+}
+
+priv fn s6_el_sheet_get(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value, dom: web_html.Arena, has_dom: bool) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } {
+    if !has_dom { return .Null }
+    let .Some(snid) = js_value_to_dom_node(vm, web, receiver) else { return .Null }
+    if snid.index() >= dom.nodes.len() { return .Null }
+    let is_style = std.text.ascii_lower_str(dom.tag_of(snid) ?? "") == "style"
+    let is_link = css.css_is_stylesheet_link(dom, snid) && dom.get_element_attr(snid, "disabled").is_none() && !(dom.get_element_attr(snid, "href") ?? "").trim().is_empty()
+    if (!is_style && !is_link) || !dom_is_shadow_connected(vm, web, dom, snid) { return .Null }
+    if is_link {
+        if vm.host_extra_props.lookup(dom_node_property_key(snid.raw)) is .Some(ep) && heap_own_bool(vm.heap, ep, "\0link_pending_load", false) { return .Null }
+        let href = (dom.get_element_attr(snid, "href") ?? "").trim()
+        if vm.heap.get_own_prop(vm.global_obj, "\0link_css_${snid.raw}").is_none() {
+            if css.css_decode_data_css_url(href) is .Some(dcss) { webapi_idl_set_str(mut vm, vm.global_obj, "\0link_css_${snid.raw}", dcss) }
+            else if (try Fetch.fetch(href, "GET", "")).ok() is .Some(rep) { webapi_idl_set_str(mut vm, vm.global_obj, "\0link_css_${snid.raw}", rep.body) }
+        }
+        if s13_link_css_text(vm, web, dom, snid) is .Some(lcss) { s16_preload_css_imports_for_css(mut vm, mut web, lcss, href, 0) }
+    } else { s16_preload_css_imports_for_css(mut vm, mut web, dom.text_content(snid), "", 0) }
+    .Object(css_make_style_element_sheet(mut vm, mut web, dom, snid, web.css_rule_style_proto))
+}
+
+priv fn s6_css_skip_string(s: str, start: u64, q: u8) -> u64 {
+    let ri = start + 1
+    while ri < s.len() {
+        let b = s.byte(ri)
+        if b == '\\' && ri + 1 < s.len() { ri += 2; continue }
+        if b == q { return ri + 1 }
+        ri += 1
+    }
+    s.len()
+}
+
+priv fn s6_css_skip_comment(s: str, start: u64) -> u64 {
+    let ri = start + 2
+    while ri + 1 < s.len() {
+        if s.byte(ri) == '*' && s.byte(ri + 1) == '/' { return ri + 2 }
+        ri += 1
+    }
+    s.len()
+}
+
+priv fn s6_css_autoclose_rule(raw_rule_s: str) -> Option<str> {
+    let ob: i32 = 0; let op: i32 = 0; let ok: i32 = 0; let ri: u64 = 0
+    while ri < raw_rule_s.len() {
+        let b = raw_rule_s.byte(ri)
+        if b == '"' || b == '\'' { ri = s6_css_skip_string(raw_rule_s, ri, b); continue }
+        if b == '/' && ri + 1 < raw_rule_s.len() && raw_rule_s.byte(ri + 1) == '*' { ri = s6_css_skip_comment(raw_rule_s, ri); continue }
+        match b { '{' => ob += 1, '}' => ob -= 1, '(' => op += 1, ')' => op -= 1, '[' => ok += 1, ']' => ok -= 1, _ => {} }
+        if ob < 0 || op < 0 || ok < 0 { return .None }
+        ri += 1
+    }
+    if op != 0 || ok != 0 { return .None }
+    let rule_s = raw_rule_s.clone()
+    while ob > 0 { rule_s.push(" }"); ob -= 1 }
+    .Some(rule_s)
+}
+
+priv fn s6_css_has_trailing_garbage(rule_s: str) -> bool {
+    let clean = css.css_strip_comments(rule_s).trim()
+    let bd: i32 = 0; let q: u8 = 0u8; let ci: u64 = 0; let first_end: Option<u64> = .None
+    while ci < clean.len() {
+        let b = clean.byte(ci)
+        if q != 0u8 { if b == '\\' && ci + 1 < clean.len() { ci += 2; continue }; if b == q { q = 0u8 }; ci += 1; continue }
+        if b == '"' || b == '\'' { q = b; ci += 1; continue }
+        if b == '{' { bd += 1 }
+        else if b == '}' && bd > 0 { bd -= 1; if bd == 0 { first_end = .Some(ci + 1); break } }
+        else if b == ';' && bd == 0 { first_end = .Some(ci + 1); break }
+        ci += 1
+    }
+    if first_end is .Some(fe) && fe < clean.len() { let tail: view str = clean[fe..clean.len()]; return !tail.to_owned().trim().is_empty() }
+    false
+}
+
+priv fn s6_css_validate_ns_prefixes(mut vm: web_js.Vm, mut web: WebState, rules_aid: web_js.ArrId, cur_len: u64, nr_o: web_js.ObjId) -> () fails { web_js.ExecError } {
+    if heap_own_num(vm.heap, nr_o, "\0rule_type", 0.0) != 1.0 { return }
+    let .Some(.Str(sel_sid)) = vm.heap.get_own_prop(nr_o, "\0selector_text") else { return }
+    for sp in vm.heap.get_str(sel_sid).split(",") {
+        let spt = sp.trim()
+        let .Ok(bar_i) = (try spt.find("|")) else { continue }
+        if bar_i == 0 { continue }
+        let pfx = { let v: view str = spt[0..bar_i]; v.to_owned().trim() }
+        if pfx.is_empty() || pfx == "*" || pfx.contains(" ") || pfx.contains(":") { continue }
+        let declared = for ri2 in 0..cur_len {
+            if vm.heap.array_get(rules_aid, ri2) is .Object(ex_o) && heap_own_num(vm.heap, ex_o, "\0rule_type", 0.0) == 10.0 && heap_own_str(vm.heap, ex_o, "prefix") == pfx { break true }
+        } else { false }
+        if !declared { fail web_dom_ex_err(mut vm, mut web, "SyntaxError", "Undeclared namespace prefix '$pfx'") }
+    }
+}
+
+priv fn s6_css_rule_type_and_kind(vm: web_js.Vm, rules_aid: web_js.ArrId, idx: u64) -> Option<(f64, str)> {
+    let .Object(ex_o) = vm.heap.array_get(rules_aid, idx) else { return .None }
+    .Some((heap_own_num(vm.heap, ex_o, "\0rule_type", 0.0), heap_own_str(vm.heap, ex_o, "\0rule_kind")))
+}
+
+priv fn s6_css_validate_sheet_order(mut vm: web_js.Vm, mut web: WebState, rules_aid: web_js.ArrId, cur_len: u64, idx_u: u64, nr_o: web_js.ObjId) -> () fails { web_js.ExecError } {
+    let new_t = heap_own_num(vm.heap, nr_o, "\0rule_type", 0.0); let new_k = heap_own_str(vm.heap, nr_o, "\0rule_kind")
+    if new_t == 3.0 {
+        for ci in 0..idx_u {
+            if s6_css_rule_type_and_kind(vm, rules_aid, ci) is .Some((et, ek)) && et != 2.0 && et != 3.0 && ek != "layer_stmt" {
+                fail web_dom_ex_err(mut vm, mut web, "HierarchyRequestError", "Cannot insert @import rule here")
+            }
+        }
+        return
+    }
+    if new_t == 10.0 {
+        for ci in 0..cur_len {
+            if s6_css_rule_type_and_kind(vm, rules_aid, ci) is .Some((et, ek)) && et != 2.0 && et != 3.0 && et != 10.0 && ek != "layer_stmt" {
+                fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "Cannot insert @namespace rule after other rules")
+            }
+        }
+        for ci in idx_u..cur_len {
+            if s6_css_rule_type_and_kind(vm, rules_aid, ci) is .Some((et, _)) && et == 3.0 {
+                fail web_dom_ex_err(mut vm, mut web, "HierarchyRequestError", "Cannot insert @namespace before @import")
+            }
+        }
+        return
+    }
+    if new_t != 2.0 && (new_t != 0.0 || new_k != "layer_stmt") {
+        for ci in idx_u..cur_len {
+            if s6_css_rule_type_and_kind(vm, rules_aid, ci) is .Some((et, _)) && (et == 3.0 || et == 10.0) {
+                fail web_dom_ex_err(mut vm, mut web, "HierarchyRequestError", "Cannot insert rule before @import or @namespace")
+            }
+        }
+    }
+}
+
+priv fn s6_css_array_insert(mut vm: web_js.Vm, rules_aid: web_js.ArrId, cur_len: u64, idx_u: u64, item: web_js.Value) {
+    let aidx = rules_aid.raw.to_u64()
+    if aidx >= vm.heap.arrays.len() || !vm.heap.arrays[aidx].alive { return }
+    let next: Vec<web_js.NanVal> = Vec.with_capacity(cur_len + 1)
+    for i in 0..idx_u { next.push(vm.heap.arrays[aidx].items[i]) }
+    next.push(item.to_nan())
+    for i in idx_u..cur_len { next.push(vm.heap.arrays[aidx].items[i]) }
+    vm.heap.arrays[aidx].items = move next
+}
+
+priv fn s6_css_array_remove_rule(mut vm: web_js.Vm, aid: web_js.ArrId, idx_u: u64) {
+    let aidx = aid.raw.to_u64()
+    if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive {
+        if vm.heap.arrays[aidx].items.try_remove(idx_u) is .Some(del_v) && del_v.is_obj() {
+            let del_oid = del_v.as_obj()
+            vm.heap.set_prop(del_oid, "parentRule", .Null); vm.heap.set_prop(del_oid, "parentStyleSheet", .Null)
+        }
+    }
+}
+
+priv fn s6_sheet_insert_rule(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let sh_oid = webapi_require_obj(mut vm, receiver, "Illegal invocation")?
+    webapi_idl_require_args(mut vm, args, 1, "CSSStyleSheet.insertRule")?
+    let raw_rule_s = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    let .Some(rule_s) = s6_css_autoclose_rule(raw_rule_s) else { fail web_dom_ex_err(mut vm, mut web, "SyntaxError", "Failed to parse CSS rule") }
+    if heap_own_bool(vm.heap, sh_oid, "\0is_constructed_sheet", false) && std.text.ascii_lower_str(raw_rule_s.trim()).starts_with("@import") {
+        fail web_dom_ex_err(mut vm, mut web, "SyntaxError", "@import rules are not allowed in constructed stylesheets")
+    }
+    let rules_aid = match s20_sheet_prop(vm, sh_oid, "\0sheet_css_rules", "cssRules") {
+        .Some(.Array(aid)) => aid
+        _ => { let fresh = vm.heap.alloc_array(); vm.heap.set_prop(sh_oid, "\0sheet_css_rules", .Array(fresh)); fresh }
+    }
+    let (cur_len, idx_u) = css_parse_insert_rule_index(mut vm, mut web, mut dom, rules_aid, args)?
+    let snid = web_html.NodeId { raw: heap_own_num(vm.heap, sh_oid, "\0sheet_nid", web_html.ROOT_NODE.raw.to_f64()).to_u32() }
+    let new_rules = css_build_cssom_rules_ex(mut vm, mut web, rule_s, snid, web.css_rule_style_proto, 0, .Some(sh_oid), .None, false)
+    if new_rules.len() != 1 || s6_css_has_trailing_garbage(rule_s) { fail web_dom_ex_err(mut vm, mut web, "SyntaxError", "Failed to parse CSS rule") }
+    if new_rules[0] is .Object(nr_o) {
+        s6_css_validate_ns_prefixes(mut vm, mut web, rules_aid, cur_len, nr_o)?
+        s6_css_validate_sheet_order(mut vm, mut web, rules_aid, cur_len, idx_u, nr_o)?
+    }
+    s6_css_array_insert(mut vm, rules_aid, cur_len, idx_u, new_rules[0])
+    css_sync_sheet_or_dom(mut vm, mut web, mut dom, has_dom, sh_oid)
+    .Number(idx_u.to_f64())
+}
+
+priv fn s6_sheet_delete_rule(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let sh_oid = webapi_require_obj(mut vm, receiver, "Illegal invocation")?
+    webapi_idl_require_args(mut vm, args, 1, "CSSStyleSheet.deleteRule")?
+    let idx = dom_to_number_vm(mut vm, mut web, mut dom, args[0])?.to_i64()
+    let .Some(.Array(aid)) = s20_sheet_prop(vm, sh_oid, "\0sheet_css_rules", "cssRules") else { return .Undefined }
+    let cur_len = vm.heap.array_len(aid)
+    if idx < 0 || idx.to_u64() >= cur_len { fail web_dom_ex_err(mut vm, mut web, "IndexSizeError", "Index out of range") }
+    let idx_u = idx.to_u64()
+    if vm.heap.array_get(aid, idx_u) is .Object(del_o) {
+        if heap_own_num(vm.heap, del_o, "\0rule_type", 0.0) == 10.0 {
+            for ci in 0..cur_len {
+                if ci != idx_u && s6_css_rule_type_and_kind(vm, aid, ci) is .Some((et, _)) && et != 3.0 && et != 10.0 {
+                    fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "Cannot delete @namespace rule while other rules exist")
+                }
+            }
+        }
+        s13_detach_single_rule(mut vm, mut web, del_o, 0)
+    }
+    s6_css_array_remove_rule(mut vm, aid, idx_u)
+    css_sync_sheet_or_dom(mut vm, mut web, mut dom, has_dom, sh_oid)
+    .Undefined
+}
+
+priv fn s6_grouping_is_disallowed_rule(r_trim_lw: str, in_style: bool) -> bool {
+    for p in ["@import", "@namespace", "@charset"] { if r_trim_lw.starts_with(p) { return true } }
+    if !in_style { return false }
+    for p in ["@font-face", "@page", "@keyframes", "@property", "@counter-style", "@font-palette-values", "@font-feature-values", "@position-try"] {
+        if r_trim_lw.starts_with(p) { return true }
+    }
+    false
+}
+
+priv fn s6_grouping_insert_rule(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let grp_oid = webapi_require_obj(mut vm, receiver, "Illegal invocation")?
+    let rule_s = webapi_idl_to_str_arg(mut vm, mut web, mut dom, args, 0)?
+    if !css.css_has_balanced_delims(rule_s) { fail web_dom_ex_err(mut vm, mut web, "SyntaxError", "Failed to parse CSS rule") }
+    let rules_aid = match vm.heap.get_own_prop(grp_oid, "cssRules") {
+        .Some(.Array(aid)) => aid
+        _ => { let fresh = vm.heap.alloc_array(); vm.heap.set_prop(grp_oid, "cssRules", .Array(fresh)); fresh }
+    }
+    let (cur_len, idx_u) = css_parse_insert_rule_index(mut vm, mut web, mut dom, rules_aid, args)?
+    let parent_sheet = s13_rule_get_parent_sheet(vm, web, grp_oid)
+    let snid = match parent_sheet { .Some(so) => web_html.NodeId { raw: heap_own_num(vm.heap, so, "\0sheet_nid", web_html.ROOT_NODE.raw.to_f64()).to_u32() }, .None => web_html.ROOT_NODE }
+    let in_style = heap_own_bool(vm.heap, grp_oid, "\0in_style_ctx", false) || vm.heap.get_own_prop(grp_oid, "\0selector_text").is_some()
+    if s6_grouping_is_disallowed_rule(std.text.ascii_lower_str(rule_s.trim()), in_style) { fail web_dom_ex_err(mut vm, mut web, "HierarchyRequestError", "Cannot insert rule here") }
+    let eff_in_style = !css_rule_has_scope_ancestor(vm, web, .Some(grp_oid)) && in_style
+    let new_rules = css_build_cssom_rules_ex(mut vm, mut web, rule_s, snid, web.css_rule_style_proto, 1, parent_sheet, .Some(grp_oid), eff_in_style)
+    if new_rules.len() != 1 { fail web_dom_ex_err(mut vm, mut web, "SyntaxError", "Failed to parse CSS rule") }
+    if new_rules[0] is .Object(nr_oid) && heap_own_str(vm.heap, nr_oid, "\0rule_kind") == "nested_decls" && heap_own_str(vm.heap, nr_oid, "\0decls_text").trim().is_empty() {
+        fail web_dom_ex_err(mut vm, mut web, "SyntaxError", "Failed to parse CSS rule")
+    }
+    s6_css_array_insert(mut vm, rules_aid, cur_len, idx_u, new_rules[0])
+    css_refresh_rule_ancestors(mut vm, mut web, mut dom, has_dom, grp_oid)
+    .Number(idx_u.to_f64())
+}
+
+priv fn s6_make_css_unit_val(mut vm: web_js.Vm, nv: f64, raw_unit: str) -> web_js.ObjId {
+    let unit_name = if raw_unit == "%" { "percent" } else if raw_unit.is_empty() { "number" } else { raw_unit }
+    let obj = vm.heap.alloc_object_with_proto(heap_own_obj(vm.heap, vm.global_obj, "\0css_unit_val_proto"))
+    vm.heap.set_prop(obj, "value", .Number(nv)); webapi_idl_set_str(mut vm, obj, "unit", unit_name)
+    obj
+}
+
+priv fn s6_format_css_unit_val(vm: web_js.Vm, uoid: web_js.ObjId) -> str {
+    let vs = css.css_format_f64(vm.heap.get_prop(uoid, "value").to_number(vm.heap))
+    let unit = match vm.heap.get_prop(uoid, "unit") { .Str(usid) => vm.heap.get_str(usid), _ => "" }
+    if unit == "percent" { "${vs}%" } else if unit == "number" { vs } else { "${vs}${unit}" }
+}
+
+priv fn s6_asm_dispatch(mut vm: web_js.Vm, mut web: WebState, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if !has_dom { return if native_id == NAT_ASM_HAS { .Bool(false) } else { .Undefined } }
+    let sm_oid = webapi_require_obj(mut vm, receiver, "Illegal invocation")?
+    let .Some(.Number(nf)) = vm.heap.get_own_prop(sm_oid, "\0sm_nid") else { return .Undefined }
+    let nid = web_html.NodeId { raw: nf.to_u32() }
+    if native_id == NAT_ASM_CLEAR { dom_attrs_set_simple(mut vm, mut web, mut dom, nid, "style", ""); web.dom_mutation_epoch += 1; return .Undefined }
+    if args.is_empty() { return if native_id == NAT_ASM_HAS { .Bool(false) } else { .Undefined } }
+    let prop = css.css_prop_name(dom_to_string_vm(mut vm, mut web, mut dom, args[0])?)
+    let pairs = css.cs_parse_decl_block_pairs(dom.get_element_attr(nid, "style") ?? "")
+    if native_id == NAT_ASM_HAS { return .Bool(for (k, _) in pairs { if k == prop { break true } } else { false }) }
+    if native_id == NAT_ASM_GET {
+        let found_v: Option<str> = .None; for (k, v) in pairs { if k == prop { found_v = .Some(v.clone()) } }
+        let .Some(fv) = found_v else { return .Undefined }
+        if css.css_parse_number_and_unit(fv.trim()) is .Some((nv, nu)) { return .Object(s6_make_css_unit_val(mut vm, nv, nu)) }
+        let kw = vm.heap.alloc_object(); webapi_idl_set_str(mut vm, kw, "value", fv.trim()); return .Object(kw)
+    }
+    let next_p: Vec<(str, str)> = if native_id == NAT_ASM_DELETE {
+        let kept: Vec<(str, str)> = []; for (k, v) in pairs { if k != prop { kept.push((k.clone(), v.clone())) } }; kept
+    } else {
+        let val_str = if args.len() < 2 { "" }
+            else if args[1] is .Object(uoid) && vm.heap.get_own_prop(uoid, "unit").is_some() { s6_format_css_unit_val(vm, uoid) }
+            else { dom_to_string_vm(mut vm, mut web, mut dom, args[1])?.trim() }
+        s6_own_decls_apply_set(pairs, prop, val_str)
+    }
+    dom_attrs_set_simple(mut vm, mut web, mut dom, nid, "style", css_format_decl_pairs(next_p))
+    web.dom_mutation_epoch += 1
+    .Undefined
+}
+
+priv fn s6_style_map_get(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let sm_oid = webapi_require_obj(mut vm, receiver, "Illegal invocation on StylePropertyMapReadOnly")?
+    let prop_raw = webapi_idl_to_str_arg(mut vm, mut web, mut dom, args, 0)?
+    let prop = if prop_raw.starts_with("--") { prop_raw } else { std.text.ascii_lower_str(prop_raw) }
+    let val_s = if has_dom && vm.heap.get_own_prop(sm_oid, "\0csm_nid") is .Some(.Number(nf)) {
+        let nid = web_html.NodeId { raw: nf.to_u32() }
+        css_sync_transitions_for_el(mut vm, mut web, dom, nid)
+        let tv = compute_element_typed_om_str(vm, web, dom, nid, prop)
+        let snap_k = "\0tr_snap_${nid.raw}"
+        let snap_o = match heap_own_obj(vm.heap, vm.global_obj, snap_k) {
+            .Some(o) => o
+            .None => { let o = css_ensure_global_obj(mut vm, snap_k); vm.heap.set_prop(o, "\0snapped", .Bool(true)); o }
+        }
+        if vm.heap.get_own_prop(snap_o, prop).is_none() && !tv.is_empty() { s16_write_tr_snap_entry(mut vm, snap_o, prop, tv, false, false, false) }
+        tv
+    } else { "" }
+    let obj = if css.css_parse_number_and_unit(val_s.trim()) is .Some((nv, nu)) { s6_make_css_unit_val(mut vm, nv, nu) } else { vm.heap.alloc_object() }
+    webapi_idl_set_str(mut vm, obj, "\0css_val_str", val_s)
+    vm.heap.set_prop(obj, "toString", .Function(vm.heap.alloc_native_fn_meta(NAT_CSS_STYLE_VAL_TO_STRING, "toString", 0, false)))
+    .Object(obj)
+}
+
+priv fn s6_cssom_dispatch_core(mut vm: web_js.Vm, mut web: WebState, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> Option<web_js.Value> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id == NAT_CSS_REGISTER_PROPERTY { return .Some(s6_css_register_property(mut vm, mut web, args, mut dom)?) }
+    if native_id == NAT_DOC_STYLE_SHEETS_GET {
+        let root_nid = match receiver { .Object(doid) => is_js_document_obj(vm, web, doid) ?? web_html.ROOT_NODE, _ => web_html.ROOT_NODE }
+        let cache_k = "\0doc_ssl_${root_nid.raw}"
+        if heap_own_obj(vm.heap, vm.global_obj, cache_k) is .Some(ex) { return .Some(.Object(ex)) }
+        let ssl = vm.heap.alloc_object_with_proto(heap_own_obj(vm.heap, vm.global_obj, "\0ssl_proto"))
+        vm.heap.objects[ssl.raw.to_u64()].is_exotic = true
+        vm.heap.set_prop(ssl, "\0ssl_root_nid", .Number(root_nid.raw.to_f64())); vm.heap.set_prop(vm.global_obj, cache_k, .Object(ssl))
+        return .Some(.Object(ssl))
+    }
+    if native_id == NAT_FONT_FACE_CTOR {
+        let fam = webapi_idl_to_str_arg(mut vm, mut web, mut dom, args, 0)?
+        let src = webapi_idl_to_str_arg(mut vm, mut web, mut dom, args, 1)?
+        let ff = vm.heap.alloc_object_with_proto(heap_own_obj(vm.heap, vm.global_obj, "\0font_face_proto"))
+        heap_set_strs(mut vm.heap, ff, [("family", fam), ("\0src", src), ("status", "unloaded")])
+        return .Some(.Object(ff))
+    }
+    if native_id == NAT_FONTS_ADD {
+        if receiver is .Object(ffs_oid) && !args.is_empty() && args[0] is .Object(ff_oid) && heap_own_obj(vm.heap, ffs_oid, "\0added_fonts") is .Some(af_oid) {
+            let k = std.text.ascii_lower_str(vm.heap.get_prop(ff_oid, "family").to_display(vm.heap).trim())
+            if !k.is_empty() { vm.heap.set_prop(af_oid, k, .Object(ff_oid)) }
+        }
+        return .Some(receiver)
+    }
+    if native_id == NAT_FONTS_LOAD { return .Some(s6_fonts_load(mut vm, mut web, receiver, args, mut dom, has_dom)?) }
+    if native_id == NAT_DOC_TIMELINE_CURTIME_GET { return .Some(.Number(vm.now_ms.to_f64())) }
+    if native_id == NAT_FONTS_READY_GET { let pid = vm.heap.alloc_promise(); web_js.resolve_promise(mut vm, pid, receiver); return .Some(.Promise(pid)) }
+    if native_id == NAT_EL_SHEET_GET { return .Some(s6_el_sheet_get(mut vm, mut web, receiver, dom, has_dom)) }
+    .None
+}
+
+priv fn css_rule_set_style_csstext(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool, receiver: web_js.Value, args: Vec<web_js.Value>, iface: str, style_key: str) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let roid = s13_req_obj(mut vm, receiver, iface)?
+    let raw_ct = webapi_idl_to_str_arg(mut vm, mut web, mut dom, args, 0)?
+    if heap_own_obj(vm.heap, roid, style_key) is .Some(st_oid) { css_own_decls_set_csstext(mut vm, mut web, mut dom, has_dom, st_oid, raw_ct) }
+    .Undefined
+}
+
+priv fn css_style_rule_set_selector(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool, receiver: web_js.Value, args: Vec<web_js.Value>, use_ns: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let .Object(r_oid) = receiver else { return .Undefined }
+    let trimmed = webapi_idl_to_str_arg(mut vm, mut web, mut dom, args, 0)?.trim()
+    let (need_amp, sel_ok) = s16_check_style_rule_sel_ctx(vm, web, r_oid, trimmed)
+    if !trimmed.is_empty() && !trimmed.contains("{") && !trimmed.contains("}") && sel_ok {
+        let prepared = if need_amp { css.s16_prepend_amp_parts(trimmed) } else { trimmed }
+        let norm_sel = if use_ns { let (def_ns, ns_pfxs) = s16_sheet_namespaces(vm, s13_rule_get_parent_sheet(vm, web, r_oid)); css.s16_normalize_selector_text_ns(prepared, def_ns, ns_pfxs) } else { css.s14_normalize_selector_text(prepared) }
+        s16_sync_rule_selector_update(mut vm, mut web, mut dom, has_dom, r_oid, norm_sel)
+    }
+    .Undefined
+}
+
+priv fn s6_grouping_delete_rule(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> web_js.Value fails { web_js.ExecError } {
+    let grp_oid = webapi_require_obj(mut vm, receiver, "Illegal invocation")?
+    let idx = if args.is_empty() { 0 } else { args[0].to_number(vm.heap).to_i64() }
+    if vm.heap.get_own_prop(grp_oid, "cssRules") is .Some(.Array(aid)) {
+        if idx < 0 || idx.to_u64() >= vm.heap.array_len(aid) { fail web_dom_ex_err(mut vm, mut web, "IndexSizeError", "Index out of range") }
+        if vm.heap.array_get(aid, idx.to_u64()) is .Object(del_o) { vm.heap.set_prop(del_o, "\0rule_parent_rule", .Null); s13_detach_single_rule(mut vm, mut web, del_o, 0) }
+        s6_css_array_remove_rule(mut vm, aid, idx.to_u64()); css_refresh_rule_ancestors(mut vm, mut web, mut dom, has_dom, grp_oid)
+    }
+    .Undefined
+}
+
+priv fn s6_cssom_dispatch_rules(mut vm: web_js.Vm, mut web: WebState, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id >= NAT_CSS_RULE_STYLE_GET_PROP && native_id <= NAT_CSS_RULE_STYLE_CSSTEXT_SET { return .Some(s6_rule_style_dispatch(mut vm, mut web, native_id, receiver, args, mut dom, has_dom)?) }
+    if native_id == NAT_SHEET_INSERT_RULE { return .Some(s6_sheet_insert_rule(mut vm, mut web, receiver, args, mut dom, has_dom)?) }
+    if native_id == NAT_SHEET_DELETE_RULE { return .Some(s6_sheet_delete_rule(mut vm, mut web, receiver, args, mut dom, has_dom)?) }
+    if native_id == NAT_GROUPING_INSERT_RULE { return .Some(s6_grouping_insert_rule(mut vm, mut web, receiver, args, mut dom, has_dom)?) }
+    if native_id == NAT_GROUPING_DELETE_RULE { return .Some(s6_grouping_delete_rule(mut vm, mut web, receiver, args, mut dom, has_dom)?) }
+    if native_id == NAT_RULE_SELECTOR_TEXT_GET { return .Some(match receiver { .Object(r_oid) => vm.heap.get_own_prop(r_oid, "\0selector_text") ?? webapi_idl_str_val(mut vm, ""), _ => webapi_idl_str_val(mut vm, "") }) }
+    if native_id == NAT_RULE_SELECTOR_TEXT_SET { return .Some(css_style_rule_set_selector(mut vm, mut web, mut dom, has_dom, receiver, args, false)?) }
+    if native_id == NAT_RULE_STYLE_GET { return .Some(vm.heap.get_own_prop(webapi_require_obj(mut vm, receiver, "Illegal invocation")?, "\0style_obj") ?? .Undefined) }
+    if native_id == NAT_RULE_STYLE_SET { return .Some(css_rule_set_style_csstext(mut vm, mut web, mut dom, has_dom, receiver, args, "", "\0style_obj")?) }
+    if native_id == NAT_CSS_RULE_LIST_ITEM {
+        let .Array(aid) = receiver else { return .Some(.Null) }
+        if args.is_empty() { return .Some(.Null) }
+        let idx_f = dom_to_number_vm(mut vm, mut web, mut dom, args[0])?
+        return .Some(if std.f64.is_finite(idx_f) && idx_f >= 0.0 && idx_f.to_u64() < vm.heap.array_len(aid) { vm.heap.array_get(aid, idx_f.to_u64()) } else { .Null })
+    }
+    .None
+}
+
+priv fn s6_cssom_dispatch_typed_om(mut vm: web_js.Vm, mut web: WebState, fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id == NAT_CSS_UNIT_FACTORY || native_id == NAT_CSS_UNIT_VALUE_CTOR {
+        let val = if args.is_empty() { 0.0 } else { dom_to_number_vm(mut vm, mut web, mut dom, args[0])? }
+        let unit = if native_id == NAT_CSS_UNIT_FACTORY {
+            match vm.heap.functions[fid.raw.to_u64()].bound_data { .Some(.Str(usid)) => vm.heap.get_str(usid), _ => "number" }
+        } else if args.len() < 2 { "number" } else { dom_to_string_vm(mut vm, mut web, mut dom, args[1])? }
+        return .Some(.Object(s6_make_css_unit_val(mut vm, val, unit)))
+    }
+    if native_id == NAT_CSS_UNIT_TO_STRING {
+        let .Object(uoid) = receiver else { return .Some(webapi_idl_str_val(mut vm, "")) }
+        return .Some(webapi_idl_str_val(mut vm, s6_format_css_unit_val(vm, uoid)))
+    }
+    if native_id == NAT_EL_ATTR_STYLE_MAP_GET {
+        let nid = dom_require_node(mut vm, web, receiver)?
+        let sm = vm.heap.alloc_object_with_proto(heap_own_obj(vm.heap, vm.global_obj, "\0style_map_proto"))
+        vm.heap.set_prop(sm, "\0sm_nid", .Number(nid.raw.to_f64()))
+        return .Some(.Object(sm))
+    }
+    if native_id >= NAT_ASM_GET && native_id <= NAT_ASM_HAS { return .Some(s6_asm_dispatch(mut vm, mut web, native_id, receiver, args, mut dom, has_dom)?) }
+    if native_id == NAT_EL_COMPUTED_STYLE_MAP {
+        if !has_dom { return .Some(.Object(vm.heap.alloc_object())) }
+        let .Some(nid) = js_value_to_dom_node(vm, web, receiver) else { fail webapi_idl_type_error(mut vm, "Illegal invocation on Element") }
+        let sm_obj = vm.heap.alloc_object()
+        vm.heap.set_prop(sm_obj, "\0csm_nid", .Number(nid.raw.to_f64()))
+        vm.heap.set_prop(sm_obj, "get", .Function(vm.heap.alloc_native_fn_meta(NAT_STYLE_MAP_GET, "get", 1, false)))
+        return .Some(.Object(sm_obj))
+    }
+    if native_id == NAT_STYLE_MAP_GET { return .Some(s6_style_map_get(mut vm, mut web, receiver, args, mut dom, has_dom)?) }
+    if native_id == NAT_CSS_STYLE_VAL_TO_STRING {
+        let sv_oid = webapi_require_obj(mut vm, receiver, "Illegal invocation on CSSStyleValue")?
+        return .Some(vm.heap.get_own_prop(sv_oid, "\0css_val_str") ?? webapi_idl_str_val(mut vm, ""))
+    }
+    .None
+}
+
+priv fn webapi_s6_cssom_dispatch(mut vm: web_js.Vm, mut web: WebState, fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> Option<web_js.Value> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if s6_cssom_dispatch_core(mut vm, mut web, native_id, receiver, args, mut dom, has_dom)? is .Some(v) { return .Some(v) }
+    if s6_cssom_dispatch_rules(mut vm, mut web, native_id, receiver, args, mut dom, has_dom)? is .Some(v) { return .Some(v) }
+    s6_cssom_dispatch_typed_om(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)?
+}

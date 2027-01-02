@@ -1,0 +1,774 @@
+namespace web_js
+
+priv fn realm_type_err(mut vm: Vm, msg: str) -> ExecError {
+    .JsThrow(new_realm_js_error(mut vm, vm.current_realm_global, "TypeError", msg))
+}
+
+priv fn ensure_extra_props_slot(mut heap: Heap, cur: Option<ObjId>) -> (ObjId, bool) {
+    match cur {
+        .Some(existing) => (existing, false)
+        .None => {
+            let fresh = heap.alloc_object_with_proto(.None)
+            heap.write_barrier_root(.Object(fresh))
+            (fresh, true)
+        }
+    }
+}
+
+priv fn define_proxy_private_prop(mut heap: Heap, pidx: u64, key: str, val: Value) -> bool {
+    let (poid, created) = ensure_extra_props_slot(mut heap, heap.proxies[pidx].priv_obj)
+    if created { heap.proxies[pidx].priv_obj = .Some(poid) }
+    if heap.has_prop(poid, key) { return true }
+    heap.set_prop(poid, key, val)
+    false
+}
+
+priv fn set_prop_init_define_slow(mut vm: Vm, obj: Value, key: str, val: Value) -> () needs { HostBridge } fails { ExecError } {
+    set_prop_init_define_slow_impl(mut vm, obj, key, val, false)?
+}
+
+priv fn set_init_proto(mut vm: Vm, obj: Value, val: Value) {
+    if obj is .Object(oid) {
+        let oidx = oid.raw.to_u64()
+        if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive {
+            match val {
+                .Object(poid) => vm.heap.set_proto(oid, .Some(poid))
+                .Null => vm.heap.set_proto(oid, .None)
+                .Proxy(ppid) => { vm.heap.write_barrier_root(.Proxy(ppid)); vm.heap.objects[oidx].proto_proxy = .Some(ppid) }
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn define_init_priv_on_obj(mut vm: Vm, oid: ObjId, key: str, val: Value) -> bool fails { ExecError } {
+    let oidx = oid.raw.to_u64()
+    if vm.heap.has_prop(oid, key) { return true }
+    if oidx < vm.heap.objects.len() && !vm.heap.objects[oidx].extensible {
+        fail realm_type_err(mut vm, "Cannot add private member to non-extensible object")
+    }
+    vm.heap.set_prop(oid, key, val)
+    false
+}
+
+priv fn define_init_private_prop(mut vm: Vm, obj: Value, key: str, val: Value) -> () fails { ExecError } {
+    let dup_err = match obj {
+        .Object(oid) => define_init_priv_on_obj(mut vm, oid, key, val)?
+        .Proxy(pid) => {
+            let pidx = pid.raw.to_u64()
+            if pidx < vm.heap.proxies.len() && vm.heap.proxies[pidx].alive {
+                if vm.heap.proxies[pidx].is_module_ns { fail realm_type_err(mut vm, "Cannot add private member to non-extensible object") }
+                define_proxy_private_prop(mut vm.heap, pidx, key, val)
+            } else { false }
+        }
+        .Function(fid) => define_init_priv_on_obj(mut vm, vm.heap.ensure_fn_props(fid), key, val)?
+        _ => true
+    }
+    if dup_err { fail realm_type_err(mut vm, "Cannot initialize private member twice") }
+}
+
+priv fn define_init_own_prop_on_obj(mut vm: Vm, oid: ObjId, key: str, val: Value, set_home_obj: bool) -> () fails { ExecError } {
+    let oidx = oid.raw.to_u64()
+    if oidx >= vm.heap.objects.len() || !vm.heap.objects[oidx].alive { return }
+    let has = vm.heap.has_prop(oid, key)
+    if !has && !vm.heap.objects[oidx].extensible {
+        fail realm_type_err(mut vm, "Cannot define property '$key', object is not extensible")
+    }
+    if has && vm.heap.get_prop_meta(oid, key) is .Some(m) && !m.configurable && (m.is_accessor || !m.writable) {
+        fail realm_type_err(mut vm, "Cannot redefine property: $key")
+    }
+    if set_home_obj && val is .Function(mfid) {
+        let mfidx = mfid.raw.to_u64()
+        if mfidx < vm.heap.functions.len() && vm.heap.functions[mfidx].alive {
+            vm.heap.write_barrier_root(.Object(oid))
+            vm.heap.functions[mfidx].home_obj = .Some(oid)
+        }
+    }
+    vm.heap.set_prop(oid, key, val)
+    if set_home_obj && has && vm.heap.objects[oidx].has_meta {
+        vm.heap.set_prop_meta(oid, key, PropMeta { writable: true, enumerable: true, configurable: true })
+    }
+}
+
+priv fn set_prop_init_define_slow_impl(mut vm: Vm, obj: Value, key: str, val: Value, is_computed: bool) -> () needs { HostBridge } fails { ExecError } {
+    if !is_computed && key == "__proto__" { set_init_proto(mut vm, obj, val); return }
+    if key.starts_with("\0priv:") || key.starts_with("\0priv_brand:") { define_init_private_prop(mut vm, obj, key, val)?; return }
+    match obj {
+        .Proxy(pid) => {
+            let desc_oid = vm.heap.alloc_object()
+            vm.heap.set_prop(desc_oid, "value", val)
+            vm.heap.set_prop(desc_oid, "writable", .Bool(true))
+            vm.heap.set_prop(desc_oid, "enumerable", .Bool(true))
+            vm.heap.set_prop(desc_oid, "configurable", .Bool(true))
+            let pkey = prop_key_to_value(mut vm.heap, .Str(key.clone()))
+            if !proxy_define_property(mut vm, pid, pkey, .Object(desc_oid))? {
+                fail realm_type_err(mut vm, "Cannot define property '$key' on proxy")
+            }
+        }
+        .Object(oid) => define_init_own_prop_on_obj(mut vm, oid, key, val, true)?
+        .Function(fid) => define_init_own_prop_on_obj(mut vm, vm.heap.ensure_fn_props(fid), key, val, false)?
+        _ => {}
+    }
+}
+
+pub fn to_array_index(key: Value, heap: Heap) -> Option<u64> {
+    match key {
+        .Number(n) => if n >= 0.0 && std.f64.is_finite(n) && std.f64.floor(n) == n && n < 4294967295.0 { .Some(n.to_u64()) } else { .None }
+        .Str(sid) => {
+            let s = heap.get_str(sid)
+            if s.is_empty() { return .None }
+            let parsed: Option<u64> = try std.num.parse_u64(s)
+            if parsed is .Some(n) && n < 4294967295u64 && "$n" == s { .Some(n) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn str_chars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c: u32 in s.chars() { out.push(c) }
+    out
+}
+
+priv fn chars_to_str(chars: Vec<u32>, start: u64, end: u64) -> str {
+    let out = ""
+    let lim = if end < chars.len() { end } else { chars.len() }
+    for i in start..lim { std.text.push_scalar(mut out, chars[i]) }
+    out
+}
+
+priv fn str_utf16_len(mut heap: Heap, sid: StrId) -> u64 { heap.utf16_len_of_str(sid) }
+
+priv fn priv_class_id_str(prop: str) -> str {
+    let i: u64 = 6
+    while i < prop.len() && prop.byte(i) != ':' { i += 1 }
+    let v: str = prop[6..i]
+    v.clone()
+}
+
+priv fn resolve_runtime_priv_key(vm: Vm, env_opt: Option<EnvId>, raw_key: str) -> str {
+    if env_opt is .Some(env) {
+        if raw_key.starts_with("\0priv:") {
+            let cid_s = priv_class_id_str(raw_key)
+            if vm.heap.env_get(env, "\0priv_ctor:$cid_s") is .Some(.Function(cfid)) {
+                let tail_v: str = raw_key[(6 + cid_s.len())..raw_key.len()]
+                return "\0priv:${cfid.raw}$tail_v"
+            }
+        } else if raw_key.starts_with("\0priv_brand:") {
+            let cid_v: str = raw_key[12..raw_key.len()]
+            let cid_s = cid_v.clone()
+            if vm.heap.env_get(env, "\0priv_ctor:$cid_s") is .Some(.Function(cfid)) { return "\0priv_brand:${cfid.raw}" }
+        }
+    }
+    raw_key.clone()
+}
+
+priv fn resolve_priv_brand_target(mut vm: Vm, holder: ObjId, prop: str, err_msg: str) -> (ObjId, bool) fails { ExecError } {
+    if vm.heap.has_prop(holder, prop) || vm.heap.get_prop_meta(holder, prop).is_some() { return (holder, false) }
+    let cid_s = priv_class_id_str(prop)
+    if vm.heap.get_own_prop(holder, "\0priv_brand:$cid_s") is .Some(.Object(brand_proto)) {
+        if vm.current_priv_env is .Some(pe)
+            && vm.heap.env_get(pe, "\0priv_proto:$cid_s") is .Some(.Object(exp_proto))
+            && exp_proto != brand_proto
+        {
+            fail realm_type_err(mut vm, err_msg)
+        }
+        if vm.heap.has_prop(brand_proto, prop) || vm.heap.get_prop_meta(brand_proto, prop).is_some() {
+            return (brand_proto, true)
+        }
+    }
+    fail realm_type_err(mut vm, err_msg)
+}
+
+priv fn lookup_private_member_get(mut vm: Vm, holder: ObjId, receiver: Value, prop: str) -> Value needs { HostBridge } fails { ExecError } {
+    let (target, _) = resolve_priv_brand_target(mut vm, holder, prop, "Cannot read private member from an object whose class did not declare it")?
+    if vm.heap.get_prop_meta(target, prop) is .Some(m) && m.is_accessor && m.getter.is_none() {
+        fail realm_type_err(mut vm, "Cannot read private accessor without getter")
+    }
+    lookup_object_prop_with_accessors(mut vm, target, receiver, prop)?
+}
+
+priv fn lookup_private_member_set(mut vm: Vm, holder: ObjId, receiver: Value, prop: str, val: Value) -> bool needs { HostBridge } fails { ExecError } {
+    let (target, is_brand) = resolve_priv_brand_target(mut vm, holder, prop, "Cannot write private member to an object whose class did not declare it")?
+    if vm.heap.get_prop_meta(target, prop) is .Some(m) {
+        if m.is_accessor && m.setter.is_none() { fail realm_type_err(mut vm, "Cannot write private accessor without setter") }
+        if !m.is_accessor && !m.writable {
+            fail realm_type_err(mut vm, if is_brand { "Cannot write private method" } else { "Cannot write read-only private member" })
+        }
+    }
+    if !set_object_prop_with_accessors(mut vm, target, receiver, prop, val)? { fail realm_type_err(mut vm, "Cannot write private member") }
+    true
+}
+
+priv fn resolve_private_member_holder(vm: Vm, obj: Value) -> Option<ObjId> {
+    match obj {
+        .Proxy(pid) => { let i = pid.raw.to_u64(); if i < vm.heap.proxies.len() && vm.heap.proxies[i].alive { vm.heap.proxies[i].priv_obj } else { .None } }
+        .Object(id) => .Some(id)
+        .Function(fid) => { let i = fid.raw.to_u64(); if i < vm.heap.functions.len() && vm.heap.functions[i].alive { vm.heap.functions[i].props } else { .None } }
+        _ => .None
+    }
+}
+
+priv fn realm_primitive_proto(vm: Vm, ctor_name: str, fallback: ObjId) -> ObjId {
+    if vm.current_realm_global.is_some()
+        && realm_intrinsic_proto_val(vm, vm.current_realm_global, ctor_name, .Object(fallback)) is .Object(p)
+    { p } else { fallback }
+}
+
+priv fn get_array_proto_member(mut vm: Vm, obj: Value, aidx: u64, prop: str) -> Value needs { HostBridge } fails { ExecError } {
+    if aidx < vm.heap.arrays.len() {
+        if vm.heap.arrays[aidx].proto_is_null { return .Undefined }
+        if vm.heap.arrays[aidx].proto_proxy is .Some(ppid) { return proxy_get_prop(mut vm, ppid, .Str(prop.clone()), obj)? }
+        if vm.heap.arrays[aidx].proto_val is .Some(pv) { return get_member(mut vm, pv, prop)? }
+        let p = vm.heap.arrays[aidx].custom_proto ?? vm.array_proto
+        return lookup_object_prop_with_accessors(mut vm, p, obj, prop)?
+    }
+    let ap = vm.array_proto
+    lookup_object_prop_with_accessors(mut vm, ap, obj, prop)?
+}
+
+priv fn get_str_index_val(mut vm: Vm, sid: StrId, idx: u64) -> Value {
+    let is_ascii = vm.heap.ensure_str_flat_classified(sid) == STR_FLAG_FLAT_ASCII
+    let sidx = sid.raw.to_u64()
+    if is_ascii {
+        if idx < vm.heap.strings[sidx].len() { .Str(vm.heap.ascii_char_id(vm.heap.strings[sidx].byte(idx))) } else { .Undefined }
+    } else if vm.heap.utf16_unit_at_str(sid, idx) is .Some(u) {
+        let cp: u32 = if u >= 0xD800u16 && u <= 0xDFFFu16 { 0x10F000u32 + (u.to_u32() - 0xD800u32) } else { u.to_u32() }
+        .Str(vm.heap.alloc_str(std.text.from_scalar(cp)))
+    } else { .Undefined }
+}
+
+priv fn get_global_obj_member(mut vm: Vm, obj: Value, id: ObjId, prop: str) -> Value needs { HostBridge } fails { ExecError } {
+    if vm.has_lazy_globals { HostBridge.host_on_missing_global(mut vm, prop) }
+    if vm.heap.env_get(vm.global_env, prop) is .Some(v) { return v }
+    let found = lookup_object_prop_with_accessors(mut vm, id, obj, prop)?
+    if !(found is .Undefined) { return found }
+    if vm.has_host && HostBridge.host_get_member(mut vm, obj, obj, prop, 1u8)? is .Some(hv) { return hv }
+    .Undefined
+}
+
+priv fn get_object_member(mut vm: Vm, obj: Value, id: ObjId, prop: str) -> Value needs { HostBridge } fails { ExecError } {
+    if id == vm.global_obj { return get_global_obj_member(mut vm, obj, id, prop)? }
+    if vm.has_host && vm.heap.obj_is_exotic(id) && HostBridge.host_get_member(mut vm, obj, obj, prop, 0u8)? is .Some(hv) { return hv }
+    if vm.heap.get_own_prop(id, "\0arg_map_$prop") is .Some(.Str(pnsid))
+        && vm.heap.get_own_prop(id, "\0arg_env") is .Some(.Number(en))
+        && vm.heap.env_get(EnvId { raw: en.to_u32() }, vm.heap.get_str(pnsid)) is .Some(lv)
+    {
+        return lv
+    }
+    if !vm.heap.has_prop(id, prop) {
+        let pcur: Option<ObjId> = .Some(id)
+        for _ in 0u32..64u32 {
+            let .Some(pcid) = pcur else { break }
+            if vm.heap.has_prop(pcid, prop) { break }
+            let pidx = pcid.raw.to_u64()
+            if vm.heap.objects[pidx].proto_arr is .Some(paid) { return get_member(mut vm, .Array(paid), prop)? }
+            if vm.heap.objects[pidx].proto_val is .Some(pv) && !(pv is .Function(_)) { return get_member(mut vm, pv, prop)? }
+            pcur = vm.heap.get_proto(pcid)
+        }
+    }
+    let res_v = lookup_object_prop_with_accessors(mut vm, id, obj, prop)?
+    if res_v is .Undefined && vm.has_host && vm.heap.obj_is_exotic(id)
+        && HostBridge.host_get_member(mut vm, obj, obj, prop, 1u8)? is .Some(hv)
+    {
+        return hv
+    }
+    res_v
+}
+
+priv fn get_array_extra_accessor(mut vm: Vm, obj: Value, aidx: u64, key_str: str) -> Option<Value> needs { HostBridge } fails { ExecError } {
+    if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].extra_props is .Some(ep)
+        && vm.heap.get_prop_meta(ep, key_str) is .Some(meta) && meta.is_accessor
+    {
+        return .Some(match meta.getter { .Some(gfn) => invoke_value(mut vm, gfn, obj, [])?, .None => .Undefined })
+    }
+    .None
+}
+
+priv fn get_array_member(mut vm: Vm, obj: Value, aid: ArrId, prop: str) -> Value needs { HostBridge } fails { ExecError } {
+    if prop == "length" { return .Number(vm.heap.array_len(aid).to_f64()) }
+    let aidx = aid.raw.to_u64()
+    if to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(idx) {
+        if get_array_extra_accessor(mut vm, obj, aidx, prop)? is .Some(av) { return av }
+        return if vm.heap.array_has_index(aid, idx) { vm.heap.array_get(aid, idx) } else { get_array_proto_member(mut vm, obj, aidx, prop)? }
+    }
+    if vm.heap.get_arr_match_meta_prop(aid, prop) is .Some(mv) { return mv.to_value() }
+    if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].extra_props is .Some(ep) && vm.heap.has_prop(ep, prop) {
+        return lookup_object_prop_with_accessors(mut vm, ep, obj, prop)?
+    }
+    get_array_proto_member(mut vm, obj, aidx, prop)?
+}
+
+priv fn get_typed_array_member(mut vm: Vm, obj: Value, uid: Uint8ArrayId, prop: str) -> Value needs { HostBridge } fails { ExecError } {
+    let idx = uid.raw.to_u64()
+    if idx >= vm.heap.uint8_arrays.len() || !vm.heap.uint8_arrays[idx].alive { return .Undefined }
+    if is_canonical_numeric_index_str(prop) is .Some(num_idx) {
+        return match typed_array_valid_int_index(vm.heap, uid, num_idx) { .Some(pos) => typed_array_read_elem(mut vm.heap, uid, pos), .None => .Undefined }
+    }
+    if vm.heap.uint8_arrays[idx].extra_props is .Some(ep) && vm.heap.has_prop(ep, prop) {
+        return lookup_object_prop_with_accessors(mut vm, ep, obj, prop)?
+    }
+    lookup_object_prop_with_accessors(mut vm, typed_array_proto_for_id(vm, uid), obj, prop)?
+}
+
+priv fn get_str_member(mut vm: Vm, obj: Value, sid: StrId, prop: str) -> Value needs { HostBridge } fails { ExecError } {
+    if prop == "length" { return .Number(str_utf16_len(mut vm.heap, sid).to_f64()) }
+    if to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(idx) { return get_str_index_val(mut vm, sid, idx) }
+    lookup_object_prop_with_accessors(mut vm, realm_primitive_proto(vm, "String", vm.string_proto), obj, prop)?
+}
+
+priv fn get_regexp_member(mut vm: Vm, obj: Value, rid: RegExpId, prop: str) -> Value needs { HostBridge } fails { ExecError } {
+    let idx = rid.raw.to_u64()
+    if idx >= vm.heap.regexps.len() || !vm.heap.regexps[idx].alive { return .Undefined }
+    if prop == "lastIndex" {
+        return if vm.heap.regexps[idx].last_index_is_custom { vm.heap.regexps[idx].last_index_val } else { .Number(vm.heap.regexps[idx].last_index.to_f64()) }
+    }
+    if vm.heap.regexps[idx].extra_props is .Some(ep) && vm.heap.has_prop(ep, prop) {
+        return lookup_object_prop_with_accessors(mut vm, ep, obj, prop)?
+    }
+    lookup_object_prop_with_accessors(mut vm, vm.heap.regexps[idx].custom_proto ?? vm.regexp_proto, obj, prop)?
+}
+
+priv fn get_fn_lazy_prototype(mut vm: Vm, fid: FnId, idx: u64) -> Value {
+    let proto_oid = vm.heap.ensure_fn_prototype(fid)
+    if fn_realm_global(vm, fid) is .Some(rg) {
+        let rk = if vm.heap.functions[idx].is_generator {
+            if vm.heap.functions[idx].is_async { "\0AsyncGeneratorProto" } else { "\0GeneratorProto" }
+        } else { "\0ObjectProto" }
+        if vm.heap.get_own_prop(rg, rk) is .Some(.Object(rp)) { vm.heap.set_proto(proto_oid, .Some(rp)) }
+    }
+    .Object(proto_oid)
+}
+
+priv fn get_fn_default_proto(vm: Vm, fid: FnId, idx: u64) -> Option<ObjId> {
+    let is_a = vm.heap.functions[idx].is_async
+    let is_g = vm.heap.functions[idx].is_generator
+    if !is_a && !is_g { return .None }
+    let (rk, fallback) = if is_a && is_g { ("\0AsyncGeneratorFunctionProto", vm.async_generator_function_proto) }
+        else if is_g { ("\0GeneratorFunctionProto", vm.generator_function_proto) }
+        else { ("\0AsyncFunctionProto", vm.async_function_proto) }
+    if fn_realm_global(vm, fid) is .Some(rg) && vm.heap.get_own_prop(rg, rk) is .Some(.Object(p)) { .Some(p) } else { .Some(fallback) }
+}
+
+priv fn get_function_member(mut vm: Vm, obj: Value, fid: FnId, prop: str) -> Value needs { HostBridge } fails { ExecError } {
+    let idx = fid.raw.to_u64()
+    if idx >= vm.heap.functions.len() || !vm.heap.functions[idx].alive { return .Undefined }
+    if vm.heap.functions[idx].props is .Some(pid) && vm.heap.has_prop(pid, prop) {
+        return lookup_object_prop_with_accessors(mut vm, pid, obj, prop)?
+    }
+    if prop == "prototype" && !vm.heap.functions[idx].is_native() && !vm.heap.functions[idx].is_arrow
+        && (vm.heap.functions[idx].is_constructor || vm.heap.functions[idx].is_generator)
+    {
+        return get_fn_lazy_prototype(mut vm, fid, idx)
+    }
+    if prop == "name" && !vm.heap.functions[idx].name_deleted { return .Str(vm.heap.alloc_str(vm.heap.functions[idx].name.clone())) }
+    if prop == "length" && !vm.heap.functions[idx].length_deleted {
+        let lv: u64 = match vm.heap.functions[idx].arity { .Some(a) => a.to_u64(), .None => vm.heap.functions[idx].params.len() }
+        return .Number(lv.to_f64())
+    }
+    if (prop == "caller" || prop == "arguments") && !vm.heap.functions[idx].is_native() && !vm.heap.functions[idx].is_arrow
+        && !vm.heap.functions[idx].is_async && !vm.heap.functions[idx].is_generator && !vm.heap.functions[idx].is_class_ctor
+    {
+        let fcid = vm.heap.functions[idx].chunk_id.to_u64()
+        if fcid < vm.chunks.len() && !vm.chunks[fcid].is_strict { return if prop == "caller" { .Undefined } else { .Null } }
+    }
+    if vm.heap.functions[idx].fn_proto_override is .Some(ov) {
+        return match ov {
+            .Object(ov_oid) => lookup_object_prop_with_accessors(mut vm, ov_oid, obj, prop)?
+            .Function(ov_fid) => lookup_object_prop_with_accessors(mut vm, vm.heap.ensure_fn_props(ov_fid), obj, prop)?
+            _ => .Undefined
+        }
+    }
+    let base_p = get_fn_default_proto(vm, fid, idx) ?? vm.heap.functions[idx].props ?? vm.function_proto
+    lookup_object_prop_with_accessors(mut vm, base_p, obj, prop)?
+}
+
+priv fn get_collection_or_async_member(mut vm: Vm, obj: Value, prop: str) -> Value needs { HostBridge } fails { ExecError } {
+    let proto: Option<ObjId> = match obj {
+        .ArrayBuffer(bid) => {
+            let i = bid.raw.to_u64()
+            if i < vm.heap.array_buffers.len() {
+                if vm.heap.array_buffers[i].extra_props is .Some(ep) && vm.heap.has_prop(ep, prop) {
+                    return lookup_object_prop_with_accessors(mut vm, ep, obj, prop)?
+                }
+                .Some(vm.heap.array_buffers[i].custom_proto ?? vm.array_buffer_proto)
+            } else { .Some(vm.array_buffer_proto) }
+        }
+        .Map(mid) => {
+            let i = mid.raw.to_u64()
+            if prop == "size" && i < vm.heap.maps.len() && vm.heap.maps[i].alive { return .Number(vm.heap.maps[i].live_count.to_f64()) }
+            .Some(if i < vm.heap.maps.len() { vm.heap.maps[i].custom_proto ?? vm.map_proto } else { vm.map_proto })
+        }
+        .Set(sid) => {
+            let i = sid.raw.to_u64()
+            if prop == "size" && i < vm.heap.sets.len() && vm.heap.sets[i].alive { return .Number(vm.heap.sets[i].live_count.to_f64()) }
+            .Some(if i < vm.heap.sets.len() { vm.heap.sets[i].custom_proto ?? vm.set_proto } else { vm.set_proto })
+        }
+        .WeakMap(w) => { let i = w.raw.to_u64(); .Some(if i < vm.heap.weak_maps.len() { vm.heap.weak_maps[i].custom_proto ?? vm.weak_map_proto } else { vm.weak_map_proto }) }
+        .WeakSet(w) => { let i = w.raw.to_u64(); .Some(if i < vm.heap.weak_sets.len() { vm.heap.weak_sets[i].custom_proto ?? vm.weak_set_proto } else { vm.weak_set_proto }) }
+        .Promise(pid) => {
+            let i = pid.raw.to_u64()
+            if i < vm.heap.promises.len() {
+                if vm.heap.promises[i].extra_props is .Some(ep) && vm.heap.has_prop(ep, prop) {
+                    return lookup_object_prop_with_accessors(mut vm, ep, obj, prop)?
+                }
+                .Some(vm.heap.promises[i].custom_proto ?? vm.promise_proto)
+            } else { .Some(vm.promise_proto) }
+        }
+        .Generator(gid) => {
+            let i = gid.raw.to_u64()
+            let fb = if i < vm.heap.generators.len() && vm.heap.generators[i].is_async { vm.async_generator_proto } else { vm.generator_proto }
+            .Some(if i < vm.heap.generators.len() { vm.heap.generators[i].proto_override ?? fb } else { fb })
+        }
+        _ => .None
+    }
+    match proto { .Some(p) => lookup_object_prop_with_accessors(mut vm, p, obj, prop)?, .None => .Undefined }
+}
+
+pub fn get_member(mut vm: Vm, obj: Value, raw_prop: str) -> Value needs { HostBridge } fails { ExecError } {
+    let prop = if raw_prop.starts_with("\0priv:") { resolve_runtime_priv_key(vm, vm.current_priv_env, raw_prop) } else { raw_prop }
+    if prop.starts_with("\0priv:") {
+        if resolve_private_member_holder(vm, obj) is .Some(holder) { return lookup_private_member_get(mut vm, holder, obj, prop)? }
+        fail realm_type_err(mut vm, "Cannot read private member from an object whose class did not declare it")
+    }
+    match obj {
+        .Object(id) => get_object_member(mut vm, obj, id, prop)?
+        .Proxy(pid) => proxy_get_prop(mut vm, pid, .Str(prop.clone()), obj)?
+        .Array(aid) => get_array_member(mut vm, obj, aid, prop)?
+        .Uint8Array(uid) => get_typed_array_member(mut vm, obj, uid, prop)?
+        .Str(sid) => get_str_member(mut vm, obj, sid, prop)?
+        .RegExp(rid) => get_regexp_member(mut vm, obj, rid, prop)?
+        .Function(fid) => get_function_member(mut vm, obj, fid, prop)?
+        .ArrayBuffer(_) | .Map(_) | .Set(_) | .WeakMap(_) | .WeakSet(_) | .Promise(_) | .Generator(_) => get_collection_or_async_member(mut vm, obj, prop)?
+        .Symbol(sid) => {
+            if prop == "description" { return match vm.heap.symbol_desc(sid) { .Some(d) => .Str(vm.heap.alloc_str(d)), .None => .Undefined } }
+            lookup_object_prop_with_accessors(mut vm, realm_primitive_proto(vm, "Symbol", vm.symbol_proto), obj, prop)?
+        }
+        .BigInt(_) => lookup_object_prop_with_accessors(mut vm, realm_primitive_proto(vm, "BigInt", vm.bigint_proto), obj, prop)?
+        .Number(_) => lookup_object_prop_with_accessors(mut vm, realm_primitive_proto(vm, "Number", vm.number_proto), obj, prop)?
+        .Bool(_) => lookup_object_prop_with_accessors(mut vm, realm_primitive_proto(vm, "Boolean", vm.boolean_proto), obj, prop)?
+        .Host(_, _) => if vm.has_host { HostBridge.host_get_member(mut vm, obj, obj, prop, 0u8)? ?? .Undefined } else { .Undefined }
+        .Null | .Undefined => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot read properties of ${obj.to_display(vm.heap)} (reading '$prop')"))
+        _ => .Undefined
+    }
+}
+
+priv fn check_meta_writable_or_setter(mut vm: Vm, meta: PropMeta, receiver: Value, val: Value) -> Option<bool> needs { HostBridge } fails { ExecError } {
+    if meta.is_accessor {
+        if meta.setter is .Some(sfn) { let _ = invoke_value(mut vm, sfn, receiver, [val])?; return .Some(true) }
+        return .Some(false)
+    }
+    if !meta.writable { return .Some(false) }
+    .None
+}
+
+priv fn check_proto_chain_setter(mut vm: Vm, start_proto: ObjId, receiver: Value, prop: str, val: Value, break_on_data_prop: bool) -> Option<bool> needs { HostBridge } fails { ExecError } {
+    let pcur: Option<ObjId> = .Some(start_proto)
+    for _ in 0u32..64u32 {
+        let .Some(pcid) = pcur else { break }
+        if vm.heap.get_prop_meta(pcid, prop) is .Some(pm) {
+            return check_meta_writable_or_setter(mut vm, pm, receiver, val)?
+        }
+        if break_on_data_prop && vm.heap.has_prop(pcid, prop) { return .None }
+        pcur = vm.heap.get_proto(pcid)
+    }
+    .None
+}
+
+priv fn check_array_extra_index_set(mut vm: Vm, obj: Value, aidx: u64, key_str: str, has_idx: bool, val: Value) -> Option<bool> needs { HostBridge } fails { ExecError } {
+    if aidx >= vm.heap.arrays.len() { return .None }
+    let .Some(ep) = vm.heap.arrays[aidx].extra_props else { return .None }
+    if vm.heap.get_prop_meta(ep, key_str) is .Some(meta)
+        && check_meta_writable_or_setter(mut vm, meta, obj, val)? is .Some(ok)
+    {
+        return .Some(ok)
+    }
+    if !has_idx && !vm.heap.objects[ep.raw.to_u64()].extensible { return .Some(false) }
+    .None
+}
+
+priv fn set_typed_array_numeric_index(mut vm: Vm, uid: Uint8ArrayId, num_idx: f64, val: Value) -> bool needs { HostBridge } fails { ExecError } {
+    let idx = uid.raw.to_u64()
+    if idx >= vm.heap.uint8_arrays.len() || !vm.heap.uint8_arrays[idx].alive { return true }
+    let bidx = vm.heap.uint8_arrays[idx].buffer.raw.to_u64()
+    if bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx].immutable { return false }
+    let kind = vm.heap.uint8_arrays[idx].kind
+    let num_val = 0.0
+    let bi_bits = 0u64
+    if kind.is_bigint() { bi_bits = bigint_to_u64_bits(mut vm.heap, to_bigint_vm(mut vm, val)?) }
+    else { num_val = to_number_vm(mut vm, val)? }
+    if typed_array_valid_int_index(vm.heap, uid, num_idx) is .Some(pos) {
+        let ta = vm.heap.uint8_arrays[idx]
+        let bidx2 = ta.buffer.raw.to_u64()
+        if bidx2 < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx2].immutable { return false }
+        write_raw_element_converted(mut vm.heap, ta.buffer, ta.byte_offset + pos * kind.byte_size(), kind, num_val, bi_bits, true)
+    }
+    true
+}
+
+priv fn set_global_obj_member(mut vm: Vm, obj: Value, id: ObjId, prop: str, val: Value) -> bool needs { HostBridge } fails { ExecError } {
+    if vm.heap.get_prop_meta(id, prop) is .Some(gm) && check_meta_writable_or_setter(mut vm, gm, obj, val)? is .Some(ok) {
+        return ok
+    }
+    vm.heap.env_define(vm.global_env, prop, val)
+    true
+}
+
+priv fn try_set_obj_exotic_proto(mut vm: Vm, obj: Value, id: ObjId, prop: str, val: Value) -> Option<bool> needs { HostBridge } fails { ExecError } {
+    let pcur: Option<ObjId> = .Some(id)
+    for _ in 0u32..64u32 {
+        let .Some(pcid) = pcur else { break }
+        if vm.heap.has_prop(pcid, prop) || vm.heap.get_prop_meta(pcid, prop).is_some() { return .None }
+        let pidx = pcid.raw.to_u64()
+        if vm.heap.objects[pidx].proto_proxy is .Some(ppid) { return .Some(proxy_set_prop(mut vm, ppid, .Str(prop.clone()), val, obj)?) }
+        if vm.heap.objects[pidx].proto_val is .Some(.Uint8Array(puid))
+            && is_canonical_numeric_index_str(prop) is .Some(cnum)
+        {
+            let pbidx = vm.heap.uint8_arrays[puid.raw.to_u64()].buffer.raw.to_u64()
+            if pbidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[pbidx].immutable { return .Some(false) }
+            if typed_array_valid_int_index(vm.heap, puid, cnum).is_none() { return .Some(true) }
+            if !vm.heap.objects[id.raw.to_u64()].extensible { return .Some(false) }
+            vm.heap.set_prop(id, prop, val)
+            return .Some(true)
+        }
+        pcur = vm.heap.get_proto(pcid)
+    }
+    .None
+}
+
+priv fn on_proto_index_written(mut vm: Vm, id: ObjId, prop: str) {
+    let .Some(idx_u) = parse_canonical_array_index(prop) else { return }
+    vm.heap.array_proto_has_indices = true
+    if id != vm.array_proto { return }
+    let cur_len: u64 = match vm.heap.get_own_prop(id, "length") { .Some(.Number(n)) if n >= 0.0 => n.to_u64(), _ => 0u64 }
+    if idx_u + 1 > cur_len {
+        let can_w = match vm.heap.get_prop_meta(id, "length") { .Some(lm) => lm.writable, .None => true }
+        if can_w { vm.heap.set_prop(id, "length", .Number((idx_u + 1).to_f64())) }
+    }
+}
+
+priv fn set_object_member(mut vm: Vm, obj: Value, id: ObjId, prop: str, val: Value) -> bool needs { HostBridge } fails { ExecError } {
+    if id == vm.global_obj { return set_global_obj_member(mut vm, obj, id, prop, val)? }
+    if vm.has_host && vm.heap.obj_is_exotic(id) && HostBridge.host_set_member(mut vm, obj, obj, prop, val, 0u8)? is .Some(ok) { return ok }
+    if vm.heap.get_own_prop(id, "\0arg_map_$prop") is .Some(.Str(pnsid)) {
+        let meta = vm.heap.get_prop_meta(id, prop) ?? PropMeta { writable: true, enumerable: true, configurable: true }
+        if !meta.is_accessor && meta.writable && vm.heap.get_own_prop(id, "\0arg_env") is .Some(.Number(en)) {
+            let _ = vm.heap.env_set(EnvId { raw: en.to_u32() }, vm.heap.get_str(pnsid), val)
+        }
+    }
+    if !vm.heap.has_prop(id, prop) && vm.heap.get_prop_meta(id, prop).is_none()
+        && try_set_obj_exotic_proto(mut vm, obj, id, prop, val)? is .Some(ok)
+    {
+        return ok
+    }
+    let set_ok = set_object_prop_with_accessors(mut vm, id, obj, prop, val)?
+    if set_ok && (id == vm.array_proto || id == vm.object_proto) { on_proto_index_written(mut vm, id, prop) }
+    set_ok
+}
+
+priv fn set_array_length(mut vm: Vm, aid: ArrId, val: Value) -> bool needs { HostBridge } fails { ExecError } {
+    let aidx = aid.raw.to_u64()
+    let n1 = to_number_vm(mut vm, val)?
+    let n2 = if is_js_object_like(val) { to_number_vm(mut vm, val)? } else { n1 }
+    if !std.f64.is_finite(n1) || n1 < 0.0 || n1 != std.f64.trunc(n1) || n1 > 4294967295.0 || n1 != n2 {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid array length"))
+    }
+    if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].extra_props is .Some(ep)
+        && vm.heap.get_prop_meta(ep, "length") is .Some(meta) && !meta.writable
+    {
+        return false
+    }
+    vm.heap.array_set_len(aid, n1.to_u64())
+    if vm.has_exotic_arrays { HostBridge.host_on_array_mutated(mut vm, aid) }
+    true
+}
+
+priv fn set_array_member(mut vm: Vm, obj: Value, aid: ArrId, prop: str, val: Value) -> bool needs { HostBridge } fails { ExecError } {
+    if prop == "length" { return set_array_length(mut vm, aid, val)? }
+    let aidx = aid.raw.to_u64()
+    if to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(idx_u) {
+        let has_idx = vm.heap.array_has_index(aid, idx_u)
+        if check_array_extra_index_set(mut vm, obj, aidx, prop, has_idx, val)? is .Some(ok) { return ok }
+        vm.heap.array_set(aid, idx_u, val)
+        if vm.has_exotic_arrays { HostBridge.host_on_array_mutated(mut vm, aid) }
+        return true
+    }
+    vm.heap.materialize_arr_match_meta(aid)
+    let has_own = aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].extra_props is .Some(ep)
+        && (vm.heap.has_prop(ep, prop) || vm.heap.get_prop_meta(ep, prop).is_some())
+    if !has_own && aidx < vm.heap.arrays.len() && !vm.heap.arrays[aidx].proto_is_null
+        && check_proto_chain_setter(mut vm, vm.heap.arrays[aidx].custom_proto ?? vm.array_proto, obj, prop, val, true)? is .Some(ok)
+    {
+        return ok
+    }
+    let ep_oid = match vm.heap.arrays[aidx].extra_props {
+        .Some(ep) => ep
+        .None => {
+            let fresh = vm.heap.alloc_object_with_proto(.None)
+            vm.heap.write_barrier_arr_nan(aidx, NanVal.from_obj(fresh))
+            vm.heap.arrays[aidx].extra_props = .Some(fresh)
+            fresh
+        }
+    }
+    set_object_prop_with_accessors(mut vm, ep_oid, obj, prop, val)?
+}
+
+priv fn set_regexp_member(mut vm: Vm, obj: Value, rid: RegExpId, prop: str, val: Value) -> bool needs { HostBridge } fails { ExecError } {
+    let idx = rid.raw.to_u64()
+    if idx >= vm.heap.regexps.len() || !vm.heap.regexps[idx].alive { return true }
+    if prop == "lastIndex" {
+        if vm.heap.regexps[idx].extra_props is .Some(ep) && vm.heap.get_prop_meta(ep, "lastIndex") is .Some(meta) && !meta.writable { return false }
+        vm.heap.write_barrier_root(val)
+        vm.heap.regexps[idx].last_index_val = val
+        let is_simple = val is .Number(n) && std.f64.is_finite(n) && n >= 0.0 && n == std.f64.floor(n) && n <= 1_000_000_000.0
+            && !(n == 0.0 && std.f64.to_bits(n) == 9223372036854775808u64)
+        if is_simple && val is .Number(n) {
+            vm.heap.regexps[idx].last_index = n.to_u64()
+            vm.heap.regexps[idx].last_index_is_custom = false
+        } else { vm.heap.regexps[idx].last_index_is_custom = true }
+        return true
+    }
+    let has_own = vm.heap.regexps[idx].extra_props is .Some(e0) && vm.heap.has_prop(e0, prop)
+    if !has_own && check_proto_chain_setter(mut vm, vm.heap.regexps[idx].custom_proto ?? vm.regexp_proto, obj, prop, val, true)? is .Some(ok) {
+        return ok
+    }
+    let (ep, created) = ensure_extra_props_slot(mut vm.heap, vm.heap.regexps[idx].extra_props)
+    if created { vm.heap.regexps[idx].extra_props = .Some(ep) }
+    set_object_prop_with_accessors(mut vm, ep, obj, prop, val)?
+}
+
+priv fn set_primitive_member(mut vm: Vm, obj: Value, prop: str, val: Value) -> bool needs { HostBridge } fails { ExecError } {
+    let (ctor_nm, fallback_p) = match obj {
+        .Str(_) => ("String", vm.string_proto), .Number(_) => ("Number", vm.number_proto),
+        .Bool(_) => ("Boolean", vm.boolean_proto), .Symbol(_) => ("Symbol", vm.symbol_proto),
+        _ => ("BigInt", vm.bigint_proto)
+    }
+    let cur: Option<ObjId> = .Some(realm_primitive_proto(vm, ctor_nm, fallback_p))
+    for _ in 0u32..64u32 {
+        let .Some(cid) = cur else { break }
+        if vm.heap.get_prop_meta(cid, prop) is .Some(meta) && meta.is_accessor {
+            if meta.setter is .Some(sfn) { let _ = invoke_value(mut vm, sfn, obj, [val])?; return true }
+            return false
+        }
+        let cidx = cid.raw.to_u64()
+        if cidx < vm.heap.objects.len() && vm.heap.objects[cidx].proto_proxy is .Some(ppid) { return proxy_set_prop(mut vm, ppid, .Str(prop.clone()), val, obj)? }
+        cur = vm.heap.get_proto(cid)
+    }
+    false
+}
+
+pub fn set_member(mut vm: Vm, obj: Value, raw_prop: str, val: Value) -> bool needs { HostBridge } fails { ExecError } {
+    let prop = if raw_prop.starts_with("\0priv:") { resolve_runtime_priv_key(vm, vm.current_priv_env, raw_prop) } else { raw_prop }
+    if prop.starts_with("\0priv:") {
+        if resolve_private_member_holder(vm, obj) is .Some(holder) { return lookup_private_member_set(mut vm, holder, obj, prop, val)? }
+        fail realm_type_err(mut vm, "Cannot write private member to an object whose class did not declare it")
+    }
+    match obj {
+        .Proxy(pid) => proxy_set_prop(mut vm, pid, .Str(prop.clone()), val, obj)?
+        .Object(id) => set_object_member(mut vm, obj, id, prop, val)?
+        .Array(aid) => set_array_member(mut vm, obj, aid, prop, val)?
+        .Uint8Array(uid) => {
+            if is_canonical_numeric_index_str(prop) is .Some(num_idx) { return set_typed_array_numeric_index(mut vm, uid, num_idx, val)? }
+            set_object_prop_with_accessors(mut vm, typed_array_ensure_extra_props(mut vm.heap, uid), obj, prop, val)?
+        }
+        .Host(_, _) => if vm.has_host { HostBridge.host_set_member(mut vm, obj, obj, prop, val, 0u8)? ?? true } else { true }
+        .RegExp(rid) => set_regexp_member(mut vm, obj, rid, prop, val)?
+        .Promise(pid) => {
+            let idx = pid.raw.to_u64()
+            if idx < vm.heap.promises.len() && vm.heap.promises[idx].alive {
+                let (ep, created) = ensure_extra_props_slot(mut vm.heap, vm.heap.promises[idx].extra_props)
+                if created { vm.heap.promises[idx].extra_props = .Some(ep) }
+                return set_object_prop_with_accessors(mut vm, ep, obj, prop, val)?
+            }
+            true
+        }
+        .ArrayBuffer(bid) => {
+            let idx = bid.raw.to_u64()
+            if idx < vm.heap.array_buffers.len() && vm.heap.array_buffers[idx].alive {
+                let (ep, created) = ensure_extra_props_slot(mut vm.heap, vm.heap.array_buffers[idx].extra_props)
+                if created { vm.heap.array_buffers[idx].extra_props = .Some(ep) }
+                return set_object_prop_with_accessors(mut vm, ep, obj, prop, val)?
+            }
+            true
+        }
+        .Function(fid) => set_object_prop_with_accessors(mut vm, vm.heap.ensure_fn_props(fid), obj, prop, val)?
+        .Str(_) | .Number(_) | .Bool(_) | .Symbol(_) | .BigInt(_) => set_primitive_member(mut vm, obj, prop, val)?
+        .Null | .Undefined => fail realm_type_err(mut vm, "Cannot set properties of ${obj.to_display(vm.heap)} (setting '$prop')")
+        _ => true
+    }
+}
+
+priv fn get_array_index(mut vm: Vm, obj: Value, aid: ArrId, key: Value) -> Value needs { HostBridge } fails { ExecError } {
+    if key is .Str(ksid) && vm.heap.get_str(ksid) == "length" { return .Number(vm.heap.array_len(aid).to_f64()) }
+    if to_array_index(key, vm.heap) is .Some(idx) {
+        let aidx = aid.raw.to_u64()
+        let key_s = "$idx"
+        if get_array_extra_accessor(mut vm, obj, aidx, key_s)? is .Some(av) { return av }
+        if vm.heap.array_has_index(aid, idx) { return vm.heap.array_get(aid, idx) }
+        if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].proto_val is .Some(pv) { return get_index(mut vm, pv, key)? }
+        return get_array_proto_member(mut vm, obj, aidx, key_s)?
+    }
+    get_member_key(mut vm, obj, to_prop_key(mut vm, key)?)?
+}
+
+priv fn get_index(mut vm: Vm, obj: Value, key: Value) -> Value needs { HostBridge } fails { ExecError } {
+    if key is .Symbol(sym) { return get_member_sym(mut vm, obj, sym)? }
+    match obj {
+        .Proxy(pid) => proxy_get_prop(mut vm, pid, to_prop_key(mut vm, key)?, obj)?
+        .Array(aid) => get_array_index(mut vm, obj, aid, key)?
+        .Uint8Array(uid) => {
+            if key is .Number(n) {
+                return match typed_array_valid_int_index(vm.heap, uid, n) { .Some(idx) => typed_array_read_elem(mut vm.heap, uid, idx), .None => .Undefined }
+            }
+            get_member_key(mut vm, obj, to_prop_key(mut vm, key)?)?
+        }
+        .Str(sid) => {
+            if key is .Str(ksid) && vm.heap.get_str(ksid) == "length" { return .Number(str_utf16_len(mut vm.heap, sid).to_f64()) }
+            if to_array_index(key, vm.heap) is .Some(idx) { get_str_index_val(mut vm, sid, idx) }
+            else { get_member_key(mut vm, obj, to_prop_key(mut vm, key)?)? }
+        }
+        .Null | .Undefined => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot read properties of ${obj.to_display(vm.heap)}"))
+        _ => get_member_key(mut vm, obj, to_prop_key(mut vm, key)?)?
+    }
+}
+
+priv fn set_array_missing_index_proto(mut vm: Vm, obj: Value, aid: ArrId, aidx: u64, idx: u64, val: Value) -> Option<bool> needs { HostBridge } fails { ExecError } {
+    if aidx >= vm.heap.arrays.len() { return .None }
+    if vm.heap.arrays[aidx].proto_proxy is .Some(ppid) { return .Some(proxy_set_prop(mut vm, ppid, .Str("$idx"), val, obj)?) }
+    if vm.heap.arrays[aidx].proto_val is .Some(.Uint8Array(puid)) {
+        let pbidx = vm.heap.uint8_arrays[puid.raw.to_u64()].buffer.raw.to_u64()
+        if pbidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[pbidx].immutable { return .Some(false) }
+        if typed_array_valid_int_index(vm.heap, puid, idx.to_f64()).is_none() { return .Some(true) }
+        vm.heap.array_set(aid, idx, val)
+        return .Some(true)
+    }
+    if vm.heap.array_proto_has_indices && !vm.heap.arrays[aidx].proto_is_null {
+        return check_proto_chain_setter(mut vm, vm.heap.arrays[aidx].custom_proto ?? vm.array_proto, obj, "$idx", val, false)?
+    }
+    .None
+}
+
+priv fn set_index(mut vm: Vm, obj: Value, key: Value, val: Value) -> bool needs { HostBridge } fails { ExecError } {
+    if key is .Symbol(sym) { return set_member_sym(mut vm, obj, sym, val)? }
+    match obj {
+        .Proxy(pid) => proxy_set_prop(mut vm, pid, to_prop_key(mut vm, key)?, val, obj)?
+        .Array(aid) => {
+            if key is .Str(ksid) && vm.heap.get_str(ksid) == "length" { return set_member(mut vm, obj, "length", val)? }
+            if to_array_index(key, vm.heap) is .Some(idx) {
+                let aidx = aid.raw.to_u64()
+                let has_idx = vm.heap.array_has_index(aid, idx)
+                if check_array_extra_index_set(mut vm, obj, aidx, "$idx", has_idx, val)? is .Some(ok) { return ok }
+                if !has_idx && set_array_missing_index_proto(mut vm, obj, aid, aidx, idx, val)? is .Some(ok) { return ok }
+                vm.heap.array_set(aid, idx, val)
+                return true
+            }
+            set_member_key(mut vm, obj, to_prop_key(mut vm, key)?, val)?
+        }
+        .Uint8Array(uid) => {
+            if key is .Number(n) { return set_typed_array_numeric_index(mut vm, uid, n, val)? }
+            set_member_key(mut vm, obj, to_prop_key(mut vm, key)?, val)?
+        }
+        .Null | .Undefined => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot set properties of ${obj.to_display(vm.heap)}"))
+        _ => set_member_key(mut vm, obj, to_prop_key(mut vm, key)?, val)?
+    }
+}

@@ -1,0 +1,311 @@
+namespace web_js
+
+// P0.4 + P0.5 regression and property-based tests.
+
+priv fn p0_bt_patterns() -> [str; 4] {
+    ["(?<x>a)|(?<x>b)", "(?<=a)b", "(a)\\1", "(?<=(..|...|....))(.*)"]
+}
+
+priv fn p0_bt_inputs() -> [str; 8] {
+    ["", "a", "b", "ab", "bab", "xabcd", "aaab", "xxabcd"]
+}
+
+priv fn p0_bt_flags() -> [str; 3] {
+    ["", "u", "g"]
+}
+
+priv fn p0_regexp_cached_matches_fresh(mut t: std.Tape, mutant: bool) -> bool {
+    let pat = p0_bt_patterns()[t.pick(4u64)].clone()
+    let inp = p0_bt_inputs()[t.pick(8u64)].clone()
+    let flags = p0_bt_flags()[t.pick(3u64)].clone()
+    let vm = Vm.new()
+    let rid = match try compile_js_regexp_full(mut vm, pat, flags) {
+        .Ok(r) => r,
+        .Err(_) => { t.show("compile_failed", pat); return false },
+    }
+    let re = vm.heap.regexps[rid.raw.to_u64()]
+    if !re.use_bt || !vm.heap.regexp_bt_cached(rid) { return false }
+    let start = if inp.len() > 0u64 && t.bool() { inp.len() - 1u64 } else { 0u64 }
+    let sticky = t.bool()
+    let fresh = bt_match_digest_fresh(pat, re.options, inp, start, BtMatchFlags { sticky, real_pua: false })
+    let cached = bt_match_digest_cached(vm.heap, rid, inp, start, BtMatchFlags { sticky, real_pua: false })
+    let cached2 = bt_match_digest_cached(vm.heap, rid, inp, start, BtMatchFlags { sticky, real_pua: false })
+    let ok = fresh == cached && cached == cached2
+    if mutant { !ok } else { ok }
+}
+
+test "P0.4 RegExp cached BtProgram matches fresh parse and repeated calls" {
+    let vm = Vm.new()
+    let pat = "(?<x>a)|(?<x>b)"
+    let rid = match try compile_js_regexp_full(mut vm, pat, "g") { .Ok(r) => r, .Err(_) => { assert false; return } }
+    assert vm.heap.regexp_bt_cached(rid)
+    let re = vm.heap.regexps[rid.raw.to_u64()]
+    for input in p0_bt_inputs() {
+        let fresh = bt_match_digest_fresh(pat, re.options, input, 0u64, BtMatchFlags {})
+        let c1 = bt_match_digest_cached(vm.heap, rid, input, 0u64, BtMatchFlags {})
+        let c2 = bt_match_digest_cached(vm.heap, rid, input, 0u64, BtMatchFlags {})
+        assert c1 == fresh && c2 == fresh
+    }
+    let script = "(() => { const re = /(?<x>a)|(?<x>b)/g; const s = 'abab'; let out = []; for (let i = 0; i < 4; i++) { re.lastIndex = 0; const m = re.exec(s); out.push(m ? m[0] : 'null'); } return out.join('|'); })();"
+    let v1 = vm.eval_standalone(script) catch { _ => { assert false; .Undefined } }
+    let v2 = vm.eval_standalone(script) catch { _ => { assert false; .Undefined } }
+    assert v1.to_display(vm.heap) == v2.to_display(vm.heap)
+    let same = vm.eval_standalone("(() => { const r = /(?<x>a)|(?<x>b)/g; const a = []; for (let i = 0; i < 5; i++) { const m = r.exec('abab'); a.push(m ? m[0] : 'null'); } return a.join('|'); })();") catch { _ => { assert false; .Undefined } }
+    assert same.to_display(vm.heap) == "a|b|a|b|null"
+}
+
+test "verify P0.4 RegExp cached BtProgram differential property (ReachTracker)" {
+    verify.property(verify.TrialOptions { name: "p04_regexp_bt_cache_differential", seed: 0x5030_3452_0001u64, trials: 80u64, shrink_replays: 16u64 }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "cached_matches_fresh_and_repeated")
+        let ok = p0_regexp_cached_matches_fresh(mut t, false)
+        let _ = rt.always("cached_matches_fresh_and_repeated", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
+}
+
+test "verify P0.4 mutation gate: verify.breaks catches corrupted cached BtProgram" {
+    let sound = verify.check(verify.TrialOptions { name: "p04_regexp_bt_sound", seed: 0x5030_3452_0002u64, trials: 12u64, shrink_replays: 8u64 }) { mut t =>
+        p0_regexp_cached_matches_fresh(mut t, false)
+    }
+    assert verify.breaks("p04_regexp_bt_sound", sound, .{}) is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Sampled, .. }
+    let mutant = verify.check(verify.TrialOptions { name: "p04_regexp_bt_mutant", seed: 0x5030_3452_0003u64, trials: 12u64, shrink_replays: 8u64 }) { mut t =>
+        p0_regexp_cached_matches_fresh(mut t, true)
+    }
+    verify.breaks("p04_regexp_bt_corrupt_cache", mutant, .{}).assert_caught()
+}
+
+test "P0.4 RegExp cached BtProgram round-trips through snapshot" {
+    let vm = Vm.new()
+    let _ = vm.eval_standalone("var re = /(?<x>a)|(?<x>b)/g; var r0 = re.exec('b')[0];") catch { _ => { assert false; .Undefined } }
+    let snap = match try vm.to_snapshot() { .Ok(b) => move b, .Err(_) => { assert false; return } }
+    let vm2 = match try Vm.from_snapshot(snap) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+    let restored_cached = false
+    for i in 0u64..vm2.heap.regexps.len() {
+        let re = vm2.heap.regexps[i]
+        if re.alive && re.pattern == "(?<x>a)|(?<x>b)" {
+            assert re.use_bt
+            if vm2.heap.regexp_bt_cached(RegExpId { raw: i.to_u32() }) { restored_cached = true }
+        }
+    }
+    assert restored_cached
+    let v = vm2.eval_standalone("re.lastIndex = 0; re.exec('a')[0]") catch { _ => { assert false; .Undefined } }
+    assert v.to_display(vm2.heap) == "a"
+}
+
+test "P0.5 genuine PUA vs lone surrogate classification in heap string helpers" {
+    let vm = Vm.new()
+    let src = """
+        const real = String.fromCodePoint(0x10F000);
+        const lone = String.fromCharCode(0xD800);
+        [
+            real.length, lone.length,
+            real.charCodeAt(0), lone.charCodeAt(0),
+            real.codePointAt(0), lone.codePointAt(0),
+            real.substring(0, 2) === real,
+            real.substring(0, 1).length,
+            real.slice(0, 2) === real,
+            real.slice(0, 1).length,
+            real[0].charCodeAt(0),
+            lone < real,
+            'x' + real + 'y' === ('x' + String.fromCodePoint(0x10F000) + 'y'),
+            ('x' + real + 'y').length,
+        ].join('|');
+    """
+    let v = vm.eval_standalone(src) catch { _ => { assert false; .Undefined } }
+    assert v.to_display(vm.heap) == "2|1|56316|55296|1110016|55296|true|1|true|1|56316|true|true|4"
+    let gsid = vm.heap.alloc_str_real_unicode("a\u{10F000}b")
+    let lsid = vm.heap.alloc_str("a\u{10F000}b")
+    assert vm.heap.utf16_len_of_str(gsid) == 4u64
+    assert vm.heap.utf16_len_of_str(lsid) == 3u64
+    assert vm.heap.utf16_units_of_str(gsid).len() == 4u64
+    assert vm.heap.utf16_units_of_str(lsid).len() == 3u64
+    assert vm.heap.utf16_slice_str_direct(gsid, 1u64, 3u64) == "\u{10F000}"
+    assert vm.heap.utf16_slice_str_direct(lsid, 1u64, 2u64) == "\u{10F000}"
+}
+
+priv fn p0_pua_trial(mut t: std.Tape, mutant: bool) -> bool {
+    let vm = Vm.new()
+    let cp = 0x10F000u32 + t.uint_span(0u64, 0x7FFu64).to_u32()
+    let s = ""
+    std.text.push_scalar(mut s, cp)
+    let pure = s.clone()
+    let gsid = vm.heap.alloc_str_real_unicode(s)
+    let lsid = vm.heap.alloc_str(pure)
+    let g_len = vm.heap.utf16_len_of_str(gsid)
+    let l_len = vm.heap.utf16_len_of_str(lsid)
+    let g_units = vm.heap.utf16_units_of_str(gsid)
+    let l_units = vm.heap.utf16_units_of_str(lsid)
+    let ok = g_len == 2u64 && l_len == 1u64 && g_units.len() == 2u64 && l_units.len() == 1u64
+        && g_units[0] != l_units[0]
+    if mutant {
+        // The old heuristic treated every U+10F000..U+10F7FF scalar as one lone surrogate unit.
+        let old_g_len = vm.heap.utf16_len_of_str(gsid)
+        return old_g_len == 1u64
+    }
+    ok
+}
+
+test "verify P0.5 PUA vs lone surrogate differential property (ReachTracker)" {
+    verify.property(verify.TrialOptions { name: "p05_pua_real_vs_lone", seed: 0x5030_3550_0001u64, trials: 60u64, shrink_replays: 16u64 }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "real_pua_two_units_lone_one")
+        let ok = p0_pua_trial(mut t, false)
+        let _ = rt.always("real_pua_two_units_lone_one", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
+}
+
+test "verify P0.5 mutation gate: verify.breaks catches treating genuine PUA as lone surrogate" {
+    let sound = verify.check(verify.TrialOptions { name: "p05_pua_sound", seed: 0x5030_3550_0002u64, trials: 10u64, shrink_replays: 8u64 }) { mut t =>
+        p0_pua_trial(mut t, false)
+    }
+    assert verify.breaks("p05_pua_sound", sound, .{}) is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Sampled, .. }
+    let mutant = verify.check(verify.TrialOptions { name: "p05_pua_mutant", seed: 0x5030_3550_0003u64, trials: 10u64, shrink_replays: 8u64 }) { mut t =>
+        p0_pua_trial(mut t, true)
+    }
+    verify.breaks("p05_pua_old_heuristic", mutant, .{}).assert_caught()
+}
+
+test "P0.5 microtask ring preserves Host{0,0} and never exposes empty slots" {
+    let ring = MicrotaskRing {}
+    microtask_ring_push(mut ring, .Host { kind: 0u32, payload: 0u32 })
+    assert !microtask_ring_is_empty(ring) && ring.len == 1u64
+    assert microtask_ring_pop(mut ring) is .Some(.Host { kind: 0u32, payload: 0u32 })
+    assert microtask_ring_is_empty(ring) && microtask_ring_pop(mut ring).is_none()
+    microtask_ring_push(mut ring, .Host { kind: 0u32, payload: 0u32 })
+    microtask_ring_push(mut ring, .Host { kind: 2u32, payload: 7u32 })
+    microtask_ring_push(mut ring, .Host { kind: 0u32, payload: 0u32 })
+    assert ring.len == 3u64
+    assert microtask_ring_pop(mut ring) is .Some(.Host { kind: 0u32, payload: 0u32 })
+    assert microtask_ring_pop(mut ring) is .Some(.Host { kind: 2u32, payload: 7u32 })
+    assert microtask_ring_pop(mut ring) is .Some(.Host { kind: 0u32, payload: 0u32 })
+    assert microtask_ring_pop(mut ring).is_none()
+}
+
+priv fn p0_microtask_host_zero_ok(mut t: std.Tape, mutant: bool) -> bool {
+    let ring = MicrotaskRing {}
+    let n = t.uint_span(1u64, 8u64)
+    let expected: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let payload = if t.bool() { 0u32 } else { (i + 1u64).to_u32() }
+        microtask_ring_push(mut ring, .Host { kind: 0u32, payload })
+        expected.push(payload)
+    }
+    if ring.len != n { return false }
+    for i in 0u64..n {
+        let .Some(item) = microtask_ring_pop(mut ring) else { return false }
+        let .Host { kind, payload } = item else { return false }
+        if kind != 0u32 || payload != expected[i] { return false }
+        if mutant && payload == 0u32 { return false }
+    }
+    microtask_ring_is_empty(ring) && microtask_ring_pop(mut ring).is_none()
+}
+
+test "verify P0.5 microtask ring Host{0,0} enqueue property (ReachTracker)" {
+    verify.property(verify.TrialOptions { name: "p05_microtask_host_zero", seed: 0x5030_354D_0001u64, trials: 80u64, shrink_replays: 16u64 }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "host_zero_payload_not_empty_sentinel")
+        let ok = p0_microtask_host_zero_ok(mut t, false)
+        let _ = rt.always("host_zero_payload_not_empty_sentinel", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
+}
+
+test "verify P0.5 mutation gate: verify.breaks catches dropping Host{0,0}" {
+    let sound = verify.check(verify.TrialOptions { name: "p05_microtask_sound", seed: 0x5030_354D_0002u64, trials: 12u64, shrink_replays: 8u64 }) { mut t =>
+        p0_microtask_host_zero_ok(mut t, false)
+    }
+    assert verify.breaks("p05_microtask_sound", sound, .{}) is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Sampled, .. }
+    let mutant = verify.check(verify.TrialOptions { name: "p05_microtask_mutant", seed: 0x5030_354D_0003u64, trials: 12u64, shrink_replays: 8u64 }) { mut t =>
+        p0_microtask_host_zero_ok(mut t, true)
+    }
+    verify.breaks("p05_microtask_host_zero_dropped", mutant, .{}).assert_caught()
+}
+
+priv fn p0_sandbox_typed_depth_ok(mut t: std.Tape, mutant: bool) -> bool {
+    let cfg = SandboxConfig { max_steps: 200_000u64, max_call_depth: 12u32 }
+    let recursive = t.bool()
+    let vm = Vm.new_sandboxed(cfg)
+    let src = if recursive { "function f() { return f(); } f();" } else { "throw new RangeError('Maximum call stack size exceeded');" }
+    let res = try vm.eval_sandboxed(src)
+    let is_depth = res is .Err(.Trap(.CallDepthLimit { .. }))
+    let is_js_message = res is .Err(.JsError(.Runtime(msg))) && msg == "RangeError: Maximum call stack size exceeded"
+    let expected_depth = if recursive { true } else { false }
+    if mutant {
+        // Emulate the old string-matching classifier: any Runtime error with the stack message is a depth trap.
+        let old_depth = is_depth || is_js_message
+        return old_depth == expected_depth
+    }
+    if recursive { return is_depth && !is_js_message }
+    is_js_message && !is_depth
+}
+
+test "P0.5 sandbox depth trap classification is typed, not message-string based" {
+    let cfg = SandboxConfig { max_steps: 200_000u64, max_call_depth: 12u32 }
+    let vm = Vm.new_sandboxed(cfg)
+    let thrown = try vm.eval_sandboxed("throw new RangeError('Maximum call stack size exceeded');")
+    assert thrown is .Err(.JsError(.Runtime(_))) && !(thrown is .Err(.Trap(.CallDepthLimit { .. })))
+    assert vm.sandbox_trap().is_none()
+    let vm2 = Vm.new_sandboxed(cfg)
+    let rec = try vm2.eval_sandboxed("function f() { return f(); } f();")
+    assert rec is .Err(.Trap(.CallDepthLimit { .. }))
+    assert vm2.sandbox_trap() is .Some(.CallDepthLimit { .. })
+}
+
+test "verify P0.5 sandbox typed depth classification property (ReachTracker)" {
+    verify.property(verify.TrialOptions { name: "p05_sandbox_depth_classify", seed: 0x5030_3553_0001u64, trials: 12u64, shrink_replays: 8u64 }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "typed_depth_classification")
+        let ok = p0_sandbox_typed_depth_ok(mut t, false)
+        let _ = rt.always("typed_depth_classification", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
+}
+
+test "verify P0.5 mutation gate: verify.breaks catches string-matching depth trap classifier" {
+    let sound = verify.check(verify.TrialOptions { name: "p05_sandbox_sound", seed: 0x5030_3553_0002u64, trials: 8u64, shrink_replays: 8u64 }) { mut t =>
+        p0_sandbox_typed_depth_ok(mut t, false)
+    }
+    assert verify.breaks("p05_sandbox_sound", sound, .{}) is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Sampled, .. }
+    let mutant = verify.check(verify.TrialOptions { name: "p05_sandbox_mutant", seed: 0x5030_3553_0003u64, trials: 8u64, shrink_replays: 8u64 }) { mut t =>
+        p0_sandbox_typed_depth_ok(mut t, true)
+    }
+    verify.breaks("p05_sandbox_string_depth_match", mutant, .{}).assert_caught()
+}
+
+
+test "P0 observable array flag gates accessor descriptor validation" {
+    let vm = Vm.new()
+    let v = match try vm.eval_standalone("const oa = [1, 2, 3]; oa;") { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let aid = match v { .Array(id) => id, _ => { assert false; return } }
+    assert !vm.heap.is_observable_array(aid) && !vm.heap.is_array_observable(aid)
+    vm.heap.set_array_observable(aid, 1u8)
+    assert vm.heap.is_observable_array(aid) && vm.heap.is_array_observable(aid)
+    let bad = match try vm.eval_standalone("(() => { try { Reflect.defineProperty(oa, \"x\", { get: 1 }); return \"no-throw\"; } catch (e) { return \"throw:\" + e.name; } })();") { .Ok(v) => v.to_display(vm.heap), .Err(e) => "ERR:${e.message()}" }
+    assert bad == "throw:TypeError"
+    let good = match try vm.eval_standalone("Reflect.defineProperty(oa, \"y\", { get() { return 5; }, configurable: true }); oa.y;") { .Ok(v) => v.to_display(vm.heap), .Err(e) => "ERR:${e.message()}" }
+    assert good == "5"
+    vm.heap.set_array_observable(aid, 0u8)
+    assert !vm.heap.is_observable_array(aid)
+}
+test "P0 typed Span helpers and ParseError formatting" {
+    let a = Span.new(2u32, 5u32)
+    let b = Span.new(4u32, 9u32)
+    let m = Span.merge(a, b)
+    assert m.start == 2u32 && m.end == 9u32 && m.len() == 7u32 && !m.is_empty()
+    assert Span.new(3u32, 3u32).is_empty()
+    let pe = ParseError.syntax(.Some(Span.new(1u32, 4u32)), "bad token")
+    assert pe.kind == .Syntax && pe.message == "bad token"
+    assert match pe.span { .Some(sp) => sp.start == 1u32 && sp.end == 4u32, .None => false }
+    let e = Error.Parse(pe)
+    assert e.message() == "SyntaxError: bad token"
+}

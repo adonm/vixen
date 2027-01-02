@@ -1,0 +1,350 @@
+namespace js_blood_aot
+
+pub const TIER2_CACHE_VERSION: str = "blood-0.0.30-tier2-v8"
+pub const PERSISTENT_T2_PKG_NAME: str = "t2_jit"
+pub const TIER2_ARTIFACT_HEADER: str = "blood-js-tier2-artifact"
+
+@derive(Copy, Eq, Show)
+pub enum OptTier {
+    Dev
+    Fast
+    Peak
+}
+
+@derive(Eq, Show)
+pub struct CacheConfig {
+    pub cache_dir: str
+    pub opt_tier: OptTier = .Peak
+    pub verify_check_and_lint: bool = false
+    pub use_persistent_db: bool = true
+    pub blood_bin: str = "blood"
+    pub worker_slot: u32 = 0u32
+    pub build_seq: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct CompileArtifact {
+    pub key: str
+    pub so_path: str
+    pub cache_hit: bool
+    pub compile_ns: u64
+    pub check_passed: bool
+    pub lint_passed: bool
+    pub emitted_manifest: str
+    pub emitted_source: str
+    pub opt_stats: js_aot_core.OptStats
+}
+
+@derive(Eq, Show)
+pub struct ArtifactMeta { pub key: str, pub opt_tier: OptTier, pub so_size: u64 }
+
+@derive(Eq, Show)
+pub enum CompileError {
+    VerifyFailed { err: js_aot_core.VerifyError }
+    IoFailed { op: str, detail: str }
+    CheckFailed { stdout: str, stderr: str }
+    LintFailed { stdout: str, stderr: str }
+    BuildFailed { stdout: str, stderr: str }
+}
+
+priv fn bytes_to_hex_lower(bytes: [u8]) -> str {
+    let hex: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2u64)
+    for b in bytes {
+        out.push_byte(hex[(b >> 4u8).to_u64()])
+        out.push_byte(hex[(b & 0xFu8).to_u64()])
+    }
+    out.into_str_lossy()
+}
+
+pub fn opt_tier_tag(opt_tier: OptTier) -> str {
+    match opt_tier { .Dev => "dev-fast", .Fast => "opt1-nolto", .Peak => "opt3-nolto-peak" }
+}
+
+pub fn artifact_metadata_path(target_so: str) -> str { "${target_so}.artifact.meta" }
+
+/// Canonical artifact header/metadata stored beside each cached cdylib.
+pub fn artifact_metadata_text(key: str, opt_tier: OptTier, so_size: u64) -> str {
+    "header=$TIER2_ARTIFACT_HEADER\nversion=$TIER2_CACHE_VERSION\nkey=$key\ntier=${opt_tier_tag(opt_tier)}\nsize=$so_size\n"
+}
+
+pub fn parse_artifact_metadata(text: str, expected_key: str, opt_tier: OptTier, expected_size: u64) -> Option<ArtifactMeta> {
+    let lines = text.lines()
+    if lines.len() != 5u64 { return .None }
+    let l0 = lines[0]; let l1 = lines[1]; let l2 = lines[2]; let l3 = lines[3]; let l4 = lines[4]
+    if !l0.starts_with("header=") || !l1.starts_with("version=") || !l2.starts_with("key=")
+        || !l3.starts_with("tier=") || !l4.starts_with("size=") { return .None }
+    let header: view str = l0[7u64..l0.len()]
+    let version: view str = l1[8u64..l1.len()]
+    let key: view str = l2[4u64..l2.len()]
+    let tier: view str = l3[5u64..l3.len()]
+    let size_s: view str = l4[5u64..l4.len()]
+    let want_tier = opt_tier_tag(opt_tier)
+    if header != TIER2_ARTIFACT_HEADER || version != TIER2_CACHE_VERSION || key != expected_key || tier != want_tier { return .None }
+    let .Some(so_size) = (try std.num.parse_u64(size_s.to_owned())).ok() else { return .None }
+    if so_size != expected_size { return .None }
+    .Some(ArtifactMeta { key: key.to_owned(), opt_tier, so_size })
+}
+
+priv fn hash_canonical_key(canon: [u8], opt_tier: OptTier) -> str {
+    let h = std.hash.Blake3.new()
+    let ver: [u8] = TIER2_CACHE_VERSION
+    let tag: [u8] = match opt_tier { .Dev => "dev-fast", .Fast => "opt1-nolto", .Peak => "opt3-nolto-peak" }
+    h.update(ver)
+    h.update(tag)
+    h.update(canon)
+    let digest = h.finish()
+    let d_slice: [u8] = digest
+    bytes_to_hex_lower(d_slice)
+}
+
+pub fn content_key_hex(spec: js_aot_core.FnSpec, opt_tier: OptTier) -> str {
+    hash_canonical_key(js_aot_core.encode_fn_canonical(spec), opt_tier)
+}
+
+pub fn module_content_key_hex(mspec: js_aot_core.ModuleSpec, opt_tier: OptTier) -> str {
+    hash_canonical_key(js_aot_core.encode_module_canonical(mspec), opt_tier)
+}
+
+pub fn default_cache_dir() -> str needs { std.sys.Env } {
+    for (env_k, sub) in [("XDG_CACHE_HOME", "blood-js/tier2-cache"), ("HOME", ".cache/blood-js/tier2-cache"), ("TMPDIR", "blood-js/tier2-cache")] {
+        if std.sys.Env.var(env_k) is .Some(v) && !v.is_empty() { return std.path.join(v, sub) }
+    }
+    "/tmp/blood-js/tier2-cache"
+}
+
+pub fn shared_lib_ext() -> str { "so" }
+
+priv fn exit_succeeded(status: std.sys.Exit) -> bool { status is .Code { code: 0u8 } }
+priv fn delta_ns(t0: u64) -> u64 { let t1 = std.perf.now_ns(); if t1 >= t0 { t1 - t0 } else { 0u64 } }
+
+priv fn path_has_kind(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)).ok() is .Some(st) { st.kind == kind } else { false }
+}
+
+priv fn ensure_dir(path: str) needs { std.sys.Fs } fails { CompileError } {
+    std.sys.Fs.make_dir_all(path) catch { std.sys.IoError { kind, .. } => fail .IoFailed { op: "make_dir_all $path", detail: kind.message() } }
+}
+
+priv fn resolve_blood_bin(program: str, path_val: str) -> str needs { std.sys.Fs } {
+    if program.is_empty() || program.contains("/") { return program.clone() }
+    for dir in path_val.split(":") {
+        if !dir.is_empty() {
+            let cand = std.path.join(dir, program)
+            if path_has_kind(cand, .File) { return cand }
+        }
+    }
+    program.clone()
+}
+
+priv fn build_child_env(store_dir: str) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Fs } {
+    let env_map: Map<str, str> = Map.new()
+    for (k, v) in std.sys.Env.vars() {
+        if k != "BLOOD_DB" { env_map.insert(k.clone(), v.clone()) }
+    }
+    let home = env_map.lookup("HOME") ?? ""
+    let path_val = env_map.lookup("PATH") ?? ""
+    let extra: Vec<str> = [
+        "/home/linuxbrew/.linuxbrew/opt/llvm/bin", "/home/linuxbrew/.linuxbrew/opt/lld/bin",
+        "/opt/homebrew/opt/llvm/bin", "/usr/local/bin", "/usr/bin", "/bin",
+    ]
+    if !home.is_empty() {
+        extra.push(std.path.join(home, ".local/bin"))
+        extra.push(std.path.join(home, ".blood/bin"))
+    }
+    let seen: Set<str> = Set.new()
+    for part in path_val.split(":") { if !part.is_empty() { seen.insert(part.clone()) } }
+    for d in extra {
+        if !d.is_empty() && path_has_kind(d, .Dir) && !seen.contains(d) {
+            if !path_val.is_empty() { path_val.push(":") }
+            path_val.push(d)
+            seen.insert(d.clone())
+        }
+    }
+    env_map.insert("PATH", path_val.clone())
+    env_map.insert("BLOOD_DB", store_dir.clone())
+    let out: Vec<str> = []
+    for k in env_map.keys_view() {
+        if env_map.get_view(k) is .Some(v) { out.push("$k=$v") }
+    }
+    (out, path_val)
+}
+
+priv fn run_blood(blood_bin: str, args: Vec<str>, cwd: str, store_dir: str) -> std.sys.Output needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CompileError } {
+    let (env_list, path_val) = build_child_env(store_dir)
+    let cmd = std.sys.Command { program: resolve_blood_bin(blood_bin, path_val), args: args.clone(), cwd: cwd.clone(), env: .Some(env_list), stdout: .Capture, stderr: .Capture, timeout_ns: 0u64 }
+    std.sys.Process.run_status(cmd) catch { std.sys.IoError { kind, .. } => fail .IoFailed { op: "run blood", detail: kind.message() } }
+}
+
+priv fn run_check_and_lint(blood_bin: str, dir: str, store_dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CompileError } {
+    let chk = run_blood(blood_bin, ["check", "--all-errors"], dir, store_dir)?
+    if !exit_succeeded(chk.status) { fail .CheckFailed { stdout: chk.stdout, stderr: chk.stderr } }
+    let lnt = run_blood(blood_bin, ["lint"], dir, store_dir)?
+    if !exit_succeeded(lnt.status) { fail .LintFailed { stdout: lnt.stdout, stderr: lnt.stderr } }
+}
+
+priv fn cdylib_build_args(pkg_name: str, opt_tier: OptTier, out_so: str) -> Vec<str> {
+    let args: Vec<str> = ["build", pkg_name.clone()]
+    match opt_tier {
+        .Dev => args.push("--dev")
+        .Fast => { args.push("--release"); args.push("--opt"); args.push("1"); args.push("--lto"); args.push("off") }
+        .Peak => { args.push("--release"); args.push("--opt"); args.push("3"); args.push("--lto"); args.push("off") }
+    }
+    args.push("--emit"); args.push("cdylib"); args.push("-o"); args.push(out_so.clone())
+    args
+}
+
+priv fn write_text_file(path: str, text: str) needs { std.sys.Fs } fails { CompileError } {
+    let raw: [u8] = text
+    std.sys.Fs.write_atomic(path, raw) catch { std.sys.IoError { kind, .. } => fail .IoFailed { op: "write $path", detail: kind.message() } }
+}
+
+priv fn write_text_if_changed(path: str, text: str) needs { std.sys.Fs } fails { CompileError } {
+    if path_has_kind(path, .File) {
+        if (try std.sys.Fs.read_text(path)).ok() is .Some(existing) && existing == text { return }
+    }
+    write_text_file(path, text)?
+}
+
+priv fn slice_prefix(s: str, max_len: u64) -> str {
+    let end = s.floor_char_boundary(if s.len() > max_len { max_len } else { s.len() })
+    let v: view str = s[0u64..end]
+    v.to_owned()
+}
+
+pub fn cleanup_tree(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn cleanup_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn slot_dir(cache_dir: str, base: str, worker_slot: u32) -> str {
+    std.path.join(cache_dir, if worker_slot == 0u32 { base.clone() } else { "$base-w$worker_slot" })
+}
+
+pub fn prewarm_tier2_cache(config: CacheConfig) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CompileError } {
+    let t0 = std.perf.now_ns()
+    let ws_dir = slot_dir(config.cache_dir, "t2-workspace", config.worker_slot)
+    let db_dir = slot_dir(config.cache_dir, "blood-db", config.worker_slot)
+    ensure_dir(ws_dir)?
+    ensure_dir(db_dir)?
+    let manifest = "Package {\n    name: \"$PERSISTENT_T2_PKG_NAME\"\n    caps: []\n    ffi: Ffi { symbols: [\"js_entry\", \"js_mod_call\", \"js_entry_bytes\"] }\n}\n"
+    let stub = """
+namespace $PERSISTENT_T2_PKG_NAME
+priv fn box_i32(v: i32) -> u64 { 0xFFF9_0000_0000_0000u64 | v.cast_unsigned().to_u64() }
+priv fn unbox_i32(b: u64) -> i32 { (b & 0xFFFF_FFFFu64).to_u32().cast_signed() }
+priv fn is_i32(b: u64) -> bool { (b & 0xFFFF_0000_0000_0000u64) == 0xFFF9_0000_0000_0000u64 }
+@export("js_entry")
+pub fn js_entry(regs: [u64], _s: [u64], _f: [f64], _rw: [u64], _sw: [u64], mut out_val: [u64]) -> i64 {
+    if regs.len == 0u64 || out_val.len == 0u64 || !is_i32(regs[0]) { return -1i64 }
+    out_val[0] = box_i32(unbox_i32(regs[0])); 0i64
+}
+@export("js_mod_call")
+pub fn js_mod_call(fn_idx: u32, regs: [u64], _s: [u64], _f: [f64], _rw: [u64], _sw: [u64], mut out_val: [u64]) -> i64 {
+    if fn_idx != 0u32 { return -1i64 }
+    js_entry(regs, _s, _f, _rw, _sw, mut out_val)
+}
+@export("js_entry_bytes")
+pub fn js_entry_bytes(regs: [u64], _s: [u64], _f: [f64], _rw: [u64], _sw: [u64], _b: [u8], mut out_val: [u64]) -> i64 {
+    js_entry(regs, _s, _f, _rw, _sw, mut out_val)
+}
+"""
+    write_text_if_changed(std.path.join(ws_dir, "package.blood"), manifest)?
+    write_text_file(std.path.join(ws_dir, "mod.blood"), stub)?
+    let tmp_so = std.path.join(config.cache_dir, ".prewarm-${std.sys.Process.pid()}-${std.perf.now_ns()}.${shared_lib_ext()}")
+    defer { let _ = cleanup_file(tmp_so) }
+    let bld = run_blood(config.blood_bin, cdylib_build_args(PERSISTENT_T2_PKG_NAME, config.opt_tier, tmp_so), ws_dir, db_dir)?
+    if !exit_succeeded(bld.status) { fail .BuildFailed { stdout: bld.stdout, stderr: bld.stderr } }
+    delta_ns(t0)
+}
+
+priv fn probe_disk_cache_hit(target_so: str, expected_key: str, opt_tier: OptTier) -> Option<ArtifactMeta> needs { std.sys.Fs } {
+    let .Some(info) = (try std.sys.Fs.stat(target_so)).ok() else { return .None }
+    if info.kind != .File || info.len == 0u64 { return .None }
+    let meta_path = artifact_metadata_path(target_so)
+    let .Some(meta_text) = (try std.sys.Fs.read_text(meta_path)).ok() else { return .None }
+    parse_artifact_metadata(meta_text, expected_key, opt_tier, info.len)
+}
+
+priv fn write_artifact_metadata(target_so: str, key: str, opt_tier: OptTier) needs { std.sys.Fs } fails { CompileError } {
+    let .Some(info) = (try std.sys.Fs.stat(target_so)).ok() else { fail .IoFailed { op: "stat artifact $target_so", detail: "artifact missing after rename" } }
+    write_text_file(artifact_metadata_path(target_so), artifact_metadata_text(key, opt_tier, info.len))?
+}
+
+priv fn compile_emitted_cdylib(
+    move emitted: js_aot_core.EmittedCdylib, key: str, so_name: str, target_so: str, t0: u64, config: CacheConfig,
+) -> CompileArtifact needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CompileError } {
+    ensure_dir(config.cache_dir)?
+    let pid = std.sys.Process.pid()
+    let stamp = std.perf.now_ns()
+    let tag = "${slice_prefix(key, 12u64)}-$pid-w${config.worker_slot}-${config.build_seq}-$stamp"
+    let build_dir = if config.use_persistent_db { slot_dir(config.cache_dir, "t2-workspace", config.worker_slot) } else { std.path.join(config.cache_dir, ".build-$tag") }
+    let store_dir = if config.use_persistent_db { slot_dir(config.cache_dir, "blood-db", config.worker_slot) } else { std.path.join(config.cache_dir, ".store-$tag") }
+    ensure_dir(build_dir)?
+    ensure_dir(store_dir)?
+    defer { if !config.use_persistent_db { let _ = cleanup_tree(build_dir); let _ = cleanup_tree(store_dir) } }
+
+    write_text_if_changed(std.path.join(build_dir, "package.blood"), emitted.package_manifest)?
+    write_text_file(std.path.join(build_dir, "mod.blood"), emitted.mod_source)?
+    let checked = config.verify_check_and_lint
+    if checked { run_check_and_lint(config.blood_bin, build_dir, store_dir)? }
+
+    let tmp_so = std.path.join(config.cache_dir, ".tmp-$so_name.$pid.w${config.worker_slot}.${config.build_seq}.$stamp")
+    let bld = run_blood(config.blood_bin, cdylib_build_args(emitted.pkg_name, config.opt_tier, tmp_so), build_dir, store_dir)?
+    if !exit_succeeded(bld.status) { let _ = cleanup_file(tmp_so); fail .BuildFailed { stdout: bld.stdout, stderr: bld.stderr } }
+    std.sys.Fs.rename(tmp_so, target_so) catch {
+        std.sys.IoError { kind, .. } => { let _ = cleanup_file(tmp_so); fail .IoFailed { op: "rename $tmp_so -> $target_so", detail: kind.message() } }
+    }
+    write_artifact_metadata(target_so, key, config.opt_tier)?
+    CompileArtifact {
+        key: key.clone(), so_path: target_so.clone(), cache_hit: false, compile_ns: delta_ns(t0),
+        check_passed: checked, lint_passed: checked,
+        emitted_manifest: emitted.package_manifest, emitted_source: emitted.mod_source, opt_stats: emitted.opt_stats,
+    }
+}
+
+priv fn make_disk_cache_hit_artifact(move key: str, move so_path: str, t0: u64) -> CompileArtifact {
+    CompileArtifact {
+        key, so_path, cache_hit: true, compile_ns: delta_ns(t0), check_passed: true, lint_passed: true,
+        emitted_manifest: "", emitted_source: "",
+        opt_stats: js_aot_core.OptStats { eliminated_guards: 0u32, eliminated_unboxes: 0u32, structured_loops: 0u32, vectorized_loops: 0u32, used_structured_cfg: true },
+    }
+}
+
+pub fn compile_or_load_cached(spec: js_aot_core.FnSpec, config: CacheConfig) -> CompileArtifact needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CompileError } {
+    let t0 = std.perf.now_ns()
+    js_aot_core.verify_fn(spec) catch { e => fail .VerifyFailed { err: e } }
+    let key = content_key_hex(spec, config.opt_tier)
+    let so_name = "${spec.name}-${slice_prefix(key, 24u64)}.${shared_lib_ext()}"
+    let target_so = std.path.join(config.cache_dir, so_name)
+    if probe_disk_cache_hit(target_so, key, config.opt_tier) is .Some(_) { return make_disk_cache_hit_artifact(move key, move target_so, t0) }
+    let pkg_name = if config.use_persistent_db { PERSISTENT_T2_PKG_NAME } else { "t2_${spec.name}" }
+    let emitted = js_aot_core.emit_cdylib_package(spec, pkg_name) catch { e => fail .VerifyFailed { err: e } }
+    compile_emitted_cdylib(move emitted, key, so_name, target_so, t0, config)?
+}
+
+pub fn compile_or_load_module_cached(mspec: js_aot_core.ModuleSpec, config: CacheConfig) -> CompileArtifact needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CompileError } {
+    let t0 = std.perf.now_ns()
+    js_aot_core.verify_module(mspec) catch { e => fail .VerifyFailed { err: e } }
+    let key = module_content_key_hex(mspec, config.opt_tier)
+    let so_name = "mod_${mspec.name}-${slice_prefix(key, 24u64)}.${shared_lib_ext()}"
+    let target_so = std.path.join(config.cache_dir, so_name)
+    if probe_disk_cache_hit(target_so, key, config.opt_tier) is .Some(_) { return make_disk_cache_hit_artifact(move key, move target_so, t0) }
+    let pkg_name = if config.use_persistent_db { PERSISTENT_T2_PKG_NAME } else { "t2m_${mspec.name}" }
+    let emitted = js_aot_core.emit_module_cdylib_package(mspec, pkg_name) catch { e => fail .VerifyFailed { err: e } }
+    compile_emitted_cdylib(move emitted, key, so_name, target_so, t0, config)?
+}
+
+pub fn verify_aot_module(aot: js_aot_core.EmittedAot, scratch_root: str, blood_bin: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CompileError } {
+    let tag = "${aot.module_ns}-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+    let dir = std.path.join(scratch_root, ".aot-check-$tag")
+    let store_dir = std.path.join(scratch_root, ".aot-store-$tag")
+    ensure_dir(dir)?
+    ensure_dir(store_dir)?
+    defer { let _ = cleanup_tree(dir); let _ = cleanup_tree(store_dir) }
+    write_text_file(std.path.join(dir, "package.blood"), "Package {\n    name: \"${aot.module_ns}\"\n    caps: []\n}\n")?
+    write_text_file(std.path.join(dir, "mod.blood"), aot.blood_source)?
+    run_check_and_lint(blood_bin, dir, store_dir)?
+}

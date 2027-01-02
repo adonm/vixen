@@ -1,0 +1,312 @@
+namespace layout
+
+/// Viewport dimensions (CSS pixels) for headless `FragmentTree` layout & incremental relayout.
+@derive(Copy, Eq, Show)
+pub struct Viewport { pub width: f32 = 800.0, pub height: f32 = 600.0 }
+
+/// Retained incremental box-tree & invalidation snapshot carried inside a `FragmentTree`.
+priv struct RetainedIncrementalSnapshot {
+    dom_node_count: u64 = 0, keep_all_elements: bool = false, url: std.url.Url, title: str = "",
+    canvas_background: Option<css.Rgba> = .None, font_metrics: FontMetricsSpec = FontMetricsSpec {},
+    html_opt: Option<web_html.NodeId> = .None, body_opt: Option<web_html.NodeId> = .None,
+    root_cb_rtl: bool = false, root_cb_vert: bool = false,
+    root_blocks: Vec<BlockId> = [], blocks: Vec<BlockNode> = [], extras: LayoutExtras,
+    links: Vec<LinkSummary> = [], anchors: Vec<AnchorEntry> = [], images: Vec<ImageMeta> = [],
+    svg_count: u64 = 0, canvas_count: u64 = 0, form_controls: Vec<FormControlMeta> = [],
+    parent_of_block: Vec<u32> = [], dom_to_block: Vec<u32> = [], style_hashes: Vec<u64> = [],
+    subtree_has_abs: Vec<bool> = [], subtree_has_fixed: Vec<bool> = [],
+    subtree_has_escaping_oof: Vec<bool> = [], subtree_has_float: Vec<bool> = [],
+}
+
+priv fn paragraph_or_code_text_differs(blk: BlockNode, dom: web_html.Arena, styles: css.Tree, nid: web_html.NodeId) -> bool
+    requires nid.raw.to_u64() < dom.nodes.len()
+{
+    if blk.image.is_some() || blk.svg_markup.is_some() || blk.form_control.is_some() || blk.is_canvas { return false }
+    match blk.kind {
+        .Paragraph { text, .. } => web_html.collapse_ws(visible_text_content(dom, styles, nid)) != text
+        .CodeBlock { text } => trim_newlines(visible_text_content(dom, styles, nid)) != text
+        _ => false
+    }
+}
+
+priv fn rebuild_paragraph_block_in_place(
+    mut blk: BlockNode, dom: web_html.Arena, styles: css.Tree, extras: LayoutExtras, base_url: std.url.Url, viewport_width: f32,
+) -> bool {
+    if blk.image.is_some() || blk.svg_markup.is_some() || blk.form_control.is_some() || blk.is_canvas || blk.tag.starts_with("__") { return false }
+    let dom_id = blk.dom_id
+    if dom_id.index() >= dom.nodes.len() { return false }
+    if blk.kind is .CodeBlock { .. } {
+        let raw = trim_newlines(visible_text_content(dom, styles, dom_id))
+        if raw.is_empty() { return false }
+        blk.kind = BlockKind.CodeBlock { text: move raw }
+        return true
+    }
+    let list_marker: Option<str> = match blk.kind { .Paragraph { list_marker, .. } => list_marker.clone(), _ => return false }
+    let style = blk.style
+    let text_buf = std.bytes.Bytes.new()
+    let runs: Vec<TextRun> = []
+    let links: Vec<InlineLink> = []
+    let images: Vec<ImageMeta> = []
+    let inline_anchors: Vec<str> = []
+    let block_rtl = is_bidi_override(style.unicode_bidi) && style.direction == .Rtl
+    let host_pre_line = get_layout_extra(extras, dom_id).white_space_pre_line
+    if style.before_content is .Some(bc) { emit_pseudo_text(bc, style, mut text_buf, mut runs) }
+    if !extras.has_any_shadow_or_slot {
+        let cur = dom.nodes[dom_id.index()].first_child
+        while cur is .Some(cid) {
+            collect_inline(dom, styles, base_url, viewport_width, true, cid, .None, .None, block_rtl, 0, mut text_buf, mut runs, mut links, mut images, mut inline_anchors, host_pre_line)
+            cur = dom.nodes[cid.index()].next_sibling
+        }
+    } else {
+        for cid in flattened_children_ids(dom, styles, dom_id) {
+            collect_inline(dom, styles, base_url, viewport_width, false, cid, .None, .None, block_rtl, 0, mut text_buf, mut runs, mut links, mut images, mut inline_anchors, host_pre_line)
+        }
+    }
+    if style.after_content is .Some(ac) { emit_pseudo_text(ac, style, mut text_buf, mut runs) }
+    let .Some(tc) = trim_inline_text_and_ranges(move text_buf, move runs, move links) else { return false }
+    blk.kind = BlockKind.Paragraph { text: move tc.text, runs: move tc.runs, links: move tc.links, list_marker: move list_marker }
+    true
+}
+
+priv fn try_update_dirty_inline_descendant(
+    mut cache: Cache, dom: web_html.Arena, styles: css.Tree, extras: LayoutExtras, nid: web_html.NodeId,
+    base_url: std.url.Url, viewport_width: f32,
+) -> bool {
+    let ni = nid.index()
+    if ni >= dom.nodes.len() { return false }
+    let is_inline_safe = match dom.nodes[ni].kind {
+        .Text(_) => true
+        .Element(el) => ni < styles.styles.len() && {
+            let st = styles.styles[ni]
+            st.display == .Inline && st.position == .Static && st.float_mode == .None
+                && !is_embedded_block_tag(el.tag) && !is_inline_block_node(dom, styles, extras, nid)
+        }
+        _ => false
+    }
+    if !is_inline_safe { return false }
+    let cur = dom.nodes[ni].parent
+    let guard: u32 = 0
+    while cur is .Some(anc) && guard < 64 {
+        let ai = anc.index()
+        if ai < cache.dom_to_block.len() {
+            let bid_raw = cache.dom_to_block[ai]
+            if bid_raw != NO_FRAG {
+                let bi = bid_raw.to_u64()
+                if bi < cache.blocks.len() && (cache.blocks[bi].kind is .Paragraph { .. } | .CodeBlock { .. }) {
+                    if rebuild_paragraph_block_in_place(mut cache.blocks[bi], dom, styles, extras, base_url, viewport_width) {
+                        mark_block_damage(mut cache, bid_raw, Damage.self_geometry())
+                        return true
+                    }
+                }
+                return false
+            }
+        }
+        cur = dom.nodes[ai].parent
+        guard += 1
+    }
+    false
+}
+
+priv fn clone_fragment_tree_geometry(src: FragmentTree) -> FragmentTree {
+    FragmentTree {
+        fragments: src.fragments.clone(), bounds: clone_fragment_bounds(src.bounds),
+        paint_order: src.paint_order.clone(), root_frags: src.root_frags.clone(), child_ids: src.child_ids.clone(),
+        node_to_frag: src.node_to_frag.clone(), block_to_frag: src.block_to_frag.clone(),
+        viewport_width: src.viewport_width, viewport_height: src.viewport_height, content_height: src.content_height,
+        dom_version: src.dom_version, has_pending_shifts: src.has_pending_shifts,
+        reused_subtrees: src.reused_subtrees, relaid_out_blocks: src.relaid_out_blocks,
+    }
+}
+
+priv fn publish_retained_fragment_tree(mut cache: Cache) -> FragmentTree {
+    let doc_snap = cache.to_display_doc()
+    let extras_snap = match cache.extras {
+        .Some(ex) => ex.clone()
+        .None => LayoutExtras { by_dom: [], pool: [], str_pool: [], logical_by_dom: [], logical_pool: [], before_by_dom: [], before_pool: [], after_by_dom: [], after_pool: [], clear_by_dom: [] }
+    }
+    let snap = RetainedIncrementalSnapshot {
+        dom_node_count: cache.dom_node_count, keep_all_elements: cache.keep_all_elements,
+        url: cache.url.clone() ?? default_blank_url(), title: cache.title.clone(),
+        canvas_background: cache.canvas_background, font_metrics: cache.font_metrics,
+        html_opt: cache.html_opt, body_opt: cache.body_opt, root_cb_rtl: cache.root_cb_rtl, root_cb_vert: cache.root_cb_vert,
+        root_blocks: cache.root_blocks.clone(), blocks: cache.blocks.clone(), extras: move extras_snap,
+        links: cache.links.clone(), anchors: cache.anchors.clone(), images: cache.images.clone(),
+        svg_count: cache.svg_count, canvas_count: cache.canvas_count, form_controls: cache.form_controls.clone(),
+        parent_of_block: cache.parent_of_block.clone(), dom_to_block: cache.dom_to_block.clone(),
+        style_hashes: cache.style_hashes.clone(), subtree_has_abs: cache.subtree_has_abs.clone(),
+        subtree_has_fixed: cache.subtree_has_fixed.clone(), subtree_has_escaping_oof: cache.subtree_has_escaping_oof.clone(),
+        subtree_has_float: cache.subtree_has_float.clone(),
+    }
+    let out = std.mem.replace(mut cache.tree, FragmentTree {})
+    out.doc_snapshot = .Some(move doc_snap)
+    out.inc_snapshot = .Some(move snap)
+    out
+}
+
+priv fn hydrate_cache_from_tree(prev_tree: FragmentTree) -> Option<Cache> {
+    let .Some(snap) = prev_tree.inc_snapshot else { return .None }
+    let bn = snap.blocks.len()
+    let damage: Vec<u8> = Vec.with_capacity(bn)
+    let slot_idx: Vec<u32> = Vec.with_capacity(bn)
+    let iv: Vec<bool> = Vec.with_capacity(bn)
+    let ivals: Vec<IntrinsicWidths> = Vec.with_capacity(bn)
+    let icv: Vec<bool> = Vec.with_capacity(bn)
+    let icvals: Vec<IntrinsicWidths> = Vec.with_capacity(bn)
+    for _ in 0..bn {
+        damage.push(DAMAGE_NONE); slot_idx.push(0)
+        iv.push(false); ivals.push(IntrinsicWidths { min_w: 0.0, max_w: 0.0 })
+        icv.push(false); icvals.push(IntrinsicWidths { min_w: 0.0, max_w: 0.0 })
+    }
+    .Some(Cache {
+        enabled: true, node_count: bn, slot_idx, intrinsic_valid: iv, intrinsic_vals: ivals,
+        intrinsic_content_valid: icv, intrinsic_content_vals: icvals, initialized: true,
+        keep_all_elements: snap.keep_all_elements, dom_node_count: snap.dom_node_count, dom_version: prev_tree.dom_version,
+        viewport_width: prev_tree.viewport_width, viewport_height: prev_tree.viewport_height, content_height: prev_tree.content_height,
+        url: .Some(snap.url.clone()), title: snap.title.clone(), canvas_background: snap.canvas_background,
+        font_metrics: snap.font_metrics, html_opt: snap.html_opt, body_opt: snap.body_opt,
+        root_cb_rtl: snap.root_cb_rtl, root_cb_vert: snap.root_cb_vert, root_blocks: snap.root_blocks.clone(),
+        blocks: snap.blocks.clone(), extras: .Some(snap.extras.clone()), links: snap.links.clone(),
+        anchors: snap.anchors.clone(), images: snap.images.clone(), svg_count: snap.svg_count, canvas_count: snap.canvas_count,
+        form_controls: snap.form_controls.clone(), parent_of_block: snap.parent_of_block.clone(),
+        dom_to_block: snap.dom_to_block.clone(), damage, style_hashes: snap.style_hashes.clone(),
+        subtree_has_abs: snap.subtree_has_abs.clone(), subtree_has_fixed: snap.subtree_has_fixed.clone(),
+        subtree_has_escaping_oof: snap.subtree_has_escaping_oof.clone(), subtree_has_float: snap.subtree_has_float.clone(),
+        tree: clone_fragment_tree_geometry(prev_tree),
+    })
+}
+
+pub fn layout_to_fragments(doc: web_html.Arena, styles: css.Tree, viewport: Viewport) -> FragmentTree {
+    let cache = Cache.new()
+    let _ = layout_document_full_into_cache(mut cache, doc, styles, default_blank_url(), viewport.width, viewport.height, FontMetricsSpec {}, false)
+    publish_retained_fragment_tree(mut cache)
+}
+
+@cold
+priv fn relayout_dirty_subtrees_fallback(doc: web_html.Arena, styles: css.Tree, viewport: Viewport) -> FragmentTree {
+    layout_to_fragments(doc, styles, viewport)
+}
+
+pub fn relayout_dirty_subtrees(
+    prev_tree: FragmentTree, doc: web_html.Arena, styles: css.Tree, viewport: Viewport, dirty_nodes: Vec<web_html.NodeId>,
+) -> FragmentTree {
+    let .Some(cache) = hydrate_cache_from_tree(prev_tree) else { return relayout_dirty_subtrees_fallback(doc, styles, viewport) }
+    let _ = relayout_incremental(mut cache, doc, styles, dirty_nodes, viewport.width, viewport.height)
+    publish_retained_fragment_tree(mut cache)
+}
+
+pub fn FragmentTree.fragment_rect(tree: FragmentTree, fid: FragId) -> Rect {
+    let fi = fid.index()
+    if fi >= tree.fragments.len() { return Rect {} }
+    let f = tree.fragments[fi]
+    if !tree.has_pending_shifts { return f.rect }
+    let (dx, dy) = frag_ancestor_shift(tree, fid)
+    Rect { x: f.rect.x + dx, y: f.rect.y + dy, width: f.rect.width, height: f.rect.height }
+}
+
+/// Persistent in-place incremental layout engine holding the Box Tree, Taffy 9-slot intrinsic
+/// caches, damage flags, and live `FragmentTree` with zero per-frame box-tree cloning.
+pub struct IncrementalLayoutState {
+    pub cache: Cache = Cache.new()
+    pub viewport: Viewport = Viewport {}
+    pub url: std.url.Url
+    pub font_metrics: FontMetricsSpec = FontMetricsSpec {}
+}
+
+pub fn IncrementalLayoutState.new() -> IncrementalLayoutState {
+    IncrementalLayoutState { cache: Cache.new(), viewport: Viewport {}, url: default_blank_url() }
+}
+
+pub fn IncrementalLayoutState.with_url(url: std.url.Url) -> IncrementalLayoutState {
+    IncrementalLayoutState { cache: Cache.new(), viewport: Viewport {}, url: url.clone() }
+}
+
+pub fn IncrementalLayoutState.with_url_and_font_metrics(url: std.url.Url, font_metrics: FontMetricsSpec) -> IncrementalLayoutState {
+    IncrementalLayoutState { cache: Cache.new(), viewport: Viewport {}, url: url.clone(), font_metrics }
+}
+
+pub fn IncrementalLayoutState.set_measurer(mut st: IncrementalLayoutState, move measurer: TextMeasurer) {
+    st.cache.measurer = move measurer
+    st.cache.mark_measurer_dirty()
+}
+
+pub fn IncrementalLayoutState.set_fonts(mut st: IncrementalLayoutState, move fonts: font_raster.FaceSet) {
+    st.cache.measurer.set_fonts(move fonts)
+    st.cache.mark_measurer_dirty()
+}
+
+pub fn IncrementalLayoutState.clear_fonts(mut st: IncrementalLayoutState) {
+    st.cache.measurer.clear_fonts()
+    st.cache.mark_measurer_dirty()
+}
+
+pub fn IncrementalLayoutState.measurer_has_fonts(st: IncrementalLayoutState) -> bool { st.cache.measurer.has_fonts() }
+pub fn IncrementalLayoutState.measurer_shape_hits(st: IncrementalLayoutState) -> u64 { st.cache.measurer.shape_hits() }
+pub fn IncrementalLayoutState.measurer_shape_misses(st: IncrementalLayoutState) -> u64 { st.cache.measurer.shape_misses() }
+
+pub fn IncrementalLayoutState.set_font_metrics(mut st: IncrementalLayoutState, font_metrics: FontMetricsSpec) -> bool {
+    if st.font_metrics == font_metrics { return false }
+    st.font_metrics = font_metrics
+    true
+}
+
+pub fn IncrementalLayoutState.layout(mut st: IncrementalLayoutState, doc: web_html.Arena, styles: css.Tree, viewport: Viewport) -> PassStats {
+    st.viewport = viewport
+    st.cache.skip_paint_order = false
+    st.cache.dom_style_hashes = .None
+    layout_document_full_into_cache(mut st.cache, doc, styles, st.url.clone(), viewport.width, viewport.height, st.font_metrics, false)
+}
+
+pub fn IncrementalLayoutState.layout_with_options(
+    mut st: IncrementalLayoutState, doc: web_html.Arena, styles: css.Tree, viewport: Viewport, options: LayoutOptions,
+) -> PassStats {
+    st.viewport = viewport
+    st.cache.skip_paint_order = options.mode == .HeadlessNoPaint
+    st.cache.dom_style_hashes = .None
+    layout_document_full_into_cache(mut st.cache, doc, styles, st.url.clone(), viewport.width, viewport.height, st.font_metrics, false)
+}
+
+pub fn IncrementalLayoutState.layout_with_options_and_hashes(
+    mut st: IncrementalLayoutState, doc: web_html.Arena, styles: css.Tree, viewport: Viewport,
+    options: LayoutOptions, move style_hashes: Vec<u64>,
+) -> PassStats {
+    st.viewport = viewport
+    st.cache.skip_paint_order = options.mode == .HeadlessNoPaint
+    st.cache.dom_style_hashes = .Some(style_hashes)
+    layout_document_full_into_cache(mut st.cache, doc, styles, st.url.clone(), viewport.width, viewport.height, st.font_metrics, false)
+}
+
+pub fn IncrementalLayoutState.relayout_dirty_subtrees(
+    mut st: IncrementalLayoutState, doc: web_html.Arena, styles: css.Tree, viewport: Viewport, dirty_nodes: Vec<web_html.NodeId>,
+) -> PassStats {
+    st.viewport = viewport
+    if st.cache.measurer_dirty || st.cache.font_metrics != st.font_metrics {
+        return layout_document_full_into_cache(mut st.cache, doc, styles, st.url.clone(), viewport.width, viewport.height, st.font_metrics, st.cache.keep_all_elements)
+    }
+    relayout_incremental(mut st.cache, doc, styles, dirty_nodes, viewport.width, viewport.height)
+}
+
+pub fn IncrementalLayoutState.relayout_dirty_subtrees_with_hashes(
+    mut st: IncrementalLayoutState, doc: web_html.Arena, styles: css.Tree, viewport: Viewport,
+    dirty_nodes: Vec<web_html.NodeId>, move style_hashes: Vec<u64>,
+) -> PassStats {
+    st.viewport = viewport
+    st.cache.dom_style_hashes = .Some(style_hashes)
+    if st.cache.measurer_dirty || st.cache.font_metrics != st.font_metrics {
+        return layout_document_full_into_cache(mut st.cache, doc, styles, st.url.clone(), viewport.width, viewport.height, st.font_metrics, st.cache.keep_all_elements)
+    }
+    relayout_incremental_core(mut st.cache, doc, styles, dirty_nodes, viewport.width, viewport.height)
+}
+
+pub fn IncrementalLayoutState.fragment_tree(st: IncrementalLayoutState) -> FragmentTree { clone_fragment_tree_geometry(st.cache.tree) }
+/// Borrowed zero-copy geometry queries over the live fragment tree (no tree cloning).
+pub fn IncrementalLayoutState.bounding_box(st: IncrementalLayoutState, nid: web_html.NodeId) -> Option<Rect> { st.cache.tree.bounding_box(nid) }
+pub fn IncrementalLayoutState.element_box_metrics(st: IncrementalLayoutState, nid: web_html.NodeId) -> Option<ElementBoxMetrics> { st.cache.tree.element_box_metrics(nid) }
+pub fn IncrementalLayoutState.metrics_for_all_nodes(st: IncrementalLayoutState) -> Vec<Option<ElementBoxMetrics>> { st.cache.tree.metrics_for_all_nodes() }
+pub fn IncrementalLayoutState.fragment_rect(st: IncrementalLayoutState, fid: FragId) -> Rect { st.cache.tree.fragment_rect(fid) }
+pub fn IncrementalLayoutState.fragment_for_node(st: IncrementalLayoutState, nid: web_html.NodeId) -> Option<Fragment> { st.cache.tree.fragment_for_node(nid) }
+pub fn IncrementalLayoutState.hit_test(st: IncrementalLayoutState, x: f32, y: f32) -> Option<web_html.NodeId> { st.cache.tree.hit_test(x, y) }
+pub fn IncrementalLayoutState.hit_test_point_soa(st: IncrementalLayoutState, x: f32, y: f32) -> Option<web_html.NodeId> { st.cache.tree.hit_test_point_soa(x, y) }
+pub fn IncrementalLayoutState.query_fragments_in_rect(st: IncrementalLayoutState, rx: f32, ry: f32, rw: f32, rh: f32, mut out: Vec<FragId>) { st.cache.tree.query_fragments_in_rect(rx, ry, rw, rh, mut out) }
+pub fn IncrementalLayoutState.query_dirty_boxes_in_rect(st: IncrementalLayoutState, rx: f32, ry: f32, rw: f32, rh: f32, mut out: Vec<BlockId>) { st.cache.tree.query_dirty_boxes_in_rect(rx, ry, rw, rh, mut out) }
+pub fn IncrementalLayoutState.to_display_doc(mut st: IncrementalLayoutState) -> DisplayDoc { st.cache.to_display_doc() }
+pub fn IncrementalLayoutState.last_pass(st: IncrementalLayoutState) -> PassStats { st.cache.last_pass }

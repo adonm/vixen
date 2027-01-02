@@ -1,0 +1,1246 @@
+namespace web_runtime
+
+// DOM Observers: MutationObserver, IntersectionObserver & ResizeObserver
+
+@derive(Copy)
+priv struct IoMarginVal { value: f64, is_percent: bool }
+
+@derive(Copy)
+priv struct IoTargetRecord {
+    target: web_html.NodeId
+    has_previous: bool = false
+    prev_is_intersecting: bool = false
+    prev_threshold_idx: i32 = -1
+    prev_is_visible: bool = false
+    last_notify_ms: f64 = -1.0e9
+    last_eval_epoch: u64 = 0
+}
+
+priv struct IntersectionObserverData {
+    alive: bool = true
+    callback: web_js.Value
+    observer_obj: web_js.ObjId
+    root_node: Option<web_html.NodeId> = .None
+    root_val: web_js.Value = .Null
+    root_margin_str: str = "0px 0px 0px 0px"
+    root_margins: Vec<IoMarginVal> = []
+    scroll_margin_str: str = "0px 0px 0px 0px"
+    scroll_margins: Vec<IoMarginVal> = []
+    thresholds: Vec<f64> = []
+    delay: f64 = 0.0
+    track_visibility: bool = false
+    targets: Vec<IoTargetRecord> = []
+    queued_entries: Vec<web_js.ObjId> = []
+    delivery_queued: bool = false
+}
+
+// --- Shared Observer Helpers ---
+
+priv fn s12_proto_of(vm: web_js.Vm, name: str) -> Option<web_js.ObjId> { heap_own_obj(vm.heap, vm.global_obj, "\0s12_proto_$name") }
+
+priv fn s12_now_ms(mut vm: web_js.Vm, mut web: WebState) -> f64 {
+    let t = vm.now_ms.to_f64() + vm.instructions.to_f64() * 0.001 + vm.perf_calls.to_f64() * 0.01
+    vm.perf_calls += 1
+    t
+}
+
+priv fn obs_is_el(dom: web_html.Arena, nid: web_html.NodeId) -> bool { nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(_) }
+priv fn obs_parent_of(dom: web_html.Arena, nid: web_html.NodeId) -> Option<web_html.NodeId> { if nid.index() < dom.nodes.len() { dom.nodes[nid.index()].parent } else { .None } }
+priv fn obs_box_hits(l: f64, t: f64, r: f64, b: f64, tx: f64, ty: f64, tr: f64, tb: f64) -> bool { l < tr && r > tx && t < tb && b > ty }
+priv fn obs_dpr(vm: web_js.Vm) -> f64 { match vm.heap.get_own_prop(vm.global_obj, "devicePixelRatio") { .Some(.Number(n)) if n > 0.0 => n, _ => 1.0 } }
+priv fn obs_css_f64(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, prop: str, rules: Vec<css.CssRawRule>, def: f64) -> f64 { (try std.num.parse_f64(compute_element_css_prop_inner(vm, web, dom, nid, .None, prop, rules, 0).trim())).ok() ?? def }
+priv fn obs_css_i64(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, prop: str, rules: Vec<css.CssRawRule>) -> Option<i64> { (try std.num.parse_i64(compute_element_css_prop_inner(vm, web, dom, nid, .None, prop, rules, 0).trim())).ok() }
+
+priv fn obs_clip_rect(l1: f64, t1: f64, r1: f64, b1: f64, l2: f64, t2: f64, r2: f64, b2: f64) -> Option<(f64, f64, f64, f64)> {
+    let (nl, nt, nr, nb) = (std.f64.max(l1, l2), std.f64.max(t1, t2), std.f64.min(r1, r2), std.f64.min(b1, b2))
+    if nl > nr || nt > nb { .None } else { .Some((nl, nt, nr, nb)) }
+}
+
+priv fn obs_objs_to_arr(mut vm: web_js.Vm, objs: Vec<web_js.ObjId>) -> web_js.ArrId {
+    let items: Vec<web_js.Value> = Vec.with_capacity(objs.len())
+    for o in objs { items.push(.Object(o)) }
+    vm.heap.alloc_array_with(move items)
+}
+
+priv fn obs_invoke_cb(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool, cb: web_js.Value, obs_obj: web_js.ObjId, arr_id: web_js.ArrId) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    match try dom_invoke_value(mut vm, mut web, mut dom, cb, .Object(obs_obj), [.Array(arr_id), .Object(obs_obj)]) {
+        .Ok(_) => {}
+        .Err(.JsThrow(thrown)) => report_uncaught_error_in_realm(mut vm, mut web, s14_value_realm_global(vm, web, cb), thrown, mut dom, has_dom)
+        .Err(.VmError(e)) => fail web_js.ExecError.VmError(e)
+    }
+}
+
+priv fn obs_receiver_id(vm: web_js.Vm, receiver: web_js.Value, key: str, len: u64) -> Option<u64> {
+    if receiver is .Object(oid) && vm.heap.get_own_prop(oid, key) is .Some(.Number(n)) { let idx = n.to_u64(); if idx < len { return .Some(idx) } }
+    .None
+}
+
+priv fn obs_alloc_observer_obj(mut vm: web_js.Vm, proto: Option<web_js.ObjId>, id_key: str, id: u32) -> web_js.ObjId {
+    let oid = vm.heap.alloc_object_with_proto(proto)
+    vm.heap.set_prop(oid, id_key, .Number(id.to_f64()))
+    oid
+}
+
+priv fn s12_require_elem_arg(mut vm: web_js.Vm, web: WebState, dom: web_html.Arena, has_dom: bool, args: Vec<web_js.Value>, ctx: str, check_elem_type: bool) -> web_html.NodeId fails { web_js.ExecError } {
+    webapi_idl_require_args(mut vm, args, 1, ctx)?
+    let .Some(nid) = js_value_to_dom_node(vm, web, args[0]) else { fail webapi_idl_type_error(mut vm, "$ctx target must be an Element") }
+    if check_elem_type && has_dom && dom_node_type(vm, web, dom, nid) != 1 { fail webapi_idl_type_error(mut vm, "$ctx target must be an Element") }
+    nid
+}
+
+// --- IntersectionObserver ---
+
+priv fn s12_parse_io_margin_token(tok: str) -> Option<(IoMarginVal, str)> {
+    let t = tok.trim()
+    if t.is_empty() { return .None }
+    let .Some((raw_num, unit)) = css.css_parse_number_and_unit(t) else { return .None }
+    if !std.f64.is_finite(raw_num) { return .None }
+    if unit == "%" { return .Some((IoMarginVal { value: raw_num, is_percent: true }, "${css.css_format_f64(raw_num)}%")) }
+    if unit == "px" { return .Some((IoMarginVal { value: raw_num, is_percent: false }, "${css.css_format_f64(raw_num)}px")) }
+    if !(unit == "cm" || unit == "mm" || unit == "q" || unit == "in" || unit == "pt" || unit == "pc") { return .None }
+    let .Some(px) = css.css_unit_to_px(raw_num, unit, css.CssMathCtx {}) else { return .None }
+    let trunc_px = std.f64.trunc(px)
+    .Some((IoMarginVal { value: trunc_px, is_percent: false }, "${trunc_px.to_i64()}px"))
+}
+
+priv fn s12_parse_io_margin(raw: str) -> Option<(str, Vec<IoMarginVal>)> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { let z = IoMarginVal { value: 0.0, is_percent: false }; return .Some(("0px 0px 0px 0px", [z, z, z, z])) }
+    let tokens = css.css_split_ws_top_level(trimmed)
+    if tokens.is_empty() || tokens.len() > 4 { return .None }
+    let (vals, strs): (Vec<IoMarginVal>, Vec<str>) = ([], [])
+    for tok in tokens { let .Some((mv, ms)) = s12_parse_io_margin_token(tok) else { return .None }; vals.push(mv); strs.push(ms) }
+    let (i0, i1, i2, i3) = match vals.len() { 1 => (0u64, 0u64, 0u64, 0u64), 2 => (0u64, 1u64, 0u64, 1u64), 3 => (0u64, 1u64, 2u64, 1u64), _ => (0u64, 1u64, 2u64, 3u64) }
+    .Some(("${strs[i0]} ${strs[i1]} ${strs[i2]} ${strs[i3]}", [vals[i0], vals[i1], vals[i2], vals[i3]]))
+}
+
+priv fn s12_receiver_io_index(vm: web_js.Vm, web: WebState, receiver: web_js.Value) -> Option<u64> {
+    match obs_receiver_id(vm, receiver, "\0io_id", web.intersection_observers.len()) { .Some(i) if web.intersection_observers[i].alive => .Some(i), _ => .None }
+}
+
+priv fn s12_parse_io_threshold_val(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, v: web_js.Value) -> f64 needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let num = dom_to_number_vm(mut vm, mut web, mut dom, v)?
+    if !std.f64.is_finite(num) { fail webapi_idl_type_error(mut vm, "IntersectionObserver threshold must be a finite number") }
+    if num < 0.0 || num > 1.0 { fail webapi_idl_range_error(mut vm, "IntersectionObserver threshold must be between 0 and 1") }
+    num
+}
+
+priv fn s12_parse_io_thresholds_opt(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, opts: web_js.Value) -> Vec<f64> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let .Some(tv) = s12_dict_opt(mut vm, mut web, opts, "threshold", mut dom)? else { return [0.0] }
+    let thresholds: Vec<f64> = []
+    match tv {
+        .Array(aid) => for i in 0..vm.heap.array_len(aid) { thresholds.push(s12_parse_io_threshold_val(mut vm, mut web, mut dom, vm.heap.array_get(aid, i))?) }
+        _ => thresholds.push(s12_parse_io_threshold_val(mut vm, mut web, mut dom, tv)?)
+    }
+    if thresholds.is_empty() { return [0.0] }
+    for i in 1..thresholds.len() {
+        let (key, j) = (thresholds[i], i)
+        while j > 0 && thresholds[j - 1] > key { thresholds[j] = thresholds[j - 1]; j -= 1 }
+        thresholds[j] = key
+    }
+    thresholds
+}
+
+priv fn s12_construct_intersection_observer(mut vm: web_js.Vm, mut web: WebState, args: Vec<web_js.Value>, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if args.is_empty() || !web_js.is_callable_value(vm, args[0]) { fail webapi_idl_type_error(mut vm, "IntersectionObserver requires a callback function") }
+    let (root_node, root_val): (Option<web_html.NodeId>, web_js.Value) = (.None, .Null)
+    let (root_margin_raw, scroll_margin_raw, thresholds, delay, track_visibility): (str, str, Vec<f64>, f64, bool) = ("0px", "0px", [0.0], 0.0, false)
+    if args.len() >= 2 && !(args[1] is .Undefined) && !(args[1] is .Null) {
+        let opts = args[1]
+        if !(opts is .Object(_)) && !(opts is .Proxy(_)) && !(opts is .Function(_)) { fail webapi_idl_type_error(mut vm, "IntersectionObserverInit must be an object") }
+        if s12_dict_opt(mut vm, mut web, opts, "root", mut dom)? is .Some(rv) && !(rv is .Null) {
+            let .Some(rnid) = js_value_to_dom_node(vm, web, rv) else { fail webapi_idl_type_error(mut vm, "IntersectionObserver root must be an Element or Document") }
+            let nt = dom_node_type(vm, web, dom, rnid)
+            if nt != 1 && nt != 9 { fail webapi_idl_type_error(mut vm, "IntersectionObserver root must be an Element or Document") }
+            root_node = .Some(rnid); root_val = rv
+        }
+        root_margin_raw = s12_dict_str(mut vm, mut web, opts, "rootMargin", mut dom, "0px")?
+        scroll_margin_raw = s12_dict_str(mut vm, mut web, opts, "scrollMargin", mut dom, "0px")?
+        thresholds = s12_parse_io_thresholds_opt(mut vm, mut web, mut dom, opts)?
+        track_visibility = s12_dict_bool(mut vm, mut web, opts, "trackVisibility", mut dom, false)?
+        if s12_dict_opt(mut vm, mut web, opts, "delay", mut dom)? is .Some(dv) {
+            let d = dom_to_number_vm(mut vm, mut web, mut dom, dv)?
+            if !std.f64.is_nan(d) && d > 0.0 { delay = d }
+        }
+    }
+    if track_visibility && delay < 100.0 { fail web_dom_ex_err(mut vm, mut web, "NotSupportedError", "To enable 'trackVisibility', 'delay' must be at least 100ms") }
+    let .Some((rm_str, rm_vals)) = s12_parse_io_margin(root_margin_raw) else { fail web_dom_ex_err(mut vm, mut web, "SyntaxError", "rootMargin must be specified in pixels or percent") }
+    let .Some((sm_str, sm_vals)) = s12_parse_io_margin(scroll_margin_raw) else { fail web_dom_ex_err(mut vm, mut web, "SyntaxError", "scrollMargin must be specified in pixels or percent") }
+    let obs_oid = obs_alloc_observer_obj(mut vm, s12_proto_of(vm, "IntersectionObserver"), "\0io_id", web.intersection_observers.len().to_u32())
+    web.intersection_observers.push(IntersectionObserverData {
+        alive: true, callback: args[0], observer_obj: obs_oid, root_node, root_val,
+        root_margin_str: rm_str, root_margins: rm_vals, scroll_margin_str: sm_str, scroll_margins: sm_vals,
+        thresholds, delay, track_visibility, targets: [], queued_entries: [], delivery_queued: false,
+    })
+    .Object(obs_oid)
+}
+
+priv fn s12_resolve_io_margin(m: IoMarginVal, dim: f64) -> f64 { if m.is_percent { m.value * dim / 100.0 } else { m.value } }
+
+priv fn s12_is_overflow_clipped(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, rules: Vec<css.CssRawRule>) -> bool {
+    let tag = std.text.ascii_lower_str(dom.tag_of(nid) ?? "")
+    let disp = geom_css_lw(vm, web, dom, nid, "display", rules)
+    let is_table = tag == "table" || disp == "table" || disp == "inline-table"
+    for p in ["overflow", "overflow-x", "overflow-y"] {
+        let v = geom_css_lw(vm, web, dom, nid, p, rules)
+        if is_table { if v == "clip" { return true } } else if !v.is_empty() && v != "visible" { return true }
+    }
+    false
+}
+
+priv fn s12_io_compute_root_rect(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, rules: Vec<css.CssRawRule>, root_node: Option<web_html.NodeId>) -> (f64, f64, f64, f64, bool) {
+    let .Some(rn) = root_node else { return (0.0, 0.0, web.viewport_width, web.viewport_height, true) }
+    if rn.index() >= dom.nodes.len() { return (0.0, 0.0, 0.0, 0.0, false) }
+    if dom_node_type(vm, web, dom, rn) == 9 {
+        let (doc_w, doc_h) = (web.viewport_width, web.viewport_height)
+        if rn != web_html.ROOT_NODE {
+            for if_raw in web.iframe_docs.keys_view() {
+                if web.iframe_docs.lookup(if_raw) is .Some(if_doid) && is_js_document_obj(vm, web, if_doid) == .Some(rn) {
+                    let im = dom_compute_element_metrics_mut(mut vm, mut web, dom, web_html.NodeId { raw: if_raw })
+                    if im.client_width > 0.0 { doc_w = im.client_width.to_f64() }
+                    if im.client_height > 0.0 { doc_h = im.client_height.to_f64() }
+                    break
+                }
+            }
+        }
+        return (0.0, 0.0, doc_w, doc_h, true)
+    }
+    if s12_is_display_none_or_disconnected(vm, web, dom, rn) { return (0.0, 0.0, 0.0, 0.0, false) }
+    let (cx, cy, cw, ch) = s12_element_client_rect(mut vm, mut web, dom, rn)
+    if s12_is_overflow_clipped(vm, web, dom, rn, rules) {
+        let m = dom_compute_element_metrics_mut(mut vm, mut web, dom, rn)
+        return (cx + m.client_left.to_f64(), cy + m.client_top.to_f64(), m.client_width.to_f64(), m.client_height.to_f64(), true)
+    }
+    (cx, cy, cw, ch, true)
+}
+
+priv fn s12_io_svg_default_clip(dom: web_html.Arena, rules: Vec<css.CssRawRule>, an: web_html.NodeId, ael: web_html.ElementData) -> bool {
+    if ael.effective_namespace_uri() != web_html.SVG_NS || std.text.ascii_lower_str(ael.tag) != "svg" { return false }
+    let cmap = css.css_collect_element_cascaded_map(dom, an, .None, rules)
+    let ov = std.text.ascii_lower_str((cmap.lookup("overflow") ?? "").trim())
+    let ovx = std.text.ascii_lower_str((cmap.lookup("overflow-x") ?? "").trim())
+    let ovy = std.text.ascii_lower_str((cmap.lookup("overflow-y") ?? "").trim())
+    !(ov == "visible" || (ovx == "visible" && ovy == "visible"))
+}
+
+priv fn s12_io_clip_one_ancestor(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, rules: Vec<css.CssRawRule>, an: web_html.NodeId, ael: web_html.ElementData, scroll_margins: Vec<IoMarginVal>, mut c_left: f64, mut c_top: f64, mut c_right: f64, mut c_bottom: f64) -> bool {
+    let (clip_x0, clip_y0) = s14_overflow_clip_axes(vm, web, dom, an, rules)
+    let svg_clip = s12_io_svg_default_clip(dom, rules, an, ael)
+    let (clip_x, clip_y) = (clip_x0 || svg_clip, clip_y0 || svg_clip)
+    let is_ov = clip_x || clip_y
+    let cp_raw = compute_element_css_prop_inner(vm, web, dom, an, .None, "clip-path", rules, 0).trim()
+    if cp_raw.is_empty() || cp_raw == "none" { cp_raw = (dom.get_element_attr(an, "clip-path") ?? "").trim() }
+    let need_cp = !cp_raw.is_empty() && cp_raw != "none"
+    if !is_ov && !need_cp { return false }
+    let (ax, ay, aw, ah) = s12_element_client_rect(mut vm, mut web, dom, an)
+    let (box_l, box_t, box_r, box_b) = (if clip_x { ax } else { -1.0e9 }, if clip_y { ay } else { -1.0e9 }, if clip_x { ax + aw } else { 1.0e9 }, if clip_y { ay + ah } else { 1.0e9 })
+    let (ref_w, ref_h) = (aw, ah)
+    if is_ov && !svg_clip {
+        let am = dom_compute_element_metrics_mut(mut vm, mut web, dom, an)
+        ref_w = am.client_width.to_f64(); ref_h = am.client_height.to_f64()
+        if clip_x { box_l = ax + am.client_left.to_f64(); box_r = box_l + ref_w }
+        if clip_y { box_t = ay + am.client_top.to_f64(); box_b = box_t + ref_h }
+    }
+    if need_cp && s13_clip_path_inset_box(mut vm, mut web, dom, an, rules, ax, ay, aw, ah) is .Some((cl, ct, cr, cb)) {
+        box_l = std.f64.max(box_l, cl); box_t = std.f64.max(box_t, ct); box_r = std.f64.min(box_r, cr); box_b = std.f64.min(box_b, cb)
+    }
+    if is_ov {
+        if clip_x { box_l -= s12_resolve_io_margin(scroll_margins[3], ref_w); box_r += s12_resolve_io_margin(scroll_margins[1], ref_w) }
+        if clip_y { box_t -= s12_resolve_io_margin(scroll_margins[0], ref_h); box_b += s12_resolve_io_margin(scroll_margins[2], ref_h) }
+    }
+    let .Some((nl, nt, nr, nb)) = obs_clip_rect(c_left, c_top, c_right, c_bottom, box_l, box_t, box_r, box_b) else { return true }
+    c_left = nl; c_top = nt; c_right = nr; c_bottom = nb
+    false
+}
+
+priv fn s12_io_clip_target_ancestors(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, rules: Vec<css.CssRawRule>, root_node: Option<web_html.NodeId>, target: web_html.NodeId, scroll_margins: Vec<IoMarginVal>, tx: f64, ty: f64, tw: f64, th: f64) -> Option<(f64, f64, f64, f64)> {
+    let (cl, ct, cr, cb) = (tx, ty, tx + tw, ty + th)
+    if s13_clip_path_inset_box(mut vm, mut web, dom, target, rules, tx, ty, tw, th) is .Some((il, it, ir, ib)) {
+        let .Some((nl, nt, nr, nb)) = obs_clip_rect(cl, ct, cr, cb, il, it, ir, ib) else { return .None }
+        cl = nl; ct = nt; cr = nr; cb = nb
+    }
+    let anc = obs_parent_of(dom, target)
+    for _ in 0..128 {
+        let .Some(an) = anc else { break }
+        if (root_node is .Some(rn) && an == rn) || an.index() >= dom.nodes.len() { break }
+        if dom.nodes[an.index()].kind is .Element(ael) && s12_io_clip_one_ancestor(mut vm, mut web, dom, rules, an, ael, scroll_margins, mut cl, mut ct, mut cr, mut cb) { return .None }
+        anc = match dom.nodes[an.index()].parent { .Some(p) => .Some(p), .None => if dom_is_shadow_root_in(vm, web, dom, an) { dom_shadow_host_of(vm, web, dom, an) } else { .None } }
+    }
+    .Some((cl, ct, cr, cb))
+}
+
+priv fn s12_io_apply_iframe_transforms(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, if_nid: web_html.NodeId, if_root: web_html.NodeId, if_rules: Vec<css.CssRawRule>, im: layout.ElementBoxMetrics, mut cur_x: f64, mut cur_y: f64, mut cur_w: f64, mut cur_h: f64) -> bool {
+    let tcur: Option<web_html.NodeId> = .Some(if_nid)
+    for _ in 0..64 {
+        let .Some(tcn) = tcur else { break }
+        if tcn.index() >= dom.nodes.len() { break }
+        if dom.nodes[tcn.index()].kind is .Element(_) {
+            let raw_tf = (css.css_collect_element_cascaded_map(dom, tcn, .None, if_rules).lookup("transform") ?? "").trim()
+            let tf = if !raw_tf.is_empty() && raw_tf.contains("%") { raw_tf } else { compute_element_css_prop_inner(vm, web, dom, tcn, .None, "transform", if_rules, 0) }
+            if !tf.is_empty() && tf != "none" {
+                let raw_low = std.text.ascii_lower_str(raw_tf)
+                let already_tr = if_root == web_html.ROOT_NODE && raw_low.starts_with("translate")
+                    && !raw_low.contains("rotate") && !raw_low.contains("scale") && !raw_low.contains("skew") && !raw_low.contains("matrix") && !raw_low.contains("perspective")
+                if !already_tr {
+                    let cm = if tcn == if_nid { im } else { dom_compute_element_metrics_mut(mut vm, mut web, dom, tcn) }
+                    let (cw, ch) = (cm.width.to_f64(), cm.height.to_f64())
+                    if s12_parse_transform_mat4(tf, cw, ch) is .Some(mat) {
+                        let .Some((nx, ny, nw, nh)) = s20_project_rect_mat4_clipped(mat, cm.x.to_f64() + cw * 0.5, cm.y.to_f64() + ch * 0.5, cur_x, cur_y, cur_w, cur_h) else { return true }
+                        cur_x = nx; cur_y = ny; cur_w = nw; cur_h = nh
+                    }
+                }
+            }
+        }
+        tcur = dom.nodes[tcn.index()].parent
+    }
+    false
+}
+
+priv fn s12_io_intersect_cross_doc(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, rules: Vec<css.CssRawRule>, root_node: Option<web_html.NodeId>, target_doc_root: web_html.NodeId, sm: Vec<IoMarginVal>, c: (f64, f64, f64, f64), eff_rb: (f64, f64, f64, f64)) -> (bool, f64, f64, f64, f64) {
+    let .Some(if_nid) = s14_find_iframe_host_for_doc_root(web, target_doc_root) else { return (false, 0.0, 0.0, 0.0, 0.0) }
+    let im = dom_compute_element_metrics_mut(mut vm, mut web, dom, if_nid)
+    let (if_cw, if_ch) = (if im.client_width > 0.0f32 { im.client_width.to_f64() } else { 300.0 }, if im.client_height > 0.0f32 { im.client_height.to_f64() } else { 150.0 })
+    let (ml, mt, mr, mb): (f64, f64, f64, f64) = if sm.len() == 4 { (s12_resolve_io_margin(sm[3], if_cw), s12_resolve_io_margin(sm[0], if_ch), s12_resolve_io_margin(sm[1], if_cw), s12_resolve_io_margin(sm[2], if_ch)) } else { (0.0, 0.0, 0.0, 0.0) }
+    let .Some((il, it, ir, ib)) = obs_clip_rect(c.0, c.1, c.2, c.3, 0.0 - ml, 0.0 - mt, if_cw + mr, if_ch + mb) else { return (false, 0.0, 0.0, 0.0, 0.0) }
+    let if_root = dom_get_root_node(vm, web, dom, if_nid, true)
+    let if_rules = collect_document_css_rules_for_root(vm, web, dom, if_root)
+    let (cur_x, cur_y, cur_w, cur_h) = (im.x.to_f64() + im.client_left.to_f64() + il, im.y.to_f64() + im.client_top.to_f64() + it, ir - il, ib - it)
+    if s12_io_apply_iframe_transforms(mut vm, mut web, dom, if_nid, if_root, if_rules, im, mut cur_x, mut cur_y, mut cur_w, mut cur_h) { return (false, 0.0, 0.0, 0.0, 0.0) }
+    let (sx_if, sy_if) = if if_root == web_html.ROOT_NODE { (web.scroll_x, web.scroll_y) } else { s14_iframe_scroll_offsets(vm, web, dom, if_root) }
+    let (ol, ot) = (cur_x - sx_if, cur_y - sy_if)
+    let (or_, ob, off_x, off_y) = (ol + cur_w, ot + cur_h, ol - il, ot - it)
+    let oanc = obs_parent_of(dom, if_nid)
+    for _ in 0..64 {
+        let .Some(oan) = oanc else { break }
+        if (root_node is .Some(rn) && oan == rn) || oan.index() >= dom.nodes.len() { break }
+        if dom.nodes[oan.index()].kind is .Element(_) {
+            let (ocx, ocy) = s14_overflow_clip_axes(vm, web, dom, oan, rules)
+            if ocx || ocy {
+                let (oax, oay, _, _) = s12_element_client_rect(mut vm, mut web, dom, oan)
+                let oam = dom_compute_element_metrics_mut(mut vm, mut web, dom, oan)
+                if ocx { ol = std.f64.max(ol, oax + oam.client_left.to_f64()); or_ = std.f64.min(or_, oax + oam.client_left.to_f64() + oam.client_width.to_f64()) }
+                if ocy { ot = std.f64.max(ot, oay + oam.client_top.to_f64()); ob = std.f64.min(ob, oay + oam.client_top.to_f64() + oam.client_height.to_f64()) }
+                if ol > or_ || ot > ob { return (false, 0.0, 0.0, 0.0, 0.0) }
+            }
+        }
+        oanc = dom.nodes[oan.index()].parent
+    }
+    match obs_clip_rect(ol, ot, or_, ob, eff_rb.0, eff_rb.1, eff_rb.2, eff_rb.3) {
+        .Some((nl, nt, nr, nb)) => (true, nl - off_x, nt - off_y, nr - nl, nb - nt)
+        .None => (false, 0.0, 0.0, 0.0, 0.0)
+    }
+}
+
+priv fn s12_io_target_eligible(vm: web_js.Vm, web: WebState, dom: web_html.Arena, rules: Vec<css.CssRawRule>, root_node: Option<web_html.NodeId>, target: web_html.NodeId) -> bool {
+    if s12_is_display_none_or_disconnected(vm, web, dom, target) { return false }
+    match root_node {
+        .None => true
+        .Some(rn) => match dom_node_type(vm, web, dom, rn) {
+            1 => rn != target && s12_is_shadow_including_ancestor(vm, web, dom, rn, target) && s13_is_in_containing_block_chain(vm, web, dom, rn, target, rules)
+            9 => dom_get_root_node(vm, web, dom, target, true) == rn
+            _ => true
+        }
+    }
+}
+
+priv fn s12_io_compute_rect(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, rules: Vec<css.CssRawRule>, root_node: Option<web_html.NodeId>, target: web_html.NodeId, scroll_margins: Vec<IoMarginVal>, eff_rb: (f64, f64, f64, f64), tx: f64, ty: f64, tw: f64, th: f64) -> (bool, f64, f64, f64, f64) {
+    let .Some(c) = s12_io_clip_target_ancestors(mut vm, mut web, dom, rules, root_node, target, scroll_margins, tx, ty, tw, th) else { return (false, 0.0, 0.0, 0.0, 0.0) }
+    let troot = dom_get_root_node(vm, web, dom, target, true)
+    let other = troot != web_html.ROOT_NODE && match root_node { .None => true, .Some(rn) => dom_get_root_node(vm, web, dom, rn, true) != troot }
+    if other { return s12_io_intersect_cross_doc(mut vm, mut web, dom, rules, root_node, troot, scroll_margins, c, eff_rb) }
+    match obs_clip_rect(c.0, c.1, c.2, c.3, eff_rb.0, eff_rb.1, eff_rb.2, eff_rb.3) { .Some((nl, nt, nr, nb)) => (true, nl, nt, nr - nl, nb - nt), .None => (false, 0.0, 0.0, 0.0, 0.0) }
+}
+
+priv fn s12_io_eval_target(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, rules: Vec<css.CssRawRule>, oi: u64, ti: u64, now: f64, root_node: Option<web_html.NodeId>, root_valid: bool, scroll_margins: Vec<IoMarginVal>, thresholds: Vec<f64>, delay: f64, track_vis: bool, rb: (f64, f64, f64, f64), eff_rb: (f64, f64, f64, f64)) {
+    let rec = web.intersection_observers[oi].targets[ti]
+    if rec.has_previous && delay > 0.0 && (now - rec.last_notify_ms) < delay { return }
+    web.intersection_observers[oi].targets[ti].last_eval_epoch = web.dom_mutation_epoch
+    let target = rec.target
+    if root_node.is_none() && !s13_is_node_in_active_doc(vm, web, target) { return }
+    let target_ok = root_valid && s12_io_target_eligible(vm, web, dom, rules, root_node, target)
+    let (tx, ty, tw, th): (f64, f64, f64, f64) = if target_ok { s12_element_client_rect(mut vm, mut web, dom, target) } else { (0.0, 0.0, 0.0, 0.0) }
+    let (raw_inter, ix, iy, iw, ih): (bool, f64, f64, f64, f64) = if target_ok { s12_io_compute_rect(mut vm, mut web, dom, rules, root_node, target, scroll_margins, eff_rb, tx, ty, tw, th) } else { (false, 0.0, 0.0, 0.0, 0.0) }
+    let (ratio, thresh_idx): (f64, i32) = if !raw_inter { (0.0, 0i32) } else {
+        let area = tw * th
+        let r = if area <= 0.0 || (std.f64.abs(iw - tw) < 1e-3 && std.f64.abs(ih - th) < 1e-3) { 1.0 } else { std.f64.min(1.0, std.f64.max(0.0, (iw * ih) / area)) }
+        let idx: i32 = 0; for thv in thresholds { if thv == 0.0 || r >= thv { idx += 1 } }; (r, idx)
+    }
+    let is_intersecting = thresh_idx > 0
+    let is_visible = track_vis && is_intersecting && s13_io_v2_is_visible(mut vm, mut web, dom, target, rules, tx, ty, tw, th)
+    if rec.has_previous { web.intersection_observers[oi].targets[ti].last_notify_ms = now }
+    if rec.has_previous && rec.prev_is_intersecting == is_intersecting && rec.prev_threshold_idx == thresh_idx && (!track_vis || rec.prev_is_visible == is_visible) { return }
+    web.intersection_observers[oi].targets[ti].has_previous = true
+    web.intersection_observers[oi].targets[ti].prev_is_intersecting = is_intersecting
+    web.intersection_observers[oi].targets[ti].prev_threshold_idx = thresh_idx
+    web.intersection_observers[oi].targets[ti].prev_is_visible = is_visible
+    web.intersection_observers[oi].targets[ti].last_notify_ms = now
+    let ioe_proto = s12_proto_of(vm, "IntersectionObserverEntry")
+    let eoid = vm.heap.alloc_object_with_proto(ioe_proto)
+    let rbo = if target_ok { s12_make_dom_rect(mut vm, mut web, rb.0, rb.1, rb.2, rb.3, false) } else { s12_make_dom_rect(mut vm, mut web, 0.0, 0.0, 0.0, 0.0, false) }
+    let bcr = s12_make_dom_rect(mut vm, mut web, tx, ty, tw, th, false)
+    let ir = s12_make_dom_rect(mut vm, mut web, ix, iy, iw, ih, false)
+    dom_set_props(mut vm.heap, eoid, [
+        ("\0io_time", .Number(now)), ("\0io_rootBounds", .Object(rbo)), ("\0io_boundingClientRect", .Object(bcr)),
+        ("\0io_intersectionRect", .Object(ir)), ("\0io_isIntersecting", .Bool(is_intersecting)),
+        ("\0io_isVisible", .Bool(is_visible)), ("\0io_intersectionRatio", .Number(ratio)), ("\0io_target", dom_node_value(target)),
+    ])
+    web.intersection_observers[oi].queued_entries.push(eoid)
+    if !web.intersection_observers[oi].delivery_queued { web.intersection_observers[oi].delivery_queued = true; vm.enqueue_host_microtask(HOST_MICROTASK_INTERSECTION_OBSERVER, oi.to_u32()) }
+}
+
+priv fn s12_update_intersection_observers(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool) -> () {
+    if !has_dom || web.intersection_observers.is_empty() { return }
+    s13_sync_css_animations_lifecycle(mut vm, mut web, dom)
+    let (now, rules, any_active) = (s12_now_ms(mut vm, mut web), collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE), false)
+    for oi in 0..web.intersection_observers.len() {
+        if !web.intersection_observers[oi].alive || web.intersection_observers[oi].targets.is_empty() { continue }
+        any_active = true
+        let (root_node, rm, sm, thresholds, delay, track_vis) = (web.intersection_observers[oi].root_node, web.intersection_observers[oi].root_margins.clone(), web.intersection_observers[oi].scroll_margins.clone(), web.intersection_observers[oi].thresholds.clone(), web.intersection_observers[oi].delay, web.intersection_observers[oi].track_visibility)
+        let (rx0, ry0, rw, rh, root_valid) = s12_io_compute_root_rect(mut vm, mut web, dom, rules, root_node)
+        let (rb_l, rb_t, rb_r, rb_b) = (rx0 - s12_resolve_io_margin(rm[3], rw), ry0 - s12_resolve_io_margin(rm[0], rh), rx0 + rw + s12_resolve_io_margin(rm[1], rw), ry0 + rh + s12_resolve_io_margin(rm[2], rh))
+        if rb_l > rb_r && (rb_l - rb_r) < 1e-6 { let m = (rb_l + rb_r) * 0.5; rb_l = m; rb_r = m }
+        if rb_t > rb_b && (rb_t - rb_b) < 1e-6 { let m = (rb_t + rb_b) * 0.5; rb_t = m; rb_b = m }
+        let rb = (rb_l, rb_t, std.f64.max(0.0, rb_r - rb_l), std.f64.max(0.0, rb_b - rb_t))
+        let eff_rb = if root_node.is_none() { (rb_l - s12_resolve_io_margin(sm[3], rw), rb_t - s12_resolve_io_margin(sm[0], rh), rb_r + s12_resolve_io_margin(sm[1], rw), rb_b + s12_resolve_io_margin(sm[2], rh)) } else { (rb_l, rb_t, rb_r, rb_b) }
+        for ti in 0..web.intersection_observers[oi].targets.len() { s12_io_eval_target(mut vm, mut web, dom, rules, oi, ti, now, root_node, root_valid, sm, thresholds, delay, track_vis, rb, eff_rb) }
+    }
+    if any_active && vm.heap.get_own_prop(vm.global_obj, "\0s13_active_anims") is .Some(.Array(aid)) {
+        for ai in 0..vm.heap.array_len(aid) {
+            let .Object(aoid) = vm.heap.array_get(aid, ai) else { continue }
+            if heap_own_str_or(vm.heap, aoid, "\0anim_playstate", "idle") != "running" { continue }
+            let (dur, ws, bct) = (heap_own_num(vm.heap, aoid, "\0anim_dur", 0.0), heap_own_num(vm.heap, aoid, "\0anim_wall_start", vm.now_ms.to_f64()), heap_own_num(vm.heap, aoid, "\0anim_base_ct", 0.0))
+            if dur > 0.0 && bct + std.f64.max(0.0, vm.now_ms.to_f64() - ws) < dur { s12_io_schedule_delay_timer(mut vm, mut web, 100); return }
+        }
+    }
+}
+
+priv fn s12_io_schedule_delay_timer(mut vm: web_js.Vm, mut web: WebState, delay_ms: u64) {
+    let fire_at = vm.now_ms + delay_ms
+    if for t in web.timers { if !t.cancelled && t.fire_at_ms >= fire_at && t.fire_at_ms <= fire_at + 16 { break true } } else { false } { return }
+    let _ = web_queue_timer(mut web, vm.heap.alloc_native_fn_meta(NAT_CONSOLE_NOOP, "", 1, false), delay_ms, fire_at)
+}
+
+priv fn s12_deliver_intersection_observer(mut vm: web_js.Vm, mut web: WebState, obs_id: u32, mut dom: web_html.Arena, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let idx = obs_id.to_u64()
+    if idx >= web.intersection_observers.len() || !web.intersection_observers[idx].alive { return }
+    web.intersection_observers[idx].delivery_queued = false
+    if web.intersection_observers[idx].queued_entries.is_empty() { return }
+    let recs = std.mem.take(mut web.intersection_observers[idx].queued_entries)
+    let (cb, obs_obj, arr_id, saved_ss) = (web.intersection_observers[idx].callback, web.intersection_observers[idx].observer_obj, obs_objs_to_arr(mut vm, recs), dom.scroll_states.clone())
+    let res = try dom_invoke_value(mut vm, mut web, mut dom, cb, .Object(obs_obj), [.Array(arr_id), .Object(obs_obj)])
+    if has_dom {
+        let changed_ss: Vec<(u32, f64, f64, f64, f64)> = []
+        for sk in dom.scroll_states.keys_view() {
+            if dom.scroll_states.lookup(sk) is .Some(nv) {
+                let ov = saved_ss.lookup(sk) ?? (0.0, 0.0, 0.0, 0.0)
+                if std.f64.abs(nv.0 - ov.0) > 1e-6 || std.f64.abs(nv.1 - ov.1) > 1e-6 { changed_ss.push((sk, nv.0, nv.1, nv.2, nv.3)) }
+            }
+        }
+        if !changed_ss.is_empty() {
+            let pend = dom_ensure_own_obj(mut vm.heap, vm.global_obj, "\0s20_pending_scroll_snap", false)
+            for (sk, sx, sy, dx, dy) in changed_ss {
+                let rec = vm.heap.alloc_object_with_proto(.None)
+                dom_set_props(mut vm.heap, rec, [("sx", .Number(sx)), ("sy", .Number(sy)), ("dx", .Number(dx)), ("dy", .Number(dy))])
+                vm.heap.set_prop(pend, "$sk", .Object(rec))
+                if saved_ss.lookup(sk) is .Some(ov) { dom.scroll_states.insert(sk, ov) } else { let _ = dom.scroll_states.remove(sk) }
+            }
+            web.dom_mutation_epoch += 1
+        }
+    }
+    match move res {
+        .Ok(_) => {}
+        .Err(.JsThrow(thrown)) => report_uncaught_error_in_realm(mut vm, mut web, s14_value_realm_global(vm, web, cb), thrown, mut dom, has_dom)
+        .Err(.VmError(e)) => fail web_js.ExecError.VmError(e)
+    }
+    if idx < web.intersection_observers.len() && web.intersection_observers[idx].alive && !web.intersection_observers[idx].targets.is_empty() {
+        let d = web.intersection_observers[idx].delay
+        if d > 0.0 { s12_io_schedule_delay_timer(mut vm, mut web, d.to_u64() + 1) } else { s12_ro_schedule_frame(mut vm, mut web) }
+    }
+}
+
+// --- ResizeObserver ---
+
+priv fn s12_ro_schedule_frame(mut vm: web_js.Vm, mut web: WebState) {
+    if !web_has_pending_raf(web) {
+        let id = web.next_raf_id; web.next_raf_id += 1
+        web.raf_tasks.push(RafTask { id, callback: .Function(vm.heap.alloc_native_fn_meta(NAT_CONSOLE_NOOP, "", 1, false)) })
+    }
+}
+
+priv fn s12_ro_multicol_block_limit(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, rules: Vec<css.CssRawRule>, is_vert: bool) -> Option<f64> {
+    let cur = obs_parent_of(dom, nid)
+    for _ in 0..64 {
+        let .Some(an) = cur else { break }
+        if obs_is_el(dom, an) {
+            let (cw_s, cc_s) = (geom_css_lw(vm, web, dom, an, "column-width", rules), geom_css_lw(vm, web, dom, an, "column-count", rules))
+            if (!cw_s.is_empty() && cw_s != "auto" && (s13_parse_f64_prefix(cw_s) ?? 0.0) > 0.0) || (!cc_s.is_empty() && cc_s != "auto" && (s13_parse_f64_prefix(cc_s) ?? 0.0) > 1.0) {
+                let am = dom_compute_element_metrics_mut(mut vm, mut web, dom, an)
+                if css.css_parse_number_and_unit(compute_element_css_prop_inner(vm, web, dom, an, .None, if is_vert { "width" } else { "height" }, rules, 0)) is .Some((nv, "px")) && nv > 0.0 { return .Some(nv) }
+                let fb = if is_vert { am.client_width.to_f64() } else { am.client_height.to_f64() }
+                if fb > 0.0 { return .Some(fb) }
+            }
+        }
+        cur = obs_parent_of(dom, an)
+    }
+    .None
+}
+
+priv fn s12_ro_build_fragments(inline_sz: f64, block_sz: f64, col_limit: Option<f64>) -> Vec<(f64, f64)> {
+    let frags: Vec<(f64, f64)> = []
+    if col_limit is .Some(lim) && lim > 0.0 && block_sz > lim + 0.001 {
+        let rem = block_sz
+        for _ in 0..64 { if rem <= 0.001 { break }; let fb = std.f64.min(rem, lim); frags.push((inline_sz, fb)); rem -= fb }
+        if !frags.is_empty() { return frags }
+    }
+    frags.push((inline_sz, block_sz))
+    frags
+}
+
+priv fn s12_ro_has_auto_overflow(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, m: layout.ElementBoxMetrics, vertical: bool) -> bool {
+    if if vertical { m.scroll_height > m.client_height + 0.5f32 } else { m.scroll_width > m.client_width + 0.5f32 } { return true }
+    let container_end = if vertical { m.y.to_f64() + m.client_top.to_f64() + m.client_height.to_f64() } else { m.x.to_f64() + m.client_left.to_f64() + m.client_width.to_f64() }
+    for kid in dom.children_ids(nid) {
+        if !obs_is_el(dom, kid) { continue }
+        let km = dom_compute_element_metrics_mut(mut vm, mut web, dom, kid)
+        if (if vertical { km.y.to_f64() + km.height.to_f64() } else { km.x.to_f64() + km.width.to_f64() }) > container_end + 0.5 { return true }
+    }
+    false
+}
+
+priv fn s12_ro_css_px(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, prop: str, rules: Vec<css.CssRawRule>) -> f64 {
+    match css.css_parse_number_and_unit(compute_element_css_prop_inner(vm, web, dom, nid, .None, prop, rules, 0)) { .Some((n, "px")) => n, _ => 0.0 }
+}
+
+priv fn s12_ro_zoom_axis(raw_s: str, parent_dim: f32, z: f64, is_bb: bool, pad_sum: f64, mut c: f64, mut b: f64) {
+    if raw_s.ends_with("%") && parent_dim > 0.0 && s13_parse_f64_prefix(raw_s) is .Some(pct) {
+        let raw = (parent_dim.to_f64() * pct / 100.0) / z
+        if is_bb { b = raw; c = std.f64.max(0.0, raw - pad_sum) } else { c = raw; b = raw + pad_sum }
+    }
+}
+
+priv fn s12_ro_adjust_zoom_and_overflow(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, rules: Vec<css.CssRawRule>, m: layout.ElementBoxMetrics, z: f64, pl: f64, pr: f64, pt: f64, pb: f64, mut cw: f64, mut ch: f64, mut bw: f64, mut bh: f64) {
+    let (ov_s, ovx_s, ovy_s) = (geom_css_lw(vm, web, dom, nid, "overflow", rules), geom_css_lw(vm, web, dom, nid, "overflow-x", rules), geom_css_lw(vm, web, dom, nid, "overflow-y", rules))
+    if (ovy_s == "auto" || (ovy_s.is_empty() && ov_s == "auto")) && s12_ro_has_auto_overflow(mut vm, mut web, dom, nid, m, true) { cw = std.f64.max(0.0, cw - 15.0) }
+    if (ovx_s == "auto" || (ovx_s.is_empty() && ov_s == "auto")) && s12_ro_has_auto_overflow(mut vm, mut web, dom, nid, m, false) { ch = std.f64.max(0.0, ch - 15.0) }
+    if z > 0.0 && std.f64.abs(z - 1.0) > 1e-6 && obs_parent_of(dom, nid) is .Some(pnid) && pnid.index() < dom.nodes.len() {
+        let cmap_z = css.css_collect_element_cascaded_map(dom, nid, .None, rules)
+        let is_bb = geom_css_lw(vm, web, dom, nid, "box-sizing", rules) == "border-box"
+        let pm = dom_compute_element_metrics_mut(mut vm, mut web, dom, pnid)
+        s12_ro_zoom_axis((cmap_z.lookup("width") ?? "").trim(), pm.client_width, z, is_bb, pl + pr, mut cw, mut bw)
+        s12_ro_zoom_axis((cmap_z.lookup("height") ?? "").trim(), pm.client_height, z, is_bb, pt + pb, mut ch, mut bh)
+    }
+}
+
+priv fn s12_compute_ro_box_metrics(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, has_dom: bool) -> (f64, f64, f64, f64, f64, f64, f64, bool, Option<f64>) {
+    if !has_dom || nid.index() >= dom.nodes.len() || s12_is_display_none_or_disconnected(vm, web, dom, nid) { return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, false, .None) }
+    let rules = collect_document_css_rules_for_root(vm, web, dom, dom_get_root_node(vm, web, dom, nid, true))
+    let (is_vert, z) = (s13_is_vertical_writing_mode(vm, web, dom, nid, rules), s12_element_zoom(vm, web, dom, nid))
+    if s13_is_non_replaced_inline(vm, web, dom, nid, rules) { return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, z, is_vert, .None) }
+    if s13_svg_local_bbox(vm, web, dom, nid, 0) is .Some((_, _, sw0, sh0)) {
+        let (sw, sh) = (sw0, sh0)
+        if dom.tag_of(nid) == .Some("svg") {
+            let cmap_svg = css.css_collect_element_cascaded_map(dom, nid, .None, rules)
+            if cmap_svg.lookup("width") is .Some(ws) && css.css_parse_number_and_unit(ws.trim()) is .Some((wn, "px")) { sw = wn }
+            if cmap_svg.lookup("height") is .Some(hs) && css.css_parse_number_and_unit(hs.trim()) is .Some((hn, "px")) { sh = hn }
+        }
+        return (0.0, 0.0, sw, sh, sw, sh, z, is_vert, .None)
+    }
+    let m = dom_compute_element_metrics_mut(mut vm, mut web, dom, nid)
+    let zd = if z > 0.0 && std.f64.abs(z - 1.0) > 1e-6 { z } else { 1.0 }
+    let (bw, bh, clw, clh) = (m.offset_width.to_f64() / zd, m.offset_height.to_f64() / zd, m.client_width.to_f64() / zd, m.client_height.to_f64() / zd)
+    if zd != 1.0 {
+        let blr = s12_ro_css_px(vm, web, dom, nid, "border-left-width", rules) + s12_ro_css_px(vm, web, dom, nid, "border-right-width", rules)
+        let btb = s12_ro_css_px(vm, web, dom, nid, "border-top-width", rules) + s12_ro_css_px(vm, web, dom, nid, "border-bottom-width", rules)
+        if blr > 0.0 && std.f64.abs((m.offset_width.to_f64() - m.client_width.to_f64()) - blr) < 1.0 { clw = std.f64.max(0.0, bw - blr) }
+        if btb > 0.0 && std.f64.abs((m.offset_height.to_f64() - m.client_height.to_f64()) - btb) < 1.0 { clh = std.f64.max(0.0, bh - btb) }
+    }
+    let (pl, pr) = (s12_ro_css_px(vm, web, dom, nid, "padding-left", rules), s12_ro_css_px(vm, web, dom, nid, "padding-right", rules))
+    let (pt, pb) = (s12_ro_css_px(vm, web, dom, nid, "padding-top", rules), s12_ro_css_px(vm, web, dom, nid, "padding-bottom", rules))
+    let (cw, ch) = (std.f64.max(0.0, clw - pl - pr), std.f64.max(0.0, clh - pt - pb))
+    s12_ro_adjust_zoom_and_overflow(mut vm, mut web, dom, nid, rules, m, z, pl, pr, pt, pb, mut cw, mut ch, mut bw, mut bh)
+    if (bw == 0.0 || bh == 0.0) && dom.get_element_attr(nid, "style").is_none() {
+        let aw = (try std.num.parse_f64((dom.get_element_attr(nid, "width") ?? "").trim())).ok() ?? 0.0
+        let ah = (try std.num.parse_f64((dom.get_element_attr(nid, "height") ?? "").trim())).ok() ?? 0.0
+        if aw > 0.0 || ah > 0.0 { return (0.0, 0.0, aw, ah, aw, ah, z, is_vert, .None) }
+    }
+    (pl, pt, cw, ch, bw, bh, z, is_vert, s12_ro_multicol_block_limit(mut vm, mut web, dom, nid, rules, is_vert))
+}
+
+priv fn s12_make_ro_size(mut vm: web_js.Vm, mut web: WebState, inline_sz: f64, block_sz: f64) -> web_js.ObjId {
+    let oid = vm.heap.alloc_object_with_proto(s12_proto_of(vm, "ResizeObserverSize"))
+    dom_set_props(mut vm.heap, oid, [("inlineSize", .Number(inline_sz)), ("blockSize", .Number(block_sz))])
+    oid
+}
+
+priv fn s12_resize_observer_observe(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let .Some(idx) = receiver_ro_index(vm, web, receiver) else { fail webapi_idl_type_error(mut vm, "Illegal invocation on ResizeObserver") }
+    let nid = s12_require_elem_arg(mut vm, web, dom, has_dom, args, "ResizeObserver.observe", true)?
+    let box_opt = "content-box"
+    if args.len() >= 2 && !(args[1] is .Undefined) && !(args[1] is .Null) {
+        if !(args[1] is .Object(_)) && !(args[1] is .Proxy(_)) { fail webapi_idl_type_error(mut vm, "ResizeObserverOptions must be an object") }
+        if s12_dict_opt(mut vm, mut web, args[1], "box", mut dom)? is .Some(bv) {
+            let bs = dom_to_string_vm(mut vm, mut web, mut dom, bv)?
+            if bs != "content-box" && bs != "border-box" && bs != "device-pixel-content-box" { fail webapi_idl_type_error(mut vm, "Invalid ResizeObserverBoxOptions value '$bs'") }
+            box_opt = bs
+        }
+    }
+    for existing in web.resize_observers[idx].targets { if existing.target == nid && existing.box_opt == box_opt { return .Undefined } }
+    let kept: Vec<ResizeTargetState> = []
+    for t in web.resize_observers[idx].targets { if t.target != nid { kept.push(t.clone()) } }
+    kept.push(ResizeTargetState { target: nid, box_opt })
+    web.resize_observers[idx].targets = move kept
+    if !web.resize_observers[idx].delivery_queued { web.resize_observers[idx].delivery_queued = true; vm.enqueue_host_microtask(HOST_MICROTASK_RESIZE_OBSERVER, idx.to_u32()) }
+    s12_ro_schedule_frame(mut vm, mut web)
+    .Undefined
+}
+
+priv fn s12_resize_observer_unobserve(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value, args: Vec<web_js.Value>) -> web_js.Value fails { web_js.ExecError } {
+    let .Some(idx) = receiver_ro_index(vm, web, receiver) else { fail webapi_idl_type_error(mut vm, "Illegal invocation on ResizeObserver") }
+    webapi_idl_require_args(mut vm, args, 1, "ResizeObserver.unobserve")?
+    let .Some(nid) = js_value_to_dom_node(vm, web, args[0]) else { fail webapi_idl_type_error(mut vm, "ResizeObserver.unobserve target must be an Element") }
+    let kept: Vec<ResizeTargetState> = []
+    for t in web.resize_observers[idx].targets { if t.target != nid { kept.push(t.clone()) } }
+    web.resize_observers[idx].targets = move kept
+    .Undefined
+}
+
+priv fn s12_resize_observer_disconnect(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+    let .Some(idx) = receiver_ro_index(vm, web, receiver) else { fail webapi_idl_type_error(mut vm, "Illegal invocation on ResizeObserver") }
+    web.resize_observers[idx].targets.clear()
+    web.resize_observers[idx].delivery_queued = false
+    .Undefined
+}
+
+priv struct RoActiveObs {
+    target: web_html.NodeId, depth: u32, pl: f64, pt: f64, cw: f64, ch: f64, bw: f64, bh: f64, z: f64
+    is_vert: bool, col_lim: Option<f64>, ci: f64, cb: f64, bi: f64, bb: f64, dpi: f64, dpb: f64, frag_count: u32
+}
+
+priv fn s12_ro_node_depth(vm: web_js.Vm, web: WebState, dom: web_html.Arena, target: web_html.NodeId) -> u32 {
+    let (d, cur): (u32, Option<web_html.NodeId>) = (0, .Some(target))
+    for _ in 0..256 {
+        let .Some(cn) = cur else { break }
+        if cn.index() >= dom.nodes.len() { break }
+        let nxt = if dom_is_shadow_root_in(vm, web, dom, cn) { dom_shadow_host_of(vm, web, dom, cn) } else { dom.nodes[cn.index()].parent }
+        if nxt.is_some() { d += 1 }; cur = nxt
+    }
+    d
+}
+
+priv fn s12_ro_gather_observer_active(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, has_dom: bool, dpr: f64, depth_limit: i32, oi: u64, mut has_skipped: bool) -> Vec<RoActiveObs> {
+    let active_list: Vec<RoActiveObs> = []
+    for ti in 0..web.resize_observers[oi].targets.len() {
+        let st = web.resize_observers[oi].targets[ti].clone()
+        let (pl, pt, cw, ch, bw, bh, z, is_vert, col_lim) = s12_compute_ro_box_metrics(mut vm, mut web, dom, st.target, has_dom)
+        let (ci, cb, bi, bb) = if is_vert { (ch, cw, bh, bw) } else { (cw, ch, bw, bh) }
+        let (dpi, dpb) = (std.f64.round(ci * z * dpr), std.f64.round(cb * z * dpr))
+        let fc = s12_ro_build_fragments(ci, cb, col_lim).len().to_u32()
+        let (a, b, la, lb) = match st.box_opt { "border-box" => (bi, bb, st.last_bw, st.last_bh), "device-pixel-content-box" => (dpi, dpb, st.last_dpw, st.last_dph), _ => (ci, cb, st.last_cw, st.last_ch) }
+        if st.has_reported && fc == st.last_frag_count && std.f64.abs(a - la) <= 0.001 && std.f64.abs(b - lb) <= 0.001 { continue }
+        let d = s12_ro_node_depth(vm, web, dom, st.target)
+        if d.to_i32() > depth_limit { active_list.push(RoActiveObs { target: st.target, depth: d, pl, pt, cw, ch, bw, bh, z, is_vert, col_lim, ci, cb, bi, bb, dpi, dpb, frag_count: fc }) }
+        else { has_skipped = true }
+    }
+    active_list
+}
+
+priv fn s12_ro_gather_active(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, has_dom: bool, dpr: f64, depth_limit: i32, mut has_skipped: bool) -> (Vec<u64>, Vec<Vec<RoActiveObs>>) {
+    let (batches_obs, batches_items): (Vec<u64>, Vec<Vec<RoActiveObs>>) = ([], [])
+    for oi in 0..web.resize_observers.len() {
+        if !web.resize_observers[oi].alive || web.resize_observers[oi].targets.is_empty() { continue }
+        let active_list = s12_ro_gather_observer_active(mut vm, mut web, dom, has_dom, dpr, depth_limit, oi, mut has_skipped)
+        if !active_list.is_empty() { batches_obs.push(oi); batches_items.push(move active_list) }
+    }
+    (batches_obs, batches_items)
+}
+
+priv fn s12_ro_deliver_batch(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool, oi: u64, items: Vec<RoActiveObs>, dpr: f64, mut shallowest: i32) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if oi >= web.resize_observers.len() || !web.resize_observers[oi].alive { return }
+    let entries: Vec<web_js.ObjId> = []
+    for item in items {
+        if item.depth.to_i32() < shallowest { shallowest = item.depth.to_i32() }
+        for ti in 0..web.resize_observers[oi].targets.len() {
+            if web.resize_observers[oi].targets[ti].target == item.target {
+                web.resize_observers[oi].targets[ti].has_reported = true
+                web.resize_observers[oi].targets[ti].last_cw = item.ci; web.resize_observers[oi].targets[ti].last_ch = item.cb
+                web.resize_observers[oi].targets[ti].last_bw = item.bi; web.resize_observers[oi].targets[ti].last_bh = item.bb
+                web.resize_observers[oi].targets[ti].last_dpw = item.dpi; web.resize_observers[oi].targets[ti].last_dph = item.dpb
+                web.resize_observers[oi].targets[ti].last_frag_count = item.frag_count
+                break
+            }
+        }
+        let entry = vm.heap.alloc_object_with_proto(s12_proto_of(vm, "ResizeObserverEntry"))
+        let crect = s12_make_dom_rect(mut vm, mut web, item.pl, item.pt, item.cw, item.ch, false)
+        let scale = item.z * dpr
+        let (cbs, dbs, bbs): (Vec<web_js.Value>, Vec<web_js.Value>, Vec<web_js.Value>) = ([], [], [])
+        for cf in s12_ro_build_fragments(item.ci, item.cb, item.col_lim) {
+            cbs.push(.Object(s12_make_ro_size(mut vm, mut web, cf.0, cf.1)))
+            dbs.push(.Object(s12_make_ro_size(mut vm, mut web, std.f64.round(cf.0 * scale), std.f64.round(cf.1 * scale))))
+        }
+        for bf in s12_ro_build_fragments(item.bi, item.bb, item.col_lim) { bbs.push(.Object(s12_make_ro_size(mut vm, mut web, bf.0, bf.1))) }
+        let (ca, ba, da) = (vm.heap.alloc_array_with(move cbs), vm.heap.alloc_array_with(move bbs), vm.heap.alloc_array_with(move dbs))
+        dom_set_props(mut vm.heap, entry, [("target", dom_node_value(item.target)), ("contentRect", .Object(crect)), ("contentBoxSize", .Array(ca)), ("borderBoxSize", .Array(ba)), ("devicePixelContentBoxSize", .Array(da))])
+        entries.push(entry)
+    }
+    if entries.is_empty() { return }
+    let arr_id = obs_objs_to_arr(mut vm, entries)
+    let ro_cb = web.resize_observers[oi].callback; let ro_obj = web.resize_observers[oi].observer_obj
+    obs_invoke_cb(mut vm, mut web, mut dom, has_dom, ro_cb, ro_obj, arr_id)?
+}
+
+priv fn s12_update_resize_observers(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if !has_dom || web.resize_observers.is_empty() { return }
+    if vm.heap.get_own_prop(vm.global_obj, "\0s20_pending_scroll_snap") is .Some(.Object(pend)) {
+        let pkeys = vm.heap.object_keys(pend)
+        if !pkeys.is_empty() {
+            for pk in pkeys {
+                if (try std.num.parse_u64(pk)).ok() is .Some(sk) && vm.heap.get_own_prop(pend, pk) is .Some(.Object(rec)) {
+                    dom.scroll_states.insert(sk.to_u32(), (heap_own_num(vm.heap, rec, "sx", 0.0), heap_own_num(vm.heap, rec, "sy", 0.0), heap_own_num(vm.heap, rec, "dx", 0.0), heap_own_num(vm.heap, rec, "dy", 0.0)))
+                }
+            }
+            let _ = vm.heap.delete_prop(vm.global_obj, "\0s20_pending_scroll_snap")
+            web.dom_mutation_epoch += 1
+        }
+    }
+    let (depth_limit, has_skipped, dpr) = (-1i32, false, obs_dpr(vm))
+    for _ in 0..64 {
+        has_skipped = false
+        let (batches_obs, batches_items) = s12_ro_gather_active(mut vm, mut web, dom, has_dom, dpr, depth_limit, mut has_skipped)
+        if batches_obs.is_empty() { break }
+        let shallowest: i32 = 0x7FFF_FFFFi32
+        for bi_idx in 0..batches_obs.len() { s12_ro_deliver_batch(mut vm, mut web, mut dom, has_dom, batches_obs[bi_idx], batches_items[bi_idx], dpr, mut shallowest)? }
+        depth_limit = shallowest
+    }
+    if has_skipped {
+        let (msg, go) = (web_js.Value.Str(vm.heap.alloc_str("ResizeObserver loop completed with undelivered notifications.")), vm.global_obj)
+        report_uncaught_error_in_realm(mut vm, mut web, go, msg, mut dom, has_dom)
+        s12_ro_schedule_frame(mut vm, mut web)
+    }
+}
+
+priv fn s12_run_observers_step(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if !has_dom { return }
+    s12_update_resize_observers(mut vm, mut web, mut dom, has_dom)?
+    s12_update_intersection_observers(mut vm, mut web, mut dom, has_dom)
+}
+
+// --- Wave 2 Native Dispatch ---
+
+priv fn call_s12_wave2_native(mut vm: web_js.Vm, mut web: WebState, fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> Option<web_js.Value> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if wave2_rect_and_events(mut vm, mut web, fid, native_id, receiver, args, mut dom)? is .Some(v) { return .Some(v) }
+    if wave2_io_dispatch(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)? is .Some(v) { return .Some(v) }
+    if wave2_el_scroll(mut vm, mut web, native_id, receiver, args, mut dom, has_dom)? is .Some(v) { return .Some(v) }
+    if wave2_ei_dispatch(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)? is .Some(v) { return .Some(v) }
+    if wave2_blob_and_url(mut vm, mut web, native_id, receiver, args, mut dom, has_dom)? is .Some(v) { return .Some(v) }
+    if wave2_ce_ns_move_pi(mut vm, mut web, native_id, receiver, args, mut dom, has_dom)? is .Some(v) { return .Some(v) }
+    if native_id >= NAT_S12_EVH_GET && native_id <= NAT_S12_TIMELINE_CT_GET { return call_s12_wave4_native(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)? }
+    .None
+}
+
+// --- IO v2 Visibility: Gap Decorations, Multicol & Occlusion ---
+
+priv fn s16_parse_rule_width(cmap: css.CascadedProps, axis: str) -> f64 {
+    let (has_visible_style, base_w): (bool, f64) = (false, 0.0)
+    for is_axis in [false, true] {
+        let pfx = if is_axis { "$axis-" } else { "" }
+        if cmap.lookup("${pfx}rule") is .Some(sv) {
+            let low = std.text.ascii_lower_str(sv.trim())
+            if low.contains("none") || low.contains("hidden") { if is_axis { has_visible_style = false; base_w = 0.0 } }
+            else if !low.is_empty() {
+                has_visible_style = true
+                let nums = s13_parse_number_list(s14_strip_paren_funcs(low))
+                if !nums.is_empty() { base_w = nums[0] } else if !is_axis || base_w == 0.0 { base_w = 3.0 }
+            }
+        }
+        if cmap.lookup("${pfx}rule-style") is .Some(stv) { let low = std.text.ascii_lower_str(stv.trim()); has_visible_style = !low.is_empty() && low != "none" && low != "hidden" }
+        if cmap.lookup("${pfx}rule-width") is .Some(wv) && s13_parse_f64_prefix(wv) is .Some(n) { base_w = n }
+    }
+    if has_visible_style && base_w > 0.0 { base_w } else { 0.0 }
+}
+
+priv fn s16_parse_rule_inset(cmap: css.CascadedProps, axis: str, end_kind: str, ref_gap: f64) -> f64 {
+    for k in ["$axis-rule-inset-cap-$end_kind", "$axis-rule-inset-junction-$end_kind", "$axis-rule-inset-edge-$end_kind", "$axis-rule-inset-$end_kind", "$axis-rule-inset", "rule-inset-cap-$end_kind", "rule-inset-junction-$end_kind", "rule-inset-$end_kind", "rule-inset"] {
+        if cmap.lookup(k) is .Some(raw) { let s = raw.trim(); if !s.is_empty() && s13_parse_f64_prefix(s) is .Some(v) { return if s.contains("%") { v * ref_gap / 100.0 } else { v } } }
+    }
+    0.0
+}
+
+priv fn s16_gap_rule_hits(cmap: css.CascadedProps, axis: str, ref_gap: f64, cross_s: f64, cross_len: f64, pos: f64, rw: f64, tx: f64, ty: f64, tr: f64, tb: f64, is_col: bool) -> bool {
+    let (ins_s, ins_e) = (s16_parse_rule_inset(cmap, axis, "start", ref_gap), s16_parse_rule_inset(cmap, axis, "end", ref_gap))
+    if is_col { obs_box_hits(pos - rw * 0.5, cross_s + ins_s, pos + rw * 0.5, cross_s + cross_len - ins_e, tx, ty, tr, tb) }
+    else { obs_box_hits(cross_s + ins_s, pos - rw * 0.5, cross_s + cross_len - ins_e, pos + rw * 0.5, tx, ty, tr, tb) }
+}
+
+priv fn s16_parse_grid_tracks_simple(spec: str) -> Vec<f64> {
+    let (out, low, pos): (Vec<f64>, str, u64) = ([], std.text.ascii_lower_str(spec.trim()), 0)
+    while pos < low.len() {
+        let rem = { let v: view str = low[pos..low.len()]; v.to_owned().trim() }
+        if rem.is_empty() { break }
+        if rem.starts_with("repeat(") {
+            let rp = (try low.find_from("repeat(", pos)).ok() ?? pos
+            let cp = (try low.find_from(")", rp + 7)).ok() ?? low.len()
+            let parts = { let v: view str = low[(rp + 7)..cp]; v.to_owned().split(",") }
+            if parts.len() >= 2 {
+                let (cnt, sz) = ((s13_parse_f64_prefix(parts[0]) ?? 0.0).to_u64(), s13_parse_f64_prefix(parts[1]) ?? 0.0)
+                if cnt > 0 && cnt <= 64 && sz > 0.0 { for _ in 0..cnt { out.push(sz) } }
+            }
+            pos = std.num.min(low.len(), cp + 1)
+        } else {
+            let sp = (try low.find_from(" ", pos)).ok() ?? low.len()
+            let tok = { let v: view str = low[pos..sp]; v.to_owned().trim() }
+            if !tok.is_empty() && s13_parse_f64_prefix(tok) is .Some(sz) && sz > 0.0 { out.push(sz) }
+            pos = std.num.min(low.len(), sp + 1)
+        }
+    }
+    out
+}
+
+priv fn s16_tracks_total(tracks: Vec<f64>, gap: f64, fallback: f64) -> f64 {
+    let tot = 0.0
+    for i in 0..tracks.len() { tot += tracks[i]; if i + 1 < tracks.len() { tot += gap } }
+    if tot > 0.0 { tot } else { fallback }
+}
+
+priv fn s16_gap_grid_occludes(cmap: css.CascadedProps, cx: f64, cy: f64, cw: f64, ch: f64, col_rw: f64, row_rw: f64, col_gap: f64, row_gap: f64, tx: f64, ty: f64, t_right: f64, t_bottom: f64) -> bool {
+    let (row_tracks, col_tracks): (Vec<f64>, Vec<f64>) = ([], [])
+    if cmap.lookup("grid-template") is .Some(gt) { let p = gt.split("/"); if p.len() >= 2 { row_tracks = s16_parse_grid_tracks_simple(p[0]); col_tracks = s16_parse_grid_tracks_simple(p[1]) } }
+    if row_tracks.is_empty() && cmap.lookup("grid-template-rows") is .Some(g) { row_tracks = s16_parse_grid_tracks_simple(g) }
+    if col_tracks.is_empty() && cmap.lookup("grid-template-columns") is .Some(g) { col_tracks = s16_parse_grid_tracks_simple(g) }
+    let (grid_w, grid_h) = (s16_tracks_total(col_tracks, col_gap, cw), s16_tracks_total(row_tracks, row_gap, ch))
+    if col_rw > 0.0 && col_tracks.len() >= 2 {
+        let cur = cx
+        for i in 0..(col_tracks.len() - 1) { cur += col_tracks[i]; if s16_gap_rule_hits(cmap, "column", row_gap, cy, grid_h, cur + col_gap * 0.5, col_rw, tx, ty, t_right, t_bottom, true) { return true }; cur += col_gap }
+    }
+    if row_rw > 0.0 && row_tracks.len() >= 2 {
+        let cur = cy
+        for i in 0..(row_tracks.len() - 1) { cur += row_tracks[i]; if s16_gap_rule_hits(cmap, "row", col_gap, cx, grid_w, cur + row_gap * 0.5, row_rw, tx, ty, t_right, t_bottom, false) { return true }; cur += row_gap }
+    }
+    false
+}
+
+priv fn s16_gap_max_merged_flex_gap(line_items: Vec<Vec<(f64, f64)>>, li: u64, col_gap: f64) -> f64 {
+    let gaps: Vec<(f64, f64)> = []
+    for lidx in [li, li + 1] {
+        let row_its = line_items[lidx]
+        for k in 0..(if row_its.len() >= 2 { row_its.len() - 1 } else { 0u64 }) { if row_its[k + 1].0 > row_its[k].1 { gaps.push((row_its[k].1, row_its[k + 1].0)) } }
+    }
+    if gaps.is_empty() { return col_gap }
+    for a in 1..gaps.len() { let (key, b) = (gaps[a], a); while b > 0 && gaps[b - 1].0 > key.0 { gaps[b] = gaps[b - 1]; b -= 1 }; gaps[b] = key }
+    let (max_m, ms, me) = (col_gap, gaps[0].0, gaps[0].1)
+    for gi in 1..gaps.len() {
+        if gaps[gi].0 <= me + 0.001 { me = std.f64.max(me, gaps[gi].1) } else { max_m = std.f64.max(max_m, me - ms); ms = gaps[gi].0; me = gaps[gi].1 }
+    }
+    std.f64.max(max_m, me - ms)
+}
+
+priv fn s16_gap_flex_occludes(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, cand: web_html.NodeId, rules: Vec<css.CssRawRule>, cmap: css.CascadedProps, cx: f64, cy: f64, cw: f64, row_rw: f64, col_gap: f64, row_gap: f64, tx: f64, ty: f64, t_right: f64, t_bottom: f64) -> bool {
+    if row_rw <= 0.0 { return false }
+    let fdir = geom_css_lw(vm, web, dom, cand, "flex-direction", rules)
+    let items: Vec<(f64, f64, f64, f64, f64, f64)> = []
+    for kid in dom.children_ids(cand) {
+        if !obs_is_el(dom, kid) { continue }
+        let (kx, ky, kw, kh) = s12_element_client_rect(mut vm, mut web, dom, kid)
+        let kcmap = css.css_collect_element_cascaded_map(dom, kid, .None, rules)
+        items.push((kx, ky, kw, kh, s13_parse_f64_prefix(kcmap.lookup("margin-top") ?? "") ?? 0.0, s13_parse_f64_prefix(kcmap.lookup("margin-bottom") ?? "") ?? 0.0))
+    }
+    if items.len() < 2 { return false }
+    if fdir == "column" || fdir == "column-reverse" {
+        let y_cursor = cy
+        for i in 0..(items.len() - 1) {
+            let end_y = y_cursor + items[i].4 + items[i].3 + items[i].5
+            if s16_gap_rule_hits(cmap, "row", col_gap, cx, cw, end_y + row_gap * 0.5, row_rw, tx, ty, t_right, t_bottom, false) { return true }
+            y_cursor = end_y + row_gap
+        }
+        return false
+    }
+    let (line_ys, line_max_b, line_items): (Vec<f64>, Vec<f64>, Vec<Vec<(f64, f64)>>) = ([], [], [])
+    for (kx, ky, kw, kh, _, _) in items {
+        let found: Option<u64> = for li in 0..line_ys.len() { if std.f64.abs(line_ys[li] - ky) < 2.0 { break .Some(li) } } else { .None }
+        match found {
+            .Some(li) => { line_max_b[li] = std.f64.max(line_max_b[li], ky + kh); line_items[li].push((kx, kx + kw)) }
+            .None => { line_ys.push(ky); line_max_b.push(ky + kh); line_items.push([(kx, kx + kw)]) }
+        }
+    }
+    if line_ys.len() < 2 { return false }
+    for li in 0..(line_ys.len() - 1) {
+        let mg = s16_gap_max_merged_flex_gap(line_items, li, col_gap)
+        if s16_gap_rule_hits(cmap, "row", mg, cx, cw, (line_max_b[li] + line_ys[li + 1]) * 0.5, row_rw, tx, ty, t_right, t_bottom, false) { return true }
+    }
+    false
+}
+
+priv fn s16_io_v2_gap_decorations_occludes(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, cand: web_html.NodeId, rules: Vec<css.CssRawRule>, tx: f64, ty: f64, t_right: f64, t_bottom: f64) -> bool {
+    let cmap = css.css_collect_element_cascaded_map(dom, cand, .None, rules)
+    let disp = geom_css_lw(vm, web, dom, cand, "display", rules)
+    let is_grid = disp == "grid" || disp == "inline-grid"
+    if !is_grid && disp != "flex" && disp != "inline-flex" { return false }
+    let (col_rw, row_rw) = (s16_parse_rule_width(cmap, "column"), s16_parse_rule_width(cmap, "row"))
+    if col_rw <= 0.0 && row_rw <= 0.0 { return false }
+    let (cx, cy, cw, ch) = s12_element_client_rect(mut vm, mut web, dom, cand)
+    let gap_base = if cmap.lookup("gap") is .Some(gv) { s13_parse_number_list(gv) } else { [] }
+    let row_gap = if cmap.lookup("row-gap") is .Some(rgv) { s13_parse_f64_prefix(rgv) ?? 0.0 } else if !gap_base.is_empty() { gap_base[0] } else { 0.0 }
+    let col_gap = if cmap.lookup("column-gap") is .Some(cgv) { s13_parse_f64_prefix(cgv) ?? 0.0 } else if gap_base.len() >= 2 { gap_base[1] } else if !gap_base.is_empty() { gap_base[0] } else { 0.0 }
+    if is_grid { s16_gap_grid_occludes(cmap, cx, cy, cw, ch, col_rw, row_rw, col_gap, row_gap, tx, ty, t_right, t_bottom) }
+    else { s16_gap_flex_occludes(mut vm, mut web, dom, cand, rules, cmap, cx, cy, cw, row_rw, col_gap, row_gap, tx, ty, t_right, t_bottom) }
+}
+
+priv fn s16_has_col_break_after(dom: web_html.Arena, nid: web_html.NodeId, rules: Vec<css.CssRawRule>) -> bool {
+    if !obs_is_el(dom, nid) { return false }
+    let ba = std.text.ascii_lower_str((css.css_collect_element_cascaded_map(dom, nid, .None, rules).lookup("break-after") ?? "").trim())
+    ba == "column" || ba == "always"
+}
+
+priv fn s16_io_v2_find_multicol_anc(dom: web_html.Arena, cand: web_html.NodeId, rules: Vec<css.CssRawRule>) -> Option<(web_html.NodeId, u64)> {
+    let cur = obs_parent_of(dom, cand)
+    for _ in 0..16 {
+        let .Some(an) = cur else { break }
+        cur = obs_parent_of(dom, an)
+        if !obs_is_el(dom, an) { continue }
+        let acmap = css.css_collect_element_cascaded_map(dom, an, .None, rules)
+        let cols_s = acmap.lookup("columns") ?? acmap.lookup("column-count") ?? ""
+        if cols_s.is_empty() || cols_s == "auto" { continue }
+        let nums = s13_parse_number_list(cols_s)
+        if !nums.is_empty() && nums[0] >= 2.0 { return .Some((an, nums[0].to_u64())) }
+    }
+    .None
+}
+
+priv fn s16_io_v2_col_frag(mc_x: f64, mc_y: f64, col_w: f64, col_h: f64, idx: u64, is_vert: bool) -> (f64, f64, f64, f64) {
+    if is_vert { (mc_x, mc_y + idx.to_f64() * col_h, col_w, col_h) }
+    else { (mc_x + idx.to_f64() * col_w, mc_y, col_w, col_h) }
+}
+
+priv fn s16_io_v2_prev_col_breaks(dom: web_html.Arena, cand: web_html.NodeId, rules: Vec<css.CssRawRule>) -> u64 {
+    let .Some(pn) = obs_parent_of(dom, cand) else { return 0 }
+    let col_idx: u64 = 0
+    for sib in dom.children_ids(pn) {
+        if sib == cand { break }
+        if s16_has_col_break_after(dom, sib, rules) { col_idx += 1 }
+    }
+    col_idx
+}
+
+priv fn s16_io_v2_multicol_frags(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, cand: web_html.NodeId, rules: Vec<css.CssRawRule>) -> Option<Vec<(f64, f64, f64, f64)>> {
+    let .Some((mc_nid, ncols)) = s16_io_v2_find_multicol_anc(dom, cand, rules) else { return .None }
+    let (mc_x, mc_y, mc_w, mc_h) = s12_element_client_rect(mut vm, mut web, dom, mc_nid)
+    if mc_w <= 0.0 || mc_h <= 0.0 { return .None }
+    let is_vert = s13_is_vertical_writing_mode(vm, web, dom, mc_nid, rules)
+    let (col_w, col_h) = if is_vert { (mc_w, mc_h / ncols.to_f64()) } else { (mc_w / ncols.to_f64(), mc_h) }
+    let child_breaks: u64 = 0
+    for ck in dom.children_ids(cand) { if s16_has_col_break_after(dom, ck, rules) { child_breaks += 1 } }
+    let frags: Vec<(f64, f64, f64, f64)> = []
+    if child_breaks > 0 {
+        for ci in 0..std.num.min(ncols, child_breaks + 1) { frags.push(s16_io_v2_col_frag(mc_x, mc_y, col_w, col_h, ci, is_vert)) }
+        return .Some(frags)
+    }
+    let col_idx = std.num.min(s16_io_v2_prev_col_breaks(dom, cand, rules), ncols - 1)
+    frags.push(s16_io_v2_col_frag(mc_x, mc_y, col_w, col_h, col_idx, is_vert))
+    .Some(frags)
+}
+
+@derive(Copy)
+priv struct IoV2DocFlags { has_cv: bool = false, has_z: bool = false, has_p3d: bool = false, has_fl: bool = false, has_multicol: bool = false, has_gap_rule: bool = false, has_disp_none: bool = false }
+
+priv fn s13_io_v2_scan_doc_flags(dom: web_html.Arena, rules: Vec<css.CssRawRule>, order: Vec<web_html.NodeId>) -> IoV2DocFlags {
+    let f = IoV2DocFlags {}
+    for r in rules {
+        if std.text.ascii_lower_str(r.selector).contains("first-line") { f.has_fl = true }
+        for (dk, dv, _) in r.decls {
+            match dk {
+                "content-visibility" => f.has_cv = true, "z-index" => f.has_z = true, "transform-style" => f.has_p3d = true
+                "columns" | "column-count" => f.has_multicol = true
+                "rule" | "column-rule" | "row-rule" | "column-rule-width" | "row-rule-width" => f.has_gap_rule = true
+                "display" if std.text.ascii_lower_str(dv.trim()) == "none" => f.has_disp_none = true
+                _ => {}
+            }
+        }
+    }
+    for n_ord in order {
+        if n_ord.index() >= dom.nodes.len() { continue }
+        let .Element(oel) = dom.nodes[n_ord.index()].kind else { continue }
+        let .Some(st_s) = oel.attr("style") else { continue }
+        let low = std.text.ascii_lower_str(st_s)
+        if low.contains("content-visibility") { f.has_cv = true }
+        if low.contains("z-index") { f.has_z = true }
+        if low.contains("transform-style") { f.has_p3d = true }
+        if low.contains("column") { f.has_multicol = true }
+        if low.contains("rule") { f.has_gap_rule = true }
+        if low.contains("display") { f.has_disp_none = true }
+    }
+    f
+}
+
+priv fn s13_io_v2_cand_invisible(vm: web_js.Vm, web: WebState, dom: web_html.Arena, cand: web_html.NodeId, rules: Vec<css.CssRawRule>, f: IoV2DocFlags) -> bool {
+    if f.has_disp_none && s16_is_display_none_fast(vm, web, dom, cand, rules) { return true }
+    let cvis = compute_element_css_prop_inner(vm, web, dom, cand, .None, "visibility", rules, 0)
+    if cvis == "hidden" || cvis == "collapse" || obs_css_f64(vm, web, dom, cand, "opacity", rules, 1.0) <= 0.0 { return true }
+    let walk = obs_parent_of(dom, cand)
+    for _ in 0..64 {
+        let .Some(an) = walk else { break }
+        if obs_is_el(dom, an) {
+            if f.has_cv && geom_css_lw(vm, web, dom, an, "content-visibility", rules) == "hidden" { return true }
+            if obs_css_f64(vm, web, dom, an, "opacity", rules, 1.0) <= 0.0 { return true }
+        }
+        walk = obs_parent_of(dom, an)
+    }
+    false
+}
+
+priv fn s13_io_v2_cand_in_front(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, cand: web_html.NodeId, rules: Vec<css.CssRawRule>, f: IoV2DocFlags, idx: u64, target_pos: u64, target_z: i64, target_tz: f64) -> bool {
+    let cz: i64 = 0i64
+    if f.has_z {
+        cz = obs_css_i64(vm, web, dom, cand, "z-index", rules) ?? 0i64
+        if cz == 0i64 {
+            let zw = obs_parent_of(dom, cand)
+            for _ in 0..16 {
+                let .Some(zn) = zw else { break }
+                if obs_is_el(dom, zn) && obs_css_i64(vm, web, dom, zn, "z-index", rules) is .Some(pzv) && pzv != 0i64 { cz = pzv; break }
+                zw = obs_parent_of(dom, zn)
+            }
+        }
+    }
+    let ctz = if f.has_p3d && obs_parent_of(dom, cand) is .Some(cp) && geom_css_lw(vm, web, dom, cp, "transform-style", rules) == "preserve-3d" {
+        let cm3d = dom_compute_element_metrics_mut(mut vm, mut web, dom, cand)
+        s16_element_max_z_in_preserve_3d(compute_element_css_prop_inner(vm, web, dom, cand, .None, "transform", rules, 0), cm3d.width.to_f64(), cm3d.height.to_f64())
+    } else { 0.0 }
+    if cz != target_z { cz > target_z } else if std.f64.abs(ctz - target_tz) > 0.001 { ctz > target_tz } else { idx > target_pos }
+}
+
+priv fn s13_io_v2_cand_paints(vm: web_js.Vm, web: WebState, dom: web_html.Arena, cand: web_html.NodeId, ctag: str, rules: Vec<css.CssRawRule>, has_exp: bool, fl_paints: bool) -> bool {
+    let bg = compute_element_css_prop_inner(vm, web, dom, cand, .None, "background-color", rules, 0)
+    if has_exp || fl_paints || (!bg.is_empty() && bg != "transparent" && bg != "rgba(0, 0, 0, 0)") || !dom.text_content(cand).trim().is_empty() { return true }
+    match ctag { "img" | "canvas" | "iframe" | "input" | "textarea" | "svg" | "rect" | "circle" | "ellipse" | "path" | "polygon" | "image" | "g" | "foreignobject" => true, _ => false }
+}
+
+priv fn s13_io_v2_cand_occludes(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, cand: web_html.NodeId, ctag: str, rules: Vec<css.CssRawRule>, f: IoV2DocFlags, tx: f64, ty: f64, t_right: f64, t_bottom: f64) -> bool {
+    if f.has_gap_rule && s16_io_v2_gap_decorations_occludes(mut vm, mut web, dom, cand, rules, tx, ty, t_right, t_bottom) { return true }
+    let (el0, et0, er0, eb0) = s13_shadow_or_filter_expansion(vm, web, dom, cand, rules)
+    let (fl_p, fl_l, fl_t, fl_r, fl_b): (bool, f64, f64, f64, f64) = if f.has_fl { s16_first_line_expansion(vm, web, dom, cand, rules) } else { (false, 0.0, 0.0, 0.0, 0.0) }
+    let (ex_l, ex_t, ex_r, ex_b) = (std.f64.max(el0, fl_l), std.f64.max(et0, fl_t), std.f64.max(er0, fl_r), std.f64.max(eb0, fl_b))
+    let has_exp = ex_l > 0.0 || ex_t > 0.0 || ex_r > 0.0 || ex_b > 0.0
+    if !s13_io_v2_cand_paints(vm, web, dom, cand, ctag, rules, has_exp, fl_p) { return false }
+    if f.has_multicol && s16_io_v2_multicol_frags(mut vm, mut web, dom, cand, rules) is .Some(mfrags) {
+        for (fx, fy, fw, fh) in mfrags { if obs_box_hits(fx - ex_l, fy - ex_t, fx + fw + ex_r, fy + fh + ex_b, tx, ty, t_right, t_bottom) { return true } }
+        return false
+    }
+    let (cx, cy, cw, ch) = s12_element_client_rect(mut vm, mut web, dom, cand)
+    if cw <= 0.0 && ch <= 0.0 {
+        if !has_exp { return false }
+        let cdisp = geom_css_lw(vm, web, dom, cand, "display", rules)
+        if cx == 0.0 && (cdisp == "inline" || cdisp == "inline-block") && dom.nodes[cand.index()].prev_sibling is .Some(ps) && ps.index() < dom.nodes.len() && (dom.tag_of(ps) == .Some("iframe") || dom.tag_of(ps) == .Some("img")) {
+            let (px, _, pw, _) = s12_element_client_rect(mut vm, mut web, dom, ps)
+            if pw > 0.0 { cx = px + pw }
+        }
+    }
+    obs_box_hits(cx - ex_l, cy - ex_t, cx + cw + ex_r, cy + ch + ex_b, tx, ty, t_right, t_bottom)
+}
+
+priv fn s13_io_v2_ancestors_visible(vm: web_js.Vm, web: WebState, dom: web_html.Arena, target: web_html.NodeId, rules: Vec<css.CssRawRule>) -> bool {
+    let cur: Option<web_html.NodeId> = .Some(target)
+    for _ in 0..128 {
+        let .Some(cn) = cur else { break }
+        if obs_is_el(dom, cn) {
+            let vis = compute_element_css_prop_inner(vm, web, dom, cn, .None, "visibility", rules, 0)
+            let flt = compute_element_css_prop_inner(vm, web, dom, cn, .None, "filter", rules, 0)
+            if vis == "hidden" || vis == "collapse" || obs_css_f64(vm, web, dom, cn, "opacity", rules, 1.0) < 1.0 || (!flt.is_empty() && flt != "none") { return false }
+        }
+        cur = obs_parent_of(dom, cn)
+    }
+    true
+}
+
+priv fn s13_io_v2_iframe_visible(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, target_root: web_html.NodeId, tx: f64, ty: f64, tw: f64, th: f64) -> bool {
+    let .Some(if_nid) = s14_find_iframe_host_for_doc_root(web, target_root) else { return true }
+    let (im, (if_x, if_y, if_w, if_h)) = (dom_compute_element_metrics_mut(mut vm, mut web, dom, if_nid), s12_element_client_rect(mut vm, mut web, dom, if_nid))
+    let sc_x = if im.client_width > 0.0f32 && if_w > 0.0 { if_w / im.client_width.to_f64() } else { 1.0 }
+    let sc_y = if im.client_height > 0.0f32 && if_h > 0.0 { if_h / im.client_height.to_f64() } else { 1.0 }
+    s13_io_v2_is_visible(mut vm, mut web, dom, if_nid, collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE), if_x + (im.client_left.to_f64() + tx) * sc_x, if_y + (im.client_top.to_f64() + ty) * sc_y, tw * sc_x, th * sc_y)
+}
+
+priv fn s13_io_v2_is_visible(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, target: web_html.NodeId, rules: Vec<css.CssRawRule>, tx: f64, ty: f64, tw: f64, th: f64) -> bool {
+    if !s13_io_v2_ancestors_visible(vm, web, dom, target, rules) { return false }
+    if tw <= 0.0 || th <= 0.0 { return true }
+    let target_root = dom_get_root_node(vm, web, dom, target, true)
+    if target_root != web_html.ROOT_NODE && !s13_io_v2_iframe_visible(mut vm, mut web, dom, target_root, tx, ty, tw, th) { return false }
+    let target_z = obs_css_i64(vm, web, dom, target, "z-index", rules) ?? 0i64
+    let target_tz = if obs_parent_of(dom, target) is .Some(tp) && geom_css_lw(vm, web, dom, tp, "transform-style", rules) == "preserve-3d" {
+        s16_element_max_z_in_preserve_3d(compute_element_css_prop_inner(vm, web, dom, target, .None, "transform", rules, 0), tw, th)
+    } else { 0.0 }
+    let (t_right, t_bottom) = (tx + tw, ty + th)
+    let t_lw = if target.index() < dom.nodes.len() { std.text.ascii_lower_str(dom.tag_of(target) ?? "") } else { "" }
+    if (t_lw == "input" || t_lw == "textarea") && dom.nodes[target.index()].parent is .Some(tp) && dom_is_shadow_connected(vm, web, dom, tp) {
+        let (_, pby, _, pbh) = s12_element_client_rect(mut vm, mut web, dom, tp); t_bottom = std.f64.max(t_bottom, pby + pbh)
+    }
+    let order = dom_preorder_subtree(dom, target_root)
+    let target_pos = for idx in 0..order.len() { if order[idx] == target { break idx } } else { 0u64 }
+    let f = s13_io_v2_scan_doc_flags(dom, rules, order)
+    for idx in 0..order.len() {
+        let cand = order[idx]
+        if cand == target || cand.index() >= dom.nodes.len() { continue }
+        let .Element(cel) = dom.nodes[cand.index()].kind else { continue }
+        let ctag = std.text.ascii_lower_str(cel.tag)
+        match ctag { "html" | "body" | "head" | "style" | "script" | "meta" | "link" | "title" | "defs" | "filter" => continue, _ => {} }
+        if dom_is_ancestor_or_self(dom, cand, target) || dom_is_ancestor_or_self(dom, target, cand) || (!f.has_z && !f.has_p3d && idx <= target_pos) { continue }
+        if s13_io_v2_cand_invisible(vm, web, dom, cand, rules, f) || !s13_io_v2_cand_in_front(mut vm, mut web, dom, cand, rules, f, idx, target_pos, target_z, target_tz) { continue }
+        if s13_io_v2_cand_occludes(mut vm, mut web, dom, cand, ctag, rules, f, tx, ty, t_right, t_bottom) { return false }
+    }
+    true
+}
+
+// --- MutationObserver & ResizeObserver Data / Delivery ---
+
+priv struct MutationTargetReg {
+    target: web_html.NodeId, child_list: bool = false, attributes: bool = false, character_data: bool = false, subtree: bool = false
+    attribute_old_value: bool = false, character_data_old_value: bool = false, attribute_filter: Option<Vec<str>> = .None, is_transient: bool = false
+}
+
+priv struct MutationObserverData {
+    alive: bool = true, callback: web_js.Value, observer_obj: web_js.ObjId
+    targets: Vec<MutationTargetReg> = [], records: Vec<web_js.ObjId> = [], delivery_queued: bool = false
+}
+
+priv struct ResizeTargetState {
+    target: web_html.NodeId, box_opt: str = "content-box", has_reported: bool = false
+    last_cw: f64 = -1.0, last_ch: f64 = -1.0, last_bw: f64 = -1.0, last_bh: f64 = -1.0
+    last_dpw: f64 = -1.0, last_dph: f64 = -1.0, last_frag_count: u32 = 0
+}
+
+priv struct ResizeObserverData {
+    alive: bool = true, callback: web_js.Value, observer_obj: web_js.ObjId
+    targets: Vec<ResizeTargetState> = [], delivery_queued: bool = false
+}
+
+priv fn notify_mutation(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, kind: str, target: web_html.NodeId, added: Vec<web_html.NodeId>, removed: Vec<web_html.NodeId>, attr_name: Option<str>, old_value: Option<str>) {
+    notify_mutation_full(mut vm, mut web, dom, kind, target, added, removed, .None, .None, attr_name, .None, old_value)
+}
+
+priv fn mo_attach_transient_observers(mut web: WebState, dom: web_html.Arena, target: web_html.NodeId, removed: Vec<web_html.NodeId>) -> bool {
+    let any_added = false
+    for oi in 0..web.mutation_observers.len() {
+        if !web.mutation_observers[oi].alive { continue }
+        let extra_regs: Vec<MutationTargetReg> = []
+        for reg in web.mutation_observers[oi].targets {
+            if !reg.subtree || (reg.target != target && !dom_is_ancestor_or_self(dom, reg.target, target)) { continue }
+            for rn in removed {
+                extra_regs.push(MutationTargetReg {
+                    target: rn, child_list: reg.child_list, attributes: reg.attributes, character_data: reg.character_data,
+                    subtree: true, attribute_old_value: reg.attribute_old_value, character_data_old_value: reg.character_data_old_value,
+                    attribute_filter: reg.attribute_filter.clone(), is_transient: true,
+                })
+            }
+        }
+        if !extra_regs.is_empty() { any_added = true }
+        for er in move extra_regs { web.mutation_observers[oi].targets.push(move er) }
+    }
+    any_added
+}
+
+priv fn mo_build_record(mut vm: web_js.Vm, mut web: WebState, kind: str, target: web_html.NodeId, added: Vec<web_html.NodeId>, removed: Vec<web_html.NodeId>, prev_sib: Option<web_html.NodeId>, next_sib: Option<web_html.NodeId>, attr_name: Option<str>, attr_ns: Option<str>, old_value: Option<str>, want_old: bool) -> web_js.ObjId {
+    let rec_oid = vm.heap.alloc_object_with_proto(.Some(web.mutation_record_proto))
+    let ps_v: web_js.Value = match prev_sib { .Some(p) => dom_node_to_js_value(vm, web, p), .None => .Null }
+    let ns_v: web_js.Value = match next_sib { .Some(n) => dom_node_to_js_value(vm, web, n), .None => .Null }
+    let an_v: web_js.Value = match attr_name { .Some(a) => .Str(vm.heap.alloc_str(a)), .None => .Null }
+    let ans_v: web_js.Value = match attr_ns { .Some(ns) if !ns.is_empty() => .Str(vm.heap.alloc_str(ns)), _ => .Null }
+    let ov_v: web_js.Value = if want_old && old_value is .Some(ov) { .Str(vm.heap.alloc_str(ov)) } else { .Null }
+    let added_nl = make_static_node_list(mut vm, mut web, added)
+    let removed_nl = make_static_node_list(mut vm, mut web, removed)
+    let type_v: web_js.Value = .Str(vm.heap.alloc_str(kind))
+    let target_v = dom_node_to_js_value(vm, web, target)
+    dom_set_props(mut vm.heap, rec_oid, [
+        ("type", type_v), ("target", target_v),
+        ("addedNodes", added_nl), ("removedNodes", removed_nl), ("previousSibling", ps_v), ("nextSibling", ns_v),
+        ("attributeName", an_v), ("attributeNamespace", ans_v), ("oldValue", ov_v),
+    ])
+    rec_oid
+}
+
+priv fn mo_observer_matches(dom: web_html.Arena, targets: [MutationTargetReg], kind: str, target: web_html.NodeId, attr_name: Option<str>) -> (bool, bool) {
+    let (matched, want_old) = (false, false)
+    for reg in targets {
+        let kind_ok = match kind { "childList" => reg.child_list, "attributes" => reg.attributes, "characterData" => reg.character_data, _ => false }
+        if !kind_ok || (reg.target != target && !(reg.subtree && dom_is_ancestor_or_self(dom, reg.target, target))) { continue }
+        if kind == "attributes" && reg.attribute_filter is .Some(flt) && !flt.contains(attr_name ?? "") { continue }
+        matched = true
+        if (kind == "attributes" && reg.attribute_old_value) || (kind == "characterData" && reg.character_data_old_value) { want_old = true }
+    }
+    (matched, want_old)
+}
+
+priv fn notify_mutation_full(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, kind: str, target: web_html.NodeId, added: Vec<web_html.NodeId>, removed: Vec<web_html.NodeId>, prev_sib: Option<web_html.NodeId>, next_sib: Option<web_html.NodeId>, attr_name: Option<str>, attr_ns: Option<str>, old_value: Option<str>) {
+    if kind == "childList" && !removed.is_empty() { for rn in removed { opaque_ranges_disconnect_subtree(mut vm, mut web, dom, rn) } }
+    if kind == "attributes" && attr_name == .Some("src") && dom.tag_of(target) == .Some("img") { s14_schedule_img_load_if_ready(mut vm, mut web, dom, target) }
+    if kind == "childList" || (kind == "attributes" && (attr_name == .Some("slot") || attr_name == .Some("name"))) { s12_check_slot_changes(mut vm, mut web, dom, target) }
+    if web.mutation_observers.is_empty() { return }
+    let any_queued = if kind == "childList" && !removed.is_empty() { mo_attach_transient_observers(mut web, dom, target, removed) } else { false }
+    for oi in 0..web.mutation_observers.len() {
+        if !web.mutation_observers[oi].alive { continue }
+        let (matched, want_old) = mo_observer_matches(dom, web.mutation_observers[oi].targets, kind, target, attr_name)
+        if !matched { continue }
+        web.mutation_observers[oi].records.push(mo_build_record(mut vm, mut web, kind, target, added, removed, prev_sib, next_sib, attr_name, attr_ns, old_value, want_old))
+        any_queued = true
+    }
+    if any_queued && !web.mo_compound_queued { web.mo_compound_queued = true; vm.enqueue_host_microtask(HOST_MICROTASK_MUTATION_OBSERVER, std.u32.MAX) }
+}
+
+priv fn mo_deliver_compound(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    web.mo_compound_queued = false
+    let pending_mos: Vec<(web_js.Value, web_js.ObjId, web_js.ArrId)> = []
+    for idx in 0..web.mutation_observers.len() {
+        if !web.mutation_observers[idx].alive { continue }
+        web.mutation_observers[idx].delivery_queued = false
+        let kept: Vec<MutationTargetReg> = []
+        for reg in web.mutation_observers[idx].targets { if !reg.is_transient { kept.push(reg.clone()) } }
+        web.mutation_observers[idx].targets = move kept
+        if web.mutation_observers[idx].records.is_empty() { continue }
+        let recs = std.mem.take(mut web.mutation_observers[idx].records)
+        pending_mos.push((web.mutation_observers[idx].callback, web.mutation_observers[idx].observer_obj, obs_objs_to_arr(mut vm, recs)))
+    }
+    let signal_slots: Vec<u32> = []
+    if vm.heap.get_own_prop(vm.global_obj, "\0signal_slots") is .Some(.Array(sarr)) {
+        for si in 0..vm.heap.array_len(sarr) { if vm.heap.array_get(sarr, si) is .Number(nf) { signal_slots.push(nf.to_u32()) } }
+        vm.heap.set_prop(vm.global_obj, "\0signal_slots", .Array(vm.heap.alloc_array()))
+    }
+    for (cb, obs_obj, arr_id) in pending_mos { obs_invoke_cb(mut vm, mut web, mut dom, has_dom, cb, obs_obj, arr_id)? }
+    for sraw in signal_slots { s12_deliver_slot_change(mut vm, mut web, sraw, mut dom, has_dom)? }
+}
+
+priv fn deliver_mutation_observer(mut vm: web_js.Vm, mut web: WebState, obs_id: u32, mut dom: web_html.Arena, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if obs_id == std.u32.MAX { mo_deliver_compound(mut vm, mut web, mut dom, has_dom)?; return }
+    let idx = obs_id.to_u64()
+    if idx >= web.mutation_observers.len() || !web.mutation_observers[idx].alive { return }
+    web.mutation_observers[idx].delivery_queued = false
+    if web.mutation_observers[idx].records.is_empty() { return }
+    let recs = std.mem.take(mut web.mutation_observers[idx].records)
+    let (arr_id, obs_obj) = (obs_objs_to_arr(mut vm, recs), web.mutation_observers[idx].observer_obj)
+    let mo_cb = web.mutation_observers[idx].callback
+    let _ = dom_invoke_value(mut vm, mut web, mut dom, mo_cb, .Object(obs_obj), [.Array(arr_id), .Object(obs_obj)])?
+}
+
+priv fn deliver_resize_observer(mut vm: web_js.Vm, mut web: WebState, obs_id: u32, mut dom: web_html.Arena, has_dom: bool) -> () needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let idx = obs_id.to_u64()
+    if idx >= web.resize_observers.len() || !web.resize_observers[idx].alive { return }
+    web.resize_observers[idx].delivery_queued = false
+    if !web.resize_observers[idx].targets.is_empty() { s12_update_resize_observers(mut vm, mut web, mut dom, has_dom)? }
+}
+
+priv fn construct_mutation_observer(mut vm: web_js.Vm, mut web: WebState, args: Vec<web_js.Value>) -> web_js.Value fails { web_js.ExecError } {
+    if args.is_empty() || !(args[0] is .Function(_)) { fail webapi_idl_type_error(mut vm, "MutationObserver requires a callback function") }
+    let obs_oid = obs_alloc_observer_obj(mut vm, .Some(web.mutation_observer_proto), "\0mo_id", web.mutation_observers.len().to_u32())
+    web.mutation_observers.push(MutationObserverData { alive: true, callback: args[0], observer_obj: obs_oid })
+    .Object(obs_oid)
+}
+
+priv fn receiver_mo_index(vm: web_js.Vm, web: WebState, receiver: web_js.Value) -> Option<u64> {
+    match obs_receiver_id(vm, receiver, "\0mo_id", web.mutation_observers.len()) { .Some(i) if web.mutation_observers[i].alive => .Some(i), _ => .None }
+}
+
+priv fn construct_resize_observer(mut vm: web_js.Vm, mut web: WebState, args: Vec<web_js.Value>) -> web_js.Value fails { web_js.ExecError } {
+    if args.is_empty() || !(args[0] is .Function(_)) { fail webapi_idl_type_error(mut vm, "ResizeObserver requires a callback function") }
+    let obs_oid = obs_alloc_observer_obj(mut vm, .Some(web.resize_observer_proto), "\0ro_id", web.resize_observers.len().to_u32())
+    web.resize_observers.push(ResizeObserverData { alive: true, callback: args[0], observer_obj: obs_oid })
+    .Object(obs_oid)
+}
+
+priv fn receiver_ro_index(vm: web_js.Vm, web: WebState, receiver: web_js.Value) -> Option<u64> {
+    match obs_receiver_id(vm, receiver, "\0ro_id", web.resize_observers.len()) { .Some(i) if web.resize_observers[i].alive => .Some(i), _ => .None }
+}

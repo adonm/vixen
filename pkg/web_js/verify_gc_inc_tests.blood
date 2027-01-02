@@ -1,0 +1,758 @@
+namespace web_js
+
+// Wave 5B formal pkg/verify suite: extended watermark nursery + incremental tri-color GC.
+
+priv fn bits_eq(n: u64, m: u64, eq: (u64) -> bool) -> bool {
+    if n != m { return false }
+    for i in 0u64..n { if !eq(i) { return false } }
+    true
+}
+
+priv fn bits_superset(n: u64, ok: (u64) -> bool) -> bool {
+    for i in 0u64..n { if !ok(i) { return false } }
+    true
+}
+
+priv fn alive_bits_eq_core(a: Heap, b: Heap) -> bool {
+    bits_eq(a.objects.len(), b.objects.len()) { i => a.objects[i].alive == b.objects[i].alive }
+        && bits_eq(a.arrays.len(), b.arrays.len()) { i => a.arrays[i].alive == b.arrays[i].alive }
+        && bits_eq(a.promises.len(), b.promises.len()) { i => a.promises[i].alive == b.promises[i].alive }
+        && bits_eq(a.maps.len(), b.maps.len()) { i => a.maps[i].alive == b.maps[i].alive }
+        && bits_eq(a.sets.len(), b.sets.len()) { i => a.sets[i].alive == b.sets[i].alive }
+        && bits_eq(a.regexps.len(), b.regexps.len()) { i => a.regexps[i].alive == b.regexps[i].alive }
+}
+
+priv fn alive_bits_eq_misc(a: Heap, b: Heap) -> bool {
+    bits_eq(a.envs.len(), b.envs.len()) { i => a.envs[i].alive == b.envs[i].alive }
+        && bits_eq(a.functions.len(), b.functions.len()) { i => a.functions[i].alive == b.functions[i].alive }
+        && bits_eq(a.array_buffers.len(), b.array_buffers.len()) { i => a.array_buffers[i].alive == b.array_buffers[i].alive }
+        && bits_eq(a.uint8_arrays.len(), b.uint8_arrays.len()) { i => a.uint8_arrays[i].alive == b.uint8_arrays[i].alive }
+        && bits_eq(a.generators.len(), b.generators.len()) { i => a.generators[i].alive == b.generators[i].alive }
+        && bits_eq(a.bigints.len(), b.bigints.len()) { i => a.bigints[i].alive == b.bigints[i].alive }
+        && bits_eq(a.proxies.len(), b.proxies.len()) { i => a.proxies[i].alive == b.proxies[i].alive }
+}
+
+priv fn alive_bits_eq_weak(a: Heap, b: Heap) -> bool {
+    bits_eq(a.weak_maps.len(), b.weak_maps.len()) { i =>
+        a.weak_maps[i].alive == b.weak_maps[i].alive
+            && bits_eq(a.weak_maps[i].entries.len(), b.weak_maps[i].entries.len()) { j => a.weak_maps[i].entries[j] == b.weak_maps[i].entries[j] }
+    } && bits_eq(a.weak_sets.len(), b.weak_sets.len()) { i =>
+        a.weak_sets[i].alive == b.weak_sets[i].alive
+            && bits_eq(a.weak_sets[i].items.len(), b.weak_sets[i].items.len()) { j => a.weak_sets[i].items[j] == b.weak_sets[i].items[j] }
+    }
+}
+
+priv fn heaps_gc_parity_bit_for_bit(h_inc: Heap, st_inc: GcStats, h_stw: Heap, st_stw: GcStats) -> bool {
+    st_inc == st_stw && h_inc.inc_gc_phase() == .Idle
+        && alive_bits_eq_core(h_inc, h_stw) && alive_bits_eq_misc(h_inc, h_stw) && alive_bits_eq_weak(h_inc, h_stw)
+}
+
+priv fn heap_inc_is_sound_superset(h_inc: Heap, h_stw: Heap) -> bool {
+    bits_superset(h_stw.objects.len()) { i => !h_stw.objects[i].alive || h_inc.objects[i].alive }
+        && bits_superset(h_stw.arrays.len()) { i => !h_stw.arrays[i].alive || h_inc.arrays[i].alive }
+        && bits_superset(h_stw.promises.len()) { i => !h_stw.promises[i].alive || h_inc.promises[i].alive }
+        && bits_superset(h_stw.maps.len()) { i => !h_stw.maps[i].alive || h_inc.maps[i].alive }
+        && bits_superset(h_stw.sets.len()) { i => !h_stw.sets[i].alive || h_inc.sets[i].alive }
+        && bits_superset(h_stw.regexps.len()) { i => !h_stw.regexps[i].alive || h_inc.regexps[i].alive }
+        && bits_superset(h_stw.weak_maps.len()) { i => !h_stw.weak_maps[i].alive || h_inc.weak_maps[i].alive }
+        && bits_superset(h_stw.weak_sets.len()) { i => !h_stw.weak_sets[i].alive || h_inc.weak_sets[i].alive }
+}
+
+priv fn heap_wm_set(mut h: Heap, wmid: WeakMapId, key: Value, val: Value) {
+    let idx = wmid.raw.to_u64(); h.write_barrier_weak_map(idx, key, val)
+    h.weak_maps[idx].entries.push(MapEntry { key, value: val })
+}
+
+priv fn heap_ws_add(mut h: Heap, wsid: WeakSetId, item: Value) {
+    let idx = wsid.raw.to_u64(); h.write_barrier_weak_set(idx, item)
+    h.weak_sets[idx].items.push(item)
+}
+
+priv fn inc_phase_code(p: IncGcPhase) -> u8 {
+    match p { .Idle => 0u8, .Marking => 1u8, .EphemeronFixpoint => 2u8, .Sweeping => 3u8 }
+}
+
+priv fn inject_skip_ephemeron_phase(mut h: Heap) {
+    let .Some(st) = std.mem.replace(mut h.inc_gc, .None) else { return }
+    if st.phase == .EphemeronFixpoint {
+        st.phase = .Sweeping; h.inc_gc_marking = false; st.sweep_stage = 0u8; st.sweep_cursor = 0u64
+        st.marked_re_matchers = Vec.filled<bool>(h.re_matchers.len(), false)
+    }
+    h.inc_gc = .Some(move st)
+}
+
+// Part 1: Exhaustive verify.spec + explore + conform state-machine model & mutation gates
+
+@derive(Copy, Eq, Hash) priv struct IncGcModelState { pub phase: u8, pub rewired: bool, pub eph_added: bool, pub cycles_done: u8, pub parity_ok: bool }
+@derive(Copy, Eq, Hash) priv enum IncGcModelAct { StartCycle, StepBudget(u8), MutateBlackToWhite, MutateEphemeron, FinishAll }
+@derive(Copy, Eq) priv enum IncGcMutant { Sound, OmitWriteBarrier, SkipEphemeronFixpoint }
+@derive(Copy) priv struct IncGcModel {}
+
+priv fn inc_state(phase: u8, rewired: bool, eph_added: bool, cycles_done: u8, parity_ok: bool) -> IncGcModelState {
+    IncGcModelState { phase, rewired, eph_added, cycles_done, parity_ok }
+}
+
+impl verify.Model<IncGcModelState, IncGcModelAct> for IncGcModel {
+    fn init(_m: Self, mut out: Vec<IncGcModelState>) { out.push(inc_state(0u8, false, false, 0u8, true)) }
+
+    fn actions(_m: Self, s: IncGcModelState, mut out: Vec<IncGcModelAct>) {
+        if s.phase == 0u8 { if s.cycles_done < 2u8 { out.push(.StartCycle) }; return }
+        out.push(.StepBudget(1u8)); out.push(.StepBudget(3u8))
+        if s.phase == 1u8 && !s.rewired { out.push(.MutateBlackToWhite) }
+        if (s.phase == 1u8 || s.phase == 2u8) && !s.eph_added { out.push(.MutateEphemeron) }
+        out.push(.FinishAll)
+    }
+
+    fn step(_m: Self, s: IncGcModelState, a: IncGcModelAct) -> Option<IncGcModelState> {
+        match a {
+            .StartCycle => if s.phase != 0u8 || s.cycles_done >= 2u8 { .None } else { .Some(inc_state(1u8, false, false, s.cycles_done, true)) },
+            .MutateBlackToWhite => if s.phase != 1u8 || s.rewired { .None } else { .Some(inc_state(s.phase, true, s.eph_added, s.cycles_done, true)) },
+            .MutateEphemeron => if (s.phase != 1u8 && s.phase != 2u8) || s.eph_added { .None } else { .Some(inc_state(s.phase, s.rewired, true, s.cycles_done, true)) },
+            .StepBudget(_) => {
+                if s.phase == 0u8 { return .None }
+                let np = if s.phase >= 3u8 { 0u8 } else { s.phase + 1u8 }
+                let nc = if np == 0u8 { s.cycles_done + 1u8 } else { s.cycles_done }
+                .Some(inc_state(np, if np == 0u8 { false } else { s.rewired }, if np == 0u8 { false } else { s.eph_added }, nc, true))
+            },
+            .FinishAll => if s.phase == 0u8 { .None } else { .Some(inc_state(0u8, false, false, s.cycles_done + 1u8, true)) },
+        }
+    }
+
+    fn check(_m: Self, s: IncGcModelState, mut broken: Vec<verify.FailureId>) {
+        if !s.parity_ok { broken.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("inc_gc_parity"))) }
+        if s.phase > 3u8 { broken.push(verify.FailureId.invariant("state", verify.FailureKind.Custom("inc_gc_phase"))) }
+    }
+}
+
+impl verify.Named<IncGcModelAct> for IncGcModel {
+    fn action_name(_m: Self, a: IncGcModelAct) -> str {
+        match a {
+            .StartCycle => "start_cycle", .StepBudget(1u8) => "step_budget_1", .StepBudget(_) => "step_budget_3",
+            .MutateBlackToWhite => "mutate_black_to_white", .MutateEphemeron => "mutate_ephemeron", .FinishAll => "finish_all",
+        }
+    }
+}
+
+priv struct ModelFixture {
+    root_obj: ObjId, gray_holder: ObjId, white_target: ObjId, eph_key: ObjId,
+    eph_hidden: ObjId, wm: WeakMapId, roots: Vec<Value>, env_roots: Vec<EnvId>,
+}
+
+priv fn build_model_fixture(mut h: Heap) -> ModelFixture {
+    let root_obj = h.alloc_object(); let gray_a = h.alloc_object(); let gray_holder = h.alloc_object()
+    let white_target = h.alloc_object(); let white_leaf = h.alloc_object()
+    h.set_prop(white_leaf, "id", .Number(777.0)); h.set_prop(white_target, "leaf", .Object(white_leaf))
+    h.set_prop(gray_holder, "secret", .Object(white_target)); h.set_prop(gray_a, "next", .Object(gray_holder))
+
+    let eph_key = h.alloc_object(); let eph_mid = h.alloc_object()
+    let eph_val = h.alloc_object(); let eph_hidden = h.alloc_object()
+    h.set_prop(eph_val, "tag", .Number(999.0)); h.set_prop(eph_hidden, "tag", .Number(888.0))
+    h.set_prop(gray_holder, "eph_tmp", .Object(eph_hidden))
+
+    let wm = h.alloc_weak_map()
+    heap_wm_set(mut h, wm, .Object(eph_key), .Object(eph_mid)); heap_wm_set(mut h, wm, .Object(eph_mid), .Object(eph_val))
+    let dead_key = h.alloc_object(); let dead_eph_val = h.alloc_object()
+    heap_wm_set(mut h, wm, .Object(dead_key), .Object(dead_eph_val))
+
+    let ws = h.alloc_weak_set()
+    heap_ws_add(mut h, ws, .Object(eph_key)); heap_ws_add(mut h, ws, .Object(dead_key))
+
+    let live_arr = h.alloc_array(); let _ = h.array_push(live_arr, .Object(eph_key))
+    let live_prom = h.alloc_promise(); let child_prom = h.alloc_promise()
+    h.promise_add_reaction(live_prom, PromiseReaction { child: .Some(child_prom) })
+    let live_map = h.alloc_map(); h.map_set(live_map, .Object(root_obj), .Promise(live_prom))
+    let live_set = h.alloc_set(); h.set_add(live_set, .Array(live_arr))
+    let live_re = h.alloc_regexp_bt("abc", "g", RegExpFlags { global: true }, false, 0u8)
+    let live_fn = h.alloc_fn([], []); let live_env = h.alloc_env(.None); h.env_define(live_env, "m", .Map(live_map))
+    let live_buf = h.alloc_array_buffer(4u64); let live_u8 = h.alloc_uint8_array(live_buf, 0u64, 4u64)
+    let live_bi = h.alloc_bigint_i64(42i64); let live_proxy = h.alloc_proxy(.Object(root_obj), .Object(gray_a))
+    let live_gen = h.alloc_generator(0u32, live_env, live_env)
+
+    h.set_prop(root_obj, "chain", .Object(gray_a)); h.set_prop(root_obj, "wm", .WeakMap(wm))
+    h.set_prop(root_obj, "ws", .WeakSet(ws)); h.set_prop(root_obj, "set", .Set(live_set))
+    h.set_prop(root_obj, "re", .RegExp(live_re)); h.set_prop(root_obj, "fn", .Function(live_fn))
+    h.set_prop(root_obj, "u8", .Uint8Array(live_u8)); h.set_prop(root_obj, "bi", .BigInt(live_bi))
+    h.set_prop(root_obj, "px", .Proxy(live_proxy)); h.set_prop(root_obj, "gen", .Generator(live_gen))
+
+    let _ = h.alloc_object(); let _ = h.alloc_array(); let _ = h.alloc_promise(); let _ = h.alloc_map()
+    let _ = h.alloc_set(); let _ = h.alloc_regexp_bt("dead", "", RegExpFlags {}, false, 0u8)
+    let _ = h.alloc_fn([], []); let _ = h.alloc_env(.None); let _ = h.alloc_array_buffer(2u64)
+    let dead_buf = h.alloc_array_buffer(2u64); let _ = h.alloc_uint8_array(dead_buf, 0u64, 2u64)
+    let _ = h.alloc_weak_map(); let _ = h.alloc_weak_set(); let _ = h.alloc_generator(0u32, live_env, live_env)
+    let _ = h.alloc_bigint_i64(-1i64); let _ = h.alloc_proxy(.Undefined, .Undefined)
+
+    ModelFixture { root_obj, gray_holder, white_target, eph_key, eph_hidden, wm, roots: [.Object(root_obj)], env_roots: [live_env] }
+}
+
+priv struct IncGcSut {
+    mutant: IncGcMutant, h_inc: Heap = Heap.new(), h_stw: Heap = Heap.new(),
+    fix: Option<ModelFixture> = .None, rewired: bool = false, eph_added: bool = false,
+    cycles_done: u8 = 0u8, parity_ok: bool = true,
+}
+
+priv fn inc_sut_check_complete(mut sut: IncGcSut, st_inc: GcStats) {
+    let .Some(fx) = sut.fix else { return }
+    let st_stw = sut.h_stw.collect_garbage_with_envs(fx.roots, fx.env_roots)
+    if !heaps_gc_parity_bit_for_bit(sut.h_inc, st_inc, sut.h_stw, st_stw) { sut.parity_ok = false }
+    sut.rewired = false; sut.eph_added = false; sut.cycles_done += 1u8
+}
+
+priv fn inc_sut_advance_phase(mut sut: IncGcSut, budget: u64) {
+    let start_p = sut.h_inc.inc_gc_phase()
+    loop {
+        let step = sut.h_inc.gc_step(budget)
+        if step.work_done > budget { sut.parity_ok = false }
+        if step.stats is .Some(st_inc) { inc_sut_check_complete(mut sut, st_inc); return }
+        if sut.mutant == .SkipEphemeronFixpoint && step.phase == .EphemeronFixpoint { inject_skip_ephemeron_phase(mut sut.h_inc) }
+        if sut.h_inc.inc_gc_phase() != start_p { return }
+    }
+}
+
+impl verify.Sut<IncGcModelState, IncGcModelAct> for IncGcSut {
+    fn reset(mut sut: Self) { let m = sut.mutant; sut = IncGcSut { mutant: m } }
+
+    fn apply(mut sut: Self, a: IncGcModelAct) fails { verify.Refused } {
+        let cur_p = inc_phase_code(sut.h_inc.inc_gc_phase())
+        match a {
+            .StartCycle => {
+                if cur_p != 0u8 || sut.cycles_done >= 2u8 { fail verify.Refused {} }
+                sut.h_inc = Heap.new(); sut.h_stw = Heap.new()
+                let fx = build_model_fixture(mut sut.h_inc); let _ = build_model_fixture(mut sut.h_stw)
+                sut.h_inc.gc_start_incremental(fx.roots, fx.env_roots); let _ = sut.h_inc.gc_step(1u64)
+                sut.fix = .Some(move fx); sut.rewired = false; sut.eph_added = false
+            },
+            .MutateBlackToWhite => {
+                if cur_p != 1u8 || sut.rewired { fail verify.Refused {} }
+                let .Some(fx) = sut.fix else { fail verify.Refused {} }
+                if sut.mutant == .OmitWriteBarrier { sut.h_inc.inc_gc_marking = false }
+                sut.h_inc.set_prop(fx.root_obj, "moved", .Object(fx.white_target))
+                if sut.mutant == .OmitWriteBarrier { sut.h_inc.inc_gc_marking = true }
+                let _ = sut.h_inc.delete_prop(fx.gray_holder, "secret")
+                sut.h_stw.set_prop(fx.root_obj, "moved", .Object(fx.white_target))
+                let _ = sut.h_stw.delete_prop(fx.gray_holder, "secret")
+                sut.rewired = true
+            },
+            .MutateEphemeron => {
+                if (cur_p != 1u8 && cur_p != 2u8) || sut.eph_added { fail verify.Refused {} }
+                let .Some(fx) = sut.fix else { fail verify.Refused {} }
+                if sut.mutant == .OmitWriteBarrier { sut.h_inc.inc_gc_marking = false }
+                heap_wm_set(mut sut.h_inc, fx.wm, .Object(fx.eph_key), .Object(fx.eph_hidden))
+                if sut.mutant == .OmitWriteBarrier { sut.h_inc.inc_gc_marking = true }
+                let _ = sut.h_inc.delete_prop(fx.gray_holder, "eph_tmp")
+                heap_wm_set(mut sut.h_stw, fx.wm, .Object(fx.eph_key), .Object(fx.eph_hidden))
+                let _ = sut.h_stw.delete_prop(fx.gray_holder, "eph_tmp")
+                sut.eph_added = true
+            },
+            .StepBudget(b) => { if cur_p == 0u8 { fail verify.Refused {} }; inc_sut_advance_phase(mut sut, b.to_u64()) },
+            .FinishAll => {
+                if cur_p == 0u8 { fail verify.Refused {} }
+                if sut.mutant == .SkipEphemeronFixpoint {
+                    while sut.h_inc.inc_gc_phase() == .Marking { let _ = sut.h_inc.gc_step(1u64) }
+                    inject_skip_ephemeron_phase(mut sut.h_inc)
+                }
+                let st_inc = sut.h_inc.gc_finish_incremental()
+                inc_sut_check_complete(mut sut, st_inc)
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> IncGcModelState {
+        inc_state(inc_phase_code(sut.h_inc.inc_gc_phase()), sut.rewired, sut.eph_added, sut.cycles_done, sut.parity_ok)
+    }
+}
+
+test "verify inc GC state machine: exhaustive explore + conform proves phase transitions and bit-for-bit STW parity" {
+    let sp = verify.spec<IncGcModel, IncGcModelState, IncGcModelAct>(IncGcModel {})
+    let explored = sp.try_explore(.{ name: "inc_gc_model" })
+    explored.verdict.assert_proved()
+    assert explored.space.states_len() >= 16u64
+    let sut = IncGcSut { mutant: .Sound }
+    sp.try_conform(explored.space, mut sut, .{ name: "inc_gc_conform_sound" }).assert_proved()
+}
+
+test "verify inc GC mutation gate: verify.breaks catches omitted write barrier and skipped ephemeron fixpoint" {
+    let sp = verify.spec<IncGcModel, IncGcModelState, IncGcModelAct>(IncGcModel {})
+    let explored = sp.try_explore(.{ name: "inc_gc_mut_model" })
+    explored.verdict.assert_proved()
+    let wb_sut = IncGcSut { mutant: .OmitWriteBarrier }
+    let wb_proof = sp.try_conform(explored.space, mut wb_sut, .{ name: "inc_gc_mut_omit_wb" })
+    let eph_sut = IncGcSut { mutant: .SkipEphemeronFixpoint }
+    let eph_proof = sp.try_conform(explored.space, mut eph_sut, .{ name: "inc_gc_mut_skip_eph" })
+    verify.assert_all_break([
+        verify.breaks("inc_gc_omit_dijkstra_write_barrier", wb_proof, .{ kind: .Some(.ConformDrift) }),
+        verify.breaks("inc_gc_skip_ephemeron_fixpoint", eph_proof, .{ kind: .Some(.ConformDrift) }),
+    ])
+}
+
+// Part 2: Randomized differential graph verification (bit-for-bit parity vs STW)
+
+priv struct RandGraphIds {
+    objs: Vec<ObjId>, arrs: Vec<ArrId>, proms: Vec<PromiseId>, maps: Vec<MapId>, sets: Vec<SetId>,
+    regexps: Vec<RegExpId>, wmaps: Vec<WeakMapId>, wsets: Vec<WeakSetId>, envs: Vec<EnvId>, all_nodes: Vec<Value>,
+}
+
+@derive(Copy) priv struct RandBlackRoots { obj: ObjId, arr: ArrId, map: MapId, set: SetId, prom: PromiseId, env: EnvId }
+
+priv fn rand_graph_alloc_pools(mut h: Heap, n_objs: u64, n_other: u64) -> RandGraphIds {
+    let objs: Vec<ObjId> = []; let arrs: Vec<ArrId> = []; let proms: Vec<PromiseId> = []
+    let maps: Vec<MapId> = []; let sets: Vec<SetId> = []; let regexps: Vec<RegExpId> = []
+    let wmaps: Vec<WeakMapId> = []; let wsets: Vec<WeakSetId> = []; let envs: Vec<EnvId> = []
+    let all_nodes: Vec<Value> = []
+    for _ in 0u64..n_objs { let oid = h.alloc_object(); objs.push(oid); all_nodes.push(.Object(oid)) }
+    for i in 0u64..n_other {
+        let aid = h.alloc_array(); arrs.push(aid); all_nodes.push(.Array(aid))
+        let pid = h.alloc_promise(); proms.push(pid); all_nodes.push(.Promise(pid))
+        let mid = h.alloc_map(); maps.push(mid); all_nodes.push(.Map(mid))
+        let sid = h.alloc_set(); sets.push(sid); all_nodes.push(.Set(sid))
+        let rid = h.alloc_regexp_bt("p$i", "", RegExpFlags {}, false, 0u8); regexps.push(rid); all_nodes.push(.RegExp(rid))
+        let prev_env: Option<EnvId> = if envs.is_empty() { .None } else { .Some(envs[envs.len() - 1u64]) }; envs.push(h.alloc_env(prev_env))
+    }
+    for _ in 0u64..2u64 {
+        let wmid = h.alloc_weak_map(); wmaps.push(wmid); all_nodes.push(.WeakMap(wmid))
+        let wsid = h.alloc_weak_set(); wsets.push(wsid); all_nodes.push(.WeakSet(wsid))
+    }
+    RandGraphIds { objs, arrs, proms, maps, sets, regexps, wmaps, wsets, envs, all_nodes }
+}
+
+priv fn rand_wire_edge(mut h: Heap, ids: RandGraphIds, kind: u64, src_i: u64, dst_i: u64, slot_k: u64) {
+    let dst = ids.all_nodes[dst_i]; let k = "e${slot_k & 7u64}"
+    match kind {
+        0u64 => h.set_prop(ids.objs[src_i % ids.objs.len()], k, dst),
+        1u64 => { let _ = h.array_push(ids.arrs[src_i % ids.arrs.len()], dst) },
+        2u64 => h.map_set(ids.maps[src_i % ids.maps.len()], ids.all_nodes[(src_i + slot_k) % ids.all_nodes.len()], dst),
+        3u64 => h.set_add(ids.sets[src_i % ids.sets.len()], dst),
+        4u64 => h.promise_add_reaction(ids.proms[src_i % ids.proms.len()], PromiseReaction { on_fulfilled: .Some(dst), child: .Some(ids.proms[dst_i % ids.proms.len()]) }),
+        5u64 => h.env_define(ids.envs[src_i % ids.envs.len()], k, dst),
+        6u64 => heap_wm_set(mut h, ids.wmaps[src_i % ids.wmaps.len()], ids.all_nodes[(src_i + 1u64) % ids.all_nodes.len()], dst),
+        _ => heap_ws_add(mut h, ids.wsets[src_i % ids.wsets.len()], dst),
+    }
+}
+
+priv fn apply_black_edge(mut h: Heap, r: RandBlackRoots, key: str, target: Value, kind: u64, tag: u64) {
+    match kind {
+        0u64 => h.set_prop(r.obj, key, target),
+        1u64 => { let _ = h.array_push(r.arr, target) },
+        2u64 => h.map_set(r.map, .Number(tag.to_f64()), target),
+        3u64 => h.set_add(r.set, target),
+        4u64 => h.promise_add_reaction(r.prom, PromiseReaction { on_fulfilled: .Some(target) }),
+        _ => h.env_define(r.env, key, target),
+    }
+}
+
+priv fn rand_apply_barrier_mutation(
+    mut h_inc: Heap, mut h_stw: Heap, r: RandBlackRoots, holder_obj: ObjId,
+    target_val: Value, mut_kind: u64, step_tag: u64, omit_wb: bool,
+) {
+    let key = "m$step_tag"; let saved = h_inc.inc_gc_marking
+    if omit_wb { h_inc.inc_gc_marking = false }
+    apply_black_edge(mut h_inc, r, key, target_val, mut_kind, step_tag)
+    apply_black_edge(mut h_stw, r, key, target_val, mut_kind, step_tag)
+    if omit_wb { h_inc.inc_gc_marking = saved }
+    let hk = "h$step_tag"; let _ = h_inc.delete_prop(holder_obj, hk); let _ = h_stw.delete_prop(holder_obj, hk)
+}
+
+priv fn rand_diff_inc_trial(mut t: std.Tape, mutant: IncGcMutant) -> bool {
+    let h_inc = Heap.new(); let h_stw = Heap.new()
+    let n_objs = 8u64 + t.pick(8u64); let n_other = 2u64 + t.pick(3u64)
+    let ids = rand_graph_alloc_pools(mut h_inc, n_objs, n_other)
+    let _ = rand_graph_alloc_pools(mut h_stw, n_objs, n_other)
+
+    let n_edges = 14u64 + t.pick(18u64)
+    for _ in 0u64..n_edges {
+        let kind = t.pick(8u64); let src = t.pick(ids.all_nodes.len()); let dst = t.pick(ids.all_nodes.len()); let sk = t.pick(8u64)
+        rand_wire_edge(mut h_inc, ids, kind, src, dst, sk); rand_wire_edge(mut h_stw, ids, kind, src, dst, sk)
+    }
+
+    let br = RandBlackRoots { obj: ids.objs[0], arr: ids.arrs[0], map: ids.maps[0], set: ids.sets[0], prom: ids.proms[0], env: ids.envs[0] }
+    let root_wm = ids.wmaps[0]
+    let chain_holder = h_inc.alloc_object(); let _ = h_stw.alloc_object()
+    let moved_targets: Vec<Value> = []
+    for k in 0u64..4u64 {
+        let tv = Value.Object(h_inc.alloc_object()); let _ = h_stw.alloc_object()
+        h_inc.set_prop(chain_holder, "h$k", tv); h_stw.set_prop(chain_holder, "h$k", tv); moved_targets.push(tv)
+    }
+    let eph_val_o = h_inc.alloc_object(); let _ = h_stw.alloc_object()
+    heap_wm_set(mut h_inc, root_wm, .Object(br.obj), .Object(eph_val_o))
+    heap_wm_set(mut h_stw, root_wm, .Object(br.obj), .Object(eph_val_o))
+
+    let hop1 = h_inc.alloc_object(); let _ = h_stw.alloc_object()
+    h_inc.set_prop(hop1, "next", .Object(chain_holder)); h_stw.set_prop(hop1, "next", .Object(chain_holder))
+
+    let roots: Vec<Value> = [.Object(hop1), .WeakMap(root_wm), .Promise(br.prom), .Set(br.set), .Map(br.map), .Array(br.arr), .Object(br.obj)]
+    let env_roots: Vec<EnvId> = [br.env]
+    h_inc.gc_start_incremental(roots, env_roots); let _ = h_inc.gc_step(6u64)
+
+    let mut_step: u64 = 0u64; let done_stats: Option<GcStats> = .None; let guard: u64 = 0u64
+    while done_stats.is_none() && guard < 4096u64 {
+        guard += 1u64
+        if h_inc.inc_gc_phase() == .Marking && mut_step < moved_targets.len() {
+            rand_apply_barrier_mutation(mut h_inc, mut h_stw, br, chain_holder, moved_targets[mut_step], t.pick(6u64), mut_step, mutant == .OmitWriteBarrier)
+            mut_step += 1u64
+        }
+        if mutant == .SkipEphemeronFixpoint && h_inc.inc_gc_phase() == .EphemeronFixpoint { inject_skip_ephemeron_phase(mut h_inc) }
+        let budget = 1u64 + t.pick(5u64); let res = h_inc.gc_step(budget)
+        if res.work_done > budget { return false }
+        if res.stats is .Some(st) { done_stats = .Some(st) }
+    }
+    let .Some(st_inc) = done_stats else { return false }
+    let st_stw = h_stw.collect_garbage_with_envs(roots, env_roots)
+    heaps_gc_parity_bit_for_bit(h_inc, st_inc, h_stw, st_stw)
+}
+
+test "verify inc GC differential: randomized multi-arena graphs with interleaved mutations match STW bit-for-bit" {
+    verify.property(verify.TrialOptions {
+        name: "inc_gc_diff_bit_for_bit", seed: 0x5741_5645_5B01u64, trials: 70u64, shrink_replays: 24u64,
+    }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "inc_gc_matches_stw_bit_for_bit")
+        let ok = rand_diff_inc_trial(mut t, .Sound)
+        let _ = rt.always("inc_gc_matches_stw_bit_for_bit", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
+}
+
+test "verify inc GC differential mutation gate: verify.breaks catches omitted write barrier and skipped ephemeron fixpoint" {
+    let wb_proof = verify.check(verify.TrialOptions {
+        name: "inc_gc_diff_mut_wb", seed: 0x5741_5645_5B02u64, trials: 20u64, shrink_replays: 12u64,
+    }) { mut t => rand_diff_inc_trial(mut t, .OmitWriteBarrier) }
+    let eph_proof = verify.check(verify.TrialOptions {
+        name: "inc_gc_diff_mut_eph", seed: 0x5741_5645_5B03u64, trials: 20u64, shrink_replays: 12u64,
+    }) { mut t => rand_diff_inc_trial(mut t, .SkipEphemeronFixpoint) }
+    verify.assert_all_break([
+        verify.breaks("diff_omit_inc_write_barrier", wb_proof, .{}),
+        verify.breaks("diff_skip_ephemeron_fixpoint", eph_proof, .{}),
+    ])
+}
+
+// Part 3: Mid-cycle allocations, destructive mutations, barriers, & lifecycle
+
+test "verify inc GC lifecycle: mid-cycle allocs, destructive mutations, abort/restart, and convergence" {
+    let h_inc = Heap.new(); let h_stw = Heap.new()
+    let fx_inc = build_model_fixture(mut h_inc); let fx_stw = build_model_fixture(mut h_stw)
+
+    assert h_inc.inc_gc_phase() == .Idle
+    let idle_step = h_inc.gc_step(4u64)
+    assert !idle_step.completed && idle_step.work_done == 0u64 && idle_step.phase == .Idle
+    assert h_inc.gc_finish_incremental().live_objects == 0u64
+
+    h_inc.gc_start_incremental(fx_inc.roots, fx_inc.env_roots)
+    assert h_inc.inc_gc_phase() == .Marking
+    let z = h_inc.gc_step(0u64)
+    assert z.work_done == 0u64 && z.phase == .Marking && !z.completed
+    assert h_inc.collect_minor_nursery(fx_inc.roots, fx_inc.env_roots) == 0u64
+
+    let _ = h_inc.gc_step(3u64)
+    let mid_o = h_inc.alloc_object(); let mid_a = h_inc.alloc_array(); let mid_p = h_inc.alloc_promise()
+    let mid_m = h_inc.alloc_map(); let mid_s = h_inc.alloc_set()
+    let mid_r = h_inc.alloc_regexp_bt("mid", "", RegExpFlags {}, false, 0u8)
+    let mid_f = h_inc.alloc_fn([], []); let mid_e = h_inc.alloc_env(.Some(fx_inc.env_roots[0]))
+    let mid_wm = h_inc.alloc_weak_map(); let mid_ws = h_inc.alloc_weak_set()
+    let mid_buf = h_inc.alloc_array_buffer(4u64); let mid_u8 = h_inc.alloc_uint8_array(mid_buf, 0u64, 4u64)
+    let mid_g = h_inc.alloc_generator(0u32, mid_e, mid_e); let mid_bi = h_inc.alloc_bigint_i64(99i64)
+    let mid_px = h_inc.alloc_proxy(.Object(mid_o), .Undefined)
+
+    h_inc.write_barrier_arr(mid_a.raw.to_u64(), .Object(mid_o))
+    h_inc.write_barrier_env(mid_e, .Promise(mid_p))
+    h_inc.generators[mid_g.raw.to_u64()].stack.push(.Map(mid_m))
+    h_inc.write_barrier_gen_stack(mid_g.raw.to_u64())
+    let mid_hdr = h_inc.alloc_headers([HeaderEntry { name: "k", value: "v" }])
+    h_inc.set_obj_headers_id(mid_o, mid_hdr)
+
+    h_inc.set_prop(fx_inc.root_obj, "mid_o", .Object(mid_o)); h_inc.set_prop(fx_inc.root_obj, "mid_a", .Array(mid_a))
+    h_inc.set_prop(fx_inc.root_obj, "mid_p", .Promise(mid_p)); h_inc.set_prop(fx_inc.root_obj, "mid_m", .Map(mid_m))
+    h_inc.set_prop(fx_inc.root_obj, "mid_s", .Set(mid_s)); h_inc.set_prop(fx_inc.root_obj, "mid_r", .RegExp(mid_r))
+    h_inc.set_prop(fx_inc.root_obj, "mid_f", .Function(mid_f)); h_inc.set_prop(fx_inc.root_obj, "mid_wm", .WeakMap(mid_wm))
+    h_inc.set_prop(fx_inc.root_obj, "mid_ws", .WeakSet(mid_ws)); h_inc.set_prop(fx_inc.root_obj, "mid_u8", .Uint8Array(mid_u8))
+    h_inc.set_prop(fx_inc.root_obj, "mid_g", .Generator(mid_g)); h_inc.set_prop(fx_inc.root_obj, "mid_bi", .BigInt(mid_bi))
+    h_inc.set_prop(fx_inc.root_obj, "mid_px", .Proxy(mid_px))
+    heap_wm_set(mut h_inc, mid_wm, .Object(mid_o), .Promise(mid_p)); heap_ws_add(mut h_inc, mid_ws, .Object(mid_o))
+    let _ = h_inc.delete_prop(fx_inc.root_obj, "re"); let _ = h_stw.delete_prop(fx_stw.root_obj, "re")
+
+    let _ = h_inc.gc_finish_incremental()
+    assert h_inc.inc_gc_phase() == .Idle
+    assert h_inc.objects[mid_o.raw.to_u64()].alive && h_inc.arrays[mid_a.raw.to_u64()].alive
+        && h_inc.promises[mid_p.raw.to_u64()].alive && h_inc.maps[mid_m.raw.to_u64()].alive
+        && h_inc.sets[mid_s.raw.to_u64()].alive && h_inc.regexps[mid_r.raw.to_u64()].alive
+        && h_inc.functions[mid_f.raw.to_u64()].alive && h_inc.envs[mid_e.raw.to_u64()].alive
+        && h_inc.weak_maps[mid_wm.raw.to_u64()].alive && h_inc.weak_sets[mid_ws.raw.to_u64()].alive
+        && h_inc.array_buffers[mid_buf.raw.to_u64()].alive && h_inc.uint8_arrays[mid_u8.raw.to_u64()].alive
+        && h_inc.generators[mid_g.raw.to_u64()].alive && h_inc.bigints[mid_bi.raw.to_u64()].alive
+        && h_inc.proxies[mid_px.raw.to_u64()].alive
+    assert h_inc.weak_maps[mid_wm.raw.to_u64()].entries.len() == 1u64
+    assert h_inc.weak_sets[mid_ws.raw.to_u64()].items.len() == 1u64
+
+    let _ = h_stw.collect_garbage_with_envs(fx_stw.roots, fx_stw.env_roots)
+    assert heap_inc_is_sound_superset(h_inc, h_stw)
+
+    h_inc.gc_start_incremental(fx_inc.roots, fx_inc.env_roots); let _ = h_inc.gc_step(2u64)
+    h_inc.gc_start_incremental(fx_inc.roots, fx_inc.env_roots); let _ = h_inc.gc_step(2u64)
+    let st_abort = h_inc.collect_garbage_with_envs(fx_inc.roots, fx_inc.env_roots)
+    assert h_inc.inc_gc_phase() == .Idle && st_abort.live_objects > 0u64
+}
+
+// Part 4: Extended watermark bump nursery (Promise, Map, Set, RegExp)
+
+test "verify nursery watermark: dead young promises, maps, sets, and regexps truncate in O(1) without full GC" {
+    let h = Heap.new()
+    let old_root = h.alloc_object(); let old_prom = h.alloc_promise(); let old_map = h.alloc_map()
+    let old_set = h.alloc_set(); let old_re = h.alloc_regexp_bt("base", "g", RegExpFlags { global: true }, false, 0u8)
+    h.set_prop(old_root, "p", .Promise(old_prom)); h.set_prop(old_root, "m", .Map(old_map))
+    h.set_prop(old_root, "s", .Set(old_set)); h.set_prop(old_root, "r", .RegExp(old_re))
+    let _ = h.collect_garbage([.Object(old_root)])
+
+    let base_p = h.promises.len(); let base_m = h.maps.len(); let base_s = h.sets.len()
+    let base_r = h.regexps.len(); let base_full = h.safepoint_gc_count
+    for i in 0u64..200u64 {
+        let dp = h.alloc_promise(); let dp_child = h.alloc_promise()
+        h.promise_add_reaction(dp, PromiseReaction { child: .Some(dp_child) })
+        let dm = h.alloc_map(); h.map_set(dm, .Number(i.to_f64()), .Promise(dp))
+        let ds = h.alloc_set(); h.set_add(ds, .Map(dm))
+        let _ = h.alloc_regexp_bt("tmp_$i", "i", RegExpFlags { ignore_case: true }, false, 0u8)
+    }
+    assert h.promises.len() == base_p + 400u64 && h.maps.len() == base_m + 200u64
+        && h.sets.len() == base_s + 200u64 && h.regexps.len() == base_r + 200u64
+
+    assert h.collect_minor_nursery([.Object(old_root)], []) == 1000u64
+    assert h.promises.len() == base_p && h.maps.len() == base_m && h.sets.len() == base_s && h.regexps.len() == base_r
+    assert h.minor_gc_count == 1u64 && h.safepoint_gc_count == base_full
+    assert h.promises[old_prom.raw.to_u64()].alive && h.maps[old_map.raw.to_u64()].alive
+        && h.sets[old_set.raw.to_u64()].alive && h.regexps[old_re.raw.to_u64()].alive
+}
+
+priv fn nursery_wb_trial(mut t: std.Tape, bypass_barrier: bool) -> bool {
+    let h = Heap.new()
+    let old_obj = h.alloc_object(); let old_arr = h.alloc_array(); let old_prom = h.alloc_promise()
+    let old_map = h.alloc_map(); let old_set = h.alloc_set(); let old_wm = h.alloc_weak_map()
+    let old_ws = h.alloc_weak_set(); let old_env = h.alloc_env(.None)
+    let old_gen = h.alloc_generator(0u32, old_env, old_env)
+    h.set_prop(old_obj, "a", .Array(old_arr)); h.set_prop(old_obj, "p", .Promise(old_prom))
+    h.set_prop(old_obj, "m", .Map(old_map)); h.set_prop(old_obj, "s", .Set(old_set))
+    h.set_prop(old_obj, "wm", .WeakMap(old_wm)); h.set_prop(old_obj, "ws", .WeakSet(old_ws))
+    h.set_prop(old_obj, "g", .Generator(old_gen))
+    let _ = h.collect_garbage_with_envs([.Object(old_obj)], [old_env])
+
+    let dead_p0 = h.alloc_promise(); let live_p = h.alloc_promise(); let live_p_child = h.alloc_promise()
+    h.promise_add_reaction(live_p, PromiseReaction { child: .Some(live_p_child) }); let _ = h.alloc_promise()
+
+    let dead_m0 = h.alloc_map(); let live_m = h.alloc_map(); let young_leaf = h.alloc_object()
+    h.set_prop(young_leaf, "v", .Number(123.0)); h.map_set(live_m, .Number(1.0), .Object(young_leaf))
+    let _ = h.alloc_map()
+
+    let dead_s0 = h.alloc_set(); let live_s = h.alloc_set(); h.set_add(live_s, .Map(live_m)); let _ = h.alloc_set()
+
+    let dead_r0 = h.alloc_regexp_bt("dead_r", "", RegExpFlags {}, false, 0u8)
+    let live_r = h.alloc_regexp_bt("live_r", "g", RegExpFlags { global: true }, false, 0u8)
+    let _ = h.alloc_regexp_bt("dead_tail", "", RegExpFlags {}, false, 0u8)
+    let pending_r = h.alloc_regexp_bt("pend_r", "", RegExpFlags {}, false, 0u8)
+    let empty_sid = h.alloc_str(""); h.legacy_re_pending = .Some((pending_r, empty_sid))
+
+    let gen_q_prom = h.alloc_promise()
+    h.generators[old_gen.raw.to_u64()].queue.push(AsyncGenReq { kind: .Next, value: .Undefined, promise: gen_q_prom })
+
+    let route = t.pick(5u64)
+    let react = PromiseReaction { on_fulfilled: .Some(.Set(live_s)), on_rejected: .Some(.RegExp(live_r)), child: .Some(live_p) }
+    if bypass_barrier {
+        h.promises[old_prom.raw.to_u64()].reaction0 = .Some(react)
+    } else if route == 0u64 {
+        h.promise_add_reaction(old_prom, react)
+    } else if route == 1u64 {
+        h.set_prop(old_obj, "lp", .Promise(live_p)); h.set_prop(old_obj, "ls", .Set(live_s)); h.set_prop(old_obj, "lr", .RegExp(live_r))
+    } else if route == 2u64 {
+        h.map_set(old_map, .Promise(live_p), .Set(live_s)); h.map_set(old_map, .Number(9.0), .RegExp(live_r))
+    } else if route == 3u64 {
+        h.set_add(old_set, .Promise(live_p)); h.set_add(old_set, .Set(live_s)); h.set_add(old_set, .RegExp(live_r))
+    } else {
+        h.array_set(old_arr, 0u64, .Promise(live_p)); h.env_define(old_env, "ls", .Set(live_s)); h.env_define(old_env, "lr", .RegExp(live_r))
+    }
+
+    let wm_live_val = h.alloc_map()
+    heap_wm_set(mut h, old_wm, .Promise(live_p), .Map(wm_live_val)); heap_wm_set(mut h, old_wm, .Promise(dead_p0), .Map(dead_m0))
+    heap_ws_add(mut h, old_ws, .Set(live_s)); heap_ws_add(mut h, old_ws, .Set(dead_s0))
+
+    if h.collect_minor_nursery([.Object(old_obj)], [old_env]) == 0u64 { return false }
+    h.promises[live_p.raw.to_u64()].alive && h.promises[live_p_child.raw.to_u64()].alive
+        && h.promises[gen_q_prom.raw.to_u64()].alive && h.maps[live_m.raw.to_u64()].alive
+        && h.maps[wm_live_val.raw.to_u64()].alive && h.sets[live_s.raw.to_u64()].alive
+        && h.regexps[live_r.raw.to_u64()].alive && h.regexps[pending_r.raw.to_u64()].alive
+        && h.objects[young_leaf.raw.to_u64()].alive && !h.promises[dead_p0.raw.to_u64()].alive
+        && !h.maps[dead_m0.raw.to_u64()].alive && !h.sets[dead_s0.raw.to_u64()].alive
+        && !h.regexps[dead_r0.raw.to_u64()].alive && h.weak_maps[old_wm.raw.to_u64()].entries.len() == 1u64
+        && h.weak_sets[old_ws.raw.to_u64()].items.len() == 1u64
+}
+
+test "verify nursery watermark: randomized old->young write barriers preserve live promises/maps/sets/regexps" {
+    verify.property(verify.TrialOptions {
+        name: "nursery_extended_wb_sound", seed: 0x4E55_5253_0001u64, trials: 56u64, shrink_replays: 16u64,
+    }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "nursery_write_barrier_preserves_live")
+        let ok = nursery_wb_trial(mut t, false)
+        let _ = rt.always("nursery_write_barrier_preserves_live", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
+}
+
+test "verify nursery watermark mutation gate: verify.breaks catches bypassed promise write barrier" {
+    let proof = verify.check(verify.TrialOptions {
+        name: "nursery_extended_wb_mutant", seed: 0x4E55_5253_0002u64, trials: 16u64, shrink_replays: 8u64,
+    }) { mut t => nursery_wb_trial(mut t, true) }
+    verify.assert_all_break([verify.breaks("nursery_bypass_promise_reaction_write_barrier", proof, .{})])
+}
+
+// Part 5: End-to-end JS VM verification for Promise, Map/Set, & RegExp churn
+
+test "verify nursery JS VM: promise, map/set, and regexp churn trigger minor GC without full GC pause" {
+    let vm = Vm.new()
+    let init_src = """
+        const seedPromise = Promise.resolve(1);
+        const keepMap = new Map();
+        const keepSet = new Set();
+        const keepRe = /req=(\\d+)/;
+        const inc = (v) => (v + 1) | 0;
+        let lastChain = 0;
+        let acc = 0;
+    """
+    assert (try vm.eval_standalone(init_src)).is_ok()
+    let _ = vm.collect_garbage()
+    let base_minor = vm.heap.minor_gc_count; let base_full = vm.heap.safepoint_gc_count
+    let base_proms = vm.heap.promises.len(); let base_maps = vm.heap.maps.len()
+    let base_sets = vm.heap.sets.len(); let base_regexps = vm.heap.regexps.len()
+
+    let round_src = """
+        {
+            let p = seedPromise;
+            for (let i = 0; i < 300; i++) {
+                p = p.then(inc);
+                const m = new Map();
+                m.set("k", i);
+                const s = new Set();
+                s.add(i);
+                const re = new RegExp("v" + (i & 15));
+                const box = { idx: i };
+                if (i === 150) {
+                    keepMap.set("saved", m);
+                    keepSet.add(p);
+                }
+                if (re.test("v" + (i & 15))) {
+                    acc = (acc + m.get("k") + box.idx) | 0;
+                }
+            }
+            p.then((v) => { lastChain = v; });
+        }
+    """
+    for _ in 0u64..6u64 {
+        assert (try vm.eval_standalone(round_src)).is_ok()
+        assert (try vm.drain_microtasks_standalone()).is_ok()
+    }
+    let .Ok(v) = try vm.eval_standalone("[acc, lastChain, keepMap.get('saved').get('k'), keepSet.size, keepRe.exec('req=42')[1]].join('|');") else { assert false; return }
+    assert v.to_display(vm.heap) == "538200|301|150|6|42"
+    assert vm.heap.minor_gc_count >= base_minor + 3u64 && vm.heap.safepoint_gc_count == base_full
+    assert vm.heap.promises.len() < base_proms + 950u64 && vm.heap.maps.len() < base_maps + 950u64
+        && vm.heap.sets.len() < base_sets + 950u64 && vm.heap.regexps.len() < base_regexps + 950u64
+}
+
+
+test "verify inc GC side tables: symbols, host/vm slots, priv fields, env meta, collections trace and reclaim" {
+    let h = Heap.new(); h.building_builtins = false
+    let root = h.alloc_object(); let arr = h.alloc_array(); let env = h.alloc_env(.None)
+    let map = h.alloc_map(); let set = h.alloc_set(); let wm = h.alloc_weak_map(); let ws = h.alloc_weak_set(); let gen = h.alloc_generator(0u32, env, env)
+    let child = h.alloc_object(); h.set_prop(child, "tag", .Number(101.0))
+    let map_extra = h.alloc_object(); let set_extra = h.alloc_object(); let wm_extra = h.alloc_object(); let ws_extra = h.alloc_object(); let gen_extra = h.alloc_object()
+    let s1 = h.alloc_symbol(.Some("inc")); let s2 = h.alloc_symbol(.Some("inc"))
+    let slot = HostSlotId { raw: 2u32 }
+    h.set_host_slot(root, slot, .Object(child)); h.set_host_keyed_slot(root, slot, "k", .Object(child))
+    h.set_array_host_slot(arr, slot, .Object(child)); h.set_vm_slot(root, VmSlot { raw: 1u32 }, .Object(child)); h.set_vm_keyed_slot(root, VmSlot { raw: 1u32 }, "k", .Object(child))
+    h.set_sym_prop(root, s1, .Object(child)); h.set_priv_field(root, 7u32, "#p", .Object(child)); h.add_priv_brand(root, 7u32)
+    h.set_env_meta_new_target(env, .Some(.Object(child))); h.set_env_meta_home_obj(env, .Some(.Object(child)))
+    h.maps[map.raw.to_u64()].extra_props = .Some(map_extra); h.sets[set.raw.to_u64()].extra_props = .Some(set_extra)
+    h.weak_maps[wm.raw.to_u64()].extra_props = .Some(wm_extra); h.weak_sets[ws.raw.to_u64()].extra_props = .Some(ws_extra)
+    h.generators[gen.raw.to_u64()].extra_props = .Some(gen_extra)
+    h.set_sym_prop(map_extra, s2, .Object(child)); h.set_sym_prop(set_extra, s2, .Object(child))
+    h.set_sym_prop(wm_extra, s2, .Object(child)); h.set_sym_prop(ws_extra, s2, .Object(child)); h.set_sym_prop(gen_extra, s2, .Object(child))
+
+    // Unrooted objects added only through write barriers during the incremental cycle.
+    let mid_root = h.alloc_object(); let mid_arr = h.alloc_array(); let mid_env = h.alloc_env(.None)
+    let mid_map = h.alloc_map(); let mid_set = h.alloc_set(); let mid_wm = h.alloc_weak_map(); let mid_ws = h.alloc_weak_set(); let mid_gen = h.alloc_generator(0u32, mid_env, mid_env)
+    let child2 = h.alloc_object(); h.set_prop(child2, "tag", .Number(202.0))
+    let mx2 = h.alloc_object(); let sx2 = h.alloc_object(); let wx2 = h.alloc_object(); let wsx2 = h.alloc_object(); let gx2 = h.alloc_object()
+    h.set_sym_prop(mx2, s1, .Object(child2)); h.set_sym_prop(sx2, s1, .Object(child2)); h.set_sym_prop(wx2, s1, .Object(child2)); h.set_sym_prop(wsx2, s1, .Object(child2)); h.set_sym_prop(gx2, s1, .Object(child2))
+
+    // Dead owner with side tables; must be reclaimed O(1) during this incremental cycle.
+    let dead = h.alloc_object(); let dead_arr = h.alloc_array(); let dead_env = h.alloc_env(.None)
+    h.set_host_slot(dead, slot, .Object(child)); h.set_vm_slot(dead, VmSlot { raw: 3u32 }, .Object(child)); h.set_sym_prop(dead, s1, .Object(child)); h.set_priv_field(dead, 7u32, "#d", .Object(child))
+    h.set_array_host_slot(dead_arr, slot, .Object(child)); h.set_env_meta_new_target(dead_env, .Some(.Object(child)))
+    let free_host_before = h.free_host_slots.len(); let free_vm_before = h.free_vm_slots.len(); let free_meta_before = h.free_env_metas.len()
+
+    let roots: Vec<Value> = []
+    for _ in 0u64..48u64 { roots.push(.Object(h.alloc_object())) }
+    roots.push(.Object(root)); roots.push(.Array(arr)); roots.push(.Map(map)); roots.push(.Set(set)); roots.push(.WeakMap(wm)); roots.push(.WeakSet(ws)); roots.push(.Generator(gen))
+    roots.push(.Object(mid_root)); roots.push(.Array(mid_arr)); roots.push(.Map(mid_map)); roots.push(.Set(mid_set)); roots.push(.WeakMap(mid_wm)); roots.push(.WeakSet(mid_ws)); roots.push(.Generator(mid_gen))
+    let env_roots: Vec<EnvId> = [env, mid_env]
+    h.gc_start_incremental(roots, env_roots)
+    let steps = 0u64
+    let mid_marked = false
+    while steps < 4096u64 {
+        let .Some(st) = h.inc_gc else { break }
+        if st.mark.objs[mid_root.raw.to_u64()] && st.mark.arrs[mid_arr.raw.to_u64()] && st.mark.envs[mid_env.raw.to_u64()]
+            && st.mark.maps[mid_map.raw.to_u64()] && st.mark.sets[mid_set.raw.to_u64()]
+            && st.mark.wmaps[mid_wm.raw.to_u64()] && st.mark.wsets[mid_ws.raw.to_u64()] && st.mark.gens[mid_gen.raw.to_u64()] {
+            mid_marked = true; break
+        }
+        let _ = h.gc_step(1u64); steps += 1u64
+    }
+    assert mid_marked && h.inc_gc_phase() == .Marking
+
+    h.set_host_slot(mid_root, slot, .Object(child2)); h.set_host_keyed_slot(mid_root, slot, "k2", .Object(child2))
+    h.set_array_host_slot(mid_arr, slot, .Object(child2)); h.set_vm_slot(mid_root, VmSlot { raw: 1u32 }, .Object(child2)); h.set_vm_keyed_slot(mid_root, VmSlot { raw: 1u32 }, "k2", .Object(child2))
+    h.set_sym_prop(mid_root, s1, .Object(child2)); h.set_priv_field(mid_root, 7u32, "#p", .Object(child2))
+    h.set_env_meta_new_target(mid_env, .Some(.Object(child2))); h.set_env_meta_home_obj(mid_env, .Some(.Object(child2)))
+    let mm = mid_map.raw.to_u64(); h.maps[mm].extra_props = .Some(mx2); h.write_barrier_map(mm, .Object(mx2))
+    let ms = mid_set.raw.to_u64(); h.sets[ms].extra_props = .Some(sx2); h.write_barrier_set(ms, .Object(sx2))
+    let mw = mid_wm.raw.to_u64(); h.weak_maps[mw].extra_props = .Some(wx2); h.write_barrier_weak_map(mw, .Null, .Object(wx2)); h.write_barrier_root(.Object(wx2))
+    let mws = mid_ws.raw.to_u64(); h.weak_sets[mws].extra_props = .Some(wsx2); h.write_barrier_weak_set(mws, .Object(wsx2)); h.write_barrier_root(.Object(wsx2))
+    let mg = mid_gen.raw.to_u64(); h.generators[mg].extra_props = .Some(gx2); h.write_barrier_root(.Object(gx2))
+    let _ = h.gc_finish_incremental()
+    assert h.inc_gc_phase() == .Idle
+
+    assert h.objects[child.raw.to_u64()].alive && h.objects[map_extra.raw.to_u64()].alive && h.objects[set_extra.raw.to_u64()].alive
+    assert h.objects[wm_extra.raw.to_u64()].alive && h.objects[ws_extra.raw.to_u64()].alive && h.objects[gen_extra.raw.to_u64()].alive
+    assert h.get_host_slot(root, slot) == .Some(.Object(child)) && h.get_vm_slot(root, VmSlot { raw: 1u32 }) == .Some(.Object(child))
+    assert h.get_own_sym_prop(root, s1) == .Some(.Object(child)) && h.get_priv_field(root, 7u32, "#p") == .Some(.Object(child))
+    assert h.env_metas[(h.get_env_meta_id(env) ?? EnvMetaId { raw: 0u32 }).raw.to_u64()].new_target == .Some(.Object(child))
+    assert h.objects[child2.raw.to_u64()].alive
+    assert h.objects[mx2.raw.to_u64()].alive
+    assert h.objects[sx2.raw.to_u64()].alive
+    assert h.objects[wx2.raw.to_u64()].alive
+    assert h.objects[wsx2.raw.to_u64()].alive
+    assert h.objects[gx2.raw.to_u64()].alive
+    assert h.get_host_slot(mid_root, slot) == .Some(.Object(child2)) && h.get_host_keyed_slot(mid_root, slot, "k2") == .Some(.Object(child2))
+    assert h.get_array_host_slot(mid_arr, slot) == .Some(.Object(child2)) && h.get_vm_slot(mid_root, VmSlot { raw: 1u32 }) == .Some(.Object(child2))
+    assert h.get_vm_keyed_slot(mid_root, VmSlot { raw: 1u32 }, "k2") == .Some(.Object(child2)) && h.get_own_sym_prop(mid_root, s1) == .Some(.Object(child2))
+    assert h.get_priv_field(mid_root, 7u32, "#p") == .Some(.Object(child2)) && h.env_metas[(h.get_env_meta_id(mid_env) ?? EnvMetaId { raw: 0u32 }).raw.to_u64()].home_obj == .Some(.Object(child2))
+    assert h.get_sym_prop(mx2, s1) == .Some(.Object(child2)) && h.get_sym_prop(sx2, s1) == .Some(.Object(child2))
+    assert h.get_sym_prop(wx2, s1) == .Some(.Object(child2)) && h.get_sym_prop(wsx2, s1) == .Some(.Object(child2)) && h.get_sym_prop(gx2, s1) == .Some(.Object(child2))
+
+    assert !h.objects[dead.raw.to_u64()].alive && !h.arrays[dead_arr.raw.to_u64()].alive && !h.envs[dead_env.raw.to_u64()].alive
+    assert h.obj_host_slots.lookup(dead.raw).is_none() && h.obj_vm_slots.lookup(dead.raw).is_none() && h.arr_host_slots.lookup(dead_arr.raw).is_none()
+    assert h.obj_sym_props.get_view(dead.raw).is_none() && h.obj_priv_fields.get_view(dead.raw).is_none()
+    assert h.free_host_slots.len() >= free_host_before + 2u64 && h.free_vm_slots.len() == free_vm_before + 1u64
+    assert h.free_env_metas.len() == free_meta_before + 1u64
+}
+test "verify inc GC differential: bt1 replay and regress tokens reproduce omitted write barrier divergence" (seed: u64) {
+    let proof = verify.check(verify.TrialOptions { name: "inc_gc_replay_seed", seed: seed ^ 0x5741_5245_0001u64, trials: 12u64, shrink_replays: 8u64 }) { mut t =>
+        rand_diff_inc_trial(mut t, .OmitWriteBarrier)
+    }
+    let .Some(tok) = proof.token() else { assert false; return }
+    let replay = verify.check(verify.TrialOptions { name: "inc_gc_replay_seed", replay: tok.clone() }) { mut t =>
+        rand_diff_inc_trial(mut t, .OmitWriteBarrier)
+    }
+    assert replay is verify.Proof.Violated { .. }
+    let regress = verify.check(verify.TrialOptions { name: "inc_gc_replay_seed", regress: [tok], trials: 0u64 }) { mut t =>
+        rand_diff_inc_trial(mut t, .OmitWriteBarrier)
+    }
+    assert regress is verify.Proof.Violated { .. }
+}

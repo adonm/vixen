@@ -1,0 +1,681 @@
+namespace web_js
+priv fn snap_eval_str(mut vm: Vm, src: str) -> str {
+    match try vm.eval_standalone(src) {
+        .Ok(v) => v.to_display(vm.heap)
+        .Err(e) => "ERR:${e.message()}"
+    }
+}
+priv fn snap_patch_crc(mut bytes: Vec<u8>) {
+    if bytes.len() >= BJSS_HEADER_LEN {
+        let crc = bjss_compute_crc32c(bytes, bytes.len())
+        bytes[16] = (crc & 0xFFu32).to_u8()
+        bytes[17] = ((crc >> 8u32) & 0xFFu32).to_u8()
+        bytes[18] = ((crc >> 16u32) & 0xFFu32).to_u8()
+        bytes[19] = ((crc >> 24u32) & 0xFFu32).to_u8()
+    }
+}
+priv fn snap_put_u16_le(mut v: Vec<u8>, at: u64, val: u16) {
+    v[at] = (val & 0xFFu16).to_u8()
+    v[at + 1u64] = ((val >> 8u16) & 0xFFu16).to_u8()
+}
+priv fn snap_put_u32_le(mut v: Vec<u8>, at: u64, val: u32) {
+    v[at] = (val & 0xFFu32).to_u8()
+    v[at + 1u64] = ((val >> 8u32) & 0xFFu32).to_u8()
+    v[at + 2u64] = ((val >> 16u32) & 0xFFu32).to_u8()
+    v[at + 3u64] = ((val >> 24u32) & 0xFFu32).to_u8()
+}
+priv fn snap_inject_section(base: [u8], extra_tag: u16, extra_flags: u16, extra_body: [u8]) -> Vec<u8> {
+    let old_count = std.bytes.load_u32_le(base, 8u64).to_u64()
+    let old_table_end = BJSS_HEADER_LEN + old_count * BJSS_SEC_ENTRY_LEN
+    let new_count = old_count + 1u64
+    let new_table_end = BJSS_HEADER_LEN + new_count * BJSS_SEC_ENTRY_LEN
+    let old_bodies_len = base.len - old_table_end
+    let new_total = new_table_end + old_bodies_len + extra_body.len
+    let new_payload = new_total - BJSS_HEADER_LEN
+    let out = std.bytes.Bytes.with_capacity(new_total)
+    for i in 0u64..8u64 { out.push_byte(base[i]) }
+    out.push_u32_le(new_count.to_u32())
+    out.push_u32_le(new_payload.to_u32())
+    out.push_u32_le(0u32)
+    for i in 0u64..old_count {
+        let epos = BJSS_HEADER_LEN + i * BJSS_SEC_ENTRY_LEN
+        let tag = std.bytes.load_u16_le(base, epos)
+        let sflags = std.bytes.load_u16_le(base, epos + 2u64)
+        let off = std.bytes.load_u32_le(base, epos + 4u64) + BJSS_SEC_ENTRY_LEN.to_u32()
+        let slen = std.bytes.load_u32_le(base, epos + 8u64)
+        out.push_u16_le(tag)
+        out.push_u16_le(sflags)
+        out.push_u32_le(off)
+        out.push_u32_le(slen)
+    }
+    let extra_off = new_table_end + old_bodies_len
+    out.push_u16_le(extra_tag)
+    out.push_u16_le(extra_flags)
+    out.push_u32_le(extra_off.to_u32())
+    out.push_u32_le(extra_body.len.to_u32())
+    out.push_bytes(base[old_table_end..base.len])
+    out.push_bytes(extra_body)
+    let crc = bjss_compute_crc32c(out.view_of(), new_total)
+    out.put_u32_le(16u64, crc)
+    out.into_vec()
+}
+priv fn snap_replace_section(base: [u8], target_tag: u16, new_body: [u8]) -> Vec<u8> {
+    let count = std.bytes.load_u32_le(base, 8u64).to_u64()
+    let secs: Vec<PendingSection> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let epos = BJSS_HEADER_LEN + i * BJSS_SEC_ENTRY_LEN
+        let tag = std.bytes.load_u16_le(base, epos)
+        let sflags = std.bytes.load_u16_le(base, epos + 2u64)
+        let off = std.bytes.load_u32_le(base, epos + 4u64).to_u64()
+        let slen = std.bytes.load_u32_le(base, epos + 8u64).to_u64()
+        let data: Vec<u8> = if tag == target_tag {
+            let b: Vec<u8> = Vec.with_capacity(new_body.len)
+            for x in new_body { b.push(x) }
+            move b
+        } else {
+            let b: Vec<u8> = Vec.with_capacity(slen)
+            for k in 0u64..slen { b.push(base[off + k]) }
+            move b
+        }
+        let .Some(stag) = section_tag_from_id(tag) else { return [] }
+        secs.push(PendingSection { tag: stag, flags: sflags, data: move data })
+    }
+    let hflags = std.bytes.load_u16_le(base, 6u64)
+    match try pack_bjss_container(secs, hflags) { .Ok(v) => move v, .Err(_) => [] }
+}
+priv fn snap_build_custom_container(version: u16, flags: u16, sec_tag: u16, sec_flags: u16, body: [u8]) -> Vec<u8> {
+    let payload_len = BJSS_SEC_ENTRY_LEN + body.len
+    let total = BJSS_HEADER_LEN + payload_len
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_byte(BJSS_MAGIC_0)
+    out.push_byte(BJSS_MAGIC_1)
+    out.push_byte(BJSS_MAGIC_2)
+    out.push_byte(BJSS_MAGIC_3)
+    out.push_u16_le(version)
+    out.push_u16_le(flags)
+    out.push_u32_le(1u32)
+    out.push_u32_le(payload_len.to_u32())
+    out.push_u32_le(0u32)
+    out.push_u16_le(sec_tag)
+    out.push_u16_le(sec_flags)
+    out.push_u32_le((BJSS_HEADER_LEN + BJSS_SEC_ENTRY_LEN).to_u32())
+    out.push_u32_le(body.len.to_u32())
+    out.push_bytes(body)
+    let crc = bjss_compute_crc32c(out.view_of(), total)
+    out.put_u32_le(16u64, crc)
+    out.into_vec()
+}
+@overflow(wrap)
+priv fn ref_crc32c_bitwise(data: [u8]) -> u32 {
+    let crc = 0xFFFF_FFFFu32
+    for b in data {
+        crc = crc ^ b.to_u32()
+        for _ in 0u64..8u64 {
+            crc = if (crc & 1u32) != 0u32 { (crc >> 1u32) ^ 0x82F6_3B78u32 } else { crc >> 1u32 }
+        }
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+test "BJSS CRC32C matches RFC 3720 standard test vectors" {
+    assert crc32c([]) == 0x0000_0000u32; assert crc32c(std.bytes.of_str("123456789")) == 0xE306_9283u32
+    assert crc32c(std.bytes.of_str("The quick brown fox jumps over the lazy dog")) == 0x2262_0404u32
+}
+test "BJSS CRC32C 4-way parallel matches 1-byte bitwise reference across boundary lengths" {
+    let buf: Vec<u8> = Vec.with_capacity(1100u64)
+    let st: u32 = 0x1357_9BDFu32
+    for _ in 0u64..1100u64 {
+        st = st.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        buf.push((st >> 24u32).to_u8())
+    }
+    let lens: Vec<u64> = [0u64, 1u64, 7u64, 8u64, 15u64, 16u64, 31u64, 255u64, 256u64, 257u64, 300u64, 511u64, 512u64, 513u64, 1024u64, 1099u64]
+    for n in lens {
+        let sl: [u8] = buf[0u64..n]
+        assert crc32c(sl) == ref_crc32c_bitwise(sl)
+    }
+}
+test "BJSS startup snapshot deterministic round-trip and full ES workload" {
+    let snap_a = match try build_startup_snapshot() {
+        .Ok(b) => move b
+        .Err(_) => { assert false; return }
+    }
+    let snap_b = match try build_startup_snapshot() {
+        .Ok(b) => move b
+        .Err(_) => { assert false; return }
+    }
+    assert snap_a.len() > 1000u64; assert snap_a == snap_b
+    assert snap_a[0] == 0x42u8 && snap_a[1] == 0x4Au8 && snap_a[2] == 0x53u8 && snap_a[3] == 0x53u8
+    assert std.bytes.load_u16_le(snap_a, 4u64) == BJSS_VERSION; assert std.bytes.load_u16_le(snap_a, 6u64) == BJSS_FLAG_STARTUP
+    assert std.bytes.load_u32_le(snap_a, 12u64).to_u64() == snap_a.len() - BJSS_HEADER_LEN
+    let vm = match try Vm.from_startup_snapshot(snap_a) {
+        .Ok(v) => move v
+        .Err(_) => { assert false; return }
+    }
+    let r1 = snap_eval_str(mut vm, "class Counter { #n = 0; constructor(init) { this.#n = init; } inc(d = 1) { this.#n += d; return this.#n; } get value() { return this.#n; } } class DoubleCounter extends Counter { inc(d = 1) { return super.inc(d * 2); } } const dc = new DoubleCounter(10); const add5 = ((k) => (x) => x + k)(5); [dc.inc(3), dc.value, add5(dc.value)].join(\",\");")
+    assert r1 == "16,16,21"
+    let r2 = snap_eval_str(mut vm, "let asyncOut = \"\"; async function compute() { const a = await Promise.resolve(20); const b = await Promise.all([Promise.resolve(10), Promise.resolve(12)]); return a + b[0] + b[1]; } compute().then((v) => { asyncOut = \"ok:\" + v; });")
+    assert !r2.starts_with("ERR:"); assert snap_eval_str(mut vm, "asyncOut") == "ok:42"
+    let r3 = snap_eval_str(mut vm, "const m = new Map([[\"a\", 1], [NaN, 2]]); m.set(\"b\", 3); const s = new Set([1, 2, 2, 3]); const ab = new ArrayBuffer(8); const dv = new DataView(ab); dv.setInt32(0, 0x12345678, false); const u8 = new Uint8Array(ab); [m.get(NaN), m.size, s.size, u8[0], u8[3]].join(\",\");")
+    assert r3 == "2,3,3,18,120"
+    let r4 = snap_eval_str(mut vm, "const re = /(?<word>[a-z]+)-(\\d+)/gi; const m1 = re.exec(\"foo-12 bar-34\"); const m2 = re.exec(\"foo-12 bar-34\"); const ab1 = RegExp.$1 + \":\" + RegExp.$2; const nf = new Intl.NumberFormat(\"en-US\").format(12345); const pd = Temporal.PlainDate.from(\"2026-12-30\").add({ days: 2 }).toString(); const js = JSON.stringify(JSON.parse('{\"k\":[1,true,\"hi\"]}')); const sym = Symbol.for(\"bjss.test.sym\"); const symKey = Symbol.keyFor(sym); const px = new Proxy({ x: 7 }, { get(t, k) { return k === \"x\" ? t.x * 3 : 0; } }); let stk = \"\"; try { (function boomFn() { throw new TypeError(\"kapow\"); })(); } catch (e) { stk = e.stack; } const big = (123456789012345678901234567890n * 2n).toString(); [m1.groups.word, m2[2], ab1, nf, pd, js, symKey, px.x, stk.includes(\"boomFn\"), big].join(\"|\");")
+    assert r4 == "foo|34|bar:34|12,345|2027-01-01|{\"k\":[1,true,\"hi\"]}|bjss.test.sym|21|true|246913578024691357802469135780"
+    let r5 = snap_eval_str(mut vm, "let acc = 0; for (let i = 0; i < 400; i++) { const tmp = { i, arr: [i, i + 1] }; acc += tmp.arr[1]; } acc;")
+    assert r5 == "80200"
+}
+test "BJSS quiescent post-eval snapshot preserves rich live JS state and resumes cleanly" {
+    let vm = Vm.new()
+    vm.epoch_ms = 1_700_000_000_000.0
+    vm.tz_name = "America/New_York"
+    vm.tz_offset_minutes = -300
+    let setup = "let secret = 100; function bump(n) { secret += n; return secret; } const makeAdder = (a) => (b) => a + b; const add17 = makeAdder(17); class Box { #v; constructor(v) { this.#v = v; } get val() { return this.#v; } add(x) { this.#v += x; return this.#v; } } const myBox = new Box(40); const smallObj = { a: 1, b: \"two\" }; const bigObj = { p0:0, p1:1, p2:2, p3:3, p4:4, p5:5, p6:6, p7:7, p8:8, p9:9, p10:10 }; const dictObj = {}; for (let i = 0; i < 30; i++) dictObj[\"k\" + i] = i * 2; delete dictObj.k5; delete dictObj.k12; const metaObj = {}; Object.defineProperty(metaObj, \"ro\", { value: 99, writable: false, enumerable: true, configurable: false }); let gcount = 0; Object.defineProperty(metaObj, \"dyn\", { get() { gcount++; return gcount * 10; }, enumerable: true }); const denseArr = [10, 20, 30]; denseArr.tag = \"tagged\"; const sparseArr = []; sparseArr[1000] = \"far\"; let rope = \"alpha_\"; for (let i = 0; i < 6; i++) rope = rope + rope; const sliced = rope.slice(6, 18); const uniStr = \"hello 🌍 世界\".slice(6); const bigMap = new Map(); for (let i = 0; i < 24; i++) bigMap.set(\"m\" + i, i * i); const mySet = new Set([\"x\", \"y\", 42]); const wmKey = { id: \"wm\" }; const wm = new WeakMap(); wm.set(wmKey, \"weak-secret\"); const ws = new WeakSet(); ws.add(wmKey); const buf = new ArrayBuffer(16); const i32 = new Int32Array(buf); i32[0] = -123456; i32[1] = 987654; const dv = new DataView(buf); dv.setFloat64(8, 3.25, true); const biZero = 0n; const biPos = 0x123456789abcdef0123456789abcdefn; const biNeg = -987654321098765432109876543210n; const gRe = /([a-z]+)(\\d+)/g; const firstHit = gRe.exec(\"aa11 bb22 cc33\"); const btRe = /(a+)\\1/; const myDate = new Date(Date.UTC(2025, 5, 15, 12, 30, 0)); const myPlainDate = Temporal.PlainDate.from(\"2026-07-04\"); const myDur = Temporal.Duration.from({ hours: 3, minutes: 45 }); const myInst = Temporal.Instant.from(\"2026-01-01T00:00:00Z\"); const gSym = Symbol.for(\"persisted.global.sym\"); const lSym = Symbol(\"local.sym\"); const symHolder = { [gSym]: \"from-global\", [lSym]: \"from-local\" }; const liveProxy = new Proxy({ base: 5 }, { get(t, p) { return p === \"base\" ? t.base + 100 : undefined; } }); const revPair = Proxy.revocable({ k: 1 }, {}); revPair.revoke(); function* counterGen(start) { yield start; yield start + 10; yield start + 20; return \"done:\" + (start + 30); } const liveGen = counterGen(5); const genFirst = liveGen.next().value; let resolvePending; let pendingResult = \"not-yet\"; const pendingP = new Promise((res) => { resolvePending = res; }); pendingP.then((v) => { pendingResult = \"resolved:\" + v; }); const doneP = Promise.resolve(\"already-done\"); let savedErr; try { (function originFn() { throw new RangeError(\"saved-boom\"); })(); } catch (e) { savedErr = e; } console.log(\"before-snapshot\"); [firstHit[0], genFirst].join(\",\");"
+    assert snap_eval_str(mut vm, setup) == "aa11,5"
+    let snap = match try vm.to_snapshot() {
+        .Ok(b) => move b
+        .Err(_) => { assert false; return }
+    }
+    assert snap_eval_str(mut vm, "bump(999)") == "1099"
+    let vm2 = match try Vm.from_snapshot(snap) {
+        .Ok(v) => move v
+        .Err(_) => { assert false; return }
+    }
+    assert vm2.epoch_ms == 1_700_000_000_000.0; assert vm2.tz_name == "America/New_York"; assert vm2.tz_offset_minutes == -300
+    assert vm2.console_logs.len() == 1u64 && vm2.console_logs[0] == "before-snapshot"
+    let verify_core = snap_eval_str(mut vm2, "const c1 = bump(5); const c2 = add17(25); const b1 = myBox.add(2); const o1 = smallObj.a + \":\" + smallObj.b + \":\" + bigObj.p10 + \":\" + dictObj.k29 + \":\" + (\"k5\" in dictObj); metaObj.ro = 12345; const m1 = metaObj.ro + \":\" + metaObj.dyn + \":\" + metaObj.dyn; const a1 = denseArr.length + \":\" + denseArr.tag + \":\" + sparseArr.length + \":\" + sparseArr[1000]; const s1 = rope.length + \":\" + sliced + \":\" + uniStr; [c1, c2, b1, o1, m1, a1, s1].join(\"|\");")
+    assert verify_core == "105|42|42|1:two:10:58:false|99:10:20|3:tagged:1001:far|384:alpha_alpha_:🌍 世界"
+    let verify_arenas = snap_eval_str(mut vm2, "const col = bigMap.get(\"m23\") + \":\" + bigMap.size + \":\" + mySet.has(42) + \":\" + wm.get(wmKey) + \":\" + ws.has(wmKey); const bufOk = i32[0] + \":\" + i32[1] + \":\" + dv.getFloat64(8, true); const biOk = (biZero === 0n) + \":\" + (biPos + 1n).toString(16) + \":\" + (biNeg - 1n).toString(); const preAnnexB = RegExp.$1 + \":\" + RegExp.$2; const hit2 = gRe.exec(\"aa11 bb22 cc33\"); const postAnnexB = RegExp.$1 + \":\" + RegExp.$2; const btOk = btRe.test(\"aaaa\") + \":\" + preAnnexB + \":\" + postAnnexB + \":\" + RegExp.$1; const dtOk = myDate.toISOString() + \":\" + myPlainDate.toString() + \":\" + myDur.minutes + \":\" + myInst.toString(); const symOk = (Symbol.for(\"persisted.global.sym\") === gSym) + \":\" + symHolder[gSym] + \":\" + symHolder[lSym]; let revThrew = false; try { revPair.proxy.k; } catch (e) { revThrew = e instanceof TypeError; } const pxOk = liveProxy.base + \":\" + revThrew; const g2 = liveGen.next(); const g3 = liveGen.next(); const g4 = liveGen.next(); const genOk = g2.value + \":\" + g3.value + \":\" + g4.done + \":\" + g4.value; const errOk = (savedErr instanceof RangeError) + \":\" + savedErr.message + \":\" + savedErr.stack.includes(\"originFn\"); [col, bufOk, biOk, hit2[0], btOk, dtOk, symOk, pxOk, genOk, errOk].join(\"|\");")
+    assert verify_arenas == "529:24:true:weak-secret:true|-123456:987654:3.25|true:123456789abcdef0123456789abcdf0:-987654321098765432109876543211|bb22|true:aa:11:bb:22:aa|2025-06-15T12:30:00.000Z:2026-07-04:45:2026-01-01T00:00:00Z|true:from-global:from-local|105:true|15:25:true:done:35|true:saved-boom:true"
+    let _ = snap_eval_str(mut vm2, "resolvePending('woke-up'); let doneSeen = ''; doneP.then(v => { doneSeen = v; });")
+    assert snap_eval_str(mut vm2, "pendingResult + '|' + doneSeen") == "resolved:woke-up|already-done"
+    let snap2 = match try vm2.to_snapshot() {
+        .Ok(b) => move b
+        .Err(_) => { assert false; return }
+    }
+    let vm3 = match try Vm.from_snapshot(snap2) {
+        .Ok(v) => move v
+        .Err(_) => { assert false; return }
+    }
+    assert snap_eval_str(mut vm3, "bump(1) + ':' + pendingResult") == "106:resolved:woke-up"
+}
+test "BJSS snapshot preserves ShadowRealm, SharedArrayBuffer/Atomics, and ES Modules" {
+    let vm = Vm.new()
+    vm.register_module("./math_mod.js", "export let base = 10; export function mul(x) { base += 1; return x * base; }")
+    vm.register_module("./entry_mod.js", "import { mul } from './math_mod.js'; export const first = mul(3); export function next(x) { return mul(x); }")
+    let mod_ok = provide { HostBridge.None } {
+        (try vm.eval_module_with_host("./entry_mod.js")).is_ok()
+    }
+    assert mod_ok
+    let r_setup = snap_eval_str(mut vm, "const sr = new ShadowRealm(); sr.evaluate(\"globalThis.realmVal = 70;\"); const sab = new SharedArrayBuffer(16); const ia = new Int32Array(sab); Atomics.store(ia, 0, 50); Atomics.add(ia, 0, 7); Atomics.load(ia, 0);")
+    assert r_setup == "57"
+    let snap = match try vm.to_snapshot() {
+        .Ok(b) => move b
+        .Err(_) => { assert false; return }
+    }
+    let vm2 = match try Vm.from_snapshot(snap) {
+        .Ok(v) => move v
+        .Err(_) => { assert false; return }
+    }
+    let r_after = snap_eval_str(mut vm2, "const rv = sr.evaluate(\"globalThis.realmVal += 5; globalThis.realmVal\"); const av = Atomics.add(ia, 0, 3); const av2 = Atomics.load(ia, 0); [rv, av, av2].join(\",\");")
+    assert r_after == "75,57,60"
+    let mod_after = provide { HostBridge.None } {
+        match try vm2.eval_module_with_host("./entry_mod.js") {
+            .Ok(ns) => {
+                let first_v = vm2.heap.get_own_prop(ns, "first") ?? .Undefined
+                first_v.to_display(vm2.heap)
+            }
+            .Err(_) => "MOD_ERR"
+        }
+    }
+    assert mod_after == "33"
+}
+test "BJSS preserves flat, rope, and slice strings and rejects invalid string graphs" {
+    let vm = Vm.new()
+    let base_sid = vm.heap.alloc_str("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+    let left_sid = vm.heap.alloc_str("prefix_rope_segment_1234567890_")
+    let right_sid = vm.heap.alloc_str("suffix_rope_segment_0987654321")
+    let rope_sid = vm.heap.concat_strs(left_sid, right_sid) ?? left_sid
+    let slice_sid = vm.heap.alloc_ascii_slice(base_sid.raw.to_u64(), 10u64, 52u64)
+    vm.heap.set_prop(vm.global_obj, "snapRope", .Str(rope_sid))
+    vm.heap.set_prop(vm.global_obj, "snapSlice", .Str(slice_sid))
+    assert vm.heap.has_ropes && vm.heap.has_slices
+    let snap = match try vm.to_snapshot() {
+        .Ok(b) => move b
+        .Err(_) => { assert false; return }
+    }
+    let vm2 = match try Vm.from_snapshot(snap) {
+        .Ok(v) => move v
+        .Err(_) => { assert false; return }
+    }
+    assert vm2.heap.has_ropes && vm2.heap.has_slices
+    assert snap_eval_str(mut vm2, "snapRope") == "prefix_rope_segment_1234567890_suffix_rope_segment_0987654321"
+    assert snap_eval_str(mut vm2, "snapSlice") == "klmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP"
+    let cyc = std.bytes.Bytes.with_capacity(32u64)
+    cyc.push_u32_le(1u32)
+    cyc.push_byte(STR_FLAG_ROPE_ASCII)
+    cyc.push_u32_le(0u32)
+    cyc.push_u32_le(0u32)
+    cyc.push_u32_le(4u32)
+    let bad_rope = snap_replace_section(snap, SectionTag.Strings.id(), cyc.view_of())
+    assert (try Vm.from_snapshot(bad_rope)) is .Err(.InvalidData(_))
+    let bad_sl = std.bytes.Bytes.with_capacity(32u64)
+    bad_sl.push_u32_le(2u32)
+    bad_sl.push_byte(STR_FLAG_FLAT_NONASCII)
+    bad_sl.push_byte(4u8); bad_sl.push_str("🌍")
+    bad_sl.push_byte(STR_FLAG_SLICE_NONASCII)
+    bad_sl.push_u32_le(0u32)
+    bad_sl.push_u32_le(1u32)
+    bad_sl.push_u32_le(2u32)
+    let bad_slice = snap_replace_section(snap, SectionTag.Strings.id(), bad_sl.view_of())
+    assert (try Vm.from_snapshot(bad_slice)) is .Err(.InvalidData(_))
+    let nest_sl = std.bytes.Bytes.with_capacity(48u64)
+    nest_sl.push_u32_le(3u32)
+    nest_sl.push_byte(STR_FLAG_FLAT_ASCII)
+    nest_sl.push_byte(10u8); nest_sl.push_str("abcdefghij")
+    nest_sl.push_byte(STR_FLAG_SLICE_ASCII)
+    nest_sl.push_u32_le(0u32); nest_sl.push_u32_le(1u32); nest_sl.push_u32_le(5u32)
+    nest_sl.push_byte(STR_FLAG_SLICE_ASCII)
+    nest_sl.push_u32_le(1u32); nest_sl.push_u32_le(0u32); nest_sl.push_u32_le(2u32)
+    let bad_nested = snap_replace_section(snap, SectionTag.Strings.id(), nest_sl.view_of())
+    assert (try Vm.from_snapshot(bad_nested)) is .Err(.InvalidData(_))
+}
+test "BJSS rejects non-quiescent VMs cleanly" {
+    let vm = Vm.new()
+    vm.call_depth = 1u32
+    assert (try vm.to_snapshot()) is .Err(.NonQuiescentVm(_))
+    vm.call_depth = 0u32
+    vm.enqueue_host_microtask(7u32, 42u32)
+    assert (try vm.to_snapshot()) is .Err(.NonQuiescentVm(_))
+    microtask_ring_clear(mut vm.microtasks)
+    vm.heap.gc_start_incremental([], [])
+    assert (try vm.to_snapshot()) is .Err(.NonQuiescentVm(_))
+    let _ = vm.heap.gc_finish_incremental()
+    vm.performing_microtask_checkpoint = true
+    assert (try vm.to_snapshot()) is .Err(.NonQuiescentVm(_))
+    vm.performing_microtask_checkpoint = false
+    vm.preparing_stack = true
+    assert (try vm.to_snapshot()) is .Err(.NonQuiescentVm(_))
+    vm.preparing_stack = false
+    vm.trace_frames.push(ActiveTraceFrame {
+        cid: 0u32, pc: 0u32, is_reg: false, is_native: false
+        is_constructor: false, is_toplevel: true, func: .None, receiver: .Undefined
+    })
+    assert (try vm.to_snapshot()) is .Err(.NonQuiescentVm(_))
+    vm.trace_frames.clear()
+    vm.gc_active_roots.push(.Null)
+    assert (try vm.to_snapshot()) is .Err(.NonQuiescentVm(_))
+    vm.gc_active_roots.clear()
+    assert (try vm.to_snapshot()).is_ok()
+}
+test "BJSS forward-compatibility evolution: optional skip, required fail, version bump" {
+    let base = match try build_startup_snapshot() {
+        .Ok(b) => move b
+        .Err(_) => { assert false; return }
+    }
+    let with_opt = snap_inject_section(base, 0x00FFu16, 0u16, std.bytes.of_str("future-v2-metadata-payload"))
+    let vm_opt = match try Vm.from_snapshot(with_opt) {
+        .Ok(v) => move v
+        .Err(_) => { assert false; return }
+    }
+    assert snap_eval_str(mut vm_opt, "21 * 2") == "42"
+    let with_req = snap_inject_section(base, 0x0123u16, SEC_FLAG_REQUIRED, [1u8, 2u8, 3u8, 4u8])
+    assert (try Vm.from_snapshot(with_req)) is .Err(.UnsupportedSection(0x0123u16))
+    let v2: Vec<u8> = base.clone()
+    snap_put_u16_le(mut v2, 4u64, 2u16)
+    snap_patch_crc(mut v2)
+    assert (try Vm.from_snapshot(v2)) is .Err(.UnsupportedVersion { found: 2u16, supported: 1u16 })
+    let with_dup = snap_inject_section(base, SectionTag.Atoms.id(), SEC_FLAG_REQUIRED, [0u8, 0u8, 0u8, 0u8])
+    assert (try Vm.from_snapshot(with_dup)) is .Err(.InvalidData(_))
+    let only_atoms = snap_build_custom_container(BJSS_VERSION, 0u16, SectionTag.Atoms.id(), SEC_FLAG_REQUIRED, [0u8, 0u8, 0u8, 0u8])
+    assert (try Vm.from_snapshot(only_atoms)) is .Err(.InvalidData(_))
+}
+test "BJSS corruption, bit-flip, truncation, and anti-OOM matrix" {
+    let valid = match try build_startup_snapshot() {
+        .Ok(b) => move b
+        .Err(_) => { assert false; return }
+    }
+    let bad_magic: Vec<u8> = valid.clone()
+    bad_magic[0] = 0x58u8
+    assert (try Vm.from_snapshot(bad_magic)) is .Err(.InvalidMagic)
+    let bad_magic3: Vec<u8> = valid.clone()
+    bad_magic3[3] = 0x00u8
+    assert (try Vm.from_snapshot(bad_magic3)) is .Err(.InvalidMagic)
+    for cut in 0u64..BJSS_HEADER_LEN {
+        let prefix: [u8] = valid[0u64..cut]
+        assert (try Vm.from_snapshot(prefix)) is .Err(.Truncated { .. })
+    }
+    let cuts: Vec<u64> = [
+        BJSS_HEADER_LEN,
+        BJSS_HEADER_LEN + 1u64,
+        BJSS_HEADER_LEN + 15u64,
+        valid.len() / 4u64,
+        valid.len() / 2u64,
+        valid.len() - 1u64,
+    ]
+    for cut in cuts {
+        let prefix: [u8] = valid[0u64..cut]
+        assert (try Vm.from_snapshot(prefix)) is .Err(.Truncated { .. })
+    }
+    for bit_pos in 4u64..12u64 {
+        let mut_b: Vec<u8> = valid.clone()
+        mut_b[bit_pos] = mut_b[bit_pos] ^ 0x01u8
+        assert (try Vm.from_snapshot(mut_b)) is .Err(.ChecksumMismatch { .. })
+    }
+    for bit_pos in 16u64..20u64 {
+        let mut_b: Vec<u8> = valid.clone()
+        mut_b[bit_pos] = mut_b[bit_pos] ^ 0x80u8
+        assert (try Vm.from_snapshot(mut_b)) is .Err(.ChecksumMismatch { .. })
+    }
+    let step = valid.len() / 32u64
+    let off = BJSS_HEADER_LEN
+    while off < valid.len() {
+        let mut_b: Vec<u8> = valid.clone()
+        mut_b[off] = mut_b[off] ^ 0x40u8
+        assert (try Vm.from_snapshot(mut_b)) is .Err(.ChecksumMismatch { .. })
+        off += if step > 0u64 { step } else { 1u64 }
+    }
+    let absurd_sec: Vec<u8> = valid.clone()
+    snap_put_u32_le(mut absurd_sec, 8u64, 0x7FFF_FFFFu32)
+    snap_patch_crc(mut absurd_sec)
+    assert (try Vm.from_snapshot(absurd_sec)) is .Err(.InvalidData(_))
+    let absurd_atoms = snap_build_custom_container(
+        BJSS_VERSION, 0u16, SectionTag.Atoms.id(), SEC_FLAG_REQUIRED,
+        [0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8],
+    )
+    assert (try Vm.from_snapshot(absurd_atoms)) is .Err(.InvalidData(_))
+    let forged: Vec<u8> = valid.clone()
+    let vm_core_off = std.bytes.load_u32_le(forged, BJSS_HEADER_LEN + 4u64).to_u64()
+    snap_put_u32_le(mut forged, vm_core_off, 999999u32)
+    snap_patch_crc(mut forged)
+    assert (try Vm.from_snapshot(forged)) is .Err(.InvalidData(_))
+}
+test "BJSS adversarial invalid-data decoder checks" {
+    let valid = match try build_startup_snapshot() {
+        .Ok(b) => move b
+        .Err(_) => { assert false; return }
+    }
+    let bad_flags: Vec<u8> = valid.clone()
+    snap_put_u16_le(mut bad_flags, 6u64, 0x0002u16)
+    snap_patch_crc(mut bad_flags)
+    assert (try Vm.from_snapshot(bad_flags)) is .Err(.InvalidData(_))
+    let trailing: Vec<u8> = valid.clone()
+    trailing.push(0xAAu8)
+    snap_patch_crc(mut trailing)
+    assert (try Vm.from_snapshot(trailing)) is .Err(.InvalidData(_))
+    let bad_utf8 = std.bytes.Bytes.with_capacity(16u64)
+    bad_utf8.push_u32_le(1u32)
+    bad_utf8.push_byte(STR_FLAG_FLAT_NONASCII)
+    bad_utf8.push_byte(2u8)
+    bad_utf8.push_byte(0xFFu8)
+    bad_utf8.push_byte(0xFEu8)
+    let bad_str_snap = snap_replace_section(valid, SectionTag.Strings.id(), bad_utf8.view_of())
+    assert (try Vm.from_snapshot(bad_str_snap)) is .Err(.InvalidData(_))
+    let bad_arr = std.bytes.Bytes.with_capacity(32u64)
+    bad_arr.push_u32_le(1u32)
+    bad_arr.push_u16_le(1u16)
+    bad_arr.push_u32_le(1u32)
+    bad_arr.push_u64_le(0xFFF8_FFFF_0000_0000u64)
+    let with_bad_arr = snap_inject_section(valid, SectionTag.Arrays.id(), SEC_FLAG_REQUIRED, bad_arr.view_of())
+    assert (try Vm.from_snapshot(with_bad_arr)) is .Err(.InvalidData(_))
+    let bad_re = std.bytes.Bytes.with_capacity(48u64)
+    bad_re.push_u32_le(1u32)
+    bad_re.push_u16_le(1u16 | 4u16)
+    bad_re.push_byte(9u8); bad_re.push_str("[unclosed")
+    bad_re.push_byte(0u8)
+    bad_re.push_u64_le(0u64)
+    bad_re.push_u64_le(NAN_ZERO.raw)
+    bad_re.push_byte(0u8)
+    let with_bad_re = snap_inject_section(valid, SectionTag.Regexps.id(), SEC_FLAG_REQUIRED, bad_re.view_of())
+    assert (try Vm.from_snapshot(with_bad_re)) is .Err(.InvalidData(_))
+    let bad_bi = std.bytes.Bytes.with_capacity(48u64)
+    bad_bi.push_u32_le(1u32)
+    bad_bi.push_byte(1u8)
+    bad_bi.push_byte(1u8)
+    bad_bi.push_byte(12u8); bad_bi.push_str("ZZZZ_NOT_HEX")
+    for _ in 0u64..6u64 { bad_bi.push_u32_le(0u32) }
+    let with_bad_bi = snap_replace_section(valid, SectionTag.ExtraArenas.id(), bad_bi.view_of())
+    assert (try Vm.from_snapshot(with_bad_bi)) is .Err(.InvalidData(_))
+}
+priv fn snap_build_chunk_section(ops: [Op], num_locals: u32, num_params: u32, op_locs_count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_u32_le(1u32)
+    for _ in 0u64..6u64 { out.push_byte(0u8) }
+    out.push_u16_le(0u16)
+    out.push_u32_le(num_locals); out.push_u32_le(num_params)
+    out.push_u64_le(0u64)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(ops.len().to_u32())
+    for op in ops {
+        match op {
+            .Null => out.push_byte(1u8),
+            .Const(ci) => { out.push_byte(0u8); out.push_u32_le(ci) },
+            .LoadVar(ni) => { out.push_byte(23u8); out.push_u32_le(ni) },
+            .LoadLocal(s) => { out.push_byte(29u8); out.push_u32_le(s) },
+            .Jump(t) => { out.push_byte(213u8); out.push_u32_le(t) },
+            _ => out.push_byte(1u8),
+        }
+    }
+    out.push_u32_le(op_locs_count.to_u32()); for _ in 0u64..op_locs_count { out.push_u64_le(0u64) }
+    out.push_u32_le(0u32); out.push_u32_le(0u32); out.push_u32_le(0u32); out.push_u32_le(0u32); out.push_u32_le(0u32)
+    out.into_vec()
+}
+
+priv fn snap_base_with_chunks() -> Vec<u8> {
+    let vm = Vm.new()
+    let _ = snap_eval_str(mut vm, "1;")
+    let snap = match try vm.to_snapshot() { .Ok(b) => move b, .Err(_) => [] }
+    snap
+}
+
+priv fn snap_overlap_sections(base: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(base.len)
+    for b in base { out.push(b) }
+    let sec_count = std.bytes.load_u32_le(out, 8u64).to_u64()
+    if sec_count >= 2u64 {
+        let e0 = BJSS_HEADER_LEN; let e1 = BJSS_HEADER_LEN + BJSS_SEC_ENTRY_LEN
+        let off0 = std.bytes.load_u32_le(out, e0 + 4u64)
+        let len0 = std.bytes.load_u32_le(out, e0 + 8u64)
+        let off1 = std.bytes.load_u32_le(out, e1 + 4u64)
+        snap_put_u32_le(mut out, e1 + 4u64, if off0 < off1 { off0 } else { off1 })
+        snap_put_u32_le(mut out, e1 + 8u64, if len0 > 0u32 { len0 } else { 1u32 })
+        snap_patch_crc(mut out)
+    }
+    out
+}
+
+priv fn snap_bad_chunk_rejected(skip_operand_check: bool) -> bool {
+    let ch = Chunk { ops: [.Const(0u32)], op_locs: [0u64], consts: [], names: [], num_locals: 0u32, num_params: 0u32 }
+    let rejected = if skip_operand_check { false } else { !ch.verify() }
+    rejected
+}
+
+test "BJSS rejects crafted chunk operands, bad locals/params/op_locs, and overlapping spans" {
+    let base = snap_base_with_chunks()
+    assert !base.is_empty()
+    let cases: Vec<(str, Vec<u8>)> = [
+        ("const_oob", snap_replace_section(base, SectionTag.Chunks.id(), snap_build_chunk_section([.Const(5u32)], 0u32, 0u32, 1u64))),
+        ("name_oob", snap_replace_section(base, SectionTag.Chunks.id(), snap_build_chunk_section([.LoadVar(4u32)], 0u32, 0u32, 1u64))),
+        ("jump_oob", snap_replace_section(base, SectionTag.Chunks.id(), snap_build_chunk_section([.Jump(9u32)], 0u32, 0u32, 1u64))),
+        ("local_oob", snap_replace_section(base, SectionTag.Chunks.id(), snap_build_chunk_section([.LoadLocal(0u32)], 0u32, 0u32, 1u64))),
+        ("param_gt_locals", snap_replace_section(base, SectionTag.Chunks.id(), snap_build_chunk_section([.Null], 0u32, 1u32, 1u64))),
+        ("op_locs_mismatch", snap_replace_section(base, SectionTag.Chunks.id(), snap_build_chunk_section([.Null], 0u32, 0u32, 0u64))),
+        ("overlap_spans", snap_overlap_sections(base)),
+    ]
+    for c in cases {
+        let res = try Vm.from_snapshot(c.1)
+        assert res is .Err(.InvalidData(_)) || res is .Err(.Truncated { .. })
+    }
+}
+
+test "verify BJSS property: crafted chunk operand corruption is always rejected cleanly (ReachTracker)" {
+    let base = snap_base_with_chunks()
+    assert !base.is_empty()
+    verify.property(verify.TrialOptions { name: "bjss_chunk_crafted_operand_validation", seed: 0x424A_5353_0002u64, trials: 64u64, shrink_replays: 16u64 }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "crafted_chunk_rejected")
+        let kind = t.pick(6u64)
+        let body = match kind {
+            0u64 => snap_build_chunk_section([.Const(t.uint_span(0u64, 1000u64).to_u32())], 0u32, 0u32, 1u64),
+            1u64 => snap_build_chunk_section([.LoadVar(t.uint_span(0u64, 1000u64).to_u32())], 0u32, 0u32, 1u64),
+            2u64 => snap_build_chunk_section([.Jump(t.uint_span(0u64, 1000u64).to_u32())], 0u32, 0u32, 1u64),
+            3u64 => snap_build_chunk_section([.LoadLocal(t.uint_span(0u64, 1000u64).to_u32())], t.pick(2u64).to_u32(), 0u32, 1u64),
+            4u64 => snap_build_chunk_section([.Null], 0u32, 1u32, 1u64),
+            _ => snap_build_chunk_section([.Null], 0u32, 0u32, 0u64),
+        }
+        let snap = snap_replace_section(base, SectionTag.Chunks.id(), body)
+        let rejected = match try Vm.from_snapshot(snap) {
+            .Err(.InvalidData(_)) => true,
+            .Err(.Truncated { .. }) => true,
+            _ => false,
+        }
+        let _ = rt.always("crafted_chunk_rejected", rejected)
+        if !rejected { return false }
+        rt.assert_all()
+        true
+    }
+}
+
+test "verify BJSS mutation gate: verify.breaks catches skipped chunk operand validation" {
+    let sound = verify.check(verify.TrialOptions { name: "bjss_chunk_verify_sound", seed: 0x424A_5353_0003u64, trials: 8u64, shrink_replays: 8u64 }) { mut t =>
+        let _ = t.pick(2u64)
+        snap_bad_chunk_rejected(false)
+    }
+    assert verify.breaks("bjss_chunk_verify_sound", sound, .{}) is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Sampled, .. }
+    let mutant = verify.check(verify.TrialOptions { name: "bjss_chunk_verify_mutant", seed: 0x424A_5353_0004u64, trials: 8u64, shrink_replays: 8u64 }) { mut t =>
+        let _ = t.pick(2u64)
+        snap_bad_chunk_rejected(true)
+    }
+    verify.breaks("bjss_chunk_skips_operand_check", mutant, .{}).assert_caught()
+}
+test "verify BJSS property fuzz: arbitrary bytes and mutated snapshots never panic" {
+    let base_snap = match try build_startup_snapshot() {
+        .Ok(b) => move b
+        .Err(_) => { assert false; return }
+    }
+    let rich_vm = Vm.new()
+    let _ = snap_eval_str(mut rich_vm, "class Pt { constructor(x, y) { this.x = x; this.y = y; } } const pts = [new Pt(1, 2), new Pt(3, 4)]; const m = new Map([[\"a\", 123n]]); const re = /foo(\\d+)/g; const ab = new Uint8Array([9, 8, 7]); function add(a, b) { return a + b; }")
+    let rich_snap = match try rich_vm.to_snapshot() {
+        .Ok(b) => move b
+        .Err(_) => { assert false; return }
+    }
+    verify.property(verify.TrialOptions { name: "bjss_fuzz_untrusted_bytes_and_mutations_no_panic", seed: 0x424A_5353_0001u64, trials: 300u64, shrink_replays: 32u64 }) { mut t =>
+        let mode = t.pick(4u64)
+        let buf: Vec<u8> = if mode == 0u64 {
+            let n = t.uint_span(0u64, 128u64)
+            let v: Vec<u8> = Vec.with_capacity(n)
+            for _ in 0u64..n { v.push(t.pick(256u64).to_u8()) }
+            move v
+        } else if mode == 1u64 {
+            let n = t.uint_span(0u64, 96u64)
+            let body: Vec<u8> = Vec.with_capacity(n)
+            for _ in 0u64..n { body.push(t.pick(256u64).to_u8()) }
+            let sec_tag = t.pick(25u64).to_u16()
+            let sec_flags = t.pick(3u64).to_u16()
+            snap_build_custom_container(BJSS_VERSION, 0u16, sec_tag, sec_flags, body)
+        } else {
+            let src: [u8] = if mode == 2u64 { base_snap } else { rich_snap }
+            let v: Vec<u8> = Vec.with_capacity(src.len)
+            for b in src { v.push(b) }
+            let num_flips = 1u64 + t.pick(4u64)
+            for _ in 0u64..num_flips {
+                let idx = t.uint_span(0u64, v.len() - 1u64)
+                v[idx] = v[idx] ^ (1u8 << t.pick(8u64).to_u8())
+            }
+            if t.bool() { snap_patch_crc(mut v) }
+            move v
+        }
+        let _ = try Vm.from_snapshot(buf)
+        true
+    }
+}
+
+test "BJSS preserves heap side tables, symbols, private fields, env meta, and observable arrays" {
+    let vm = Vm.new()
+    let setup = """
+        const s1 = Symbol("snap-sym"), s2 = Symbol("snap-sym");
+        const child = { tag: 99 };
+        const obj = { [s1]: { tag: 11 }, [s2]: 42, plain: 7 };
+        const arr = [1, 2, 3]; arr[s1] = { tag: 31 };
+        const map = new Map(); map.set("k", 5);
+        const set = new Set([1, 2]); const wm = new WeakMap(); const ws = new WeakSet(); const key = {};
+        const gen = (function*() { yield 1; })();
+        map[s1] = { tag: 21 }; set[s1] = { tag: 22 }; wm[s1] = { tag: 23 }; ws[s1] = { tag: 24 }; gen[s1] = { tag: 25 };
+        const snapKit = { s1, s2, obj, arr, map, set, wm, ws, key, gen, child };
+        snapKit;
+    """
+    let kit_v = match try vm.eval_standalone(setup) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let kit = match kit_v { .Object(oid) => oid, _ => { assert false; return } }
+    let s1 = match vm.heap.get_prop(kit, "s1") { .Symbol(sid) => sid, _ => { assert false; return } }
+    let child = match vm.heap.get_prop(kit, "child") { .Object(oid) => oid, _ => { assert false; return } }
+    let obj = match vm.heap.get_prop(kit, "obj") { .Object(oid) => oid, _ => { assert false; return } }
+    let arr = match vm.heap.get_prop(kit, "arr") { .Array(aid) => aid, _ => { assert false; return } }
+    let kit_key = match vm.heap.get_prop(kit, "key") { .Object(oid) => oid, _ => { assert false; return } }
+    let slot = HostSlotId { raw: 5u32 }
+    vm.heap.set_host_slot(obj, slot, .Object(child))
+    vm.heap.set_host_keyed_slot(obj, slot, "alpha", .Number(3.5))
+    vm.heap.set_host_keyed_slot(obj, slot, "beta", .Object(child))
+    vm.heap.set_array_host_slot(arr, slot, .Object(child)); vm.heap.set_array_observable(arr, 1u8)
+    vm.heap.set_vm_slot(obj, VmSlot { raw: 4u32 }, .Object(child)); vm.heap.set_vm_keyed_slot(obj, VmSlot { raw: 4u32 }, "x", .Number(8.0))
+    vm.heap.set_priv_field(obj, 12u32, "#snap", .Object(child))
+    vm.heap.set_priv_field_meta(obj, 12u32, "#snap", PropMeta { writable: false, enumerable: false, configurable: false, is_accessor: false, getter: .None, setter: .None })
+    vm.heap.add_priv_brand(obj, 12u32)
+    let env = vm.heap.alloc_env(.None)
+    let fid = vm.error_ctor
+    vm.heap.set_env_meta_new_target(env, .Some(.Object(child)))
+    vm.heap.set_env_meta_home_obj(env, .Some(.Object(kit_key)))
+    vm.heap.set_env_meta_super_val(env, .Some(.Object(obj)))
+    vm.heap.set_env_meta_derived_inst(env, .Some(.Object(child)))
+    vm.heap.set_env_meta_ctor(env, .Some(.Object(kit_key)))
+    vm.heap.set_env_meta_module(env, .Some(7u32), .Some(child))
+    vm.heap.env_meta_ab_skip_add(env, "skipme")
+    vm.heap.set_env_meta_priv_ctor(env, 12u32, fid)
+    vm.heap.set_env_meta_priv_proto(env, 12u32, child)
+    vm.heap.set_env_meta_in_field_init(env, 1u8)
+
+    let snap = match try vm.to_snapshot() { .Ok(b) => move b, .Err(_) => { assert false; return } }
+    let vm2 = match try Vm.from_snapshot(snap) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+    assert (vm2.heap.get_host_slot(obj, slot) ?? .Undefined) == .Object(child)
+    assert (vm2.heap.get_host_keyed_slot(obj, slot, "alpha") ?? .Undefined).to_number(vm2.heap) == 3.5
+    assert (vm2.heap.get_host_keyed_slot(obj, slot, "beta") ?? .Undefined) == .Object(child)
+    assert vm2.heap.host_keyed_slot_keys(obj, slot).len() == 2u64
+    assert (vm2.heap.get_array_host_slot(arr, slot) ?? .Undefined) == .Object(child) && vm2.heap.is_array_observable(arr)
+    assert (vm2.heap.get_vm_slot(obj, VmSlot { raw: 4u32 }) ?? .Undefined) == .Object(child)
+    assert (vm2.heap.get_vm_keyed_slot(obj, VmSlot { raw: 4u32 }, "x") ?? .Undefined).to_number(vm2.heap) == 8.0
+    assert (vm2.heap.get_priv_field(obj, 12u32, "#snap") ?? .Undefined) == .Object(child)
+    let pmeta = match vm2.heap.get_priv_field_meta(obj, 12u32, "#snap") { .Some(m) => m, .None => PropMeta {} }
+    assert !pmeta.configurable && vm2.heap.has_priv_brand(obj, 12u32)
+    assert vm2.heap.has_own_sym_prop(obj, s1)
+    let .Some(mid) = vm2.heap.get_env_meta_id(env) else { assert false; return }
+    let em = vm2.heap.env_metas[mid.raw.to_u64()]
+    assert em.new_target == .Some(.Object(child)) && em.home_obj == .Some(.Object(kit_key)) && em.super_val == .Some(.Object(obj))
+    assert em.derived_inst == .Some(.Object(child)) && em.ctor == .Some(.Object(kit_key))
+    assert em.module_id == .Some(7u32) && em.module_exports == .Some(child) && em.in_field_init && vm2.heap.env_meta_ab_skip_has(env, "skipme")
+    assert vm2.heap.get_env_meta_priv_ctor(env, 12u32) == .Some(fid) && vm2.heap.get_env_meta_priv_proto(env, 12u32) == .Some(child)
+
+    let verify = snap_eval_str(mut vm2, "const k = snapKit; [k.obj[k.s1].tag, k.obj[k.s2], k.arr.join(\",\"), k.arr[k.s1].tag, k.map.get(\"k\"), k.map[k.s1].tag, k.set[k.s1].tag, k.wm[k.s1].tag, k.ws[k.s1].tag, k.gen[k.s1].tag, Object.getOwnPropertySymbols(k.map).length, Object.getOwnPropertySymbols(k.gen).length, k.s1 !== k.s2].join(\"|\");")
+    assert verify == "11|42|1,2,3|31|5|21|22|23|24|25|1|1|true"
+}
+test "BJSS preserves lazy PreParser chunks and restored nursery arenas across minor GC" {
+    let vm = Vm.new()
+    let _ = snap_eval_str(mut vm, "function deferredCompute(base) { let acc = base; for (let i = 1; i <= 10; i++) { const delta = (i * 3) - 1; acc += delta; } const tag = \"sum:\" + acc; return tag + \":\" + (acc * 2); } const savedMap = new Map([[\"k\", 42]]); const savedSet = new Set([\"a\", \"b\"]); const savedRe = /foo(\\d+)/g; const savedProm = Promise.resolve(99);")
+    let had_lazy = false
+    for ch in vm.chunks {
+        if ch.name == "deferredCompute" && ch.lazy_desc.is_some() { had_lazy = true }
+    }
+    assert had_lazy
+    let snap = match try vm.to_snapshot() {
+        .Ok(b) => move b
+        .Err(_) => { assert false; return }
+    }
+    let vm2 = match try Vm.from_snapshot(snap) {
+        .Ok(v) => move v
+        .Err(_) => { assert false; return }
+    }
+    let still_lazy = false
+    for ch in vm2.chunks {
+        if ch.name == "deferredCompute" && ch.lazy_desc.is_some() { still_lazy = true }
+    }
+    assert still_lazy
+    let out = snap_eval_str(mut vm2, "for (let i = 0; i < 400; i++) { new Map([[i, i]]); new Set([i]); /bar\\d+/.test(\"bar1\"); Promise.resolve(i); } deferredCompute(10) + \"|\" + savedMap.get(\"k\") + \"|\" + savedSet.size + \"|\" + savedRe.exec(\"foo77\")[1];")
+    assert out == "sum:165:330|42|2|77"
+}

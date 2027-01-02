@@ -1,0 +1,654 @@
+namespace automation
+
+priv fn dispatch_bidi_modules(mut pool: SessionPool, id: jsonrpc.Id, method: str, params_opt: Option<view std.json.Value>) -> (str, Vec<str>) needs { PageNavigator } {
+    match method {
+        "script.evaluate" => bidi_script_evaluate(mut pool, id, params_opt)
+        "script.callFunction" => bidi_script_call_function(mut pool, id, params_opt)
+        "script.addPreloadScript" => (bidi_script_add_preload_script(mut pool, id, params_opt), [])
+        "script.removePreloadScript" => (bidi_script_remove_preload_script(mut pool, id, params_opt), [])
+        "script.getRealms" => (bidi_script_get_realms(pool, id, params_opt), [])
+        "script.disown" => (bidi_script_disown(mut pool, id, params_opt), [])
+        "input.performActions" => bidi_input_perform_actions(mut pool, id, params_opt)
+        "input.releaseActions" => bidi_input_release_actions(mut pool, id, params_opt)
+        "storage.getCookies" => (bidi_storage_get_cookies(pool, id, params_opt), [])
+        "storage.setCookie" => (bidi_storage_set_cookie(mut pool, id, params_opt), [])
+        "storage.deleteCookies" => (bidi_storage_delete_cookies(mut pool, id, params_opt), [])
+        "network.setCacheBehavior" => (bidi_network_set_cache_behavior(mut pool, id, params_opt), [])
+        "network.setExtraHeaders" => (bidi_network_set_extra_headers(mut pool, id, params_opt), [])
+        "network.addIntercept" => (bidi_network_add_intercept(mut pool, id, params_opt), [])
+        "network.removeIntercept" => (bidi_network_remove_intercept(mut pool, id, params_opt), [])
+        "network.continueRequest" | "network.continueResponse" | "network.provideResponse" | "network.failRequest" => (bidi_network_blocked_request_cmd(id, params_opt), [])
+        _ => (bidi_error(id, "unknown command", "Unknown BiDi command: $method"), [])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `script.*` Module
+// ---------------------------------------------------------------------------
+
+priv fn resolve_bidi_target_context(params: std.json.Value) -> Option<str> {
+    if params.get_view("target") is .Some(t) {
+        if val_opt_str(t, "context") is .Some(ctx) { return .Some(ctx) }
+        if val_opt_str(t, "realm") is .Some(r) { return .Some(r) }
+    }
+    val_opt_str(params, "context")
+}
+
+priv fn write_bidi_remote_raw_scalar(mut w: std.json.Writer, kind: str, raw_json: str, desc: str) {
+    w.begin_object(); w.field_str("type", kind)
+    if !raw_json.is_empty() {
+        let _ = try { w.field_raw("value", raw_json)? } catch { std.json.Bad { .. } => w.field_str("value", desc) }
+    }
+    w.end_object()
+}
+
+priv fn write_bidi_remote_value(mut w: std.json.Writer, pool: SessionPool, ctx: str, out: EvalOutcome, include_handle: bool) {
+    if out.subtype == .Some("node") && out.object_id is .Some(oid) {
+        if pool.find_page_index(ctx) is .Some(idx) && pool.pages[idx].remote_objects.get_cloned_str(oid) is .Some(nid) {
+            write_bidi_dom_node(mut w, pool.pages[idx].state.tabs[0].dom, nid, if include_handle { .Some(oid.clone()) } else { .None })
+            return
+        }
+    }
+    if out.value_type == "undefined" || out.value_json == "null" {
+        w.begin_object(); w.field_str("type", if out.value_type == "undefined" { "undefined" } else { "null" }); w.end_object(); return
+    }
+    if out.value_type == "number" {
+        if out.description == "NaN" || out.description == "Infinity" || out.description == "-Infinity" || out.description == "-0" {
+            w.begin_object(); w.field_str("type", "number"); w.field_str("value", out.description); w.end_object(); return
+        }
+        write_bidi_remote_raw_scalar(mut w, "number", out.value_json, out.description); return
+    }
+    if out.value_type == "boolean" || out.value_type == "string" {
+        write_bidi_remote_raw_scalar(mut w, out.value_type, out.value_json, out.description); return
+    }
+    if out.value_json.starts_with("[") || out.value_json.starts_with("{") {
+        if (try std.json.Value.parse(out.value_json)).ok() is .Some(parsed) { write_json_as_bidi_remote(mut w, parsed); return }
+        w.begin_object(); w.field_str("type", if out.value_json.starts_with("[") { "array" } else { "object" }); w.end_object(); return
+    }
+    w.begin_object(); w.field_str("type", out.value_type); w.field_str("value", out.description); w.end_object()
+}
+
+priv fn write_json_as_bidi_remote(mut w: std.json.Writer, v: std.json.Value) {
+    match v {
+        .Null => { w.begin_object(); w.field_str("type", "null"); w.end_object() }
+        .Bool { value } => { w.begin_object(); w.field_str("type", "boolean"); w.field_bool("value", value); w.end_object() }
+        .Number { .. } => { let raw = v.encode(); write_bidi_remote_raw_scalar(mut w, "number", raw, raw) }
+        .Str { value } => { w.begin_object(); w.field_str("type", "string"); w.field_str("value", value); w.end_object() }
+        .List { items } => {
+            w.begin_object(); w.field_str("type", "array"); w.key("value"); w.begin_array()
+            for i in 0..items.len() { write_json_as_bidi_remote(mut w, items[i]) }
+            w.end_array(); w.end_object()
+        }
+        .Object { keys, values } => {
+            w.begin_object(); w.field_str("type", "object"); w.key("value"); w.begin_array()
+            for i in 0..keys.len() { w.begin_array(); w.str(keys[i]); write_json_as_bidi_remote(mut w, values[i]); w.end_array() }
+            w.end_array(); w.end_object()
+        }
+    }
+}
+
+priv fn bidi_eval_response(pool: SessionPool, id: jsonrpc.Id, ctx: str, out: EvalOutcome, include_handle: bool) -> str {
+    let w = std.json.Writer.new(); w.begin_object()
+    if out.ok {
+        w.field_str("type", "success"); w.field_str("realm", ctx)
+        w.key("result"); write_bidi_remote_value(mut w, pool, ctx, out, include_handle)
+    } else {
+        w.field_str("type", "exception"); w.field_str("realm", ctx)
+        w.key("exceptionDetails"); w.begin_object()
+        w.field_str("text", out.exception ?? out.description); w.field_i64("lineNumber", 0); w.field_i64("columnNumber", 0)
+        w.key("stackTrace"); w.begin_object(); w.key("callFrames"); w.begin_array(); w.end_array(); w.end_object()
+        w.key("exception"); w.begin_object(); w.field_str("type", "error"); w.end_object()
+        w.end_object()
+    }
+    w.end_object(); bidi_ok_raw(id, w.finish())
+}
+
+priv fn bidi_script_evaluate(mut pool: SessionPool, id: jsonrpc.Id, params_opt: Option<view std.json.Value>) -> (str, Vec<str>) needs { PageNavigator } {
+    let .Some(p) = params_opt else { return (bidi_err_arg(id, "Missing params"), []) }
+    let .Some(expr) = val_opt_str(p, "expression") else { return (bidi_err_arg(id, "Missing 'expression'"), []) }
+    let .Some(ctx) = resolve_bidi_target_context(p) else { return (bidi_err_arg(id, "Missing 'target.context'"), []) }
+    let include_handle = (val_opt_str(p, "resultOwnership") ?? "none") == "root"
+    let .Some(out) = eval_js_with_bindings_hosted(mut pool, ctx, expr, [], val_opt_bool(p, "awaitPromise") ?? false) else {
+        return (bidi_err_frame(id, ctx), [])
+    }
+    let events: Vec<str> = []
+    append_bidi_activity_events(mut pool, ctx, "", mut events)
+    (bidi_eval_response(pool, id, ctx, out, include_handle), move events)
+}
+
+priv fn bidi_local_object_to_js(arg: std.json.Value) -> str {
+    let .Some(entries) = arg.get_view("value") else { return "({})" }
+    let pairs: Vec<str> = []
+    for i in 0..entries.len() {
+        if entries.at_view(i) is .Some(pair) && pair.len() >= 2u64 {
+            if pair.at_view(0) is .Some(kv) && pair.at_view(1) is .Some(vv) {
+                pairs.push("${std.json.encode(kv.as_str() ?? "")}:${bidi_local_value_to_js(vv)}")
+            }
+        }
+    }
+    "({${std.text.join(pairs, ",")}})"
+}
+
+priv fn bidi_local_value_to_js(arg: std.json.Value) -> str {
+    if !arg.is_object() { return arg.encode() }
+    let .Some(kind) = val_opt_str(arg, "type") else { return arg.encode() }
+    match kind {
+        "undefined" => "undefined"
+        "null" => "null"
+        "boolean" => if val_opt_bool(arg, "value") ?? false { "true" } else { "false" }
+        "number" => match arg.get_view("value") {
+            .Some(v) => match v.as_str() {
+                .Some(s) if s == "NaN" || s == "Infinity" || s == "-Infinity" || s == "-0" => s
+                _ => v.encode()
+            }
+            .None => "0"
+        }
+        "string" => std.json.encode(val_opt_str(arg, "value") ?? "")
+        "array" => match arg.get_view("value") {
+            .Some(arr) => {
+                let parts: Vec<str> = []
+                for i in 0..arr.len() { if arr.at_view(i) is .Some(el) { parts.push(bidi_local_value_to_js(el)) } }
+                "[${std.text.join(parts, ",")}]"
+            }
+            .None => "[]"
+        }
+        "object" => bidi_local_object_to_js(arg)
+        "channel" => match arg.get_view("value") {
+            .Some(ch_obj) => match val_opt_str(ch_obj, "channel") {
+                .Some(ch) => "(function(c){return function(v){var q=globalThis.__vixen_bidi_channels||(globalThis.__vixen_bidi_channels=[]);q.push({channel:c,data:v===undefined?null:v});};})(${std.json.encode(ch)})"
+                .None => "undefined"
+            }
+            .None => "undefined"
+        }
+        _ => "undefined"
+    }
+}
+
+priv fn bidi_call_arg_to_js_with_bindings(
+    pool: SessionPool, ctx: str, arg: std.json.Value, bind_name: str, mut bindings: Vec<(str, web_html.NodeId)>, mut saw_channel: bool,
+) -> Result<str, (str, str)> {
+    if arg.is_object() {
+        if val_opt_str(arg, "sharedId") is .Some(sid) {
+            let .Some(nid) = resolve_bidi_shared_id(pool, ctx, sid) else { return .Err(("no such node", "Node not found for sharedId: $sid")) }
+            bindings.push((bind_name.clone(), nid)); return .Ok(bind_name.clone())
+        }
+        if val_opt_str(arg, "handle") is .Some(hid) {
+            if pool.find_page_index(ctx) is .Some(idx) && pool.pages[idx].remote_objects.get_cloned_str(hid) is .Some(nid) {
+                bindings.push((bind_name.clone(), nid)); return .Ok(bind_name.clone())
+            }
+            return .Err(("no such handle", "Unknown handle: $hid"))
+        }
+        if val_opt_str(arg, "type") == .Some("channel") { saw_channel = true }
+    }
+    .Ok(bidi_local_value_to_js(arg))
+}
+
+priv fn bidi_script_call_function(mut pool: SessionPool, id: jsonrpc.Id, params_opt: Option<view std.json.Value>) -> (str, Vec<str>) needs { PageNavigator } {
+    let .Some(p) = params_opt else { return (bidi_err_arg(id, "Missing params"), []) }
+    let .Some(fn_decl) = val_opt_str(p, "functionDeclaration") else { return (bidi_err_arg(id, "Missing 'functionDeclaration'"), []) }
+    let .Some(ctx) = resolve_bidi_target_context(p) else { return (bidi_err_arg(id, "Missing 'target.context'"), []) }
+    let .Some(idx) = pool.find_page_index(ctx) else { return (bidi_err_frame(id, ctx), []) }
+    let include_handle = (val_opt_str(p, "resultOwnership") ?? "none") == "root"
+    let bindings: Vec<(str, web_html.NodeId)> = []; let saw_channel = false
+    let this_expr = match p.get_view("this") {
+        .Some(tv) => match bidi_call_arg_to_js_with_bindings(pool, ctx, tv, "__vixen_bidi_this", mut bindings, mut saw_channel) {
+            .Ok(e) => move e, .Err(err) => return (bidi_error(id, err.0, err.1), [])
+        }
+        .None => "undefined"
+    }
+    let arg_exprs: Vec<str> = []
+    if p.get_view("arguments") is .Some(args_val) {
+        for i in 0..args_val.len() {
+            if args_val.at_view(i) is .Some(av) {
+                match bidi_call_arg_to_js_with_bindings(pool, ctx, av, "__vixen_bidi_arg_$i", mut bindings, mut saw_channel) {
+                    .Ok(e) => arg_exprs.push(move e), .Err(err) => return (bidi_error(id, err.0, err.1), [])
+                }
+            }
+        }
+    }
+    if saw_channel { pool.pages[idx].has_bidi_channels = true }
+    let call_src = if arg_exprs.is_empty() { "($fn_decl).call($this_expr)" } else { "($fn_decl).call($this_expr, ${std.text.join(arg_exprs, ", ")})" }
+    let .Some(out) = eval_js_with_bindings_hosted(mut pool, ctx, call_src, bindings, val_opt_bool(p, "awaitPromise") ?? false) else {
+        return (bidi_err_frame(id, ctx), [])
+    }
+    let events: Vec<str> = []; append_bidi_activity_events(mut pool, ctx, "", mut events)
+    (bidi_eval_response(pool, id, ctx, out, include_handle), move events)
+}
+
+priv fn bidi_script_add_preload_script(mut pool: SessionPool, id: jsonrpc.Id, params_opt: Option<view std.json.Value>) -> str {
+    let .Some(p) = params_opt else { return bidi_err_arg(id, "Missing params") }
+    let .Some(fn_decl) = val_opt_str(p, "functionDeclaration") else { return bidi_err_arg(id, "Missing 'functionDeclaration'") }
+    let ctxs = match parse_validated_bidi_contexts(pool, p) { .Ok(cs) => move cs, .Err(err) => return bidi_error(id, err.0, err.1) }
+    let arg_exprs: Vec<str> = []; let saw_channel = false
+    if p.get_view("arguments") is .Some(args_val) {
+        if args_val.kind() != .Array { return bidi_err_arg(id, "'arguments' must be an array") }
+        for i in 0..args_val.len() {
+            if args_val.at_view(i) is .Some(av) {
+                if val_opt_str(av, "type") != .Some("channel") { return bidi_err_arg(id, "Preload script arguments must be channel values") }
+                saw_channel = true; arg_exprs.push(bidi_local_value_to_js(av))
+            }
+        }
+    }
+    let wrapped = if arg_exprs.is_empty() { "($fn_decl)();" } else { "($fn_decl)(${std.text.join(arg_exprs, ", ")});" }
+    let script_id = "preload-${pool.next_bidi_preload_id}"; pool.next_bidi_preload_id += 1u64
+    if ctxs.is_empty() {
+        pool.bidi_global_preload_scripts.push(InitScriptEntry { id: script_id.clone(), source: move wrapped })
+        if saw_channel { pool.bidi_has_global_channels = true }
+    } else {
+        for ctx in ctxs {
+            if pool.find_page_index(ctx) is .Some(idx) {
+                pool.pages[idx].init_scripts.push(InitScriptEntry { id: script_id.clone(), source: wrapped.clone() })
+                if saw_channel { pool.pages[idx].has_bidi_channels = true }
+            }
+        }
+    }
+    bidi_ok_raw(id, json_obj_str("script", script_id))
+}
+
+priv fn remove_init_script_from_vec(mut list: Vec<InitScriptEntry>, script_id: str) -> bool {
+    let removed = false; let kept: Vec<InitScriptEntry> = []
+    for e in list { if e.id == script_id { removed = true } else { kept.push(e.clone()) } }
+    list = move kept; removed
+}
+
+priv fn bidi_script_remove_preload_script(mut pool: SessionPool, id: jsonrpc.Id, params_opt: Option<view std.json.Value>) -> str {
+    let .Some(script_id) = param_opt_str(params_opt, "script") else { return bidi_err_arg(id, "Missing 'script'") }
+    let removed = remove_init_script_from_vec(mut pool.bidi_global_preload_scripts, script_id)
+    for pi in 0..pool.pages.len() { if remove_init_script_from_vec(mut pool.pages[pi].init_scripts, script_id) { removed = true } }
+    if !removed { return bidi_error(id, "no such script", "Preload script not found: $script_id") }
+    bidi_ok_raw(id, "{}")
+}
+
+priv fn bidi_script_get_realms(pool: SessionPool, id: jsonrpc.Id, params_opt: Option<view std.json.Value>) -> str {
+    let ctx_filter = param_opt_str(params_opt, "context")
+    let type_filter = param_opt_str(params_opt, "type")
+    if ctx_filter is .Some(cf) && pool.find_page_index(cf).is_none() { return bidi_err_frame(id, cf) }
+    let w = std.json.Writer.new(); w.begin_object(); w.key("realms"); w.begin_array()
+    if match type_filter { .Some(tf) => tf == "window", .None => true } {
+        for pg in pool.pages {
+            if match ctx_filter { .Some(cf) => pg.session_id == cf, .None => true } {
+                w.begin_object(); w.field_str("realm", pg.session_id); w.field_str("origin", pg.state.tabs[0].url.origin())
+                w.field_str("type", "window"); w.field_str("context", pg.session_id); w.end_object()
+            }
+        }
+    }
+    w.end_array(); w.end_object()
+    bidi_ok_raw(id, w.finish())
+}
+
+priv fn bidi_script_disown(mut pool: SessionPool, id: jsonrpc.Id, params_opt: Option<view std.json.Value>) -> str {
+    let .Some(p) = params_opt else { return bidi_err_arg(id, "Missing params") }
+    let .Some(ctx) = resolve_bidi_target_context(p) else { return bidi_err_arg(id, "Missing 'target.context'") }
+    if pool.find_page_index(ctx).is_none() { return bidi_err_frame(id, ctx) }
+    let .Some(hval) = p.get_view("handles") else { return bidi_err_arg(id, "Missing 'handles'") }
+    let .Some(handles) = parse_bidi_str_array(hval) else { return bidi_err_arg(id, "'handles' must be an array of strings") }
+    for h in handles { let _ = pool.release_remote_object(ctx, h) }
+    bidi_ok_raw(id, "{}")
+}
+
+// ---------------------------------------------------------------------------
+// `input.*` Module
+// ---------------------------------------------------------------------------
+
+priv fn map_webdriver_key(raw: str) -> (str, str) {
+    if raw.len() == 3u64 && raw.byte(0) == 0xEEu8 && raw.byte(1) == 0x80u8 {
+        return match raw.byte(2) {
+            0x83u8 => ("Backspace", ""), 0x84u8 => ("Tab", ""), 0x86u8 | 0x87u8 => ("Enter", ""),
+            0x88u8 => ("Shift", ""), 0x89u8 => ("Control", ""), 0x8Au8 => ("Alt", ""), 0x8Cu8 => ("Escape", ""),
+            0x8Du8 => (" ", " "), 0x8Eu8 => ("PageUp", ""), 0x8Fu8 => ("PageDown", ""), 0x90u8 => ("End", ""),
+            0x91u8 => ("Home", ""), 0x92u8 => ("ArrowLeft", ""), 0x93u8 => ("ArrowUp", ""),
+            0x94u8 => ("ArrowRight", ""), 0x95u8 => ("ArrowDown", ""), 0x96u8 => ("Insert", ""),
+            0x97u8 => ("Delete", ""), _ => (raw.clone(), "")
+        }
+    }
+    match raw {
+        "Backspace" | "Tab" | "Enter" | "Shift" | "Control" | "Alt" | "Escape"
+            | "PageUp" | "PageDown" | "End" | "Home" | "ArrowLeft" | "ArrowUp"
+            | "ArrowRight" | "ArrowDown" | "Insert" | "Delete" => (raw.clone(), "")
+        _ => (raw.clone(), raw.clone())
+    }
+}
+
+priv fn resolve_bidi_action_origin(pool: SessionPool, ctx: str, idx: u64, action: std.json.Value) -> Result<(f32, f32), (str, str)> {
+    let .Some(orig) = action.get_view("origin") else { return .Ok((0.0, 0.0)) }
+    if orig.as_str() is .Some(os) {
+        if os == "viewport" { return .Ok((0.0, 0.0)) }
+        if os == "pointer" { return .Ok((pool.pages[idx].bidi_pointer_x, pool.pages[idx].bidi_pointer_y)) }
+        return .Err(("invalid argument", "Unknown action origin: $os"))
+    }
+    if orig.is_object() && val_opt_str(orig, "type") == .Some("element") {
+        let .Some(el_obj) = orig.get_view("element") else { return .Err(("invalid argument", "Origin missing 'element'")) }
+        let .Some(sid) = val_opt_str(el_obj, "sharedId") else { return .Err(("invalid argument", "Origin element missing 'sharedId'")) }
+        let .Some(nid) = resolve_bidi_shared_id(pool, ctx, sid) else { return .Err(("no such element", "Element not found for sharedId: $sid")) }
+        let .Some(bm) = pool.get_box_model(ctx, nid) else { return .Err(("move target out of bounds", "Element has no layout box")) }
+        return .Ok((bm.x + bm.width * 0.5, bm.y + bm.height * 0.5))
+    }
+    .Err(("invalid argument", "Invalid action 'origin'"))
+}
+
+priv fn exec_bidi_key_action(mut pool: SessionPool, ctx: str, idx: u64, action: std.json.Value) -> Result<(), (str, str)> needs { PageNavigator } {
+    let .Some(atype) = val_opt_str(action, "type") else { return .Err(("invalid argument", "Key action missing 'type'")) }
+    if atype == "pause" { return .Ok(()) }
+    let .Some(val) = val_opt_str(action, "value") else { return .Err(("invalid argument", "Key action '$atype' missing 'value'")) }
+    let (key_name, text_val) = map_webdriver_key(val)
+    if atype == "keyDown" {
+        pool.pages[idx].bidi_pressed_keys.push(key_name.clone())
+        let _ = pool.dispatch_key_event_hosted(ctx, "keyDown", key_name, "", text_val, 0)
+        return .Ok(())
+    }
+    if atype == "keyUp" {
+        let kept: Vec<str> = []; let dropped = false
+        for k in pool.pages[idx].bidi_pressed_keys { if !dropped && k == key_name { dropped = true } else { kept.push(k.clone()) } }
+        pool.pages[idx].bidi_pressed_keys = move kept
+        let _ = pool.dispatch_key_event_hosted(ctx, "keyUp", key_name, "", "", 0)
+        return .Ok(())
+    }
+    .Err(("invalid argument", "Unsupported key action type: $atype"))
+}
+
+priv fn exec_bidi_pointer_action(mut pool: SessionPool, ctx: str, idx: u64, action: std.json.Value) -> Result<(), (str, str)> needs { PageNavigator } {
+    let .Some(atype) = val_opt_str(action, "type") else { return .Err(("invalid argument", "Pointer action missing 'type'")) }
+    match atype {
+        "pause" => .Ok(())
+        "pointerMove" => {
+            let (ox, oy) = resolve_bidi_action_origin(pool, ctx, idx, action)?
+            let px = ox + (val_opt_f64(action, "x") ?? 0.0).to_f32()
+            let py = oy + (val_opt_f64(action, "y") ?? 0.0).to_f32()
+            pool.pages[idx].bidi_pointer_x = px; pool.pages[idx].bidi_pointer_y = py
+            let _ = pool.dispatch_mouse_event_hosted(ctx, "mouseMoved", px, py); .Ok(())
+        }
+        "pointerDown" => {
+            pool.pages[idx].bidi_pointer_down = true
+            let _ = pool.dispatch_mouse_event_hosted(ctx, "mousePressed", pool.pages[idx].bidi_pointer_x, pool.pages[idx].bidi_pointer_y); .Ok(())
+        }
+        "pointerUp" => {
+            pool.pages[idx].bidi_pointer_down = false
+            let _ = pool.dispatch_mouse_event_hosted(ctx, "mouseReleased", pool.pages[idx].bidi_pointer_x, pool.pages[idx].bidi_pointer_y); .Ok(())
+        }
+        _ => .Err(("invalid argument", "Unsupported pointer action type: $atype"))
+    }
+}
+
+priv fn exec_bidi_wheel_action(mut pool: SessionPool, idx: u64, action: std.json.Value) -> Result<(), (str, str)> {
+    let .Some(atype) = val_opt_str(action, "type") else { return .Err(("invalid argument", "Wheel action missing 'type'")) }
+    if atype == "pause" { return .Ok(()) }
+    if atype == "scroll" {
+        pool.pages[idx].scroll_x = std.f32.max(0.0, pool.pages[idx].scroll_x + (val_opt_f64(action, "deltaX") ?? 0.0).to_f32())
+        pool.pages[idx].scroll_y = std.f32.max(0.0, pool.pages[idx].scroll_y + (val_opt_f64(action, "deltaY") ?? 0.0).to_f32())
+        return .Ok(())
+    }
+    .Err(("invalid argument", "Unsupported wheel action type: $atype"))
+}
+
+priv fn validate_bidi_action_sources(sources: std.json.Value) -> Result<u64, str> {
+    let max_ticks: u64 = 0u64
+    for si in 0..sources.len() {
+        let .Some(src) = sources.at_view(si) else { continue }
+        let .Some(st) = val_opt_str(src, "type") else { return .Err("Action source missing 'type'") }
+        if st != "key" && st != "pointer" && st != "wheel" && st != "none" { return .Err("Unsupported action source type: $st") }
+        if src.get_view("actions") is .Some(acts) {
+            if acts.kind() != .Array { return .Err("Source 'actions' must be an array") }
+            if acts.len() > max_ticks { max_ticks = acts.len() }
+        }
+    }
+    .Ok(max_ticks)
+}
+
+priv fn bidi_input_perform_actions(mut pool: SessionPool, id: jsonrpc.Id, params_opt: Option<view std.json.Value>) -> (str, Vec<str>) needs { PageNavigator } {
+    let .Some(p) = params_opt else { return (bidi_err_arg(id, "Missing params"), []) }
+    let .Some(ctx) = val_opt_str(p, "context") else { return (bidi_err_arg(id, "Missing 'context'"), []) }
+    let .Some(idx) = pool.find_page_index(ctx) else { return (bidi_err_frame(id, ctx), []) }
+    let .Some(sources) = p.get_view("actions") else { return (bidi_err_arg(id, "Missing 'actions'"), []) }
+    if sources.kind() != .Array { return (bidi_err_arg(id, "'actions' must be an array"), []) }
+    let max_ticks = match validate_bidi_action_sources(sources) { .Ok(n) => n, .Err(msg) => return (bidi_err_arg(id, msg), []) }
+    for tick in 0..max_ticks {
+        for si in 0..sources.len() {
+            let .Some(src) = sources.at_view(si) else { continue }
+            let .Some(acts) = src.get_view("actions") else { continue }
+            if tick >= acts.len() { continue }
+            let .Some(act) = acts.at_view(tick) else { continue }
+            let st = val_opt_str(src, "type") ?? "none"
+            let step: Result<(), (str, str)> = match st {
+                "key" => exec_bidi_key_action(mut pool, ctx, idx, act)
+                "pointer" => exec_bidi_pointer_action(mut pool, ctx, idx, act)
+                "wheel" => exec_bidi_wheel_action(mut pool, idx, act)
+                "none" => .Ok(())
+                _ => .Err(("invalid argument", "Unsupported action source type: $st"))
+            }
+            if step is .Err(err) { return (bidi_error(id, err.0, err.1), []) }
+        }
+    }
+    let events: Vec<str> = []; append_bidi_activity_events(mut pool, ctx, "", mut events)
+    (bidi_ok_raw(id, "{}"), move events)
+}
+
+priv fn bidi_input_release_actions(mut pool: SessionPool, id: jsonrpc.Id, params_opt: Option<view std.json.Value>) -> (str, Vec<str>) needs { PageNavigator } {
+    let .Some(ctx) = param_opt_str(params_opt, "context") else { return (bidi_err_arg(id, "Missing 'context'"), []) }
+    let .Some(idx) = pool.find_page_index(ctx) else { return (bidi_err_frame(id, ctx), []) }
+    let held_keys = std.mem.replace(mut pool.pages[idx].bidi_pressed_keys, [])
+    let ki = held_keys.len()
+    while ki > 0u64 { ki -= 1u64; let _ = pool.dispatch_key_event_hosted(ctx, "keyUp", held_keys[ki], "", "", 0) }
+    if pool.pages[idx].bidi_pointer_down {
+        pool.pages[idx].bidi_pointer_down = false
+        let _ = pool.dispatch_mouse_event_hosted(ctx, "mouseReleased", pool.pages[idx].bidi_pointer_x, pool.pages[idx].bidi_pointer_y)
+    }
+    let events: Vec<str> = []; append_bidi_activity_events(mut pool, ctx, "", mut events)
+    (bidi_ok_raw(id, "{}"), move events)
+}
+
+// ---------------------------------------------------------------------------
+// `storage.*` & `network.*` Modules
+// ---------------------------------------------------------------------------
+
+priv fn decode_bidi_bytes_value(val: std.json.Value) -> Result<str, str> {
+    let .Some(kind) = val_opt_str(val, "type") else { return .Err("BytesValue missing 'type'") }
+    let .Some(raw) = val_opt_str(val, "value") else { return .Err("BytesValue missing 'value'") }
+    if kind == "string" { return .Ok(move raw) }
+    if kind == "base64" {
+        let bytes_in = std.bytes.of_str(raw)
+        return match (try std.enc.base64_decode_vec(bytes_in.view_of(), std.enc.Base64.Standard)).ok() {
+            .Some(dec) => .Ok(std.text.from_utf8_lossy(dec.view_of())), .None => .Err("Invalid base64 BytesValue")
+        }
+    }
+    .Err("Unsupported BytesValue type: $kind")
+}
+
+priv fn bidi_same_site_to_internal(raw: str) -> Result<str, str> {
+    if web_cap.eq_ignore_ascii_case(raw.trim(), "default") { return .Ok("Lax") }
+    match web_storage.SameSite.parse(raw) {
+        .Some(ss) => .Ok(ss.as_str()),
+        .None => .Err("Invalid sameSite value: $raw"),
+    }
+}
+
+priv fn internal_same_site_to_bidi(raw: str) -> str {
+    let ss = web_storage.SameSite.parse(raw) ?? .Lax
+    match ss { .Strict => "strict", .None => "none", .Lax => "lax" }
+}
+
+priv struct BidiPartitionSpec {
+    url_filter: Option<web_cap.Url> = .None
+    empty_origin: bool = false
+    user_context: Option<str> = .None
+    source_origin: Option<str> = .None
+}
+
+priv fn parse_bidi_partition(pool: SessionPool, p: std.json.Value) -> Result<BidiPartitionSpec, (str, str)> {
+    let .Some(part) = p.get_view("partition") else { return .Ok(BidiPartitionSpec {}) }
+    if part.is_null() { return .Ok(BidiPartitionSpec {}) }
+    let .Some(ptype) = val_opt_str(part, "type") else { return .Err(("invalid argument", "Partition missing 'type'")) }
+    if ptype == "context" {
+        let .Some(ctx) = val_opt_str(part, "context") else { return .Err(("invalid argument", "Context partition missing 'context'")) }
+        let .Some(idx) = pool.find_page_index(ctx) else { return .Err(("no such frame", "Browsing context not found: $ctx")) }
+        let u = pool.pages[idx].state.tabs[0].url
+        let uc = match pool.pages[idx].browser_context_id { .Some(bc) => bc.clone(), .None => "default" }
+        return if u.host.is_empty() { .Ok(BidiPartitionSpec { empty_origin: true, user_context: .Some(move uc) }) }
+            else { .Ok(BidiPartitionSpec { url_filter: .Some(u.clone()), user_context: .Some(move uc), source_origin: .Some(u.origin()) }) }
+    }
+    if ptype == "storageKey" {
+        let uc = val_opt_str(part, "userContext")
+        if uc is .Some(u_id) && u_id != "default" && !pool.has_browser_context(u_id) { return .Err(("no such user context", "Unknown user context: $u_id")) }
+        let src_orig = val_opt_str(part, "sourceOrigin")
+        let url_f: Option<web_cap.Url> = match src_orig { .Some(so) if !so.trim().is_empty() => (try web_cap.Url.parse(so.trim())).ok(), _ => .None }
+        return .Ok(BidiPartitionSpec { url_filter: move url_f, user_context: move uc, source_origin: move src_orig })
+    }
+    .Err(("invalid argument", "Unsupported partition type: $ptype"))
+}
+
+priv fn write_bidi_partition_key(mut w: std.json.Writer, spec: BidiPartitionSpec) {
+    w.begin_object()
+    if spec.user_context is .Some(uc) { w.field_str("userContext", uc) }
+    if spec.source_origin is .Some(so) { w.field_str("sourceOrigin", so) }
+    w.end_object()
+}
+
+priv fn bidi_partition_ok(id: jsonrpc.Id, spec: BidiPartitionSpec) -> str {
+    let w = std.json.Writer.new(); w.begin_object(); w.key("partitionKey"); write_bidi_partition_key(mut w, spec); w.end_object()
+    bidi_ok_raw(id, w.finish())
+}
+
+priv fn cookie_matches_bidi_filter(c: CookieItem, spec: BidiPartitionSpec, filter_opt: Option<view std.json.Value>) -> Result<bool, str> {
+    if spec.empty_origin { return .Ok(false) }
+    if spec.url_filter is .Some(u) && !cookie_matches_url(c, u) { return .Ok(false) }
+    let .Some(f) = filter_opt else { return .Ok(true) }
+    if f.is_null() { return .Ok(true) }
+    if val_opt_str(f, "name") is .Some(n) && c.name != n { return .Ok(false) }
+    if f.get_view("value") is .Some(vv) && !vv.is_null() { if c.value != decode_bidi_bytes_value(vv)? { return .Ok(false) } }
+    if val_opt_str(f, "domain") is .Some(d) && c.domain != normalize_cookie_domain(d).0 { return .Ok(false) }
+    if val_opt_str(f, "path") is .Some(path) && c.path != path { return .Ok(false) }
+    if val_opt_u64(f, "size") is .Some(sz) && (c.name.len() + c.value.len()) != sz { return .Ok(false) }
+    if val_opt_bool(f, "httpOnly") is .Some(ho) && c.http_only != ho { return .Ok(false) }
+    if val_opt_bool(f, "secure") is .Some(sec) && c.secure != sec { return .Ok(false) }
+    if val_opt_str(f, "sameSite") is .Some(ss) && c.same_site != bidi_same_site_to_internal(ss)? { return .Ok(false) }
+    if val_opt_f64(f, "expiry") is .Some(exp) && (c.session || c.expires != exp) { return .Ok(false) }
+    .Ok(true)
+}
+
+priv fn write_bidi_cookie(mut w: std.json.Writer, c: CookieItem) {
+    w.begin_object(); w.field_str("name", c.name)
+    w.key("value"); w.begin_object(); w.field_str("type", "string"); w.field_str("value", c.value); w.end_object()
+    w.field_str("domain", c.domain); w.field_str("path", c.path); w.field_u64("size", c.name.len() + c.value.len())
+    w.field_bool("httpOnly", c.http_only); w.field_bool("secure", c.secure); w.field_str("sameSite", internal_same_site_to_bidi(c.same_site))
+    if !c.session && c.expires >= 0.0 { w.field_u64("expiry", c.expires.to_u64()) }
+    w.end_object()
+}
+
+priv fn parse_opt_bidi_partition(pool: SessionPool, params_opt: Option<view std.json.Value>) -> Result<BidiPartitionSpec, (str, str)> {
+    match params_opt { .Some(p) => parse_bidi_partition(pool, p), .None => .Ok(BidiPartitionSpec {}) }
+}
+
+priv fn bidi_storage_get_cookies(pool: SessionPool, id: jsonrpc.Id, params_opt: Option<view std.json.Value>) -> str {
+    let spec = match parse_opt_bidi_partition(pool, params_opt) { .Ok(s) => move s, .Err(err) => return bidi_error(id, err.0, err.1) }
+    let filter_opt: Option<view std.json.Value> = match params_opt { .Some(p) => p.get_view("filter"), .None => .None }
+    let matched: Vec<CookieItem> = []
+    for c in pool.cookies {
+        match cookie_matches_bidi_filter(c, spec, filter_opt) {
+            .Ok(true) => matched.push(c.clone()), .Ok(false) => (), .Err(msg) => return bidi_err_arg(id, msg)
+        }
+    }
+    let w = std.json.Writer.new(); w.begin_object()
+    w.key("cookies"); w.begin_array(); for c in matched { write_bidi_cookie(mut w, c) }; w.end_array()
+    w.key("partitionKey"); write_bidi_partition_key(mut w, spec); w.end_object()
+    bidi_ok_raw(id, w.finish())
+}
+
+priv fn bidi_storage_set_cookie(mut pool: SessionPool, id: jsonrpc.Id, params_opt: Option<view std.json.Value>) -> str {
+    let .Some(p) = params_opt else { return bidi_err_arg(id, "Missing params") }
+    let spec = match parse_bidi_partition(pool, p) { .Ok(s) => move s, .Err(err) => return bidi_error(id, err.0, err.1) }
+    let .Some(ck) = p.get_view("cookie") else { return bidi_err_arg(id, "Missing 'cookie'") }
+    let .Some(name) = val_opt_str(ck, "name") else { return bidi_err_arg(id, "Cookie missing 'name'") }
+    let .Some(vobj) = ck.get_view("value") else { return bidi_err_arg(id, "Cookie missing 'value'") }
+    let value = match decode_bidi_bytes_value(vobj) { .Ok(v) => move v, .Err(msg) => return bidi_err_arg(id, msg) }
+    let domain = val_opt_str(ck, "domain") ?? ""
+    if domain.trim().is_empty() { if spec.url_filter is .Some(u) { domain = u.host.clone() } }
+    if domain.trim().is_empty() { return bidi_err_arg(id, "Cookie missing 'domain'") }
+    let same_site = match val_opt_str(ck, "sameSite") {
+        .Some(ss) => match bidi_same_site_to_internal(ss) { .Ok(norm) => move norm, .Err(msg) => return bidi_err_arg(id, msg) }
+        .None => "Lax"
+    }
+    let exp_opt = val_opt_f64(ck, "expiry")
+    if !pool.set_cookie(CookieItem {
+        name, value, domain, path: val_opt_str(ck, "path") ?? "/", expires: exp_opt ?? -1.0,
+        http_only: val_opt_bool(ck, "httpOnly") ?? false, secure: val_opt_bool(ck, "secure") ?? false,
+        same_site, session: exp_opt.is_none(), host_only: !domain.trim().starts_with("."),
+    }) { return bidi_error(id, "unable to set cookie", "Failed to store cookie") }
+    bidi_partition_ok(id, spec)
+}
+
+priv fn bidi_storage_delete_cookies(mut pool: SessionPool, id: jsonrpc.Id, params_opt: Option<view std.json.Value>) -> str {
+    let spec = match parse_opt_bidi_partition(pool, params_opt) { .Ok(s) => move s, .Err(err) => return bidi_error(id, err.0, err.1) }
+    let filter_opt: Option<view std.json.Value> = match params_opt { .Some(p) => p.get_view("filter"), .None => .None }
+    let kept: Vec<CookieItem> = []
+    for c in pool.cookies {
+        match cookie_matches_bidi_filter(c, spec, filter_opt) {
+            .Ok(true) => (), .Ok(false) => kept.push(c.clone()), .Err(msg) => return bidi_err_arg(id, msg)
+        }
+    }
+    pool.cookies = move kept
+    bidi_partition_ok(id, spec)
+}
+
+priv fn bidi_network_set_cache_behavior(mut pool: SessionPool, id: jsonrpc.Id, params_opt: Option<view std.json.Value>) -> str {
+    let .Some(p) = params_opt else { return bidi_err_arg(id, "Missing params") }
+    let .Some(behavior) = val_opt_str(p, "cacheBehavior") else { return bidi_err_arg(id, "Missing 'cacheBehavior'") }
+    if behavior != "default" && behavior != "bypass" { return bidi_err_arg(id, "Invalid cacheBehavior: $behavior") }
+    let ctxs = match parse_validated_bidi_contexts(pool, p) { .Ok(cs) => move cs, .Err(err) => return bidi_error(id, err.0, err.1) }
+    if ctxs.is_empty() {
+        pool.bidi_global_cache_behavior = behavior.clone()
+        for pi in 0..pool.pages.len() { pool.pages[pi].bidi_cache_behavior = behavior.clone() }
+    } else {
+        for ctx in ctxs { if pool.find_page_index(ctx) is .Some(idx) { pool.pages[idx].bidi_cache_behavior = behavior.clone() } }
+    }
+    bidi_ok_raw(id, "{}")
+}
+
+priv fn bidi_network_set_extra_headers(mut pool: SessionPool, id: jsonrpc.Id, params_opt: Option<view std.json.Value>) -> str {
+    let .Some(p) = params_opt else { return bidi_err_arg(id, "Missing params") }
+    let .Some(hval) = p.get_view("headers") else { return bidi_err_arg(id, "Missing 'headers'") }
+    if hval.kind() != .Array { return bidi_err_arg(id, "'headers' must be an array") }
+    let ctxs = match parse_validated_bidi_contexts(pool, p) { .Ok(cs) => move cs, .Err(err) => return bidi_error(id, err.0, err.1) }
+    let hdr_map: std.SecureMap<str, str> = new_automation_secure_map()
+    for i in 0..hval.len() {
+        let .Some(item) = hval.at_view(i) else { continue }
+        let .Some(hname) = val_opt_str(item, "name") else { return bidi_err_arg(id, "Header missing 'name'") }
+        let .Some(vobj) = item.get_view("value") else { return bidi_err_arg(id, "Header missing 'value'") }
+        let hv = match decode_bidi_bytes_value(vobj) { .Ok(v) => move v, .Err(msg) => return bidi_err_arg(id, msg) }
+        hdr_map.insert(hname, move hv)
+    }
+    if ctxs.is_empty() { for pi in 0..pool.pages.len() { pool.pages[pi].extra_http_headers = hdr_map.clone() } }
+    else { for ctx in ctxs { let _ = pool.set_extra_http_headers(ctx, hdr_map.clone()) } }
+    bidi_ok_raw(id, "{}")
+}
+
+priv fn bidi_network_add_intercept(mut pool: SessionPool, id: jsonrpc.Id, params_opt: Option<view std.json.Value>) -> str {
+    let .Some(p) = params_opt else { return bidi_err_arg(id, "Missing params") }
+    let .Some(pval) = p.get_view("phases") else { return bidi_err_arg(id, "Missing 'phases'") }
+    let .Some(phases) = parse_bidi_str_array(pval) else { return bidi_err_arg(id, "'phases' must be an array of strings") }
+    if phases.is_empty() { return bidi_err_arg(id, "'phases' must not be empty") }
+    for ph in phases {
+        if ph != "beforeRequestSent" && ph != "responseStarted" && ph != "authRequired" { return bidi_err_arg(id, "Invalid intercept phase: $ph") }
+    }
+    let ctxs = match parse_validated_bidi_contexts(pool, p) { .Ok(cs) => move cs, .Err(err) => return bidi_error(id, err.0, err.1) }
+    let patterns: Vec<str> = []
+    if p.get_view("urlPatterns") is .Some(up) {
+        if up.kind() != .Array { return bidi_err_arg(id, "'urlPatterns' must be an array") }
+        for i in 0..up.len() { if up.at_view(i) is .Some(pat) { patterns.push(pat.encode()) } }
+    }
+    let iid = "intercept-${pool.next_bidi_intercept_id}"; pool.next_bidi_intercept_id += 1u64
+    pool.bidi_intercepts.push(BidiInterceptRule { id: iid.clone(), phases: move phases, url_patterns: move patterns, contexts: move ctxs })
+    bidi_ok_raw(id, json_obj_str("intercept", iid))
+}
+
+priv fn bidi_network_remove_intercept(mut pool: SessionPool, id: jsonrpc.Id, params_opt: Option<view std.json.Value>) -> str {
+    let .Some(iid) = param_opt_str(params_opt, "intercept") else { return bidi_err_arg(id, "Missing 'intercept'") }
+    let removed = false; let kept: Vec<BidiInterceptRule> = []
+    for r in pool.bidi_intercepts { if r.id == iid { removed = true } else { kept.push(r.clone()) } }
+    pool.bidi_intercepts = move kept
+    if !removed { return bidi_error(id, "no such intercept", "Unknown intercept id: $iid") }
+    bidi_ok_raw(id, "{}")
+}
+
+priv fn bidi_network_blocked_request_cmd(id: jsonrpc.Id, params_opt: Option<view std.json.Value>) -> str {
+    let .Some(req_id) = param_opt_str(params_opt, "request") else { return bidi_err_arg(id, "Missing 'request'") }
+    bidi_error(id, "no such request", "No blocked network request with id: $req_id")
+}

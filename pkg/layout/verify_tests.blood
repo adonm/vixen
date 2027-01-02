@@ -1,0 +1,484 @@
+namespace layout
+
+priv fn verify_f32_bit_exact(a: f32, b: f32) -> bool { a.to_bits() == b.to_bits() }
+
+priv fn verify_assert_soa_matches_aos(tree: FragmentTree) {
+    assert tree.bounds.len() == tree.fragments.len()
+    if tree.has_pending_shifts { return }
+    let cols = tree.bounds.view_of()
+    for i in 0..tree.fragments.len() {
+        let f = tree.fragments[i]
+        assert verify_f32_bit_exact(cols.x[i], f.rect.x) && verify_f32_bit_exact(cols.y[i], f.rect.y)
+        assert verify_f32_bit_exact(cols.width[i], f.rect.width) && verify_f32_bit_exact(cols.height[i], f.rect.height)
+        assert cols.box_id[i] == f.block_id.raw && cols.dom_id[i] == f.dom_id.raw
+        assert cols.flags[i] == frag_flags_of(f.valid, f.visibility_hidden, f.overflow_clips, f.position == .Fixed)
+    }
+}
+
+priv fn verify_check_soa_queries_match_aos(tree: FragmentTree, vp_w: f32, vp_h: f32) -> bool {
+    if tree.bounds.len() != tree.fragments.len() { return false }
+    let culled_frags: Vec<FragId> = Vec.with_capacity(tree.fragments.len())
+    let culled_boxes: Vec<BlockId> = Vec.with_capacity(tree.fragments.len())
+    for (rx, ry, rw, rh) in [(0.0f32, 0.0f32, vp_w, vp_h), (0.0f32, vp_h * 0.25, vp_w * 0.75, vp_h * 0.5)] {
+        tree.query_fragments_in_rect(rx, ry, rw, rh, mut culled_frags)
+        tree.query_dirty_boxes_in_rect(rx, ry, rw, rh, mut culled_boxes)
+        if culled_frags.len() != culled_boxes.len() { return false }
+        let expected: u64 = 0
+        for i in 0..tree.fragments.len() {
+            let f = tree.fragments[i]
+            if !f.valid { continue }
+            let eff = tree.fragment_rect(f.id)
+            if bounds_overlaps_rect(eff.x, eff.y, eff.width, eff.height, rx, ry, rw, rh) {
+                if expected >= culled_frags.len() || culled_frags[expected] != f.id || culled_boxes[expected] != f.block_id { return false }
+                expected += 1
+            }
+        }
+        if culled_frags.len() != expected { return false }
+    }
+    for gy in 0..4 {
+        for gx in 0..4 {
+            let (px, py) = ((gx.to_f32() + 0.5) * (vp_w * 0.25), (gy.to_f32() + 0.5) * (vp_h * 0.25))
+            if tree.hit_test_point_soa(px, py) != tree.hit_test(px, py) { return false }
+        }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_soa_fragment_queries(
+    tree: FragmentTree, rx: f32, ry: f32, rw: f32, rh: f32, px: f32, py: f32,
+    sample_node: web_html.NodeId, mut out_frags: Vec<FragId>, mut out_boxes: Vec<BlockId>,
+) -> u64 {
+    tree.query_fragments_in_rect(rx, ry, rw, rh, mut out_frags)
+    tree.query_dirty_boxes_in_rect(rx, ry, rw, rh, mut out_boxes)
+    let hit = tree.hit_test_point_soa(px, py)
+    let bbox = tree.bounding_box(sample_node)
+    out_frags.len() + out_boxes.len() + (if hit.is_some() { 1u64 } else { 0u64 }) + (if bbox.is_some() { 1u64 } else { 0u64 })
+}
+
+test "FragmentBounds.SoA columns match AoS FragmentTree and SoA queries match brute-force and hit_test" {
+    let sb = std.bytes.Bytes.with_capacity(2048)
+    sb.push_str("<!doctype html><html><head><style>body{margin:0;padding:8px;font-size:16px;line-height:1.5}.card{height:40px;padding:6px;margin-bottom:6px;border:1px solid #333}.clip{overflow:hidden;height:32px}.ghost{visibility:hidden;height:28px}</style></head><body><div class=\"clip\" id=\"clipbox\"><div class=\"card\" id=\"overflowed\" style=\"height:120px\">Clipped child</div></div><div class=\"ghost\" id=\"hiddenbox\">Hidden box</div>")
+    for i in 0..24 { sb.push_str("<div class=\"card\" id=\"c$i\"><p id=\"p$i\">Card $i</p></div>") }
+    sb.push_str("</body></html>")
+    let dom = web_html.parse_html(sb.to_str() ?? "")
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let vp = Viewport { width: 640.0, height: 480.0 }
+    let st = IncrementalLayoutState.new()
+    let _ = st.layout(dom, styles, vp)
+    let tree = st.fragment_tree()
+    verify_assert_soa_matches_aos(tree)
+    assert verify_check_soa_queries_match_aos(tree, vp.width, vp.height)
+    let .Some(hid) = dom.get_element_by_id("hiddenbox") else { assert false; return }
+    let .Some(hrect) = tree.bounding_box(hid) else { assert false; return }
+    assert tree.hit_test_point_soa(hrect.x + 8.0, hrect.y + 8.0) != .Some(hid)
+    assert tree.hit_test_point_soa(hrect.x + 8.0, hrect.y + 8.0) == tree.hit_test(hrect.x + 8.0, hrect.y + 8.0)
+    let .Some(c5) = dom.get_element_by_id("c5") else { assert false; return }
+    styles.styles[c5.index()].height = .Some(96.0)
+    styles.styles[hid.index()].visibility_hidden = false
+    let _ = st.relayout_dirty_subtrees(dom, styles, vp, [c5, hid])
+    let inc_tree = st.fragment_tree()
+    assert verify_check_soa_queries_match_aos(inc_tree, vp.width, vp.height)
+    assert inc_tree.hit_test_point_soa(hrect.x + 8.0, hrect.y + 8.0) == .Some(hid)
+    assert st.hit_test_point_soa(hrect.x + 8.0, hrect.y + 8.0) == .Some(hid)
+    let st_frags: Vec<FragId> = Vec.with_capacity(inc_tree.fragments.len())
+    let st_boxes: Vec<BlockId> = Vec.with_capacity(inc_tree.fragments.len())
+    st.query_fragments_in_rect(0.0, 0.0, vp.width, vp.height, mut st_frags)
+    st.query_dirty_boxes_in_rect(0.0, 0.0, vp.width, vp.height, mut st_boxes)
+    assert !st_frags.is_empty() && st_frags.len() == st_boxes.len() && inc_tree.fragment_at(st_frags[0]).block_id == st_boxes[0]
+}
+
+test "FragmentBounds.SoA viewport culling, dirty-box query, hit_test_point_soa, and bounding_box execute with zero heap allocations" {
+    let sb = std.bytes.Bytes.with_capacity(2048)
+    sb.push_str("<!doctype html><html><head><style>body{margin:0;padding:8px}.row{display:flex;gap:8px;margin-bottom:8px}.cell{flex:1;height:32px;border:1px solid #444}</style></head><body>")
+    for i in 0..30 { sb.push_str("<div class=\"row\" id=\"r$i\"><div class=\"cell\" id=\"a$i\">A$i</div><div class=\"cell\" id=\"b$i\">B$i</div></div>") }
+    sb.push_str("</body></html>")
+    let dom = web_html.parse_html(sb.to_str() ?? "")
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let tree = layout_to_fragments(dom, styles, Viewport { width: 800.0, height: 600.0 })
+    verify_assert_soa_matches_aos(tree)
+    let .Some(sample_node) = dom.get_element_by_id("a10") else { assert false; return }
+    let out_frags: Vec<FragId> = Vec.with_capacity(tree.fragments.len() + 8)
+    let out_boxes: Vec<BlockId> = Vec.with_capacity(tree.fragments.len() + 8)
+    let total = budget_soa_fragment_queries(tree, 0.0, 100.0, 800.0, 300.0, 120.0, 160.0, sample_node, mut out_frags, mut out_boxes)
+    assert total > 0 && out_frags.len() == out_boxes.len() && out_frags.len() > 0
+}
+
+priv fn rect_is_finite_nonneg(r: Rect) -> bool {
+    std.f32.is_finite(r.x) && std.f32.is_finite(r.y) && std.f32.is_finite(r.width) && std.f32.is_finite(r.height)
+        && r.width >= 0.0 && r.height >= 0.0
+}
+
+priv fn check_box_geometry_invariants(tree: FragmentTree, vp_w: f32, vp_h: f32) -> bool {
+    if !std.f32.is_finite(tree.content_height) || tree.content_height < 0.0 || tree.bounds.len() != tree.fragments.len() { return false }
+    for i in 0..tree.fragments.len() {
+        let f = tree.fragments[i]
+        if !f.valid { continue }
+        if !rect_is_finite_nonneg(tree.fragment_rect(f.id)) || !rect_is_finite_nonneg(f.content_rect) { return false }
+        let cr = f.content_rect
+        if cr.x + 0.01 < f.rect.x || cr.y + 0.01 < f.rect.y || cr.x + cr.width > f.rect.x + f.rect.width + 0.02 || cr.y + cr.height > f.rect.y + f.rect.height + 0.02 {
+            return false
+        }
+    }
+    verify_check_soa_queries_match_aos(tree, vp_w, vp_h)
+}
+
+test "verify.property: box geometry, content-rect containment, SoA parity, and pixel rounding invariants" {
+    verify.property(
+        .{ name: "layout-box-geometry-invariants", seed: 0xB3_1001u64, trials: 100u64, shrink_replays: 96u64 },
+        |mut t| {
+            let rt = verify.ReachTracker.new()
+            rt.expect(.Always, "box_geometry_and_soa")
+            rt.expect(.Always, "display_doc_rounded")
+            rt.expect(.Reachable, "layout_measured")
+            let (vp_w, vp_h) = (t.uint_span(280, 960).to_f32(), t.uint_span(200, 720).to_f32())
+            let sb = std.bytes.Bytes.with_capacity(1024)
+            sb.push_str("<!doctype html><html><head><style>body{margin:0;padding:8px;font-size:16px}.flx{display:flex;gap:6px;flex-wrap:wrap}.grd{display:grid;grid-template-columns:1fr 2fr;gap:6px}</style></head><body>")
+            for s in 0..t.uint_span(2, 5) {
+                let (mode, pad, brd) = (t.pick(3), t.uint_span(0, 14), t.uint_span(0, 4))
+                let bb = if t.bool() { "border-box" } else { "content-box" }
+                let cls = match mode { 0 => "flx", 1 => "grd", _ => "" }
+                sb.push_str("<div class=\"$cls\" id=\"s$s\" style=\"box-sizing:$bb;padding:${pad}px;border:${brd}px solid #222;margin-bottom:8px\">")
+                for k in 0..t.uint_span(1, 3) {
+                    let (w, h, kp) = (t.uint_span(40, 220), t.uint_span(16, 72), t.uint_span(0, 10))
+                    sb.push_str("<div id=\"k${s}_${k}\" style=\"box-sizing:$bb;width:${w}px;height:${h}px;padding:${kp}px\">Item ${s}-${k}</div>")
+                }
+                sb.push_str("</div>")
+            }
+            sb.push_str("</body></html>")
+            let dom = web_html.parse_html(sb.to_str() ?? "")
+            let styles = css.resolve_styles(dom, css.Palette.light())
+            let tree = layout_to_fragments(dom, styles, Viewport { width: vp_w, height: vp_h })
+            let geom_ok = check_box_geometry_invariants(tree, vp_w, vp_h)
+            let _ = rt.always("box_geometry_and_soa", geom_ok)
+            if !geom_ok { return false }
+            rt.reachable("layout_measured")
+            let doc = build_display_doc(dom, styles, default_blank_url(), vp_w)
+            round_display_doc_scaled(mut doc, 1.0)
+            let rounded_ok = true
+            for b in doc.blocks {
+                if !rect_is_finite_nonneg(b.rect) || std.f32.round(b.rect.x) != b.rect.x || std.f32.round(b.rect.y) != b.rect.y { rounded_ok = false; break }
+            }
+            let _ = rt.always("display_doc_rounded", rounded_ok)
+            if !rounded_ok { return false }
+            rt.assert_all()
+            true
+        },
+    )
+}
+
+test "verify.property: CSS Grid and Flex track sizing monotonicity and Arena-backed flex-wrap balance invariants" {
+    verify.property(
+        .{ name: "layout-grid-flex-monotonicity", seed: 0xB3_2002u64, trials: 90u64, shrink_replays: 96u64 },
+        |mut t| {
+            let rt = verify.ReachTracker.new()
+            rt.expect(.Always, "grid_grow_monotonic")
+            rt.expect(.Always, "grid_tracks_fill_viewport")
+            rt.expect(.Always, "flex_grow_monotonic")
+            rt.expect(.Always, "balanced_wrap_finite")
+            rt.expect(.Reachable, "boxes_measured")
+            let w1 = t.uint_span(300, 600).to_f32()
+            let w2 = w1 + t.uint_span(20, 320).to_f32()
+            let (fr_a, fr_b, min_c) = (t.uint_span(1, 3), t.uint_span(1, 3), t.uint_span(40, 90))
+            let (max_c, gap, flex_items) = (min_c + t.uint_span(20, 80), t.uint_span(0, 16), t.uint_span(4, 9))
+            let sb = std.bytes.Bytes.with_capacity(1024)
+            sb.push_str("<!doctype html><html><head><style>body{margin:0}#grid{display:grid;grid-template-columns:${fr_a}fr ${fr_b}fr minmax(${min_c}px,${max_c}px);gap:${gap}px}#grid>div{height:28px}#flexrow{display:flex;gap:${gap}px}#flexrow>div{flex:1;height:24px}#bal{display:flex;flex-wrap:balance;gap:${gap}px}#bal>div{height:22px}</style></head><body><div id=\"grid\"><div id=\"g0\">A</div><div id=\"g1\">B</div><div id=\"g2\">C</div></div><div id=\"flexrow\"><div id=\"f0\">F0</div><div id=\"f1\">F1</div><div id=\"f2\">F2</div></div><div id=\"bal\">")
+            for i in 0..flex_items { sb.push_str("<div id=\"b$i\" style=\"width:${t.uint_span(48, 120)}px\">B$i</div>") }
+            sb.push_str("</div></body></html>")
+            let dom = web_html.parse_html(sb.to_str() ?? "")
+            let styles = css.resolve_styles(dom, css.Palette.light())
+            let t1 = layout_to_fragments(dom, styles, Viewport { width: w1, height: 600.0 })
+            let t2 = layout_to_fragments(dom, styles, Viewport { width: w2, height: 600.0 })
+            let grid_mut = true
+            let sum_w2: f32 = 0.0
+            for gid in ["g0", "g1", "g2"] {
+                let .Some(nid) = dom.get_element_by_id(gid) else { return false }
+                let .Some(r1) = t1.bounding_box(nid) else { return false }
+                let .Some(r2) = t2.bounding_box(nid) else { return false }
+                if r1.width < 0.0 || r2.width < 0.0 || r2.width + 0.05 < r1.width { grid_mut = false }
+                sum_w2 += r2.width
+            }
+            let diff = sum_w2 + 2.0 * gap.to_f32() - w2
+            let grid_fill = diff <= 1.0 && diff >= -1.0
+            let flex_ok = true
+            for fid in ["f0", "f1", "f2"] {
+                let .Some(nid) = dom.get_element_by_id(fid) else { return false }
+                let .Some(r1) = t1.bounding_box(nid) else { return false }
+                let .Some(r2) = t2.bounding_box(nid) else { return false }
+                if r2.width + 0.05 < r1.width { flex_ok = false }
+            }
+            let balance_ok = true
+            for i in 0..flex_items {
+                let .Some(nid) = dom.get_element_by_id("b$i") else { return false }
+                let .Some(r) = t1.bounding_box(nid) else { return false }
+                if !std.f32.is_finite(r.x) || !std.f32.is_finite(r.y) || r.width <= 0.0 || r.height <= 0.0 { balance_ok = false }
+            }
+            let _ = rt.always("grid_grow_monotonic", grid_mut)
+            let _ = rt.always("grid_tracks_fill_viewport", grid_fill)
+            let _ = rt.always("flex_grow_monotonic", flex_ok)
+            let _ = rt.always("balanced_wrap_finite", balance_ok)
+            if !(grid_mut && grid_fill && flex_ok && balance_ok) { return false }
+            rt.reachable("boxes_measured")
+            rt.assert_all()
+            true
+        },
+    )
+}
+
+priv fn trees_bit_exact(a: FragmentTree, b: FragmentTree) -> bool {
+    if !verify_f32_bit_exact(a.content_height, b.content_height) || a.fragments.len() != b.fragments.len() { return false }
+    for i in 0..a.fragments.len() {
+        let fid = FragId { raw: i.to_u32() }
+        if a.fragments[i].dom_id != b.fragments[i].dom_id { return false }
+        let (ra, rb) = (a.fragment_rect(fid), b.fragment_rect(fid))
+        if !verify_f32_bit_exact(ra.x, rb.x) || !verify_f32_bit_exact(ra.y, rb.y) || !verify_f32_bit_exact(ra.width, rb.width) || !verify_f32_bit_exact(ra.height, rb.height) {
+            return false
+        }
+    }
+    true
+}
+
+test "verify.property: incremental relayout_dirty_subtrees 0-ULP equivalence with full layout and SoA queries" {
+    verify.property(
+        .{ name: "layout-incremental-equivalence", seed: 0xB3_3003u64, trials: 80u64, shrink_replays: 96u64 },
+        |mut t| {
+            let (vp_w, vp_h, n_sec) = (t.uint_span(360, 900).to_f32(), t.uint_span(240, 640).to_f32(), t.uint_span(3, 6))
+            let vp = Viewport { width: vp_w, height: vp_h }
+            let sb = std.bytes.Bytes.with_capacity(1024)
+            sb.push_str("<!doctype html><html><head><style>body{margin:0;padding:8px;font-size:16px;line-height:1.5}.blk{padding:6px;margin-bottom:8px;border:1px solid #333}.flx{display:flex;gap:6px;margin-bottom:8px}.flx>div{flex:1;padding:4px}</style></head><body>")
+            for i in 0..n_sec {
+                if t.bool() { sb.push_str("<div class=\"flx\" id=\"s$i\"><div id=\"c$i\"><p id=\"p$i\">Flex $i</p></div><div>Right $i</div></div>") }
+                else { sb.push_str("<div class=\"blk\" id=\"s$i\"><p id=\"p$i\">Block $i initial text</p></div>") }
+            }
+            sb.push_str("</body></html>")
+            let dom = web_html.parse_html(sb.to_str() ?? "")
+            let styles = css.resolve_styles(dom, css.Palette.light())
+            let prev = layout_to_fragments(dom, styles, vp)
+            let st = IncrementalLayoutState.new()
+            let _ = st.layout(dom, styles, vp)
+            let pick_i = t.pick(n_sec)
+            let .Some(sec_nid) = dom.get_element_by_id("s$pick_i") else { return false }
+            let dirty_nid = sec_nid
+            let kind = t.pick(3)
+            if kind == 0 {
+                styles.styles[sec_nid.index()].padding.top = t.uint_span(2, 24).to_f32()
+                styles.styles[sec_nid.index()].margin.bottom = t.uint_span(0, 28).to_f32()
+            } else if kind == 1 {
+                styles.styles[sec_nid.index()].visibility_hidden = !styles.styles[sec_nid.index()].visibility_hidden
+            } else if dom.get_element_by_id("p$pick_i") is .Some(p_nid) {
+                if dom.nodes[p_nid.index()].first_child is .Some(txt_nid) {
+                    dom.nodes[txt_nid.index()].kind = .Text("Mutated multi-line paragraph content to trigger height reflow")
+                    dirty_nid = txt_nid
+                }
+            }
+            let inc = relayout_dirty_subtrees(prev, dom, styles, vp, [dirty_nid])
+            let _ = st.relayout_dirty_subtrees(dom, styles, vp, [dirty_nid])
+            let full = layout_to_fragments(dom, styles, vp)
+            let (eq1, eq2) = (trees_bit_exact(inc, full), trees_bit_exact(st.fragment_tree(), full))
+            let (soa1, soa2) = (verify_check_soa_queries_match_aos(inc, vp_w, vp_h), verify_check_soa_queries_match_aos(st.fragment_tree(), vp_w, vp_h))
+            let rt = verify.ReachTracker.new()
+            rt.expect(.Always, "incremental_matches_fresh")
+            rt.expect(.Always, "persistent_state_matches_fresh")
+            rt.expect(.Always, "soa_queries_match_aos")
+            rt.expect(.Reachable, "relayout_compared")
+            let _ = rt.always("incremental_matches_fresh", eq1)
+            let _ = rt.always("persistent_state_matches_fresh", eq2)
+            let _ = rt.always("soa_queries_match_aos", soa1 && soa2)
+            if t.tracing {
+                t.show("eq1", eq1); t.show("eq2", eq2); t.show("soa1", soa1); t.show("soa2", soa2)
+                t.show("inc_pending", inc.has_pending_shifts); t.show("inc_h", inc.content_height); t.show("full_h", full.content_height)
+            }
+            if !(eq1 && eq2 && soa1 && soa2) { return false }
+            rt.reachable("relayout_compared")
+            rt.assert_all()
+            true
+        },
+    )
+}
+
+@derive(Copy, Show)
+priv struct VerifyLayoutQueryInput {
+    vp_w: f32
+    vp_h: f32
+    n_cards: u64
+    clip_h: u64
+    qx: f32
+    qy: f32
+    qw: f32
+    qh: f32
+}
+
+priv fn verify_gen_query_input(mut t: std.Tape) -> VerifyLayoutQueryInput {
+    VerifyLayoutQueryInput {
+        vp_w: t.uint_span(320, 760).to_f32()
+        vp_h: t.uint_span(240, 560).to_f32()
+        n_cards: t.uint_span(4, 14)
+        clip_h: t.uint_span(20, 80)
+        qx: t.int_span(-40, 320).to_f32()
+        qy: t.int_span(-40, 400).to_f32()
+        qw: t.uint_span(0, 360).to_f32()
+        qh: t.uint_span(0, 280).to_f32()
+    }
+}
+
+priv fn verify_query_markup(inp: VerifyLayoutQueryInput) -> str {
+    let sb = std.bytes.Bytes.with_capacity(768)
+    sb.push_str("<!doctype html><html><head><style>body{margin:0;padding:8px;font-size:16px;line-height:1.5}.card{height:40px;padding:6px;margin-bottom:6px;border:1px solid #333}.clip{overflow:hidden;height:${inp.clip_h}px}.ghost{visibility:hidden;height:28px}</style></head><body>")
+    sb.push_str("<div class=\"clip\" id=\"clipbox\"><div class=\"card\" id=\"overflowed\" style=\"height:120px\">Clipped</div></div><div class=\"ghost\" id=\"hiddenbox\">Hidden</div>")
+    for i in 0..inp.n_cards {
+        sb.push_str("<div class=\"card\" id=\"c$i\"><p id=\"p$i\">Card $i</p></div>")
+    }
+    sb.push_str("</body></html>")
+    sb.to_str() ?? ""
+}
+
+priv fn verify_soa_rect_query(inp: VerifyLayoutQueryInput) -> Vec<u32> {
+    let dom = web_html.parse_html(verify_query_markup(inp))
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let tree = layout_to_fragments(dom, styles, Viewport { width: inp.vp_w, height: inp.vp_h })
+    let culled: Vec<FragId> = Vec.with_capacity(tree.fragments.len())
+    tree.query_fragments_in_rect(inp.qx, inp.qy, inp.qw, inp.qh, mut culled)
+    let out: Vec<u32> = Vec.with_capacity(culled.len())
+    for f in culled { out.push(f.raw) }
+    out.sort()
+    out
+}
+
+priv fn verify_brute_rect_query(inp: VerifyLayoutQueryInput) -> Vec<u32> {
+    let dom = web_html.parse_html(verify_query_markup(inp))
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let tree = layout_to_fragments(dom, styles, Viewport { width: inp.vp_w, height: inp.vp_h })
+    let out: Vec<u32> = []
+    for i in 0..tree.fragments.len() {
+        let f = tree.fragments[i]
+        if !f.valid { continue }
+        let eff = tree.fragment_rect(f.id)
+        if bounds_overlaps_rect(eff.x, eff.y, eff.width, eff.height, inp.qx, inp.qy, inp.qw, inp.qh) {
+            out.push(f.id.raw)
+        }
+    }
+    out.sort()
+    out
+}
+
+test "verify.compare: FragmentBounds.SoA rect query matches brute-force scan" {
+    verify.compare<VerifyLayoutQueryInput, Vec<u32>>(
+        .{ name: "layout-soa-rect-vs-brute", seed: 0xB3_4004u64, trials: 80u64, shrink_replays: 64u64 },
+        { mut t => verify_gen_query_input(mut t) },
+        { inp => verify_soa_rect_query(inp) },
+        { inp => verify_brute_rect_query(inp) },
+    )
+}
+
+@derive(Eq, Copy)
+priv enum FragSyncBug { None, SkipSoaSyncOnRelayout, SkipSoaSyncOnShiftFlush, DropAncestorDamagePropagation }
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FragSyncAct { MarkLeafStyleDirty, MarkLeafPaintOnly, RelayoutIncremental, FlushPendingShifts }
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct FragSyncState {
+    priv truth_y: u8, priv truth_hidden: bool, priv aos_y: u8, priv aos_hidden: bool,
+    priv soa_y: u8, priv soa_hidden: bool, priv pending_dy: u8,
+    priv root_damaged: bool, priv child0_style_dirty: bool, priv child0_paint_dirty: bool,
+}
+
+@derive(Copy)
+priv struct FragSyncModel { priv bug: FragSyncBug }
+
+impl verify.Model<FragSyncState, FragSyncAct> for FragSyncModel {
+    fn init(_m: Self, mut out: Vec<FragSyncState>) {
+        out.push(FragSyncState {
+            truth_y: 0u8, truth_hidden: false, aos_y: 0u8, aos_hidden: false, soa_y: 0u8, soa_hidden: false,
+            pending_dy: 0u8, root_damaged: false, child0_style_dirty: false, child0_paint_dirty: false,
+        })
+    }
+    fn actions(_m: Self, s: FragSyncState, mut out: Vec<FragSyncAct>) {
+        if s.truth_y < 2u8 && !s.child0_style_dirty { out.push(.MarkLeafStyleDirty) }
+        if !s.child0_paint_dirty { out.push(.MarkLeafPaintOnly) }
+        if s.child0_style_dirty || s.child0_paint_dirty || s.root_damaged { out.push(.RelayoutIncremental) }
+        if s.pending_dy > 0u8 { out.push(.FlushPendingShifts) }
+    }
+    fn step(m: Self, s: FragSyncState, a: FragSyncAct) -> Option<FragSyncState> {
+        let n = s
+        match a {
+            .MarkLeafStyleDirty => {
+                if s.truth_y >= 2u8 || s.child0_style_dirty { return .None }
+                n.truth_y = s.truth_y + 1u8; n.child0_style_dirty = true
+                if !(m.bug is .DropAncestorDamagePropagation) { n.root_damaged = true }
+                .Some(n)
+            }
+            .MarkLeafPaintOnly => {
+                if s.child0_paint_dirty { return .None }
+                n.truth_hidden = !s.truth_hidden; n.child0_paint_dirty = true
+                if !(m.bug is .DropAncestorDamagePropagation) { n.root_damaged = true }
+                .Some(n)
+            }
+            .RelayoutIncremental => {
+                if !s.child0_style_dirty && !s.child0_paint_dirty && !s.root_damaged { return .None }
+                if s.root_damaged {
+                    if s.child0_style_dirty { n.pending_dy = s.pending_dy + (s.truth_y - (s.aos_y + s.pending_dy)); n.child0_style_dirty = false }
+                    if s.child0_paint_dirty {
+                        n.aos_hidden = s.truth_hidden
+                        if !(m.bug is .SkipSoaSyncOnRelayout) { n.soa_hidden = s.truth_hidden }
+                        n.child0_paint_dirty = false
+                    }
+                    n.root_damaged = false
+                } else { n.child0_style_dirty = false; n.child0_paint_dirty = false }
+                .Some(n)
+            }
+            .FlushPendingShifts => {
+                if s.pending_dy == 0u8 { return .None }
+                n.aos_y = s.aos_y + s.pending_dy
+                if !(m.bug is .SkipSoaSyncOnShiftFlush) { n.soa_y = n.aos_y }
+                n.pending_dy = 0u8
+                .Some(n)
+            }
+        }
+    }
+    fn check(_m: Self, s: FragSyncState, mut broken: Vec<verify.FailureId>) {
+        if !s.child0_style_dirty && !s.root_damaged && s.aos_y + s.pending_dy != s.truth_y {
+            broken.push(verify.FailureId.invariant("damage", verify.FailureKind.Custom("missed-dirty-relayout")))
+        }
+        if !s.child0_paint_dirty && !s.root_damaged {
+            if s.aos_hidden != s.truth_hidden { broken.push(verify.FailureId.invariant("damage", verify.FailureKind.Custom("missed-paint-only"))) }
+            if s.soa_hidden != s.aos_hidden { broken.push(verify.FailureId.invariant("soa", verify.FailureKind.Custom("stale-soa-flags"))) }
+        }
+        if s.pending_dy == 0u8 && s.soa_y != s.aos_y {
+            broken.push(verify.FailureId.invariant("soa", verify.FailureKind.Custom("stale-soa-bounds")))
+        }
+    }
+}
+
+impl verify.Named<FragSyncAct> for FragSyncModel {
+    fn action_name(_m: Self, a: FragSyncAct) -> str {
+        match a { .MarkLeafStyleDirty => "mark_style_dirty", .MarkLeafPaintOnly => "mark_paint_only", .RelayoutIncremental => "relayout_incremental", .FlushPendingShifts => "flush_pending_shifts" }
+    }
+}
+
+priv fn run_frag_sync_model(bug: FragSyncBug) -> verify.Proof<FragSyncAct> {
+    verify.spec<FragSyncModel, FragSyncState, FragSyncAct>(FragSyncModel { bug })
+        .try_explore(.{ name: "layout-frag-soa-sync", max_states: .Some(4_000), deadlock: false })
+        .verdict
+}
+
+test "verify.spec + verify.breaks: FragmentTree damage propagation, lazy shift, and SoA sync protocol + mutation gate" {
+    assert run_frag_sync_model(.None) is verify.Proof.Proved { .. }
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("skip_soa_sync_on_relayout", run_frag_sync_model(.SkipSoaSyncOnRelayout), .{ op: .Some("soa"), kind: .Some(verify.FailureKind.Custom("stale-soa-flags")) }),
+        verify.breaks("skip_soa_sync_on_shift_flush", run_frag_sync_model(.SkipSoaSyncOnShiftFlush), .{ op: .Some("soa"), kind: .Some(verify.FailureKind.Custom("stale-soa-bounds")) }),
+        verify.breaks("drop_ancestor_damage_propagation", run_frag_sync_model(.DropAncestorDamagePropagation), .{ op: .Some("damage"), kind: .Some(verify.FailureKind.Custom("missed-dirty-relayout")) }),
+    ]
+    match verify.all_break(checks) { .Ok(n) => assert n == 3u64, .Err(_) => assert false }
+    let pbt_mutant = verify.check(
+        .{ name: "layout-mutant-width-check", seed: 0xB3_9999u64, trials: 16u64, shrink_replays: 32u64 },
+        |mut t| {
+            let dom = web_html.parse_html("<!doctype html><html><body style=\"margin:0\"><div id=\"b\" style=\"width:120px;height:40px\">X</div></body></html>")
+            let tree = layout_to_fragments(dom, css.resolve_styles(dom, css.Palette.light()), Viewport { width: t.uint_span(200, 600).to_f32(), height: 300.0 })
+            let .Some(nid) = dom.get_element_by_id("b") else { return false }
+            let .Some(r) = tree.bounding_box(nid) else { return false }
+            r.width < 100.0
+        },
+    )
+    assert verify.breaks("pbt_width_mutant", pbt_mutant, .{}) is verify.BreakVerdict.Caught { .. }
+}

@@ -1,0 +1,631 @@
+namespace web_js
+
+@inline(always)
+priv fn arr_idx_nan_raw(i: u64) -> u64 {
+    if i <= 2147483647u64 { NanVal.from_smi(i.to_i32()).raw } else { NanVal.from_f64_raw(i.to_f64()).raw }
+}
+
+priv fn is_plain_array_idx(heap: Heap, aidx: u64) -> bool {
+    aidx < heap.arrays.len() && heap.arrays[aidx].extra_props.is_none() && heap.arrays[aidx].custom_proto.is_none()
+        && heap.arrays[aidx].proto_proxy.is_none() && heap.arrays[aidx].proto_val.is_none()
+        && !heap.arrays[aidx].proto_is_null && heap.arrays[aidx].virtual_len.is_none() && !heap.array_proto_has_indices
+}
+
+priv fn is_plain_dense_out_idx(heap: Heap, oidx: u64) -> bool {
+    oidx < heap.arrays.len() && heap.arrays[oidx].alive && heap.arrays[oidx].extra_props.is_none()
+        && heap.arrays[oidx].custom_proto.is_none() && heap.arrays[oidx].proto_proxy.is_none()
+        && heap.arrays[oidx].proto_val.is_none() && !heap.arrays[oidx].proto_is_null && heap.arrays[oidx].sparse.is_none()
+}
+
+priv fn try_dense_cb_setup(mut vm: Vm, receiver: Value, cb: Value) -> Option<(u64, u64, EnvId)> {
+    let .Array(aid) = receiver else { return .None }
+    if vm.call_depth >= MAX_CALL_DEPTH { return .None }
+    let aidx = aid.raw.to_u64()
+    if !is_fast_dense_array_idx(vm.heap, aidx) { return .None }
+    let .Some((cb_cid, cb_env)) = prepare_cb_plan(mut vm, cb) else { return .None }
+    .Some((aidx, cb_cid, cb_env))
+}
+
+priv fn arr_set_len_or_throw(mut vm: Vm, receiver: Value, new_len: u64) needs { HostBridge } fails { ExecError } {
+    if !set_member(mut vm, receiver, "length", .Number(new_len.to_f64()))? {
+        fail es_type_err(mut vm.heap, "Cannot assign to read only property 'length'")
+    }
+}
+
+priv fn array_proto_filter(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let len = to_length_vm(mut vm, get_member(mut vm, receiver, "length")?)?
+    let cb = es_req_cb(mut vm, args, 0, "Array.prototype.filter requires a callback")?
+    let this_arg = es_arg(args, 1); let out_arr = array_species_create(mut vm, receiver, 0)?
+    let to_idx: u64 = 0; let start_i: u64 = 0u64
+    if try_dense_cb_setup(mut vm, receiver, cb) is .Some((aidx, cb_cid, cb_env)) {
+        let recv_raw = receiver.to_nan().raw
+        while start_i < len && start_i < vm.heap.arrays[aidx].items.len() {
+            let item_n = vm.heap.arrays[aidx].items[start_i]
+            if item_n.is_uninit() { break }
+            let .Some(keep_raw) = cb_fast_call(mut vm, cb_cid, cb_env, item_n.raw, arr_idx_nan_raw(start_i), recv_raw, NAN_UNDEF.raw, 3u8)? else { break }
+            if keep_raw.to_value().is_truthy(vm.heap) { create_data_property_or_throw(mut vm, out_arr, .Number(to_idx.to_f64()), item_n.to_value())?; to_idx += 1 }
+            start_i += 1u64
+        }
+    }
+    for i in start_i..len {
+        tick(mut vm)?
+        if eval_in_op(mut vm, .Number(i.to_f64()), receiver)? {
+            let item = get_index(mut vm, receiver, .Number(i.to_f64()))?
+            if invoke_value(mut vm, cb, this_arg, [item, .Number(i.to_f64()), receiver])?.is_truthy(vm.heap) {
+                create_data_property_or_throw(mut vm, out_arr, .Number(to_idx.to_f64()), item)?; to_idx += 1
+            }
+        }
+    }
+    out_arr
+}
+
+priv fn array_proto_map(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let len = to_length_vm(mut vm, get_member(mut vm, receiver, "length")?)?
+    let cb = es_req_cb(mut vm, args, 0, "Array.prototype.map requires a callback")?
+    let this_arg = es_arg(args, 1); let out_arr = array_species_create(mut vm, receiver, len)?; let start_i: u64 = 0u64
+    if try_dense_cb_setup(mut vm, receiver, cb) is .Some((aidx, cb_cid, cb_env)) {
+        let recv_raw = receiver.to_nan().raw
+        while start_i < len && start_i < vm.heap.arrays[aidx].items.len() {
+            let item_n = vm.heap.arrays[aidx].items[start_i]
+            if item_n.is_uninit() { break }
+            let .Some(mapped_raw) = cb_fast_call(mut vm, cb_cid, cb_env, item_n.raw, arr_idx_nan_raw(start_i), recv_raw, NAN_UNDEF.raw, 3u8)? else { break }
+            create_data_property_or_throw(mut vm, out_arr, .Number(start_i.to_f64()), mapped_raw.to_value())?
+            start_i += 1u64
+        }
+    }
+    for i in start_i..len {
+        tick(mut vm)?
+        if eval_in_op(mut vm, .Number(i.to_f64()), receiver)? {
+            let item = get_index(mut vm, receiver, .Number(i.to_f64()))?
+            let mapped = invoke_value(mut vm, cb, this_arg, [item, .Number(i.to_f64()), receiver])?
+            create_data_property_or_throw(mut vm, out_arr, .Number(i.to_f64()), mapped)?
+        }
+    }
+    out_arr
+}
+
+priv fn array_proto_reduce(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let len = to_length_vm(mut vm, get_member(mut vm, receiver, "length")?)?
+    let cb = es_req_cb(mut vm, args, 0, "Array.prototype.reduce requires a callback")?
+    let acc: Value = .Undefined; let k: u64 = 0
+    if args.len() >= 2 { acc = args[1] } else {
+        let found = false
+        while k < len {
+            if eval_in_op(mut vm, .Number(k.to_f64()), receiver)? { acc = get_index(mut vm, receiver, .Number(k.to_f64()))?; k += 1; found = true; break }
+            k += 1
+        }
+        if !found { fail es_type_err(mut vm.heap, "Reduce of empty array with no initial value") }
+    }
+    if try_dense_cb_setup(mut vm, receiver, cb) is .Some((aidx, cb_cid, cb_env)) {
+        let recv_raw = receiver.to_nan().raw
+        while k < len && k < vm.heap.arrays[aidx].items.len() {
+            let item_n = vm.heap.arrays[aidx].items[k]
+            if item_n.is_uninit() { break }
+            let .Some(acc_raw) = cb_fast_call(mut vm, cb_cid, cb_env, acc.to_nan().raw, item_n.raw, arr_idx_nan_raw(k), recv_raw, 4u8)? else { break }
+            acc = acc_raw.to_value(); k += 1u64
+        }
+    }
+    while k < len {
+        tick(mut vm)?
+        if eval_in_op(mut vm, .Number(k.to_f64()), receiver)? {
+            let item = get_index(mut vm, receiver, .Number(k.to_f64()))?
+            acc = invoke_value(mut vm, cb, .Undefined, [acc, item, .Number(k.to_f64()), receiver])?
+        }
+        k += 1
+    }
+    acc
+}
+
+priv fn array_proto_reduce_right(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let len = to_length_vm(mut vm, get_member(mut vm, receiver, "length")?)?
+    let cb = es_req_cb(mut vm, args, 0, "Array.prototype.reduceRight requires a callback")?
+    let acc: Value = .Undefined; let k = len
+    if args.len() >= 2 { acc = args[1] } else {
+        let found = false
+        while k > 0 {
+            k -= 1
+            if eval_in_op(mut vm, .Number(k.to_f64()), receiver)? { acc = get_index(mut vm, receiver, .Number(k.to_f64()))?; found = true; break }
+        }
+        if !found { fail es_type_err(mut vm.heap, "Reduce of empty array with no initial value") }
+    }
+    while k > 0 {
+        tick(mut vm)?; k -= 1
+        if eval_in_op(mut vm, .Number(k.to_f64()), receiver)? {
+            let item = get_index(mut vm, receiver, .Number(k.to_f64()))?
+            acc = invoke_value(mut vm, cb, .Undefined, [acc, item, .Number(k.to_f64()), receiver])?
+        }
+    }
+    acc
+}
+
+priv fn array_proto_concat(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let out_val = array_species_create(mut vm, receiver, 0)?
+    let items: Vec<Value> = Vec.with_capacity(1 + args.len()); items.push(receiver); for a in args { items.push(a) }
+    let n: u64 = 0
+    for elem in items {
+        if is_concat_spreadable(mut vm, elem)? {
+            let elen = to_length_vm(mut vm, get_member(mut vm, elem, "length")?)?
+            if n + elen > 9007199254740991u64 { fail es_type_err(mut vm.heap, "Invalid array length") }
+            for k in 0..elen {
+                tick(mut vm)?
+                if eval_in_op(mut vm, .Number(k.to_f64()), elem)? {
+                    let sub = get_index(mut vm, elem, .Number(k.to_f64()))?
+                    create_data_property_or_throw(mut vm, out_val, .Number(n.to_f64()), sub)?
+                }
+                n += 1
+            }
+        } else {
+            if n >= 9007199254740991u64 { fail es_type_err(mut vm.heap, "Invalid array length") }
+            create_data_property_or_throw(mut vm, out_val, .Number(n.to_f64()), elem)?; n += 1
+        }
+    }
+    arr_set_len_or_throw(mut vm, out_val, n)?
+    out_val
+}
+
+priv fn array_proto_to_string(mut vm: Vm, receiver: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let join_fn = get_member(mut vm, receiver, "join")?
+    if is_callable_value(vm, join_fn) { return invoke_value(mut vm, join_fn, receiver, [])? }
+    .Str(vm.heap.alloc_str(object_proto_to_string_vm(mut vm, receiver)?))
+}
+
+priv fn array_fill_dense_range(mut heap: Heap, aidx: u64, start: u64, eff_end: u64, fill_v: Value) {
+    while heap.arrays[aidx].items.len() < eff_end { heap.arrays[aidx].items.push(NAN_UNINIT) }
+    let fill_nv = fill_v.to_nan(); heap.write_barrier_arr_nan(aidx, fill_nv)
+    for i in start..eff_end { heap.arrays[aidx].items[i] = fill_nv }
+    if heap.arrays[aidx].virtual_len is .Some(vl) && heap.arrays[aidx].items.len() >= vl { heap.arrays[aidx].virtual_len = .None }
+    if heap.arrays[aidx].sparse.is_some() {
+        let .Some(sp) = std.mem.take(mut heap.arrays[aidx].sparse) else { return }
+        let kept: Map<u64, Value> = Map.new()
+        sp.for_each { k, v => { if k >= eff_end { kept.insert(k, v) } } }
+        heap.arrays[aidx].sparse = if kept.is_empty() { .None } else { .Some(move kept) }
+    }
+}
+
+priv fn array_proto_fill_plain(mut vm: Vm, aid: ArrId, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let fill_v = es_arg(args, 0); let len = vm.heap.array_len(aid)
+    let (start, end) = es_slice_bounds(mut vm, len, args, 1, 2)?
+    let eff_end = std.num.min(end, len)
+    if eff_end > start {
+        let aidx = aid.raw.to_u64()
+        if eff_end <= 1_000_000 && (start == 0 || eff_end <= vm.heap.arrays[aidx].items.len() + 65536) {
+            array_fill_dense_range(mut vm.heap, aidx, start, eff_end, fill_v)
+        } else { for i in start..eff_end { vm.heap.array_set(aid, i, fill_v) } }
+    }
+    if vm.has_exotic_arrays { HostBridge.host_on_array_mutated(mut vm, aid) }
+    receiver
+}
+
+priv fn array_proto_push_generic(mut vm: Vm, receiver: Value, len: u64, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if len + args.len() > 9007199254740991u64 { fail es_type_err(mut vm.heap, "Invalid array length") }
+    let cur = len
+    for a in args { es_set_idx_or_throw(mut vm, receiver, cur, a)?; cur += 1 }
+    arr_set_len_or_throw(mut vm, receiver, cur)?
+    .Number(cur.to_f64())
+}
+
+priv fn array_proto_join(mut vm: Vm, receiver: Value, len: u64, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if receiver is .Array(aid) {
+        let aidx = aid.raw.to_u64()
+        if is_fast_dense_array_idx(vm.heap, aidx) {
+            let sep_opt: Option<StrId> = if args.is_empty() || args[0] is .Undefined { .None }
+                else if args[0] is .Str(ssid) { .Some(ssid) }
+                else { let ss = to_string_vm(mut vm, args[0])?; .Some(vm.heap.alloc_str_owned(move ss)) }
+            if vm.heap.join_dense_array(aidx, sep_opt) is .Some(jsid) { return .Str(jsid) }
+        }
+    }
+    let sep = if args.is_empty() || args[0] is .Undefined { "," } else { to_string_vm(mut vm, args[0])? }
+    let parts: Vec<str> = Vec.with_capacity(len)
+    for i in 0..len {
+        let item = get_index(mut vm, receiver, .Number(i.to_f64()))?
+        parts.push(if item is .Undefined || item is .Null { "" } else { to_string_vm(mut vm, item)? })
+    }
+    .Str(vm.heap.alloc_str_owned(std.text.join(parts, sep)))
+}
+
+priv fn array_proto_slice(mut vm: Vm, receiver: Value, len: u64, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let (start, end) = es_slice_bounds(mut vm, len, args, 0, 1)?
+    let out_val = array_species_create(mut vm, receiver, if end > start { end - start } else { 0u64 })?
+    let k: u64 = 0
+    for i in start..std.num.min(end, len) {
+        tick(mut vm)?
+        if eval_in_op(mut vm, .Number(i.to_f64()), receiver)? {
+            create_data_property_or_throw(mut vm, out_val, .Number(k.to_f64()), get_index(mut vm, receiver, .Number(i.to_f64()))?)?
+        }
+        k += 1
+    }
+    let _ = set_member(mut vm, out_val, "length", .Number(k.to_f64()))?
+    out_val
+}
+
+priv fn array_proto_for_each(mut vm: Vm, receiver: Value, len: u64, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let cb = es_req_cb(mut vm, args, 0, "forEach requires a callback")?
+    let this_arg = es_arg(args, 1); let start_i: u64 = 0u64
+    if try_dense_cb_setup(mut vm, receiver, cb) is .Some((aidx, cb_cid, cb_env)) {
+        let recv_raw = receiver.to_nan().raw
+        while start_i < len {
+            if start_i >= vm.heap.arrays[aidx].items.len() || vm.heap.arrays[aidx].extra_props.is_some() { break }
+            let item_n = vm.heap.arrays[aidx].items[start_i]
+            if item_n.is_uninit() { break }
+            if cb_fast_call(mut vm, cb_cid, cb_env, item_n.raw, arr_idx_nan_raw(start_i), recv_raw, NAN_UNDEF.raw, 3u8)?.is_some() { start_i += 1u64 } else { break }
+        }
+    }
+    for i in start_i..len {
+        if eval_in_op(mut vm, .Number(i.to_f64()), receiver)? {
+            let item = get_index(mut vm, receiver, .Number(i.to_f64()))?
+            let _ = invoke_value(mut vm, cb, this_arg, [item, .Number(i.to_f64()), receiver])?
+        }
+    }
+    .Undefined
+}
+
+priv fn array_proto_pop_generic(mut vm: Vm, receiver: Value, len: u64) -> Value needs { HostBridge } fails { ExecError } {
+    if len == 0 { arr_set_len_or_throw(mut vm, receiver, 0)?; return .Undefined }
+    let last = get_index(mut vm, receiver, .Number((len - 1).to_f64()))?
+    let _ = delete_prop_on_value(mut vm, receiver, "${len - 1}")
+    arr_set_len_or_throw(mut vm, receiver, len - 1)?
+    last
+}
+
+priv fn array_index_of_fast_dense(heap: Heap, aid: ArrId, len: u64, needle: Value, mut i: u64) -> Option<u64> {
+    let aidx = aid.raw.to_u64()
+    if !is_plain_dense_out_idx(heap, aidx) || heap.array_proto_has_indices { return .None }
+    let lim = std.num.min(len, heap.arrays[aidx].items.len())
+    while i < lim {
+        let nv = heap.arrays[aidx].items[i]
+        if !nv.is_uninit() && nv.to_value().strict_eq(needle, heap) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn array_index_of_fast_obj(mut heap: Heap, oid: ObjId, len: u64, needle: Value, mut i: u64) -> Option<u64> {
+    while i < len && i < 256u64 {
+        let .Some(ksid) = heap.small_int_str(i.to_i32()) else { break }
+        let ks = heap.get_str(ksid)
+        if (heap.get_prop_meta(oid, ks) is .Some(m) && m.is_accessor) || !heap.has_prop(oid, ks) { break }
+        if heap.get_prop(oid, ks).strict_eq(needle, heap) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn array_proto_index_of(mut vm: Vm, receiver: Value, len: u64, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if len == 0 { return .Number(-1.0) }
+    let needle = es_arg(args, 0)
+    if needle is .Number(nn) && std.f64.is_nan(nn) { return .Number(-1.0) }
+    let i = if args.len() < 2 || args[1] is .Undefined { 0u64 } else { clamp_slice_index(to_number_vm(mut vm, args[1])?, len.to_i64()) }
+    if receiver is .Array(aid) && array_index_of_fast_dense(vm.heap, aid, len, needle, mut i) is .Some(hit) { return .Number(hit.to_f64()) }
+    if receiver is .Object(oid) && array_index_of_fast_obj(mut vm.heap, oid, len, needle, mut i) is .Some(hit) { return .Number(hit.to_f64()) }
+    while i < len {
+        if eval_in_op(mut vm, .Number(i.to_f64()), receiver)? && get_index(mut vm, receiver, .Number(i.to_f64()))?.strict_eq(needle, vm.heap) {
+            return .Number(i.to_f64())
+        }
+        i += 1
+    }
+    .Number(-1.0)
+}
+
+priv fn array_proto_includes(mut vm: Vm, receiver: Value, len: u64, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if len == 0 { return .Bool(false) }
+    let needle = es_arg(args, 0)
+    let from = if args.len() < 2 || args[1] is .Undefined { 0u64 } else { clamp_slice_index(to_number_vm(mut vm, args[1])?, len.to_i64()) }
+    for i in from..len { if get_index(mut vm, receiver, .Number(i.to_f64()))?.same_value_zero(needle, vm.heap) { return .Bool(true) } }
+    .Bool(false)
+}
+
+priv fn array_proto_fill_generic(mut vm: Vm, receiver: Value, len: u64, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let fill_v = es_arg(args, 0); let (start, end) = es_slice_bounds(mut vm, len, args, 1, 2)?
+    for k in start..end { es_set_idx_or_throw(mut vm, receiver, k, fill_v)? }
+    es_to_obj(mut vm, receiver)
+}
+
+priv fn array_proto_reverse_generic(mut vm: Vm, receiver: Value, len: u64) -> Value needs { HostBridge } fails { ExecError } {
+    for lo in 0..(len / 2) {
+        let hi = len - lo - 1
+        let lo_ex = eval_in_op(mut vm, .Number(lo.to_f64()), receiver)?
+        let lo_val = if lo_ex { get_index(mut vm, receiver, .Number(lo.to_f64()))? } else { Value.Undefined }
+        let hi_ex = eval_in_op(mut vm, .Number(hi.to_f64()), receiver)?
+        let hi_val = if hi_ex { get_index(mut vm, receiver, .Number(hi.to_f64()))? } else { Value.Undefined }
+        if lo_ex && hi_ex {
+            let _ = set_index(mut vm, receiver, .Number(lo.to_f64()), hi_val)?; let _ = set_index(mut vm, receiver, .Number(hi.to_f64()), lo_val)?
+        } else if !lo_ex && hi_ex {
+            let _ = set_index(mut vm, receiver, .Number(lo.to_f64()), hi_val)?; es_del_or_throw(mut vm, receiver, "$hi")?
+        } else if lo_ex && !hi_ex {
+            es_del_or_throw(mut vm, receiver, "$lo")?; let _ = set_index(mut vm, receiver, .Number(hi.to_f64()), lo_val)?
+        }
+    }
+    es_to_obj(mut vm, receiver)
+}
+
+priv fn array_pred_hit_result(native_id: u32, hit: bool, item: Value, idx: u64) -> Option<Value> {
+    if native_id == NAT_ARRAY_SOME && hit { return .Some(.Bool(true)) }
+    if native_id == NAT_ARRAY_EVERY && !hit { return .Some(.Bool(false)) }
+    if native_id == NAT_ARRAY_FIND && hit { return .Some(item) }
+    if native_id == NAT_ARRAY_FIND_INDEX && hit { return .Some(.Number(idx.to_f64())) }
+    .None
+}
+
+priv fn array_proto_pred(mut vm: Vm, native_id: u32, receiver: Value, len: u64, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let cb = es_req_cb(mut vm, args, 0, "Array callback is not a function")?
+    let this_arg = es_arg(args, 1); let check_present = native_id == NAT_ARRAY_SOME || native_id == NAT_ARRAY_EVERY
+    let start_i: u64 = 0u64
+    if try_dense_cb_setup(mut vm, receiver, cb) is .Some((aidx, cb_cid, cb_env)) {
+        let recv_raw = receiver.to_nan().raw
+        while start_i < len && start_i < vm.heap.arrays[aidx].items.len() {
+            let item_n = vm.heap.arrays[aidx].items[start_i]
+            if item_n.is_uninit() { break }
+            let .Some(hit_raw) = cb_fast_call(mut vm, cb_cid, cb_env, item_n.raw, arr_idx_nan_raw(start_i), recv_raw, NAN_UNDEF.raw, 3u8)? else { break }
+            if array_pred_hit_result(native_id, hit_raw.to_value().is_truthy(vm.heap), item_n.to_value(), start_i) is .Some(done) { return done }
+            start_i += 1u64
+        }
+    }
+    for i in start_i..len {
+        tick(mut vm)?
+        if check_present && !eval_in_op(mut vm, .Number(i.to_f64()), receiver)? { continue }
+        let item = get_index(mut vm, receiver, .Number(i.to_f64()))?
+        let hit = invoke_value(mut vm, cb, this_arg, [item, .Number(i.to_f64()), receiver])?.is_truthy(vm.heap)
+        if array_pred_hit_result(native_id, hit, item, i) is .Some(done) { return done }
+    }
+    match native_id { NAT_ARRAY_SOME => .Bool(false), NAT_ARRAY_EVERY => .Bool(true), NAT_ARRAY_FIND => .Undefined, _ => .Number(-1.0) }
+}
+
+priv fn array_proto_last_index_of(mut vm: Vm, receiver: Value, len: u64, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if len == 0 { return .Number(-1.0) }
+    let needle = es_arg(args, 0); let ilen = len.to_i64()
+    let k: i64 = if args.len() < 2 { ilen - 1 } else {
+        let fn_v = to_number_vm(mut vm, args[1])?
+        if std.f64.is_nan(fn_v) { 0 } else if fn_v < 0.0 { ilen + std.f64.trunc(fn_v).to_i64() } else { std.num.min(std.f64.trunc(fn_v).to_i64(), ilen - 1) }
+    }
+    while k >= 0 {
+        if eval_in_op(mut vm, .Number(k.to_f64()), receiver)? && get_index(mut vm, receiver, .Number(k.to_f64()))?.strict_eq(needle, vm.heap) {
+            return .Number(k.to_f64())
+        }
+        k -= 1
+    }
+    .Number(-1.0)
+}
+
+priv fn array_proto_shift(mut vm: Vm, receiver: Value, len: u64) -> Value needs { HostBridge } fails { ExecError } {
+    if receiver is .Array(aid) && !vm.heap.array_proto_has_indices {
+        let aidx = aid.raw.to_u64()
+        if is_fast_dense_array_idx(vm.heap, aidx) {
+            let n = vm.heap.arrays[aidx].items.len()
+            if n == 0u64 { return .Undefined }
+            let first = vm.heap.arrays[aidx].items[0]
+            if n > 1u64 { vm.heap.arrays[aidx].items.copy_within(0u64, 1u64, n - 1u64) }
+            let _ = vm.heap.arrays[aidx].items.try_pop()
+            if vm.has_exotic_arrays { HostBridge.host_on_array_mutated(mut vm, aid) }
+            return if first.is_uninit() { .Undefined } else { first.to_value() }
+        }
+    }
+    if len == 0 { arr_set_len_or_throw(mut vm, receiver, 0)?; return .Undefined }
+    let first = get_index(mut vm, receiver, .Number(0.0))?
+    for k in 1..len {
+        if eval_in_op(mut vm, .Number(k.to_f64()), receiver)? { es_set_idx_or_throw(mut vm, receiver, k - 1, get_index(mut vm, receiver, .Number(k.to_f64()))?)? }
+        else { es_del_or_throw(mut vm, receiver, "${k - 1}")? }
+    }
+    es_del_or_throw(mut vm, receiver, "${len - 1}")?
+    arr_set_len_or_throw(mut vm, receiver, len - 1)?
+    first
+}
+
+priv fn array_unshift_try_fast_dense(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Option<u64> needs { HostBridge } {
+    let .Array(aid) = receiver else { return .None }
+    let aidx = aid.raw.to_u64()
+    if !is_fast_dense_array_idx(vm.heap, aidx) { return .None }
+    let arg_count = args.len(); let old_len = vm.heap.arrays[aidx].items.len()
+    if arg_count > 0u64 {
+        vm.heap.arrays[aidx].items.reserve(arg_count)
+        for _ in 0u64..arg_count { vm.heap.arrays[aidx].items.push(NAN_UNDEF) }
+        if old_len > 0u64 { vm.heap.arrays[aidx].items.copy_within(arg_count, 0u64, old_len) }
+        for j in 0u64..arg_count { let nv = args[j].to_nan(); vm.heap.write_barrier_arr_nan(aidx, nv); vm.heap.arrays[aidx].items[j] = nv }
+    }
+    if vm.has_exotic_arrays { HostBridge.host_on_array_mutated(mut vm, aid) }
+    .Some(old_len + arg_count)
+}
+
+priv fn array_proto_unshift(mut vm: Vm, receiver: Value, len: u64, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let arg_count = args.len()
+    if len + arg_count > 9007199254740991u64 { fail es_type_err(mut vm.heap, "Invalid array length") }
+    if array_unshift_try_fast_dense(mut vm, receiver, args) is .Some(new_len) { return .Number(new_len.to_f64()) }
+    if arg_count > 0 {
+        let k = len
+        while k > 0 {
+            k -= 1
+            if eval_in_op(mut vm, .Number(k.to_f64()), receiver)? { es_set_idx_or_throw(mut vm, receiver, k + arg_count, get_index(mut vm, receiver, .Number(k.to_f64()))?)? }
+            else { let _ = delete_prop_on_value(mut vm, receiver, "${k + arg_count}") }
+        }
+        for j in 0..arg_count { es_set_idx_or_throw(mut vm, receiver, j, args[j])? }
+    }
+    let new_len = len + arg_count
+    arr_set_len_or_throw(mut vm, receiver, new_len)?
+    .Number(new_len.to_f64())
+}
+
+priv fn array_splice_try_fast_dense(mut vm: Vm, receiver: Value, out_val: Value, len: u64, start: u64, del_count: u64, insert_count: u64, args: Vec<Value>) -> bool needs { HostBridge } {
+    let .Array(aid) = receiver else { return false }
+    let .Array(out_aid) = out_val else { return false }
+    let aidx = aid.raw.to_u64(); let oidx = out_aid.raw.to_u64()
+    if !is_fast_dense_array_idx(vm.heap, aidx) || vm.heap.arrays[aidx].items.len() != len || !is_plain_dense_out_idx(vm.heap, oidx) { return false }
+    let deleted_items: Vec<NanVal> = Vec.with_capacity(del_count)
+    for k in 0u64..del_count { let ev = vm.heap.arrays[aidx].items[start + k]; vm.heap.write_barrier_arr_nan(oidx, ev); deleted_items.push(ev) }
+    vm.heap.arrays[oidx].items = move deleted_items; vm.heap.arrays[oidx].virtual_len = .None
+    let tail_len = len - start - del_count
+    if insert_count < del_count {
+        if tail_len > 0u64 { vm.heap.arrays[aidx].items.copy_within(start + insert_count, start + del_count, tail_len) }
+        vm.heap.arrays[aidx].items.truncate(len - del_count + insert_count)
+    } else if insert_count > del_count {
+        let extra = insert_count - del_count
+        vm.heap.arrays[aidx].items.reserve(extra)
+        for _ in 0u64..extra { vm.heap.arrays[aidx].items.push(NAN_UNDEF) }
+        if tail_len > 0u64 { vm.heap.arrays[aidx].items.copy_within(start + insert_count, start + del_count, tail_len) }
+    }
+    for j in 0u64..insert_count { let nv = args[2u64 + j].to_nan(); vm.heap.write_barrier_arr_nan(aidx, nv); vm.heap.arrays[aidx].items[start + j] = nv }
+    if vm.has_exotic_arrays { HostBridge.host_on_array_mutated(mut vm, aid) }
+    true
+}
+
+priv fn array_splice_move_slot(mut vm: Vm, receiver: Value, from_idx: u64, to_idx: u64) needs { HostBridge } fails { ExecError } {
+    if eval_in_op(mut vm, .Number(from_idx.to_f64()), receiver)? {
+        let _ = set_index(mut vm, receiver, .Number(to_idx.to_f64()), get_index(mut vm, receiver, .Number(from_idx.to_f64()))?)?
+    } else { let _ = delete_prop_on_value(mut vm, receiver, "$to_idx") }
+}
+
+priv fn array_proto_splice(mut vm: Vm, receiver: Value, len: u64, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let start = if args.is_empty() { 0u64 } else { clamp_slice_index(to_number_vm(mut vm, args[0])?, len.to_i64()) }
+    let insert_count: u64 = if args.len() > 2 { args.len() - 2 } else { 0u64 }
+    let del_count: u64 = if args.is_empty() { 0u64 } else if args.len() < 2 { len - start } else { clamp_nonneg_int(to_number_vm(mut vm, args[1])?, len - start) }
+    if len - del_count + insert_count > 9007199254740991u64 { fail es_type_err(mut vm.heap, "Invalid array length") }
+    let out_val = array_species_create(mut vm, receiver, del_count)?
+    if array_splice_try_fast_dense(mut vm, receiver, out_val, len, start, del_count, insert_count, args) { return out_val }
+    for k in 0..del_count {
+        if eval_in_op(mut vm, .Number((start + k).to_f64()), receiver)? {
+            create_data_property_or_throw(mut vm, out_val, .Number(k.to_f64()), get_index(mut vm, receiver, .Number((start + k).to_f64()))?)?
+        }
+    }
+    let _ = set_member(mut vm, out_val, "length", .Number(del_count.to_f64()))?
+    if insert_count < del_count {
+        for k in start..(len - del_count) { array_splice_move_slot(mut vm, receiver, k + del_count, k + insert_count)? }
+        let d = len
+        while d > len - del_count + insert_count { d -= 1; let _ = delete_prop_on_value(mut vm, receiver, "$d") }
+    } else if insert_count > del_count {
+        let k = len - del_count
+        while k > start { k -= 1; array_splice_move_slot(mut vm, receiver, k + del_count, k + insert_count)? }
+    }
+    for j in 0..insert_count { es_set_idx_or_throw(mut vm, receiver, start + j, args[2 + j])? }
+    arr_set_len_or_throw(mut vm, receiver, len - del_count + insert_count)?
+    out_val
+}
+
+priv fn array_flat_map_push_mapped(mut vm: Vm, el: Value, mut out_items: Vec<Value>) needs { HostBridge } fails { ExecError } {
+    if el is .Array(maid) {
+        let midx = maid.raw.to_u64()
+        if is_fast_dense_array_idx(vm.heap, midx) {
+            for j in 0u64..vm.heap.arrays[midx].items.len() {
+                let sub_n = vm.heap.arrays[midx].items[j]
+                if !sub_n.is_uninit() { out_items.push(sub_n.to_value()) }
+            }
+            return
+        }
+        flatten_into_vec(mut vm, el, 0, mut out_items)?; return
+    }
+    if is_array_with_proxy(mut vm, el)? { flatten_into_vec(mut vm, el, 0, mut out_items)? } else { out_items.push(el) }
+}
+
+priv fn array_flat_map_fast_dense(mut vm: Vm, receiver: Value, cb: Value, len: u64, mut out_items: Vec<Value>) -> u64 needs { HostBridge } fails { ExecError } {
+    let start_i: u64 = 0u64
+    let .Some((aidx, cb_cid, cb_env)) = try_dense_cb_setup(mut vm, receiver, cb) else { return 0u64 }
+    let recv_raw = receiver.to_nan().raw
+    while start_i < len {
+        if start_i >= vm.heap.arrays[aidx].items.len() || vm.heap.arrays[aidx].extra_props.is_some() { break }
+        let item_n = vm.heap.arrays[aidx].items[start_i]
+        if item_n.is_uninit() { break }
+        let .Some(mapped_n) = cb_fast_call(mut vm, cb_cid, cb_env, item_n.raw, arr_idx_nan_raw(start_i), recv_raw, NAN_UNDEF.raw, 3u8)? else { break }
+        array_flat_map_push_mapped(mut vm, mapped_n.to_value(), mut out_items)?
+        start_i += 1u64
+    }
+    start_i
+}
+
+priv fn array_write_out_items(mut vm: Vm, out_val: Value, out_items: Vec<Value>) needs { HostBridge } fails { ExecError } {
+    if out_val is .Array(out_aid) {
+        let oidx = out_aid.raw.to_u64()
+        if is_plain_dense_out_idx(vm.heap, oidx) && vm.heap.arrays[oidx].virtual_len.is_none() && vm.heap.arrays[oidx].items.is_empty() {
+            vm.heap.arrays[oidx].items.reserve(out_items.len())
+            for v in out_items { let nv = v.to_nan(); vm.heap.write_barrier_arr_nan(oidx, nv); vm.heap.arrays[oidx].items.push(nv) }
+            return
+        }
+    }
+    for j in 0..out_items.len() { create_data_property_or_throw(mut vm, out_val, .Number(j.to_f64()), out_items[j])? }
+}
+
+priv fn array_proto_flat_or_flat_map(mut vm: Vm, receiver: Value, len: u64, args: Vec<Value>, is_fm: bool) -> Value needs { HostBridge } fails { ExecError } {
+    let depth: u64 = if is_fm || args.is_empty() || args[0] is .Undefined { 1u64 } else {
+        let d = to_number_vm(mut vm, args[0])?
+        if std.f64.is_nan(d) || d <= 0.0 { 0u64 } else if std.f64.is_infinite(d) { 1000u64 } else { std.f64.trunc(d).to_u64() }
+    }
+    let cb: Value = if is_fm { es_req_cb(mut vm, args, 0, "flatMap requires a callable mapper")? } else { .Undefined }
+    let this_arg = if is_fm { es_arg(args, 1) } else { Value.Undefined }
+    let out_val = array_species_create(mut vm, receiver, 0)?
+    let out_items: Vec<Value> = if is_fm { Vec.with_capacity(std.num.min(len * 2u64, 65536u64)) } else { [] }
+    let start_i: u64 = if is_fm { array_flat_map_fast_dense(mut vm, receiver, cb, len, mut out_items)? } else { 0u64 }
+    for i in start_i..len {
+        if !eval_in_op(mut vm, .Number(i.to_f64()), receiver)? { continue }
+        let raw_el = get_index(mut vm, receiver, .Number(i.to_f64()))?
+        let el = if is_fm { invoke_value(mut vm, cb, this_arg, [raw_el, .Number(i.to_f64()), receiver])? } else { raw_el }
+        if depth > 0 && is_array_with_proxy(mut vm, el)? { flatten_into_vec(mut vm, el, depth - 1, mut out_items)? } else { out_items.push(el) }
+    }
+    array_write_out_items(mut vm, out_val, out_items)?
+    out_val
+}
+
+priv fn array_proto_sort_generic(mut vm: Vm, receiver: Value, len: u64, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if len <= 1 { return receiver }
+    let cmp_fn: Option<Value> = if !args.is_empty() && !(args[0] is .Undefined) { .Some(args[0]) } else { .None }
+    let items: Vec<Value> = []; let undef_count: u64 = 0
+    for k in 0..len {
+        tick(mut vm)?
+        if eval_in_op(mut vm, .Number(k.to_f64()), receiver)? {
+            let v = get_index(mut vm, receiver, .Number(k.to_f64()))?
+            if v is .Undefined { undef_count += 1 } else { items.push(v) }
+        }
+    }
+    js_stable_sort_values(mut vm, mut items, cmp_fn)?
+    let write_idx: u64 = 0
+    for item in items { es_set_idx_or_throw(mut vm, receiver, write_idx, item)?; write_idx += 1 }
+    for _ in 0..undef_count { es_set_idx_or_throw(mut vm, receiver, write_idx, .Undefined)?; write_idx += 1 }
+    while write_idx < len { es_del_or_throw(mut vm, receiver, "$write_idx")?; write_idx += 1 }
+    receiver
+}
+
+priv fn call_generic_array_proto(mut vm: Vm, native_id: u32, raw_receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    require_object_coercible(mut vm, raw_receiver, "Array.prototype")?
+    let receiver = es_to_obj(mut vm, raw_receiver)
+    if native_id == NAT_ARRAY_SORT && !args.is_empty() && !(args[0] is .Undefined) && !is_callable_value(vm, args[0]) {
+        fail es_type_err(mut vm.heap, "The comparison function must be either a function or undefined")
+    }
+    match native_id {
+        NAT_ARRAY_FILTER => return array_proto_filter(mut vm, receiver, args)?,
+        NAT_ARRAY_MAP => return array_proto_map(mut vm, receiver, args)?,
+        NAT_ARRAY_REDUCE => return array_proto_reduce(mut vm, receiver, args)?,
+        NAT_ARRAY_REDUCE_RIGHT => return array_proto_reduce_right(mut vm, receiver, args)?,
+        NAT_ARRAY_KEYS => return new_array_iterator(mut vm, receiver, 0),
+        NAT_ARRAY_VALUES => return new_array_iterator(mut vm, receiver, 1),
+        NAT_ARRAY_ENTRIES => return new_array_iterator(mut vm, receiver, 2),
+        NAT_ARRAY_CONCAT => return array_proto_concat(mut vm, receiver, args)?,
+        NAT_ARRAY_TO_STRING => return array_proto_to_string(mut vm, receiver)?,
+        _ => {}
+    }
+    if receiver is .Array(aid) && is_plain_array_idx(vm.heap, aid.raw.to_u64()) {
+        match native_id {
+            NAT_ARRAY_PUSH => return call_array_method(mut vm, aid, "push", args)?,
+            NAT_ARRAY_UNSHIFT => return call_array_method(mut vm, aid, "unshift", args)?,
+            NAT_ARRAY_REVERSE => return call_array_method(mut vm, aid, "reverse", args)?,
+            NAT_ARRAY_SORT => return call_array_method(mut vm, aid, "sort", args)?,
+            NAT_ARRAY_FILL => return array_proto_fill_plain(mut vm, aid, receiver, args)?,
+            _ => {}
+        }
+    }
+    let len = to_length_vm(mut vm, get_member(mut vm, receiver, "length")?)?
+    match native_id {
+        NAT_ARRAY_PUSH => array_proto_push_generic(mut vm, receiver, len, args)?,
+        NAT_ARRAY_JOIN => array_proto_join(mut vm, receiver, len, args)?,
+        NAT_ARRAY_SLICE => array_proto_slice(mut vm, receiver, len, args)?,
+        NAT_ARRAY_FOR_EACH => array_proto_for_each(mut vm, receiver, len, args)?,
+        NAT_ARRAY_POP => array_proto_pop_generic(mut vm, receiver, len)?,
+        NAT_ARRAY_INDEX_OF => array_proto_index_of(mut vm, receiver, len, args)?,
+        NAT_ARRAY_INCLUDES => array_proto_includes(mut vm, receiver, len, args)?,
+        NAT_ARRAY_FILL => array_proto_fill_generic(mut vm, receiver, len, args)?,
+        NAT_ARRAY_REVERSE => array_proto_reverse_generic(mut vm, receiver, len)?,
+        NAT_ARRAY_SOME | NAT_ARRAY_EVERY | NAT_ARRAY_FIND | NAT_ARRAY_FIND_INDEX => array_proto_pred(mut vm, native_id, receiver, len, args)?,
+        NAT_ARRAY_LAST_INDEX_OF => array_proto_last_index_of(mut vm, receiver, len, args)?,
+        NAT_ARRAY_SHIFT => array_proto_shift(mut vm, receiver, len)?,
+        NAT_ARRAY_UNSHIFT => array_proto_unshift(mut vm, receiver, len, args)?,
+        NAT_ARRAY_SPLICE => array_proto_splice(mut vm, receiver, len, args)?,
+        NAT_ARRAY_FLAT => array_proto_flat_or_flat_map(mut vm, receiver, len, args, false)?,
+        NAT_ARRAY_FLAT_MAP => array_proto_flat_or_flat_map(mut vm, receiver, len, args, true)?,
+        NAT_ARRAY_SORT => array_proto_sort_generic(mut vm, receiver, len, args)?,
+        _ => .Undefined
+    }
+}

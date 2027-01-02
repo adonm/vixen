@@ -1,0 +1,448 @@
+namespace web_runtime
+
+priv fn anim_push_unique_obj(mut vm: web_js.Vm, aid: web_js.ArrId, target: web_js.ObjId) {
+    let dup = for i in 0..vm.heap.array_len(aid) {
+        if vm.heap.array_get(aid, i) is .Object(o) && o.raw == target.raw { break true }
+    } else { false }
+    if !dup { let _ = vm.heap.array_push(aid, .Object(target)) }
+}
+
+priv fn anim_check_inf_reverse(mut vm: web_js.Vm, mut web: WebState, aoid: web_js.ObjId, rate: f64, active_dur: f64, msg: str) -> () fails { web_js.ExecError } {
+    let ct_v = vm.heap.get_own_prop(aoid, "\0anim_curtime")
+    let ct_n = match ct_v { .Some(.Number(n)) => n, _ => 0.0 }
+    if rate < 0.0 && !std.f64.is_finite(active_dur) && (ct_v is .Some(.Null) || ct_v.is_none() || ct_n <= 0.0) {
+        fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", msg)
+    }
+}
+
+priv fn anim_apply_seek_to_css(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, aoid: web_js.ObjId, nid: web_html.NodeId, ckey: str, dur: f64, delay: f64, iters: f64, active_dur: f64, ct: f64, prev_ps: str, from_start_time: bool, is_fin: bool, next_ps: str) {
+    if from_start_time || prev_ps == "idle" {
+        vm.heap.set_prop(vm.global_obj, "\0css_anim_cancelled_$ckey", .Bool(false))
+        let _ = dom.anim_cancelled.remove(ckey)
+        webapi_idl_set_str(mut vm, vm.global_obj, "\0css_anim_ps_$ckey", if from_start_time { next_ps } else { "paused" })
+    }
+    vm.heap.set_prop(vm.global_obj, "\0css_anim_ct_$ckey", .Number(ct))
+    dom.anim_ct_overrides.insert(ckey.clone(), ct)
+    let aname = heap_own_str(vm.heap, aoid, "animationName")
+    let phase = if ct < delay { "before" } else if std.f64.is_finite(active_dur) && ct >= delay + active_dur { "after" } else { "active" }
+    let cur_iter = if phase == "active" && dur > 0.0 { std.f64.floor((ct - delay) / dur) } else { 0.0 }
+    s13_advance_css_anim_phase(mut vm, mut web, aoid, nid, aname, dur, delay, iters, phase, cur_iter)
+    if !from_start_time && phase == "after" { webapi_idl_set_str(mut vm, aoid, "\0anim_playstate", "finished") }
+    if (if from_start_time { is_fin } else { phase == "after" }) && vm.heap.get_own_prop(aoid, "\0anim_finished") is .Some(.Promise(fp)) {
+        web_js.resolve_promise(mut vm, fp, .Object(aoid))
+    }
+}
+
+priv fn anim_apply_seek_to_css_or_tr(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, aoid: web_js.ObjId, ct: f64, prev_ps: str, from_start_time: bool, is_fin: bool, next_ps: str) {
+    let (kind, nid, cidx, dur, delay, iters, active_dur) = s14_read_anim_props(vm, aoid)
+    let ckey = "${nid.raw}_$cidx"
+    if kind == "css" { anim_apply_seek_to_css(mut vm, mut web, mut dom, aoid, nid, ckey, dur, delay, iters, active_dur, ct, prev_ps, from_start_time, is_fin, next_ps); return }
+    if kind != "transition" { return }
+    let .Some(rec) = heap_own_obj(vm.heap, aoid, "\0tr_rec") else { return }
+    vm.heap.set_prop(rec, "\0tr_seek_ct", .Number(ct))
+    let phase = css.anim_transition_phase_for_time(ct, delay, dur)
+    s13_advance_transition_phase(mut vm, mut web, aoid, nid, heap_own_str(vm.heap, aoid, "\0tr_prop"), dur, delay, phase)
+    let eff_fill = match heap_own_obj(vm.heap, aoid, "\0anim_effect") { .Some(eo) => heap_own_str_or(vm.heap, eo, "\0kfe_fill", "none"), .None => "none" }
+    let keeps_fill = eff_fill == "forwards" || eff_fill == "both"
+    if from_start_time {
+        vm.heap.set_prop(rec, "done", .Bool(phase == "after" && !keeps_fill))
+        if phase == "after" && vm.heap.get_own_prop(aoid, "\0anim_finished") is .Some(.Promise(fp)) { web_js.resolve_promise(mut vm, fp, .Object(aoid)) }
+        return
+    }
+    let was_done = heap_own_bool(vm.heap, rec, "done", false)
+    if phase == "after" && !was_done {
+        vm.heap.set_prop(rec, "done", .Bool(!keeps_fill)); webapi_idl_set_str(mut vm, aoid, "\0anim_playstate", "finished")
+        if vm.heap.get_own_prop(aoid, "\0anim_finished") is .Some(.Promise(fp)) { web_js.resolve_promise(mut vm, fp, .Object(aoid)) }
+    } else if phase != "after" || keeps_fill { vm.heap.set_prop(rec, "done", .Bool(false)) }
+}
+
+priv fn s6_anim_eval_random_val(raw_vs: str, css_p: str, nid: web_html.NodeId, idx: u64, rand_ctx: CssMathCtx) -> str {
+    if !std.text.ascii_lower_str(raw_vs).contains("random(") { return raw_vs.clone() }
+    let tagged = css.css_tag_random_keys(raw_vs, css_p, nid.raw + (idx.to_u32() * 97u32), false)
+    match css_eval_math_sum(tagged, rand_ctx, 0) { .Some(mv) if mv.unit != .Sec && mv.unit != .Dppx => css_format_math_val(mv), _ => tagged }
+}
+
+priv fn s6_anim_parse_kf_array(mut vm: web_js.Vm, kaid: web_js.ArrId, nid: web_html.NodeId, default_comp: str, eval_rand: bool) -> Vec<web_js.Value> {
+    let klen = vm.heap.array_len(kaid); let rand_ctx = CssMathCtx {}
+    let raw_kfs: Vec<(Option<f64>, str, web_js.ObjId)> = []
+    for i in 0..klen {
+        let .Object(kobj) = vm.heap.array_get(kaid, i) else { continue }
+        let off_opt: Option<f64> = match vm.heap.get_prop(kobj, "offset") { .Number(n) => .Some(n), _ => .None }
+        let cmp_v = vm.heap.get_prop(kobj, "composite")
+        let cmp_s = if !eval_rand || cmp_v is .Undefined { default_comp.clone() } else { std.text.ascii_lower_str(cmp_v.to_display(vm.heap)) }
+        let props_o = vm.heap.alloc_object_with_proto(.None)
+        for k in vm.heap.object_keys(kobj) {
+            if k == "offset" || k == "composite" || k == "easing" { continue }
+            let pv = vm.heap.get_prop(kobj, k)
+            if pv is .Undefined { continue }
+            let css_p = css.css_js_prop_to_css(k); let raw_vs = pv.to_display(vm.heap)
+            webapi_idl_set_str(mut vm, props_o, css_p, if eval_rand { s6_anim_eval_random_val(raw_vs, css_p, nid, i, rand_ctx) } else { raw_vs })
+        }
+        raw_kfs.push((off_opt, cmp_s, props_o))
+    }
+    let out: Vec<web_js.Value> = []; let n_kf = raw_kfs.len()
+    for i in 0..n_kf {
+        let (off_o, cmp_s, po) = raw_kfs[i]
+        let off = off_o ?? (if n_kf <= 1 { 1.0 } else { i.to_f64() / (n_kf - 1).to_f64() })
+        let kf_o = vm.heap.alloc_object_with_proto(.None)
+        css_set_props(mut vm.heap, kf_o, [("offset", .Number(off)), ("composite", webapi_idl_str_val(mut vm, cmp_s)), ("props", .Object(po))])
+        out.push(.Object(kf_o))
+    }
+    out
+}
+
+priv fn s6_anim_kf_obj_build_props(mut vm: web_js.Vm, mut web: WebState, kobj: web_js.ObjId, nid: web_html.NodeId, i: u64, expand_and_rand: bool, rand_ctx: CssMathCtx) -> web_js.ObjId {
+    let props_o = vm.heap.alloc_object_with_proto(.None)
+    for k in vm.heap.object_keys(kobj) {
+        if k == "offset" || k == "composite" || k == "easing" { continue }
+        let raw_opt: Option<str> = match vm.heap.get_prop(kobj, k) {
+            .Array(pa) if i < vm.heap.array_len(pa) => .Some(vm.heap.array_get(pa, i).to_display(vm.heap))
+            .Array(_) => .None
+            v if i == 0 => .Some(v.to_display(vm.heap))
+            _ => .None
+        }
+        if raw_opt is .Some(raw_vs) {
+            let css_p = css.css_js_prop_to_css(k)
+            if expand_and_rand { s14_set_keyframe_prop_expanded(mut vm, mut web, props_o, css_p, s6_anim_eval_random_val(raw_vs, css_p, nid, i, rand_ctx)) }
+            else { webapi_idl_set_str(mut vm, props_o, css_p, raw_vs) }
+        }
+    }
+    props_o
+}
+
+priv fn s6_anim_parse_kf_object(mut vm: web_js.Vm, mut web: WebState, kobj: web_js.ObjId, nid: web_html.NodeId, default_comp: str, expand_and_rand: bool) -> Vec<web_js.Value> {
+    let max_len: u64 = 0
+    for k in vm.heap.object_keys(kobj) {
+        if k == "offset" || k == "composite" || k == "easing" { continue }
+        let l: u64 = match vm.heap.get_prop(kobj, k) { .Array(pa) => vm.heap.array_len(pa), _ => 1 }
+        if l > max_len { max_len = l }
+    }
+    let rand_ctx = CssMathCtx {}; let out: Vec<web_js.Value> = []
+    for i in 0..max_len {
+        let off = if max_len <= 1 { 1.0 } else { i.to_f64() / (max_len - 1).to_f64() }
+        let props_o = s6_anim_kf_obj_build_props(mut vm, mut web, kobj, nid, i, expand_and_rand, rand_ctx)
+        let cmp_v = if !expand_and_rand { webapi_idl_str_val(mut vm, default_comp) } else {
+            match vm.heap.get_prop(kobj, "composite") {
+                .Array(ca) if i < vm.heap.array_len(ca) => webapi_idl_str_val(mut vm, std.text.ascii_lower_str(vm.heap.array_get(ca, i).to_display(vm.heap)))
+                .Array(_) | .Undefined => webapi_idl_str_val(mut vm, default_comp)
+                v => webapi_idl_str_val(mut vm, std.text.ascii_lower_str(v.to_display(vm.heap)))
+            }
+        }
+        let kf_o = vm.heap.alloc_object_with_proto(.None)
+        css_set_props(mut vm.heap, kf_o, [("offset", .Number(off)), ("composite", cmp_v), ("props", .Object(props_o))])
+        out.push(.Object(kf_o))
+    }
+    out
+}
+
+priv fn s6_anim_ensure_global_arr(mut vm: web_js.Vm, key: str) -> web_js.ArrId {
+    match vm.heap.get_own_prop(vm.global_obj, key) {
+        .Some(.Array(a)) => a
+        _ => { let a = vm.heap.alloc_array(); vm.heap.set_prop(vm.global_obj, key, .Array(a)); a }
+    }
+}
+
+priv fn s6_anim_parse_kf_arg(mut vm: web_js.Vm, mut web: WebState, arg: web_js.Value, nid: web_html.NodeId, default_comp: str, expand_and_rand: bool) -> web_js.ArrId {
+    let kf_vals: Vec<web_js.Value> = match arg {
+        .Array(kaid) => s6_anim_parse_kf_array(mut vm, kaid, nid, default_comp, expand_and_rand)
+        .Object(kobj) => s6_anim_parse_kf_object(mut vm, mut web, kobj, nid, default_comp, expand_and_rand)
+        _ => []
+    }
+    vm.heap.alloc_array_with(move kf_vals)
+}
+
+priv fn s6_el_animate(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value, args: Vec<web_js.Value>, has_dom: bool) -> web_js.Value fails { web_js.ExecError } {
+    if !has_dom { fail webapi_idl_type_error(mut vm, "Illegal invocation") }
+    let nid = dom_require_node(mut vm, web, receiver)?
+    let dur_ms = 0.0; let delay_ms = 0.0; let easing = "linear"; let fill = "none"; let default_comp = "replace"
+    if args.len() >= 2 {
+        match args[1] {
+            .Number(n) => { dur_ms = std.f64.max(0.0, n) }
+            .Object(opt_o) => {
+                if vm.heap.get_prop(opt_o, "duration") is .Number(d) { dur_ms = std.f64.max(0.0, d) }
+                if vm.heap.get_prop(opt_o, "delay") is .Number(dl) { delay_ms = dl }
+                let ev = vm.heap.get_prop(opt_o, "easing"); if !(ev is .Undefined) { easing = ev.to_display(vm.heap) }
+                let fv = vm.heap.get_prop(opt_o, "fill"); if !(fv is .Undefined) { fill = std.text.ascii_lower_str(fv.to_display(vm.heap)) }
+                let cv = vm.heap.get_prop(opt_o, "composite"); if !(cv is .Undefined) { default_comp = std.text.ascii_lower_str(cv.to_display(vm.heap)) }
+            }
+            _ => {}
+        }
+    }
+    let kfs_aid = s6_anim_parse_kf_arg(mut vm, mut web, if args.is_empty() { .Undefined } else { args[0] }, nid, default_comp, true)
+    let aoid = wa_make_animation_obj(mut vm, mut web, "wa", nid, 0, dur_ms, delay_ms, easing, fill, "running", 0.0, .Some(kfs_aid), "")
+    s13_register_active_anim(mut vm, mut web, aoid)
+    s14_schedule_css_anim_timers(mut vm, mut web, aoid, dur_ms, delay_ms, 1.0)
+    let _ = vm.heap.array_push(s6_anim_ensure_global_arr(mut vm, "\0wa_el_anims_${nid.raw}"), .Object(aoid))
+    let _ = vm.heap.array_push(s6_anim_ensure_global_arr(mut vm, "\0wa_doc_anims"), .Object(aoid))
+    web.style_epoch += 1
+    .Object(aoid)
+}
+
+priv fn s6_anim_collect_subroot_css_anims(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, local_root: web_html.NodeId, mut items: Vec<web_js.Value>) {
+    let sr_rules = collect_document_css_rules_for_root(vm, web, dom, local_root)
+    let sr_cmap = css.css_collect_element_cascaded_map(dom, nid, .None, sr_rules)
+    if (sr_cmap.lookup("animation").is_none() && sr_cmap.lookup("animation-name").is_none()) || s13_is_in_display_none_subtree(vm, web, dom, nid, sr_rules) { return }
+    let sr_reg = css_collect_registered_props(vm, web, dom)
+    let sr_kfs = s14_collect_keyframes_for_root_vm(vm, web, dom, local_root)
+    let sr_vars = css_resolve_custom_props(vm, web, dom, nid, .None, sr_rules, sr_reg, sr_kfs)
+    let sr_done = heap_own_bool(vm.heap, vm.global_obj, "\0anim_done_${nid.raw}", false)
+    for ca in css_parse_all_css_animations(vm, nid, sr_cmap, sr_vars, dom, sr_done) {
+        let .Some(stops) = sr_kfs.lookup(ca.name) else { continue }
+        let sr_ck = "\0s16_sr_anim_${nid.raw}_${ca.idx}_${ca.name}"
+        let ao = match heap_own_obj(vm.heap, vm.global_obj, sr_ck) {
+            .Some(ex) => ex
+            .None => {
+                let ps = if ca.is_finished { "finished" } else { ca.play_state.clone() }
+                let kfs_aid = s13_build_css_anim_keyframes_array(mut vm, mut web, stops, ca.easing)
+                let o = wa_make_animation_obj(mut vm, mut web, "css", nid, ca.idx, ca.dur_ms, ca.delay_ms, ca.easing, ca.fill, ps, 0.0, .Some(kfs_aid), ca.name)
+                vm.heap.set_prop(vm.global_obj, sr_ck, .Object(o)); s13_register_active_anim(mut vm, mut web, o)
+                if heap_own_bool(vm.heap, o, "\0anim_pending", false) {
+                    let _ = web_queue_timer(mut web, vm.heap.alloc_bound_native_fn(NAT_S14_EVENT_TIMESTAMP_GET, "", .Some(webapi_idl_str_val(mut vm, "\0s20_anim_frame_kick"))), 0, vm.now_ms)
+                }
+                o
+            }
+        }
+        let av = web_js.Value.Object(ao)
+        let dup = for ex in items { if ex.strict_eq(av, vm.heap) { break true } } else { false }
+        if !dup { items.push(av) }
+    }
+}
+
+priv fn s6_el_get_animations(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value, args: Vec<web_js.Value>, dom: web_html.Arena, has_dom: bool) -> web_js.Value fails { web_js.ExecError } {
+    if !has_dom { return .Array(vm.heap.alloc_array()) }
+    let nid = dom_require_node(mut vm, web, receiver)?
+    let want_subtree = !args.is_empty() && args[0] is .Object(opt_o) && vm.heap.get_prop(opt_o, "subtree").is_truthy(vm.heap)
+    if !want_subtree {
+        s16_sync_subroot_transitions(mut vm, mut web, dom)
+        let items = wa_collect_el_animations(mut vm, mut web, dom, nid)
+        let local_root = dom_get_root_node(vm, web, dom, nid, false)
+        if local_root != web_html.ROOT_NODE { s6_anim_collect_subroot_css_anims(mut vm, mut web, dom, nid, local_root, mut items) }
+        return .Array(vm.heap.alloc_array_with(move items))
+    }
+    let root = dom_get_root_node(vm, web, dom, nid, true)
+    s13_ensure_rules_cache(mut vm, mut web, dom, root)
+    css_sync_transitions_all(mut vm, mut web, dom); s16_sync_subroot_transitions(mut vm, mut web, dom); s13_sync_css_animations_lifecycle(mut vm, mut web, dom)
+    let rules = collect_document_css_rules_for_root(vm, web, dom, root)
+    let reg_props = css_collect_registered_props(vm, web, dom)
+    let keyframes = s14_collect_keyframes_for_root_vm(vm, web, dom, root)
+    let items: Vec<web_js.Value> = []; let stack: Vec<web_html.NodeId> = [nid]
+    while !stack.is_empty() {
+        let last = stack.len() - 1; let cur = stack[last]; stack.truncate(last)
+        if cur.index() < dom.nodes.len() && dom.nodes[cur.index()].kind is .Element(_) {
+            for av in wa_collect_el_animations_cached(mut vm, mut web, dom, cur, rules, reg_props, keyframes, true) { items.push(av) }
+        }
+        let chs = dom.children_ids(cur); let ci = chs.len()
+        while ci > 0 { ci -= 1; stack.push(chs[ci]) }
+    }
+    .Array(vm.heap.alloc_array_with(move items))
+}
+
+priv fn s6_anim_op_play(mut vm: web_js.Vm, mut web: WebState, aoid: web_js.ObjId, kind: str, nid: web_html.NodeId, ckey: str, active_dur: f64) fails { web_js.ExecError } {
+    let prev_ps = heap_own_str_or(vm.heap, aoid, "\0anim_playstate", "idle")
+    let rate = (vm.heap.get_own_prop(aoid, "playbackRate") ?? .Number(1.0)).to_number(vm.heap)
+    anim_check_inf_reverse(mut vm, mut web, aoid, rate, active_dur, "Cannot play a reversed animation with infinite duration")?
+    webapi_idl_set_str(mut vm, aoid, "\0anim_playstate", "running"); vm.heap.set_prop(aoid, "\0css_ps_override", .Bool(true))
+    if prev_ps == "idle" || prev_ps == "finished" {
+        vm.heap.set_prop(aoid, "\0anim_curtime", .Number(0.0)); vm.heap.set_prop(aoid, "\0anim_base_ct", .Number(0.0))
+        vm.heap.set_prop(aoid, "\0anim_wall_start", .Number(vm.now_ms.to_f64())); webapi_idl_set_str(mut vm, aoid, "\0anim_phase", "idle")
+        vm.heap.set_prop(aoid, "\0anim_pending", .Bool(true)); vm.heap.set_prop(aoid, "\0anim_ready", .Promise(vm.heap.alloc_promise()))
+        if prev_ps == "finished" { vm.heap.set_prop(aoid, "\0anim_finished", .Promise(vm.heap.alloc_promise())) }
+        if kind == "transition" && heap_own_obj(vm.heap, aoid, "\0tr_rec") is .Some(rec) {
+            vm.heap.set_prop(rec, "done", .Bool(false)); vm.heap.set_prop(rec, "start", .Number(vm.now_ms.to_f64())); vm.heap.set_prop(rec, "\0tr_seek_ct", .Undefined)
+        } else if kind == "css" { vm.heap.set_prop(vm.global_obj, "\0css_anim_cancelled_$ckey", .Bool(false)) }
+        else if kind == "wa" && nid.raw != web_html.ROOT_NODE.raw {
+            let wa_arr = s6_anim_ensure_global_arr(mut vm, "\0wa_el_anims_${nid.raw}")
+            anim_push_unique_obj(mut vm, wa_arr, aoid)
+        }
+        s13_register_active_anim(mut vm, mut web, aoid); s13_schedule_anim_lifecycle(mut vm, mut web, aoid, 0)
+    }
+    if kind == "css" { webapi_idl_set_str(mut vm, vm.global_obj, "\0css_anim_ps_$ckey", "running") }
+}
+
+priv fn s6_anim_op_finish(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, aoid: web_js.ObjId, kind: str, nid: web_html.NodeId, ckey: str, dur: f64, delay: f64, iters: f64, active_dur: f64) fails { web_js.ExecError } {
+    if !std.f64.is_finite(active_dur) { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "Cannot finish an animation with infinite duration") }
+    let end_time = std.f64.max(0.0, delay + active_dur)
+    webapi_idl_set_str(mut vm, aoid, "\0anim_playstate", "finished")
+    css_set_props(mut vm.heap, aoid, [("\0anim_curtime", .Number(end_time)), ("\0anim_base_ct", .Number(end_time)), ("\0anim_pending", .Bool(false))])
+    if vm.heap.get_own_prop(aoid, "\0anim_ready") is .Some(.Promise(rp)) { web_js.resolve_promise(mut vm, rp, .Object(aoid)) }
+    if kind == "css" {
+        vm.heap.set_prop(vm.global_obj, "\0css_anim_ct_$ckey", .Number(end_time)); dom.anim_ct_overrides.insert(ckey.clone(), end_time)
+        s13_advance_css_anim_phase(mut vm, mut web, aoid, nid, heap_own_str(vm.heap, aoid, "animationName"), dur, delay, iters, "after", std.f64.max(0.0, iters - 1.0))
+    } else if kind == "transition" {
+        if heap_own_obj(vm.heap, aoid, "\0tr_rec") is .Some(rec) { css_set_props(mut vm.heap, rec, [("\0tr_seek_ct", .Number(end_time)), ("done", .Bool(true))]) }
+        s13_advance_transition_phase(mut vm, mut web, aoid, nid, heap_own_str(vm.heap, aoid, "\0tr_prop"), dur, delay, "after")
+    }
+    if vm.heap.get_own_prop(aoid, "\0anim_finished") is .Some(.Promise(fp)) { web_js.resolve_promise(mut vm, fp, .Object(aoid)) }
+}
+
+priv fn s6_anim_playback_op(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, has_dom: bool, native_id: u32, receiver: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+    let .Object(aoid) = receiver else { return .Undefined }
+    let (kind, nid, cidx, dur, delay, iters, active_dur) = s14_read_anim_props(vm, aoid)
+    let ckey = "${nid.raw}_$cidx"
+    if native_id == NAT_ANIM_PLAY { s6_anim_op_play(mut vm, mut web, aoid, kind, nid, ckey, active_dur)? }
+    else if native_id == NAT_ANIM_PAUSE {
+        if has_dom { s14_sync_css_anim_playstate_from_style(mut vm, mut web, dom, aoid) }
+        let already_pp = heap_own_str_or(vm.heap, aoid, "\0anim_playstate", "idle") == "paused" && heap_own_bool(vm.heap, aoid, "\0anim_pending", false)
+        css_set_props(mut vm.heap, aoid, [("\0anim_base_ct", .Number(heap_own_num(vm.heap, aoid, "\0anim_curtime", 0.0))), ("\0anim_pending", .Bool(true)), ("\0css_ps_override", .Bool(true))])
+        webapi_idl_set_str(mut vm, aoid, "\0anim_playstate", "paused")
+        if !already_pp { vm.heap.set_prop(aoid, "\0anim_ready", .Promise(vm.heap.alloc_promise())) }
+        if kind == "css" { webapi_idl_set_str(mut vm, vm.global_obj, "\0css_anim_ps_$ckey", "paused") }
+        s13_schedule_anim_lifecycle(mut vm, mut web, aoid, 0)
+    } else if native_id == NAT_ANIM_CANCEL {
+        s13_cancel_anim_obj(mut vm, mut web, aoid, nid, true); if kind == "css" { let _ = dom.anim_cancelled.insert(ckey) }
+    } else { s6_anim_op_finish(mut vm, mut web, mut dom, aoid, kind, nid, ckey, dur, delay, iters, active_dur)? }
+    web.style_epoch += 1
+    .Undefined
+}
+
+priv fn s6_anim_curtime_set(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let .Object(aoid) = receiver else { return .Undefined }
+    if !args.is_empty() && args[0] is .Null && vm.heap.get_own_prop(aoid, "\0anim_curtime") is .Some(.Number(_)) {
+        fail webapi_idl_type_error(mut vm, "Cannot set currentTime to null when animation is active")
+    }
+    let ct_raw = if args.is_empty() || args[0] is .Null { 0.0 } else { dom_to_number_vm(mut vm, mut web, mut dom, args[0])? }
+    let ct = if ct_raw == 0.0 { 0.0 } else { ct_raw }
+    if has_dom { s14_sync_css_anim_playstate_from_style(mut vm, mut web, dom, aoid) }
+    let prev_ps = heap_own_str_or(vm.heap, aoid, "\0anim_playstate", "idle")
+    vm.heap.set_prop(aoid, "\0anim_curtime", .Number(ct)); vm.heap.set_prop(aoid, "\0anim_base_ct", .Number(ct)); vm.heap.set_prop(aoid, "\0anim_wall_start", .Number(vm.now_ms.to_f64()))
+    if prev_ps == "paused" && heap_own_bool(vm.heap, aoid, "\0anim_pending", false) {
+        vm.heap.set_prop(aoid, "\0anim_pending", .Bool(false)); vm.heap.set_prop(aoid, "\0anim_starttime", .Null)
+        if vm.heap.get_own_prop(aoid, "\0anim_ready") is .Some(.Promise(rp)) { web_js.resolve_promise(mut vm, rp, .Object(aoid)) }
+    }
+    if prev_ps == "idle" { webapi_idl_set_str(mut vm, aoid, "\0anim_playstate", "paused"); vm.heap.set_prop(aoid, "\0css_ps_override", .Bool(true)) }
+    else if prev_ps == "running" {
+        let rate = (vm.heap.get_own_prop(aoid, "playbackRate") ?? .Number(1.0)).to_number(vm.heap)
+        if rate != 0.0 { vm.heap.set_prop(aoid, "\0anim_starttime", .Number(vm.now_ms.to_f64() - ct / rate)) }
+    }
+    anim_apply_seek_to_css_or_tr(mut vm, mut web, mut dom, aoid, ct, prev_ps, false, false, "")
+    web.style_epoch += 1
+    .Undefined
+}
+
+priv fn s6_trans_end_timer(mut vm: web_js.Vm, mut web: WebState, fid: web_js.FnId, mut dom: web_html.Arena, has_dom: bool) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if !has_dom { return .Undefined }
+    let .Some(.Object(holder)) = vm.heap.functions[fid.raw.to_u64()].bound_data else { return .Undefined }
+    let .Some(.Number(nf)) = vm.heap.get_own_prop(holder, "\0nid") else { return .Undefined }
+    let nid = web_html.NodeId { raw: nf.to_u32() }
+    let prop = heap_own_str(vm.heap, holder, "\0prop")
+    let dur_s = heap_own_num(vm.heap, holder, "\0dur", 0.0)
+    let ev_type = heap_own_str_or(vm.heap, holder, "\0ev_type", "transitionend")
+    let pe_s = heap_own_str(vm.heap, holder, "\0pseudo")
+    let tr_suf = if pe_s.is_empty() { "${nid.raw}" } else { "${nid.raw}_$pe_s" }
+    if ev_type == "transitionend" {
+        css_sync_transitions_all(mut vm, mut web, dom)
+        if heap_own_obj(vm.heap, vm.global_obj, "\0tr_active_$tr_suf") is .Some(tr_map) && heap_own_obj(vm.heap, tr_map, prop) is .Some(rec) {
+            if heap_own_bool(vm.heap, rec, "\0tr_canceled", false) { return .Undefined }
+            vm.heap.set_prop(rec, "done", .Bool(true))
+        }
+    }
+    let ev_oid = make_event_object(mut vm, mut web, ev_type, true, true, false, false, .Null, true)
+    vm.heap.set_prop(ev_oid, "\0is_trusted", .Bool(true))
+    if ev_type.starts_with("animation") {
+        if s12_proto_of(vm, "AnimationEvent") is .Some(ap) { vm.heap.set_proto(ev_oid, .Some(ap)) }
+        webapi_idl_set_str(mut vm, ev_oid, "\0ev_anim_name", prop)
+        if vm.heap.get_own_prop(vm.global_obj, "\0s13_active_anims") is .Some(.Array(aa)) {
+            for ai in 0..vm.heap.array_len(aa) {
+                if vm.heap.array_get(aa, ai) is .Object(ao) && heap_own_num(vm.heap, ao, "\0anim_nid", -1.0).to_u32() == nid.raw && heap_own_str(vm.heap, ao, "animationName") == prop {
+                    vm.heap.set_prop(ev_oid, "\0ev_anim_obj", .Object(ao)); break
+                }
+            }
+        }
+    } else {
+        if s12_proto_of(vm, "TransitionEvent") is .Some(tp) { vm.heap.set_proto(ev_oid, .Some(tp)) }
+        webapi_idl_set_str(mut vm, ev_oid, "\0ev_prop_name", prop)
+        if heap_own_obj(vm.heap, vm.global_obj, "\0css_tr_anim_${tr_suf}_$prop") is .Some(ta) { vm.heap.set_prop(ev_oid, "\0ev_anim_obj", .Object(ta)) }
+    }
+    vm.heap.set_prop(ev_oid, "\0ev_elapsed", .Number(dur_s)); webapi_idl_set_str(mut vm, ev_oid, "\0ev_pseudo", pe_s)
+    let _ = dom_dispatch_event(mut vm, mut web, nid, [.Object(ev_oid)], mut dom, has_dom)?
+    .Undefined
+}
+
+priv fn s6_anim_kfe_ctor(mut vm: web_js.Vm, mut web: WebState, args: Vec<web_js.Value>) -> web_js.Value {
+    let eff = vm.heap.alloc_object_with_proto(heap_own_obj(vm.heap, vm.global_obj, "\0wa_kfe_proto"))
+    vm.heap.set_prop(eff, "target", if args.is_empty() || args[0] is .Undefined { .Null } else { args[0] })
+    let (dur_ms, delay_ms, easing, fill) = (0.0f64, 0.0f64, "linear", "auto")
+    if args.len() >= 3 {
+        if args[2] is .Number(n) { dur_ms = n } else if args[2] is .Object(opts) {
+            if vm.heap.get_prop(opts, "duration") is .Number(n) { dur_ms = n }
+            if vm.heap.get_prop(opts, "delay") is .Number(n) { delay_ms = n }
+            let ev = vm.heap.get_prop(opts, "easing"); if !(ev is .Undefined) { easing = ev.to_display(vm.heap) }
+            let fv = vm.heap.get_prop(opts, "fill"); if !(fv is .Undefined) { fill = fv.to_display(vm.heap) }
+        }
+    }
+    let kfs_aid = s6_anim_parse_kf_arg(mut vm, mut web, if args.len() < 2 { .Undefined } else { args[1] }, web_html.ROOT_NODE, "replace", false)
+    s12_kfe_init_props(mut vm, mut web, eff, dur_ms, delay_ms, easing, fill, .Some(kfs_aid), .None)
+    .Object(eff)
+}
+
+priv fn s6_anim_dispatch_timers_and_ctors(mut vm: web_js.Vm, mut web: WebState, fid: web_js.FnId, native_id: u32, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> Option<web_js.Value> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id == NAT_ANIM_END_TIMER {
+        if has_dom && vm.heap.functions[fid.raw.to_u64()].bound_data is .Some(.Object(holder)) && vm.heap.get_own_prop(holder, "\0nid") is .Some(.Number(nf)) {
+            let nid = web_html.NodeId { raw: nf.to_u32() }
+            vm.heap.set_prop(vm.global_obj, "\0anim_done_${nid.raw}", .Bool(true)); web.style_epoch += 1
+            let ev_oid = make_event_object(mut vm, mut web, "animationend", false, false, false, false, .Null, true)
+            vm.heap.set_prop(ev_oid, "\0is_trusted", .Bool(true))
+            let _ = dom_dispatch_event(mut vm, mut web, nid, [.Object(ev_oid)], mut dom, has_dom)?
+        }
+        return .Some(.Undefined)
+    }
+    if native_id == NAT_IFRAME_RESIZE_TIMER {
+        if has_dom && vm.heap.functions[fid.raw.to_u64()].bound_data is .Some(.Object(holder)) && heap_own_obj(vm.heap, holder, "\0win") is .Some(win_oid) {
+            let _ = obj_dispatch_event(mut vm, mut web, win_oid, [.Object(make_event_object(mut vm, mut web, "resize", false, false, false, false, .Null, true))], mut dom, has_dom)?
+        }
+        return .Some(.Undefined)
+    }
+    if native_id == NAT_TRANS_END_TIMER { return .Some(s6_trans_end_timer(mut vm, mut web, fid, mut dom, has_dom)?) }
+    if native_id == NAT_ANIM_CTOR {
+        let tgt_nid = web_html.ROOT_NODE; let eff_dur = 0.0; let eff_delay = 0.0; let eff_easing = "linear"; let eff_fill = "none"; let eff_kfs: Option<web_js.ArrId> = .None
+        if !args.is_empty() && args[0] is .Object(eoid) {
+            if vm.heap.get_own_prop(eoid, "target") is .Some(tv) && js_value_to_dom_node(vm, web, tv) is .Some(en) { tgt_nid = en }
+            eff_dur = heap_own_num(vm.heap, eoid, "\0kfe_dur", 0.0); eff_delay = heap_own_num(vm.heap, eoid, "\0kfe_delay", 0.0)
+            eff_easing = heap_own_str_or(vm.heap, eoid, "\0kfe_easing", "linear"); eff_fill = heap_own_str_or(vm.heap, eoid, "\0kfe_fill", "none")
+            if vm.heap.get_own_prop(eoid, "\0kfe_kfs") is .Some(.Array(ka)) { eff_kfs = .Some(ka) }
+        }
+        let aoid = wa_make_animation_obj(mut vm, mut web, "wa", tgt_nid, 0, eff_dur, eff_delay, eff_easing, eff_fill, "idle", 0.0, eff_kfs, "")
+        if !args.is_empty() && !(args[0] is .Undefined) {
+            vm.heap.set_prop(aoid, "\0anim_effect", args[0])
+            if args[0] is .Object(eoid) { vm.heap.set_prop(eoid, "\0kfe_anim", .Object(aoid)) }
+        }
+        web.style_epoch += 1
+        return .Some(.Object(aoid))
+    }
+    if native_id == NAT_KEYFRAME_EFFECT_CTOR { return .Some(s6_anim_kfe_ctor(mut vm, mut web, args)) }
+    .None
+}
+
+priv fn webapi_s6_anim_dispatch(mut vm: web_js.Vm, mut web: WebState, fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> Option<web_js.Value> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id == NAT_EL_ANIMATE { return .Some(s6_el_animate(mut vm, mut web, receiver, args, has_dom)?) }
+    if native_id == NAT_EL_GET_ANIMATIONS { return .Some(s6_el_get_animations(mut vm, mut web, receiver, args, dom, has_dom)?) }
+    if native_id == NAT_DOC_GET_ANIMATIONS {
+        if !has_dom { return .Some(.Array(vm.heap.alloc_array())) }
+        let doc_root = if receiver is .Object(doid) { is_js_document_obj(vm, web, doid) ?? web_html.ROOT_NODE } else { web_html.ROOT_NODE }
+        s13_ensure_rules_cache(mut vm, mut web, dom, doc_root)
+        if doc_root.raw == web_html.ROOT_NODE.raw { css_sync_transitions_all(mut vm, mut web, dom); s13_sync_css_animations_lifecycle(mut vm, mut web, dom) }
+        let rules = collect_document_css_rules_for_root(vm, web, dom, doc_root)
+        let reg_props = css_collect_registered_props(vm, web, dom)
+        let keyframes = s14_collect_keyframes_for_root_vm(vm, web, dom, doc_root)
+        let all_items: Vec<web_js.Value> = []
+        for enid in s14_collect_connected_elements(dom, doc_root) {
+            for av in wa_collect_el_animations_cached(mut vm, mut web, dom, enid, rules, reg_props, keyframes, true) { all_items.push(av) }
+        }
+        return .Some(.Array(vm.heap.alloc_array_with(move all_items)))
+    }
+    if native_id >= NAT_ANIM_PLAY && native_id <= NAT_ANIM_FINISH { return .Some(s6_anim_playback_op(mut vm, mut web, mut dom, has_dom, native_id, receiver)?) }
+    if native_id == NAT_ANIM_CURTIME_SET { return .Some(s6_anim_curtime_set(mut vm, mut web, receiver, args, mut dom, has_dom)?) }
+    if native_id == NAT_ANIM_CURTIME_GET { let .Object(aoid) = receiver else { return .Some(.Null) }; return .Some(vm.heap.get_own_prop(aoid, "\0anim_curtime") ?? .Number(0.0)) }
+    if native_id == NAT_ANIM_PLAYSTATE_GET {
+        let .Object(aoid) = receiver else { return .Some(webapi_idl_str_val(mut vm, "idle")) }
+        if has_dom { s14_sync_css_anim_playstate_from_style(mut vm, mut web, dom, aoid) }
+        return .Some(vm.heap.get_own_prop(aoid, "\0anim_playstate") ?? webapi_idl_str_val(mut vm, "running"))
+    }
+    if native_id == NAT_ANIM_READY_GET {
+        let .Object(aoid) = receiver else { return .Some(.Undefined) }
+        if has_dom { s14_sync_css_anim_playstate_from_style(mut vm, mut web, dom, aoid) }
+        return .Some(vm.heap.get_own_prop(aoid, "\0anim_ready") ?? .Undefined)
+    }
+    if native_id == NAT_ANIM_FINISHED_GET { let .Object(aoid) = receiver else { return .Some(.Undefined) }; return .Some(vm.heap.get_own_prop(aoid, "\0anim_finished") ?? .Undefined) }
+    s6_anim_dispatch_timers_and_ctors(mut vm, mut web, fid, native_id, args, mut dom, has_dom)?
+}

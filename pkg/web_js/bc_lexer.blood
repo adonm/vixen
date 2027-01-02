@@ -1,0 +1,299 @@
+namespace web_js
+
+// --- Lexer ---
+
+@derive(Copy, Eq, Show)
+pub struct Span { pub start: u32 = 0u32, pub end: u32 = 0u32 }
+
+pub fn Span.new(start: u32, end: u32) -> Span { Span { start: start, end: end } }
+
+pub fn Span.merge(a: Span, b: Span) -> Span {
+    let s = if a.start <= b.start { a.start } else { b.start }
+    let e = if a.end >= b.end { a.end } else { b.end }
+    Span { start: s, end: e }
+}
+
+pub fn Span.len(s: Span) -> u32 { if s.end > s.start { s.end - s.start } else { 0u32 } }
+pub fn Span.is_empty(s: Span) -> bool { s.end <= s.start }
+
+@derive(Eq)
+pub enum TplCooked { Valid(str), InvalidEscape }
+
+priv fn tpl_cooked_invalid(c: TplCooked) -> bool { match c { .InvalidEscape => true, .Valid(_) => false } }
+
+@derive(Eq)
+priv enum Token {
+    Number(f64), BigInt(str), Str(str),
+    TplNoSub { cooked: TplCooked, raw: str }, TplHead { cooked: TplCooked, raw: str },
+    TplMid { cooked: TplCooked, raw: str }, TplTail { cooked: TplCooked, raw: str },
+    RegExp { pattern: str, flags: str }, Ident(str), PrivateIdent(str),
+    LParen, RParen, LBrace, RBrace, LBracket, RBracket, Comma, Dot, DotDotDot, Colon, Semi,
+    Question, QuestionDot, QuestionQuestion, QuestionQuestionEq, Arrow,
+    Plus, Minus, Star, StarStar, Slash, Percent, PlusPlus, MinusMinus,
+    PlusEq, MinusEq, StarEq, StarStarEq, SlashEq, PercentEq,
+    Amp, AmpEq, Pipe, PipeEq, Caret, CaretEq, Tilde,
+    LtLt, LtLtEq, GtGt, GtGtEq, GtGtGt, GtGtGtEq,
+    Bang, Assign, EqEq, BangEq, EqEqEq, BangEqEq, Lt, Le, Gt, Ge,
+    AndAnd, AndAndEq, OrOr, OrOrEq, At, Eof,
+}
+
+pub struct Tok {
+    kind: Token, line: u32, end_line: u32 = 0, start: u32 = 0, end: u32 = 0,
+    was_template: bool = false, had_escape: bool = false, has_legacy_octal: bool = false,
+}
+
+pub fn Tok.span(tok: Tok) -> Span { Span.new(tok.start, tok.end) }
+priv fn token_span(tok: Tok) -> Span { tok.span() }
+
+priv fn is_ws(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8 }
+priv fn is_unicode_ws(cp: u32) -> bool { cp == 0x00A0 || cp == 0xFEFF || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F || cp == 0x205F || cp == 0x3000 }
+priv fn is_unicode_line_term(cp: u32) -> bool { cp == 0x2028 || cp == 0x2029 }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_hex_digit(b: u8) -> bool { is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+priv fn is_ident_start(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$' }
+priv fn is_ident_cont(b: u8) -> bool { is_ident_start(b) || is_digit(b) }
+
+priv fn hex_val(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { (b - '0').to_u32() }
+    else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_u32() }
+    else { (b - 'A' + 10).to_u32() }
+}
+
+priv fn parse_hex_n(s: str, pos: u64, count: u64) -> Option<u32> {
+    if pos + count > s.len() { return .None }
+    let acc: u32 = 0
+    for k in 0..count {
+        let b = s.byte(pos + k)
+        if !is_hex_digit(b) { return .None }
+        acc = (acc << 4u32) | hex_val(b)
+    }
+    .Some(acc)
+}
+
+priv fn parse_hex2(s: str, pos: u64) -> Option<u32> { parse_hex_n(s, pos, 2) }
+priv fn parse_hex4(s: str, pos: u64) -> Option<u32> { parse_hex_n(s, pos, 4) }
+
+/// Parse hex digits inside `{...}` starting right after `{`. Returns `(codepoint, pos_after_close)`.
+priv fn parse_braced_hex(s: str, start: u64) -> Option<(u32, u64)> {
+    let n = s.len()
+    let i = start
+    let code: u32 = 0
+    let digits: u32 = 0
+    while i < n && s.byte(i) != '}' {
+        let b = s.byte(i)
+        if !is_hex_digit(b) { return .None }
+        code = code * 16 + hex_val(b)
+        if code > 0x10FFFF { return .None }
+        digits += 1
+        i += 1
+    }
+    if digits == 0 || i >= n || s.byte(i) != '}' { return .None }
+    .Some((code, i + 1))
+}
+
+priv fn is_unicode_id_start(cp: u32) -> bool {
+    if cp < 128 { return is_ident_start(cp.to_u8()) }
+    if cp == 0x00AA || cp == 0x00B5 || cp == 0x00BA { return true }
+    if cp <= 0x00BF || cp == 0x00D7 || cp == 0x00F7 || cp == 0x180E || cp == 0xFEFF || cp > 0x10FFFF || (cp & 0xFFFFu32) >= 0xFFFEu32 { return false }
+    if (cp >= 0x2000 && cp <= 0x206F) || (cp >= 0x2190 && cp <= 0x27BF) || (cp >= 0x2E00 && cp <= 0x2E7F)
+        || (cp >= 0xD800 && cp <= 0xDFFF) || (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xFFF0 && cp <= 0xFFFF)
+        || (cp >= 0x104A0 && cp <= 0x104A9) || (cp >= 0x1D7CE && cp <= 0x1D7FF) || (cp >= 0x1F000 && cp <= 0x1FFFF)
+        || (cp >= 0xFDD0 && cp <= 0xFDEF) { return false }
+    true
+}
+
+priv fn is_unicode_id_continue(cp: u32) -> bool {
+    if cp < 128 { return is_ident_cont(cp.to_u8()) }
+    if cp == 0x200C || cp == 0x200D || cp == 0x00B7 || cp == 0x0387 || cp == 0x19DA || cp == 0x1885 || cp == 0x1886
+        || cp == 0x2118 || cp == 0x212E || cp == 0x309B || cp == 0x309C || (cp >= 0x1369 && cp <= 0x1371)
+        || cp == 0x0B55 || cp == 0x0D81 || cp == 0x1ABF || cp == 0x1AC0 || cp == 0xA82C
+        || cp == 0x10EAB || cp == 0x10EAC || cp == 0x111CE || cp == 0x111CF
+        || (cp >= 0x11930 && cp <= 0x11935) || cp == 0x11937 || cp == 0x11938
+        || (cp >= 0x1193B && cp <= 0x1193E) || cp == 0x11940 || cp == 0x11942 || cp == 0x11943
+        || (cp >= 0x11950 && cp <= 0x11959) || cp == 0x16FE4 || cp == 0x16FF0 || cp == 0x16FF1
+        || (cp >= 0x1FBF0 && cp <= 0x1FBF9) || (cp >= 0xFE00 && cp <= 0xFE0F)
+        || (cp >= 0x104A0 && cp <= 0x104A9) || (cp >= 0x1D7CE && cp <= 0x1D7FF) { return true }
+    is_unicode_id_start(cp)
+}
+
+priv fn strip_num_seps(s: str) -> Option<str> {
+    let n = s.len()
+    if n == 0 || s.byte(0) == '_' || s.byte(n - 1) == '_' { return .None }
+    let out = ""
+    let prev_under = false
+    for k in 0..n {
+        let b = s.byte(k)
+        if b == '_' {
+            if prev_under { return .None }
+            prev_under = true
+        } else {
+            prev_under = false
+            std.text.push_scalar(mut out, b.to_u32())
+        }
+    }
+    .Some(out)
+}
+
+priv fn lex_span(src: str, start: u64, end: u64) -> Span {
+    let lim = src.len().to_u32()
+    let s = if start < lim.to_u64() { start.to_u32() } else { lim }
+    let e = if end < lim.to_u64() { end.to_u32() } else { lim }
+    Span.new(s, if e < s { s } else { e })
+}
+
+priv fn check_no_ident_after_num(src: str, pos: u64) -> () fails { Error } {
+    if pos >= src.len() { return }
+    let b = src.byte(pos)
+    let sp = lex_span(src, pos, pos + 1u64)
+    if is_ident_start(b) || is_digit(b) || b == '\\' { fail Error.parse_syntax(sp, "Identifier directly after number") }
+    if b >= 0x80 {
+        let dec = std.text.decode_char(src, pos)
+        if !is_unicode_ws(dec.c) && !is_unicode_line_term(dec.c) && is_unicode_id_start(dec.c) {
+            fail Error.parse_syntax(lex_span(src, pos, pos + dec.len), "Identifier directly after number")
+        }
+    }
+}
+
+priv fn decode_ident_escape(src: str, pos: u64) -> Option<(u32, u64)> {
+    let n = src.len()
+    if pos + 2 >= n || src.byte(pos) != '\\' || src.byte(pos + 1) != 'u' { return .None }
+    let i = pos + 2
+    if i < n && src.byte(i) == '{' { return parse_braced_hex(src, i + 1) }
+    if parse_hex4(src, i) is .Some(code) { return .Some((code, i + 4)) }
+    .None
+}
+
+priv fn is_regex_preceding_kw(w: str) -> bool {
+    match w { "return" | "throw" | "case" | "in" | "instanceof" | "typeof" | "void" | "delete" | "new" | "await" | "yield" | "of" | "else" | "do" => true, _ => false }
+}
+
+priv fn ident_allows_expr_after(tokens: [Tok], w: str) -> bool {
+    if w != "of" { return is_regex_preceding_kw(w) }
+    if tokens.len() < 2 { return false }
+    match tokens[tokens.len() - 2].kind {
+        .Slash | .Plus | .Minus | .Star | .Percent | .StarStar | .Assign | .Comma | .LParen | .LBracket
+        | .EqEq | .EqEqEq | .BangEq | .BangEqEq | .Lt | .Le | .Gt | .Ge | .Amp | .Pipe | .Caret | .AndAnd | .OrOr | .QuestionQuestion => false
+        _ => true
+    }
+}
+
+priv fn can_start_regex(tokens: Vec<Tok>, last_rparen_kind: u8, last_rbrace_is_expr: bool) -> bool {
+    if tokens.is_empty() { return true }
+    match tokens[tokens.len() - 1].kind {
+        .Number(_) | .BigInt(_) | .Str(_) | .TplNoSub { .. } | .TplTail { .. } | .RegExp { .. } | .PrivateIdent(_) | .RBracket | .PlusPlus | .MinusMinus => false
+        .RParen => last_rparen_kind == 1
+        .RBrace => !last_rbrace_is_expr
+        .Ident(w) => ident_allows_expr_after(tokens.view_of(), w)
+        _ => true
+    }
+}
+
+priv fn is_expr_before_brace(tokens: Vec<Tok>, last_rparen_kind: u8) -> bool {
+    if tokens.is_empty() { return false }
+    match tokens[tokens.len() - 1].kind {
+        .LParen | .LBracket | .Comma | .Colon | .Question | .Assign | .Arrow
+        | .Plus | .Minus | .Star | .StarStar | .Slash | .Percent | .PlusEq | .MinusEq | .StarEq | .StarStarEq | .SlashEq | .PercentEq
+        | .Amp | .AmpEq | .Pipe | .PipeEq | .Caret | .CaretEq | .Tilde | .LtLt | .LtLtEq | .GtGt | .GtGtEq | .GtGtGt | .GtGtGtEq
+        | .Bang | .EqEq | .BangEq | .EqEqEq | .BangEqEq | .Lt | .Le | .Gt | .Ge
+        | .AndAnd | .AndAndEq | .OrOr | .OrOrEq | .QuestionQuestion | .QuestionQuestionEq => true
+        .RParen => last_rparen_kind == 2
+        .Ident(w) => ident_allows_expr_after(tokens.view_of(), w)
+        _ => false
+    }
+}
+
+priv fn is_expr_before_fn(tokens: Vec<Tok>) -> bool {
+    if tokens.is_empty() { return false }
+    match tokens[tokens.len() - 1].kind { .Semi | .LBrace | .RBrace => false, _ => true }
+}
+
+priv fn push_js_codepoint(mut out: str, code: u32) {
+    std.text.push_scalar(mut out, if code >= 0xD800 && code <= 0xDFFF { 0x10F000 + (code - 0xD800) } else { code })
+}
+
+priv fn decode_octal_escape(src: str, start: u64, esc: u8, is_template: bool, mut out: str) -> (u64, bool) fails { Error } {
+    let n = src.len()
+    let i = start
+    if esc == '0' && (i >= n || !is_digit(src.byte(i))) { std.text.push_scalar(mut out, 0); return (i, false) }
+    if is_template { fail Error.parse_syntax(lex_span(src, start - 1u64, start + 1u64), "Octal escape sequences are not allowed in template strings") }
+    if esc == '0' && src.byte(i) > '7' { std.text.push_scalar(mut out, 0); return (i, true) }
+    let val: u32 = (esc - '0').to_u32()
+    let max_more: u32 = if esc <= '3' { 2 } else { 1 }
+    let count: u32 = 0
+    while i < n && count < max_more && src.byte(i) >= '0' && src.byte(i) <= '7' {
+        val = val * 8 + (src.byte(i) - '0').to_u32()
+        i += 1; count += 1
+    }
+    std.text.push_scalar(mut out, val)
+    (i, true)
+}
+
+priv fn decode_unicode_escape(src: str, start: u64, mut out: str) -> u64 fails { Error } {
+    let n = src.len()
+    if start < n && src.byte(start) == '{' {
+        let .Some((code, next_i)) = parse_braced_hex(src, start + 1) else { fail Error.parse_syntax(lex_span(src, start - 1u64, n), "Invalid Unicode escape sequence") }
+        push_js_codepoint(mut out, code)
+        return next_i
+    }
+    let .Some(code) = parse_hex4(src, start) else { fail Error.parse_syntax(lex_span(src, start - 1u64, n), "Invalid Unicode escape sequence") }
+    let i = start + 4
+    if code >= 0xD800 && code <= 0xDBFF && i + 2 <= n && src.byte(i) == '\\' && src.byte(i + 1) == 'u' {
+        if parse_hex4(src, i + 2) is .Some(lo) && lo >= 0xDC00 && lo <= 0xDFFF {
+            std.text.push_scalar(mut out, 0x10000 + ((code - 0xD800) * 1024) + (lo - 0xDC00))
+            return i + 6
+        }
+    }
+    push_js_codepoint(mut out, code)
+    i
+}
+
+priv fn decode_escape_checked(src: str, start: u64, is_template: bool, mut out: str, mut line: u32) -> (u64, bool) fails { Error } {
+    let n = src.len()
+    if start >= n { fail Error.parse_syntax(lex_span(src, start, start), "Unterminated escape sequence") }
+    let esc = src.byte(start)
+    let i = start + 1
+    if esc == '\n' { line += 1; return (i, false) }
+    if esc == '\r' { line += 1; if i < n && src.byte(i) == '\n' { i += 1 }; return (i, false) }
+    if esc >= 0x80 {
+        let dec = std.text.decode_char(src, start)
+        if is_unicode_line_term(dec.c) { line += 1 } else { std.text.push_char(mut out, dec.c) }
+        return (start + dec.len, false)
+    }
+    match esc {
+        'n' => { out.push("\n"); (i, false) }
+        't' => { out.push("\t"); (i, false) }
+        'r' => { out.push("\r"); (i, false) }
+        'b' => { std.text.push_scalar(mut out, 8); (i, false) }
+        'f' => { std.text.push_scalar(mut out, 12); (i, false) }
+        'v' => { std.text.push_scalar(mut out, 11); (i, false) }
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => decode_octal_escape(src, i, esc, is_template, mut out)?
+        '8' | '9' => { if is_template { fail Error.parse_syntax(lex_span(src, start - 1u64, start + 1u64), "Invalid escape sequence in template string") }; std.text.push_scalar(mut out, esc.to_u32()); (i, true) }
+        'x' => { let .Some(code) = parse_hex2(src, i) else { fail Error.parse_syntax(lex_span(src, start - 1u64, i + 2u64), "Invalid hexadecimal escape sequence") }; std.text.push_scalar(mut out, code); (i + 2, false) }
+        'u' => (decode_unicode_escape(src, i, mut out)?, false)
+        _ => { std.text.push_scalar(mut out, esc.to_u32()); (i, false) }
+    }
+}
+
+priv fn parse_radix_f64(digits: str, radix: u32) -> f64 {
+    let acc = 0.0
+    let rf = radix.to_f64()
+    for k in 0..digits.len() {
+        let b = digits.byte(k)
+        if b != '_' { acc = acc * rf + hex_val(b).to_f64() }
+    }
+    acc
+}
+
+priv fn tokenize(src: str, allow_hashbang: bool, allow_html_comments: bool) -> Vec<Tok> fails { Error } {
+    let lx = LexState {}
+    let n = src.len()
+    if allow_hashbang && n >= 2 && src.byte(0) == '#' && src.byte(1) == '!' { lx.i = skip_to_line_term(src, 2) }
+    while lx.i < n {
+        if lex_skip_trivia(src, mut lx, allow_html_comments)? { continue }
+        lx.at_line_start = false
+        lex_next_token(src, mut lx, allow_html_comments)?
+    }
+    let eof_pos = lx.i.to_u32()
+    lx.tokens.push(Tok { kind: .Eof, line: lx.line, end_line: lx.line, start: eof_pos, end: eof_pos })
+    lx.tokens
+}

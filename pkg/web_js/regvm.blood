@@ -1,0 +1,710 @@
+namespace web_js
+
+// ============================================================================
+// Register VM Entry Points & Pure `caps: []` Tier-2 Session Bridge
+// ============================================================================
+
+priv fn sync_reg_chunk_tables(mut vm: Vm) {
+    let n = vm.chunks.len()
+    if vm.reg_chunks.len() < n {
+        vm.reg_chunks.reserve(n - vm.reg_chunks.len())
+        while vm.reg_chunks.len() < n { vm.reg_chunks.push(RegChunk {}) }
+    }
+    if vm.reg_compiled.len() < n {
+        vm.reg_compiled.reserve(n - vm.reg_compiled.len())
+        while vm.reg_compiled.len() < n { vm.reg_compiled.push(0u8) }
+    }
+    if vm.chunk_hot_calls.len() < n {
+        vm.chunk_hot_calls.reserve(n - vm.chunk_hot_calls.len())
+        while vm.chunk_hot_calls.len() < n { vm.chunk_hot_calls.push(0u32) }
+    }
+    if vm.chunk_tier2_ids.len() < n {
+        vm.chunk_tier2_ids.reserve(n - vm.chunk_tier2_ids.len())
+        while vm.chunk_tier2_ids.len() < n { vm.chunk_tier2_ids.push(TIER2_NONE) }
+    }
+}
+
+pub fn ensure_reg_chunk(mut vm: Vm, cid: u64) -> bool {
+    sync_reg_chunk_tables(mut vm)
+    if cid >= vm.chunks.len() { return false }
+    let st = vm.reg_compiled[cid]
+    if st == 1u8 { return true }
+    if st == 2u8 { return false }
+    if vm.chunks[cid].lazy_desc.is_some() {
+        if (try ensure_chunk_compiled(mut vm, cid)).is_err() { return false }
+        sync_reg_chunk_tables(mut vm)
+    }
+    match compile_chunk_to_reg_with_count(vm.chunks[cid], vm.chunks.len()) {
+        .Some(rc) => { vm.reg_chunks[cid] = move rc; vm.reg_compiled[cid] = 1u8; true }
+        .None => { vm.reg_compiled[cid] = 2u8; vm.chunk_tier2_ids[cid] = TIER2_INELIGIBLE; false }
+    }
+}
+
+/// Install a precompiled `RegChunk` (or mark the chunk RegVM-ineligible) without re-lowering.
+pub fn install_precompiled_reg_chunk(mut vm: Vm, cid: u64, move rc_opt: Option<RegChunk>) {
+    sync_reg_chunk_tables(mut vm)
+    if cid >= vm.chunks.len() { return }
+    match rc_opt {
+        .Some(rc) => {
+            vm.reg_chunks[cid] = move rc
+            vm.reg_compiled[cid] = 1u8
+            vm.chunk_tier2_ids[cid] = TIER2_NONE
+        }
+        .None => {
+            vm.reg_chunks[cid] = RegChunk {}
+            vm.reg_compiled[cid] = 2u8
+            vm.chunk_tier2_ids[cid] = TIER2_INELIGIBLE
+        }
+    }
+}
+
+
+priv fn run_reg_lite_step(
+    mut vm: Vm,
+    mut regs: Vec<NanVal>,
+    mut frames: Vec<RegFrame>,
+    mut st: LiteState,
+    max_ins: u64,
+    tier2_call_threshold: u32,
+    tier2_loop_threshold: u32,
+    skip_osr_key: u64,
+) -> LiteYield {
+    st.ins = vm.instructions
+    let cfg = LiteConfig {
+        global_obj: vm.global_obj, global_env: vm.global_env, array_proto: vm.array_proto,
+        map_proto: vm.map_proto, set_proto: vm.set_proto, string_proto: vm.string_proto,
+        regexp_proto: vm.regexp_proto, regexp_result_shape: vm.regexp_result_shape,
+        has_realms: !vm.realm_by_env.is_empty(), has_adopted_sheets: vm.has_exotic_arrays,
+        max_ins, tier2_call_threshold, tier2_loop_threshold, skip_osr_key,
+    }
+    let yld = exec_reg_lite(
+        vm.reg_chunks, vm.chunks, mut vm.heap, mut regs, mut frames,
+        mut vm.chunk_hot_calls, vm.chunk_tier2_ids, mut vm.call_depth, mut st, cfg,
+    )
+    vm.instructions = st.ins
+    vm.ic_hits += st.ic_hits
+    yld
+}
+
+priv fn grow_reg_window(mut regs: Vec<NanVal>, need: u64) {
+    let doubled = regs.len() * 2u64
+    ensure_reg_window(mut regs, if need > doubled { need } else { doubled })
+}
+
+priv fn init_entry_regs(vm: Vm, cid: u64, start_env: EnvId, init_args: Vec<Value>, mut regs: Vec<NanVal>) {
+    let init_regs = vm.reg_chunks[cid].num_regs.to_u64()
+    if !init_args.is_empty() {
+        let copy_n = if init_args.len() < init_regs { init_args.len() } else { init_regs }
+        for i in 0..copy_n { regs[i] = init_args[i].to_nan() }
+    } else if vm.reg_chunks[cid].this_slot is .Some(ts) {
+        regs[ts.to_u64()] = vm.heap.env_get_nan(start_env, "this") ?? NAN_UNDEF
+    }
+}
+
+priv fn bump_chunk_hot_calls(mut vm: Vm, cid: u64) {
+    if cid < vm.chunk_hot_calls.len() {
+        vm.chunk_hot_calls[cid] = vm.chunk_hot_calls[cid].wrapping_add(1u32)
+        vm.reg_chunks[cid].hot_calls = vm.chunk_hot_calls[cid]
+    }
+}
+
+/// Full 3-address register VM entry point (pools register/frame buffers for zero-alloc hot runs).
+pub fn exec_reg_chunk(
+    mut vm: Vm,
+    chunk_id: u32,
+    init_stack: Vec<Value>,
+    start_env: EnvId,
+    init_fn_env: EnvId,
+    entry_call_depth: u32,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let cid = chunk_id.to_u64()
+    let entry_tf = take_next_frame_meta(mut vm, cid, start_env, true)
+    bump_chunk_hot_calls(mut vm, cid)
+    let init_regs = vm.reg_chunks[cid].num_regs.to_u64()
+    let sb_guard = spread_buf_enter(vm)
+    defer { spread_buf_leave(move sb_guard, mut vm) }
+    let bufs = reg_buf_lease_acquire(mut vm, if init_regs < 256u64 { 256u64 } else { init_regs })
+    defer { reg_buf_lease_recycle(move bufs, mut vm) }
+    init_entry_regs(vm, cid, start_env, init_stack, mut bufs.regs)
+    exec_reg_chunk_loop(mut vm, mut bufs.regs, mut bufs.frames, cid, start_env, init_fn_env, entry_call_depth, entry_tf)?
+}
+
+priv fn exec_reg_chunk_loop(
+    mut vm: Vm,
+    mut regs: Vec<NanVal>,
+    mut frames: Vec<RegFrame>,
+    init_cid: u64,
+    start_env: EnvId,
+    init_fn_env: EnvId,
+    entry_call_depth: u32,
+    entry_tf: ActiveTraceFrame,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let handlers: Vec<RegTryHandler> = []
+    let st = LiteState {
+        cid: init_cid, pc: 0u64, op_pc: 0u64, bp: 0u64, ops_len: 0u64,
+        cur_env: start_env, fn_env: init_fn_env, result_slot: NAN_UNDEF,
+        ins: vm.instructions, ic_hits: 0u64, loop_backedge_hits: 0u32,
+    }
+    let max_ins = vm.max_instructions
+    loop {
+        match run_reg_lite_step(mut vm, mut regs, mut frames, mut st, max_ins, 0u32, 0u32, 0xFFFF_FFFF_FFFF_FFFFu64) {
+            .Returned(rv) => return rv.to_value()
+            .FuelExhausted => { reg_unwind_on_throw(mut vm, mut frames); fail ExecError.VmError(.FuelExhausted) }
+            .GrowRegs(need) => grow_reg_window(mut regs, need)
+            .Tier2Call { .. } | .Tier2Loop { .. } => {}
+            .SlowOp => {
+                if reg_exec_slow_step(mut vm, mut regs, mut frames, mut handlers, mut st, entry_call_depth, entry_tf, true)? is .Some(rv) {
+                    return rv.to_value()
+                }
+            }
+        }
+    }
+}
+
+/// Zero-Vec-allocation 1-argument fast entry for Promise microtask callbacks (`v => ...`).
+pub fn exec_reg_chunk_1arg(
+    mut vm: Vm,
+    chunk_id: u32,
+    arg0: NanVal,
+    start_env: EnvId,
+    entry_call_depth: u32,
+) -> Value needs { HostBridge } fails { ExecError } {
+    let cid = chunk_id.to_u64()
+    let entry_tf = take_next_frame_meta(mut vm, cid, start_env, true)
+    if cid < vm.reg_chunks.len() {
+        let rc_ops = vm.reg_chunks[cid].op_tags.len()
+        if vm.instructions + rc_ops <= vm.max_instructions {
+            let rv_opt: Option<u64> = if vm.reg_chunks[cid].is_numeric_leaf {
+                try_exec_numeric_leaf(vm.reg_chunks[cid], arg0.raw, NAN_UNDEF.raw, NAN_UNDEF.raw, NAN_UNDEF.raw, 1u8)
+            } else if vm.reg_chunks[cid].is_inline_leaf {
+                let recv_raw = if vm.reg_chunks[cid].is_strict { NAN_UNDEF.raw } else { NanVal.from_obj(vm.global_obj).raw }
+                try_exec_inline_leaf(vm.reg_chunks[cid], vm.chunks[cid], vm.heap, start_env, recv_raw, arg0.raw, NAN_UNDEF.raw, NAN_UNDEF.raw, NAN_UNDEF.raw, 1u8, mut vm.ic_hits)
+            } else {
+                .None
+            }
+            if rv_opt is .Some(rv_raw) {
+                vm.instructions += rc_ops
+                return NanVal.from_raw(rv_raw).to_value()
+            }
+        }
+    }
+    let init_regs = vm.reg_chunks[cid].num_regs.to_u64()
+    let sb_guard = spread_buf_enter(vm)
+    defer { spread_buf_leave(move sb_guard, mut vm) }
+    let bufs = reg_buf_lease_acquire(mut vm, if init_regs < 256u64 { 256u64 } else { init_regs })
+    defer { reg_buf_lease_recycle(move bufs, mut vm) }
+    if vm.reg_chunks[cid].num_params >= 1u16 { bufs.regs[0] = arg0 }
+    exec_reg_chunk_loop(mut vm, mut bufs.regs, mut bufs.frames, cid, start_env, start_env, entry_call_depth, entry_tf)?
+}
+
+// ============================================================================
+// Pure `caps: []` Tier-2 Bridge API (Zero `unsafe`, Zero FFI, Inverted Dep)
+// ============================================================================
+
+/// Read-only metadata snapshot for a live `TypedArray` view on `Vm.heap`.
+@derive(Copy, Eq, Show)
+pub struct TypedArrayMeta {
+    pub kind: TypedArrayKind
+    pub length: u64
+    pub buffer: BufferId
+    pub byte_offset: u64
+}
+
+/// Steppable Register-VM execution event yielded to an external Tier-2 driver
+/// (e.g. `js_blood_aot.Tier2Engine`). `pkg/js` never depends on Tier-2!
+@derive(Copy)
+pub enum RegStepEvent {
+    Done(Value)
+    NeedTier2Call {
+        caller_cid: u64, resume_pc: u64, caller_bp: u64, callee_cid: u64, dst_reg: u16,
+        arg_base: u16, argc: u8, recv_nan: Option<NanVal>, inline_arg0: Option<NanVal>, callee_env: EnvId,
+    }
+    NeedTier2Loop { cid: u64, header_pc: u64, backedge_pc: u64, exit_pc: u64, bp: u64 }
+}
+
+/// Linear Register-VM execution session driven by an external Tier-2 engine.
+/// Linear ownership statically enforces that every `Vm.start_reg_session` is closed with
+/// `Vm.finish_reg_session(move sess)`, restoring `call_depth` and recycling pooled buffers.
+pub linear struct RegSession {
+    priv regs: Vec<NanVal>
+    priv frames: Vec<RegFrame>
+    priv handlers: Vec<RegTryHandler>
+    priv st: LiteState
+    priv cd_guard: CallDepthGuard
+    priv sb_guard: SpreadBufGuard
+    priv tier2_call_threshold: u32
+    priv tier2_loop_threshold: u32
+    priv skip_osr_key: u64
+    priv entry_tf: ActiveTraceFrame
+    priv finished: bool
+}
+
+@inline(always) pub fn RegSession.cur_env(sess: RegSession) -> EnvId { sess.st.cur_env }
+@inline(always) pub fn RegSession.reg_at(sess: RegSession, idx: u64) -> NanVal { sess.regs[sess.st.bp + idx] }
+@inline(always) pub fn RegSession.reg_opt(sess: RegSession, idx: u64) -> Option<NanVal> {
+    let slot = sess.st.bp + idx; if slot < sess.regs.len() { .Some(sess.regs[slot]) } else { .None }
+}
+@inline(always) pub fn RegSession.reg_or_undef(sess: RegSession, idx: u64) -> NanVal {
+    let slot = sess.st.bp + idx; if slot < sess.regs.len() { sess.regs[slot] } else { NAN_UNDEF }
+}
+@inline(always) pub fn RegSession.set_skip_osr_key(mut sess: RegSession, key: u64) { sess.skip_osr_key = key }
+@inline(always) pub fn RegSession.set_loop_backedge_hits(mut sess: RegSession, hits: u32) { sess.st.loop_backedge_hits = hits }
+
+pub fn Vm.compile_script_for_tier2(mut vm: Vm, source: view str) -> u32 fails { Error } {
+    let chunk_id = compile_source(source.to_owned(), mut vm.ast, mut vm.chunks, mut vm.heap)?
+    let _ = ensure_reg_chunk(mut vm, chunk_id.to_u64())
+    chunk_id
+}
+
+pub fn Vm.global_env_id(vm: Vm) -> EnvId { vm.global_env }
+pub fn Vm.global_lex_env_id(vm: Vm) -> EnvId { vm.global_lex_env }
+pub fn Vm.chunk_hot_calls_count(vm: Vm, cid: u64) -> u32 { if cid < vm.chunk_hot_calls.len() { vm.chunk_hot_calls[cid] } else { 0u32 } }
+pub fn Vm.chunk_tier2_id(vm: Vm, cid: u64) -> i32 { if cid < vm.chunk_tier2_ids.len() { vm.chunk_tier2_ids[cid] } else { TIER2_NONE } }
+pub fn Vm.set_chunk_tier2_id(mut vm: Vm, cid: u64, tier2_id: i32) {
+    if cid < vm.chunk_tier2_ids.len() { vm.chunk_tier2_ids[cid] = tier2_id }
+    if cid < vm.reg_chunks.len() { vm.reg_chunks[cid].tier2_id = tier2_id }
+}
+
+pub fn Vm.resolve_fn_chunk(vm: Vm, fn_val: view Value) -> Option<(u32, EnvId)> {
+    let .Function(fid) = fn_val else { return .None }
+    let fidx = fid.raw.to_u64()
+    if fidx >= vm.heap.functions.len() || !vm.heap.functions[fidx].is_plain_js() { return .None }
+    .Some((vm.heap.functions[fidx].chunk_id, vm.heap.functions[fidx].env ?? vm.global_env))
+}
+
+@inline(always)
+pub fn Vm.object_is_plain_dense(vm: Vm, oid: ObjId) -> bool {
+    let oidx = oid.raw.to_u64()
+    oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive && !vm.heap.objects[oidx].is_exotic && !vm.heap.objects[oidx].has_meta
+        && vm.heap.objects[oidx].proto_proxy.is_none() && vm.heap.objects[oidx].proto_arr.is_none() && vm.heap.objects[oidx].proto_val.is_none()
+}
+
+@inline(always) pub fn Vm.object_shape_raw(vm: Vm, oid: ObjId) -> u32 {
+    let oidx = oid.raw.to_u64(); if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive { vm.heap.objects[oidx].shape.raw } else { 0u32 }
+}
+@inline(always) pub fn Vm.object_slot_count(vm: Vm, oid: ObjId) -> u64 {
+    let oidx = oid.raw.to_u64(); if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive { vm.heap.obj_slot_len(oidx) } else { 0u64 }
+}
+@inline(always) pub fn Vm.object_slot_raw(vm: Vm, oid: ObjId, slot: u64) -> u64 {
+    let oidx = oid.raw.to_u64()
+    if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive && slot < vm.heap.obj_slot_len(oidx) { vm.heap.obj_slot_nan(oidx, slot).raw } else { NAN_UNDEF.raw }
+}
+@inline(always) pub fn Vm.object_set_slot_raw(mut vm: Vm, oid: ObjId, slot: u64, nan_raw: u64) {
+    let oidx = oid.raw.to_u64()
+    if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive && slot < vm.heap.obj_slot_len(oidx) {
+        let nv = NanVal.from_raw(nan_raw)
+        vm.heap.write_barrier_obj_nan(oidx, nv)
+        vm.heap.obj_set_slot_nan(oidx, slot, nv)
+        if vm.heap.obj_is_proto(oidx) { vm.heap.proto_epoch = vm.heap.proto_epoch.wrapping_add(1u32) }
+    }
+}
+@inline(always) pub fn Vm.object_dense_slots_slice(vm: Vm, oid: ObjId) -> Option<[NanVal]> from { vm } { vm.heap.obj_dense_slots_slice(oid.raw.to_u64()) }
+
+@inline(always)
+pub fn Vm.array_is_dense_packed(vm: Vm, aid: ArrId) -> bool {
+    let aidx = aid.raw.to_u64()
+    aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive && vm.heap.arrays[aidx].virtual_len.is_none()
+        && vm.heap.arrays[aidx].sparse.is_none() && vm.heap.arrays[aidx].extra_props.is_none() && !vm.heap.array_proto_has_indices
+}
+@inline(always) pub fn Vm.array_dense_len(vm: Vm, aid: ArrId) -> u64 {
+    let aidx = aid.raw.to_u64(); if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive { vm.heap.arrays[aidx].items.len() } else { 0u64 }
+}
+@inline(always) pub fn Vm.array_dense_elem_raw(vm: Vm, aid: ArrId, idx: u64) -> u64 {
+    let aidx = aid.raw.to_u64()
+    if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive && idx < vm.heap.arrays[aidx].items.len() { vm.heap.arrays[aidx].items[idx].raw } else { NAN_UNDEF.raw }
+}
+
+pub fn Vm.typed_array_meta(vm: Vm, uid: Uint8ArrayId) -> Option<TypedArrayMeta> {
+    let uidx = uid.raw.to_u64()
+    if uidx >= vm.heap.uint8_arrays.len() || !vm.heap.uint8_arrays[uidx].alive || vm.heap.uint8_arrays[uidx].is_auto_length { return .None }
+    let ta = vm.heap.uint8_arrays[uidx]
+    let bidx = ta.buffer.raw.to_u64()
+    if bidx >= vm.heap.array_buffers.len() || !vm.heap.array_buffers[bidx].alive || vm.heap.array_buffers[bidx].detached { return .None }
+    .Some(TypedArrayMeta { kind: ta.kind, length: ta.length, buffer: ta.buffer, byte_offset: ta.byte_offset })
+}
+
+priv fn checked_ta_buf(vm: Vm, uid: Uint8ArrayId, kind: TypedArrayKind, elem_bytes: u64, need_mut: bool) -> Option<(u64, u64, u64)> {
+    let meta = vm.typed_array_meta(uid)?
+    if meta.kind != kind { return .None }
+    let bidx = meta.buffer.raw.to_u64()
+    if (need_mut && vm.heap.array_buffers[bidx].immutable) || meta.byte_offset + meta.length * elem_bytes > vm.heap.array_buffers[bidx].bytes.len() { return .None }
+    .Some((bidx, meta.byte_offset, meta.length))
+}
+
+pub fn Vm.read_f64_typed_array_into(vm: Vm, uid: Uint8ArrayId, mut dst: Vec<f64>) -> bool {
+    let .Some((bidx, off, len)) = checked_ta_buf(vm, uid, .Float64, 8u64, false) else { return false }
+    dst.reserve(len)
+    let bytes: [u8] = vm.heap.array_buffers[bidx].bytes
+    for i in 0u64..len { dst.push(std.f64.from_bits(std.bytes.load_u64_le(bytes, off + i * 8u64))) }
+    true
+}
+
+pub fn Vm.write_f64_typed_array_from(mut vm: Vm, uid: Uint8ArrayId, src: [f64], src_offset: u64) -> bool {
+    let .Some((bidx, off, len)) = checked_ta_buf(vm, uid, .Float64, 8u64, true) else { return false }
+    if src_offset + len > src.len { return false }
+    for i in 0u64..len { vm.heap.array_buffers[bidx].bytes.put_u64_le(off + i * 8u64, std.f64.to_bits(src[src_offset + i])) }
+    true
+}
+
+pub fn Vm.read_u8_typed_array_into(vm: Vm, uid: Uint8ArrayId, mut dst: Vec<u64>) -> bool {
+    let .Some((bidx, off, len)) = checked_ta_buf(vm, uid, .Uint8, 1u64, false) else { return false }
+    dst.reserve(len)
+    let bytes: [u8] = vm.heap.array_buffers[bidx].bytes
+    for i in 0u64..len { dst.push(bytes[off + i].to_u64()) }
+    true
+}
+
+pub fn Vm.write_u8_typed_array_from(mut vm: Vm, uid: Uint8ArrayId, src: [u64], src_offset: u64) -> bool {
+    let .Some((bidx, off, len)) = checked_ta_buf(vm, uid, .Uint8, 1u64, true) else { return false }
+    if src_offset + len > src.len { return false }
+    for i in 0u64..len { vm.heap.array_buffers[bidx].bytes[off + i] = (src[src_offset + i] & 255u64).to_u8() }
+    true
+}
+
+pub fn Vm.read_env_var_nan(vm: Vm, env: EnvId, name: str) -> Option<NanVal> { vm.heap.env_get_nan(env, name) }
+
+pub fn Vm.write_env_var_nan(mut vm: Vm, env: EnvId, name: str, val: NanVal) -> bool {
+    let walk: Option<EnvId> = .Some(env)
+    while walk is .Some(eid) {
+        let eidx = eid.raw.to_u64()
+        if eidx >= vm.heap.envs.len() || !vm.heap.envs[eidx].alive { return false }
+        if vm.heap.envs[eidx].bindings.index_of_str_opt(name) is .Some(slot) {
+            if val.is_gc_ref() { vm.heap.write_barrier_env_nan(eid, val) }
+            let vals = vm.heap.envs[eidx].bindings.values_view_mut(); vals[slot] = val
+            return true
+        }
+        walk = vm.heap.envs[eidx].parent
+    }
+    false
+}
+
+/// Start a steppable Tier-0 Register VM session for `chunk_id`.
+pub fn Vm.start_reg_session(
+    mut vm: Vm,
+    chunk_id: u32,
+    init_args: Vec<Value>,
+    start_env: EnvId,
+    fn_env: EnvId,
+    tier2_call_threshold: u32,
+    tier2_loop_threshold: u32,
+) -> Option<RegSession> {
+    let cid = chunk_id.to_u64()
+    if !ensure_reg_chunk(mut vm, cid) || vm.call_depth >= MAX_CALL_DEPTH { return .None }
+    let cd_guard = call_depth_enter_unchecked(mut vm)
+    bump_chunk_hot_calls(mut vm, cid)
+    let init_regs = vm.reg_chunks[cid].num_regs.to_u64()
+    let regs: Vec<NanVal> = vm.reg_pool.try_pop() ?? Vec.with_capacity(256)
+    regs.clear()
+    ensure_reg_window(mut regs, if init_regs < 256u64 { 256u64 } else { init_regs })
+    init_entry_regs(vm, cid, start_env, init_args, mut regs)
+    let entry_tf = take_next_frame_meta(mut vm, cid, start_env, true)
+    let sb_guard = spread_buf_enter(vm)
+    let frames: Vec<RegFrame> = vm.reg_frame_pool.try_pop() ?? Vec.with_capacity(32)
+    frames.clear()
+    .Some(RegSession {
+        regs: move regs, frames: move frames, handlers: [],
+        st: LiteState {
+            cid, pc: 0u64, op_pc: 0u64, bp: 0u64, ops_len: 0u64,
+            cur_env: start_env, fn_env, result_slot: NAN_UNDEF,
+            ins: vm.instructions, ic_hits: 0u64, loop_backedge_hits: 0u32,
+        },
+        cd_guard: move cd_guard, sb_guard: move sb_guard,
+        tier2_call_threshold, tier2_loop_threshold,
+        skip_osr_key: 0xFFFF_FFFF_FFFF_FFFFu64, entry_tf, finished: false,
+    })
+}
+
+/// Advance a `RegSession` in Tier-0 `exec_reg_lite` until completion or a Tier-2 promotion trigger.
+pub fn Vm.step_reg_session(mut vm: Vm, mut sess: RegSession) -> RegStepEvent fails { Error } {
+    if sess.finished { return .Done(.Undefined) }
+    let max_ins = vm.max_instructions
+    provide { HostBridge.None } {
+        loop {
+            match run_reg_lite_step(mut vm, mut sess.regs, mut sess.frames, mut sess.st, max_ins, sess.tier2_call_threshold, sess.tier2_loop_threshold, sess.skip_osr_key) {
+                .Returned(rv) => { sess.finished = true; return .Done(rv.to_value()) }
+                .FuelExhausted => {
+                    sess.handlers.clear(); reg_unwind_on_throw(mut vm, mut sess.frames); sess.finished = true
+                    fail Error.FuelExhausted
+                }
+                .GrowRegs(need) => grow_reg_window(mut sess.regs, need)
+                .Tier2Call { callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env } => {
+                    return .NeedTier2Call { caller_cid: sess.st.cid, resume_pc: sess.st.pc, caller_bp: sess.st.bp, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env }
+                }
+                .Tier2Loop { header_pc, backedge_pc, exit_pc } => {
+                    if sess.st.cid < vm.reg_chunks.len() { vm.reg_chunks[sess.st.cid].hot_loop_iters = vm.reg_chunks[sess.st.cid].hot_loop_iters.wrapping_add(1u32) }
+                    return .NeedTier2Loop { cid: sess.st.cid, header_pc, backedge_pc, exit_pc, bp: sess.st.bp }
+                }
+                .SlowOp => {
+                    let step_res = try reg_exec_slow_step(mut vm, mut sess.regs, mut sess.frames, mut sess.handlers, mut sess.st, call_depth_saved(sess.cd_guard), sess.entry_tf, sess.tier2_call_threshold == 0u32)
+                    match move step_res {
+                        .Ok(.Some(rv)) => { sess.finished = true; return .Done(rv.to_value()) }
+                        .Ok(.None) => {}
+                        .Err(.VmError(e)) => { sess.finished = true; fail e.clone() }
+                        .Err(.JsThrow(thrown)) => { sess.finished = true; fail Error.Runtime(format_uncaught(vm.heap, thrown)) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn written_mask_bit(mask: [u64], idx: u64) -> bool {
+    let w = idx >> 6u64
+    if w >= mask.len { return false }
+    (mask[w] & (1u64 << (idx & 63u64))) != 0u64
+}
+
+priv fn apply_written_raws_to_frame(mut sess: RegSession, reg_written_mask: [u64], written_raws: [u64]) {
+    for i in 0u64..written_raws.len {
+        if written_mask_bit(reg_written_mask, i) {
+            let slot_i = sess.st.bp + i
+            if slot_i < sess.regs.len() { sess.regs[slot_i] = NanVal.from_raw(written_raws[i]) }
+        }
+    }
+}
+
+pub fn RegSession.complete_tier2_call(mut sess: RegSession, dst_reg: u16, ret_nan: NanVal, reg_written_mask: [u64], written_raws: [u64]) {
+    apply_written_raws_to_frame(mut sess, reg_written_mask, written_raws)
+    sess.regs[sess.st.bp + dst_reg.to_u64()] = ret_nan
+}
+
+priv fn push_session_call_frame(mut vm: Vm, mut sess: RegSession, new_cid: u64, new_pc: u64, new_bp: u64, dst_reg: u16, callee_env: EnvId) {
+    sess.frames.push(RegFrame {
+        cid: sess.st.cid.to_u32(), pc: sess.st.pc.to_u32(), bp: sess.st.bp.to_u32(), dst_reg,
+        cur_env: sess.st.cur_env, fn_env: sess.st.fn_env, result_slot: sess.st.result_slot, prev_realm_raw: 4294967295u32,
+    })
+    vm.call_depth += 1u32
+    sess.st.cid = new_cid; sess.st.pc = new_pc; sess.st.bp = new_bp
+    sess.st.cur_env = callee_env; sess.st.fn_env = callee_env; sess.st.result_slot = NAN_UNDEF
+}
+
+/// Fall back to Tier-0 execution for a `NeedTier2Call` event by pushing a normal `RegFrame`.
+pub fn Vm.fallback_tier2_call(
+    mut vm: Vm,
+    mut sess: RegSession,
+    callee_cid: u64,
+    dst_reg: u16,
+    arg_base: u16,
+    argc: u8,
+    recv_nan: Option<NanVal>,
+    inline_arg0: Option<NanVal>,
+    callee_env: EnvId,
+) {
+    let new_bp = sess.st.bp + vm.reg_chunks[sess.st.cid].num_regs.to_u64()
+    ensure_reg_window(mut sess.regs, new_bp + vm.reg_chunks[callee_cid].num_regs.to_u64())
+    let fn_params = vm.reg_chunks[callee_cid].num_params.to_u64()
+    let copy_n: u64 = if inline_arg0 is .Some(a0) {
+        if fn_params >= 1u64 { sess.regs[new_bp] = a0; 1u64 } else { 0u64 }
+    } else {
+        let n = if argc.to_u64() < fn_params { argc.to_u64() } else { fn_params }
+        let src_base = sess.st.bp + arg_base.to_u64()
+        for i in 0..n { sess.regs[new_bp + i] = sess.regs[src_base + i] }
+        n
+    }
+    for i in copy_n..vm.reg_chunks[callee_cid].num_locals.to_u64() { sess.regs[new_bp + i] = NAN_UNDEF }
+    if vm.reg_chunks[callee_cid].this_slot is .Some(ts) {
+        sess.regs[new_bp + ts.to_u64()] = recv_nan ?? (if vm.reg_chunks[callee_cid].is_strict { NAN_UNDEF } else { NanVal.from_obj(vm.global_obj) })
+    }
+    push_session_call_frame(mut vm, mut sess, callee_cid, 0u64, new_bp, dst_reg, callee_env)
+}
+
+/// Complete a Tier-2 OSR loop by applying only explicitly written frame registers and advancing pc.
+pub fn RegSession.complete_tier2_loop(mut sess: RegSession, exit_pc: u64, reg_written_mask: [u64], written_nan_raws: [u64]) {
+    ensure_reg_window(mut sess.regs, sess.st.bp + written_nan_raws.len)
+    apply_written_raws_to_frame(mut sess, reg_written_mask, written_nan_raws)
+    sess.st.pc = exit_pc
+    sess.st.loop_backedge_hits = 0u32
+}
+
+/// Seamlessly resume Tier-0 Register VM execution at exact bytecode resume_pc after a Tier-2 DEOPT_AT(pc).
+pub fn Vm.resume_reg_frame_at_pc(
+    mut vm: Vm,
+    mut sess: RegSession,
+    resume_cid: u64,
+    resume_pc: u64,
+    base_nan_raws: [u64],
+    reg_written_mask: [u64],
+    written_nan_raws: [u64],
+    callee_env: EnvId,
+    call_dst_reg: Option<u16>,
+    skip_osr_header_pc: Option<u64>,
+) {
+    if call_dst_reg is .Some(dst_reg) {
+        let new_bp = sess.st.bp + vm.reg_chunks[sess.st.cid].num_regs.to_u64()
+        let fn_regs = vm.reg_chunks[resume_cid].num_regs.to_u64()
+        let need_regs = if written_nan_raws.len > fn_regs { written_nan_raws.len }
+            else if base_nan_raws.len > fn_regs { base_nan_raws.len } else { fn_regs }
+        ensure_reg_window(mut sess.regs, new_bp + need_regs)
+        for i in 0u64..need_regs {
+            let raw = if i < base_nan_raws.len { base_nan_raws[i] } else { NAN_UNDEF.raw }
+            sess.regs[new_bp + i] = NanVal.from_raw(raw)
+        }
+        for i in 0u64..written_nan_raws.len {
+            if written_mask_bit(reg_written_mask, i) && new_bp + i < sess.regs.len() {
+                sess.regs[new_bp + i] = NanVal.from_raw(written_nan_raws[i])
+            }
+        }
+        push_session_call_frame(mut vm, mut sess, resume_cid, resume_pc, new_bp, dst_reg, callee_env)
+    } else {
+        ensure_reg_window(mut sess.regs, sess.st.bp + written_nan_raws.len)
+        apply_written_raws_to_frame(mut sess, reg_written_mask, written_nan_raws)
+        sess.st.cid = resume_cid; sess.st.pc = resume_pc
+    }
+    sess.st.loop_backedge_hits = 0u32
+    if skip_osr_header_pc is .Some(hdr) { sess.skip_osr_key = (resume_cid << 32u64) | hdr }
+}
+
+/// Recycle `RegSession` register/frame buffers back to `Vm` pools and restore `call_depth`.
+pub fn Vm.finish_reg_session(mut vm: Vm, move sess: RegSession) {
+    let RegSession { regs, frames, cd_guard, sb_guard, .. } = move sess
+    if !frames.is_empty() { reg_unwind_on_throw(mut vm, mut frames) }
+    spread_buf_leave(move sb_guard, mut vm)
+    call_depth_leave(move cd_guard, mut vm)
+    recycle_reg_buffers(mut vm, move regs, move frames)
+}
+test "RegVM compiles hot benchmark kernels cleanly" {
+    let samples: Vec<(str, str)> = [
+        ("fib", "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); } fib(10);"),
+        ("loop-arith", "let a = 1; let b = 3; let acc = 0; for (let i = 0; i < 100; i++) { a = (a * 1664525 + 1013904223) | 0; b = (b ^ (a >>> 7)) + (i & 31); acc = (acc + (a ^ b)) | 0; } acc;"),
+        ("prop-mono", "function makePt(i) { return { a: i, b: i + 1 }; } function step(o, k) { o.a = o.a + o.b - k; return o.a; } const p = makePt(1); step(p, 2);"),
+        ("proto-hot", "class Vec2 { constructor(x, y) { this.x = x; this.y = y; } add(dx, dy) { this.x += dx; this.y += dy; return this; } } const a = new Vec2(1, 2); a.add(1, -1).x;"),
+        ("churn", "function runChurnTest() { const kept = []; const holder = { ref: null }; let sum = 0; for (let i = 0; i < 10; i++) { const tmp = { a: i, b: i + 1 }; sum += tmp.a; if (i === 5) holder.ref = { tag: \"a\", n: i }; if (i === 7) { const saved = { tag: \"b\", n: i }; kept.push(saved); } } return sum; } runChurnTest();"),
+        ("array-sum", "let total = 0; const arr = []; for (let i = 0; i < 10; i++) arr.push(i); for (let i = 0; i < arr.length; i++) { arr[i] = arr[i] + 1; total += arr[i]; } total;"),
+        ("typedarray", "const fa = new Float64Array(4); const u8 = new Uint8Array(4); for (let i = 0; i < 4; i++) { fa[i] = i * 0.5; u8[i] = i & 255; } fa[2] + u8[2];"),
+        ("map-set", "const m = new Map(); const s = new Set(); for (let i = 0; i < 10; i++) { const k = \"k\" + i; m.set(k, i); s.add(k); if ((i & 7) === 0) { m.delete(k); s.delete(k); } } m.size + s.size;"),
+    ]
+    for (_, src) in samples {
+        let vm = Vm.new()
+        let res = try vm.eval_standalone(src)
+        assert res.is_ok()
+        for ci in 0..vm.chunks.len() {
+            assert ensure_reg_chunk(mut vm, ci)
+        }
+    }
+}
+
+test "RegVM Phase 1A/1B compiles and matches StackVM across try/finally, classes/super, spread, iterators, using, and Annex B" {
+    let cases: Vec<(str, str, str)> = [
+        ("try-catch-finally-return", "let flog = ''; function f(x) { let log = ''; try { log += 't'; if (x === 1) return log + ':r'; if (x === 2) throw new Error('boom'); log += 'n'; } catch (e) { log += 'c:' + e.message; return log; } finally { log += 'f'; flog += x; } return log; } [f(0), f(1), f(2), flog].join('|');", "tnf|t:r|tc:boom|012"),
+        ("try-cross-frame-unwind", "function inner(n) { if (n <= 0) throw 'deep'; return inner(n - 1) + 1; } function outer() { try { return inner(6); } catch (e) { return 'caught:' + e; } } outer();", "caught:deep"),
+        ("try-finally-completion", "let r = 0; try { 42; } finally { r = 1; }", "42"),
+        ("add-return-recursive-block-env", "function rec(n) { if (n <= 0) return 0; { let tag = n; const getTag = () => tag; const sub = rec(n - 1); return sub + getTag(); } } rec(5);", "15"),
+        ("try-spread-unwind", "function boom() { throw 's'; } function sum(...xs) { return xs.reduce((a, b) => a + b, 0); } let out = ''; try { sum(1, 2, boom(), 4); } catch (e) { out += e; } out + ':' + sum(...[10, 20], 30);", "s:60"),
+        ("nullish-and-optional", "const o = { a: { m(x) { return x * 2; } }, z: null }; [o?.a?.m?.(5), o?.z?.m?.(5), o?.z ?? 'fb', (o.z ??= 9), o.z].map(String).join(',');", "10,undefined,fb,9,9"),
+        ("pow-in-instanceof-delete-typeof", "class Box { #v = 7; has(x) { return #v in x; } } const b = new Box(); const d = { a: 1, b: 2 }; const delOk = delete d.a; let n = 3; const post = n++; [2 ** 10, b instanceof Box, b.has(b), b.has({}), delOk, 'a' in d, typeof undeclaredXYZ, post, n].map(String).join(',');", "1024,true,true,false,true,false,undefined,3,4"),
+        ("literals-accessors-spread-rest", "const k = 'dyn'; const o = { x: 1, get v() { return this.x * 3; }, set v(n) { this.x = n; }, get [k]() { return this.x + 1; }, ...{ y: 2, z: 3 } }; o.v = 4; const { x, ...rest } = o; const [h, ...tail] = [10, ...[20, 30]]; [o.v, o.dyn, x, rest.y + rest.z, h, tail.join('-')].join('|');", "12|5|4|5|10|20-30"),
+        ("class-extends-super-fields", "class Base { static s = 10; baseProp = 2; constructor(v) { this.v = v; } greet(a, b) { return this.v + a + b; } get tag() { return 'B'; } } class Sub extends Base { #priv = 5; subProp = this.baseProp + 1; constructor(v) { super(v * 2); } greet(...xs) { return super.greet(...xs) + this.#priv + this.subProp; } get tag() { return super.tag + 'S'; } static getS() { return super.s + 1; } } const s = new Sub(4); [s.greet(1, 2), s.tag, Sub.getS()].join(':');", "19:BS:11"),
+        ("for-of-and-for-in-iter-close", "let closed = 0; const it = { [Symbol.iterator]() { let i = 0; return { next() { i++; return i <= 5 ? { value: i, done: false } : { done: true }; }, return() { closed++; return { done: true }; } }; } }; let sum = 0; for (const x of it) { sum += x; if (x === 3) break; } try { for (const x of it) { if (x === 2) throw 'stop'; } } catch (_) {} const [a, b, ...rest] = [7, 8, 9, 10]; const ks = []; const obj = { p: 1, q: 2 }; for (const k in obj) { if (k === 'p') delete obj.q; ks.push(k); } [sum, closed, a + b + rest.length, ks.join(',')].join('|');", "6|2|17|p"),
+        ("using-sync-dispose", "const log = []; { using a = { [Symbol.dispose]() { log.push('a'); } }; using b = { [Symbol.dispose]() { log.push('b'); } }; log.push('body'); } let sup = ''; try { using c = { [Symbol.dispose]() { throw new Error('d1'); } }; throw new Error('body'); } catch (e) { sup = e.name + ':' + e.error.message + ':' + e.suppressed.message; } log.join(',') + '|' + sup;", "body,b,a|SuppressedError:d1:body"),
+        ("default-param-varenv-and-annex-b", "function f(a = 1, b = () => a) { var a = 2; return b() + a; } var g = 0; { function g() { return 9; } } function h() { try { throw 4; } catch (e) { var c = e + 1; } return c; } [f(), g(), h()].join(',');", "3,9,5"),
+    ]
+
+    for (label, src, expected) in cases {
+        // 1. Run with RegVM enabled and verify EVERY chunk compiles to RegVM.
+        let vm_reg = Vm.new()
+        let cid_reg_res = try compile_source(src, mut vm_reg.ast, mut vm_reg.chunks, mut vm_reg.heap)
+        let .Ok(cid_reg) = move cid_reg_res else {
+            assert "$label:compile_reg" == "ok"
+            return
+        }
+        let reg_gle = vm_reg.global_lex_env
+        let reg_ge = vm_reg.global_env
+        let reg_res = provide { HostBridge.None } {
+            try run_chunk(mut vm_reg, cid_reg, reg_gle, reg_ge)
+        }
+        let reg_str = match move reg_res {
+            .Ok(v) => v.to_display(vm_reg.heap)
+            .Err(.VmError(e)) => {
+                let m = e.message()
+                "VMERR:$m"
+            }
+            .Err(.JsThrow(thrown)) => {
+                let m = format_uncaught(vm_reg.heap, thrown)
+                "THROW:$m"
+            }
+        }
+        assert "$label:$reg_str" == "$label:$expected"
+        for ci in 0..vm_reg.chunks.len() {
+            let compiled = ensure_reg_chunk(mut vm_reg, ci)
+            assert "$label:$ci:$compiled" == "$label:$ci:true"
+        }
+
+        // 2. Run identical source with StackVM forced and assert exact parity.
+        let vm_st = Vm.new()
+        let cid_st_res = try compile_source(src, mut vm_st.ast, mut vm_st.chunks, mut vm_st.heap)
+        let .Ok(cid_st) = move cid_st_res else {
+            assert "$label:compile_stack" == "ok"
+            return
+        }
+        while vm_st.reg_chunks.len() < vm_st.chunks.len() {
+            vm_st.reg_chunks.push(RegChunk {})
+            vm_st.reg_compiled.push(2u8)
+            vm_st.chunk_hot_calls.push(0u32)
+            vm_st.chunk_tier2_ids.push(TIER2_INELIGIBLE)
+        }
+        let st_gle = vm_st.global_lex_env
+        let st_ge = vm_st.global_env
+        let st_res = provide { HostBridge.None } {
+            try run_chunk(mut vm_st, cid_st, st_gle, st_ge)
+        }
+        let st_str = match move st_res {
+            .Ok(v) => v.to_display(vm_st.heap)
+            .Err(.VmError(e)) => {
+                let m = e.message()
+                "VMERR:$m"
+            }
+            .Err(.JsThrow(thrown)) => {
+                let m = format_uncaught(vm_st.heap, thrown)
+                "THROW:$m"
+            }
+        }
+        assert "$label:$reg_str" == "$label:$st_str"
+    }
+}
+
+test "RegVM Phase 1A/1B compiles direct >250-arg call via PushArgsRangeR and falls back cleanly for async/generator/with/eval" {
+    // 1. Direct static call with 260 positional arguments (triggers argc > 250 PushArgsRangeR path).
+    let buf = std.bytes.Bytes.with_capacity(2048)
+    buf.push_str("function sum260() { let s = 0; for (let i = 0; i < arguments.length; i++) s += arguments[i]; return s; } sum260(")
+    for i in 0..260 {
+        if i > 0 { buf.push_byte(44u8) }
+        buf.push_str("$i")
+    }
+    buf.push_str(");")
+    let big_src = buf.to_str() ?? ""
+    let vm_big = Vm.new()
+    let big_res = try vm_big.eval_standalone(big_src)
+    let .Ok(v_big) = move big_res else {
+        assert "sum260:eval" == "ok"
+        return
+    }
+    assert v_big.to_display(vm_big.heap) == "33670"
+    for ci in 0..vm_big.chunks.len() {
+        assert ensure_reg_chunk(mut vm_big, ci)
+    }
+
+    // 2. Chunks using async / generator / with / direct eval cleanly decline RegVM and run on StackVM.
+    let fallbacks: Vec<(str, str)> = [
+        ("async", "async function af() { return await 7; } typeof af;"),
+        ("generator", "function* gf() { yield 1; yield 2; } [...gf()].join(',');"),
+        ("with", "const o = { a: 41 }; let r = 0; with (o) { r = a + 1; } r;"),
+        ("direct-eval", "function ev(s) { let x = 10; return eval(s); } ev('x + 5');"),
+    ]
+    for (label, src) in fallbacks {
+        let vm = Vm.new()
+        let ev_res = try vm.eval_standalone(src)
+        let .Ok(v) = move ev_res else {
+            assert "$label:eval" == "ok"
+            return
+        }
+        let any_declined = false
+        for ci in 0..vm.chunks.len() {
+            if !ensure_reg_chunk(mut vm, ci) {
+                any_declined = true
+            }
+        }
+        assert "$label:$any_declined" == "$label:true"
+        assert !v.to_display(vm.heap).is_empty()
+    }
+}
+

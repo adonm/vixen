@@ -1,0 +1,401 @@
+namespace sandbox_ipc
+
+priv fn mk_seq_payload(seq: u64, len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    for j in 0..len { out.push(((seq + j * 13) & 0xFF).to_u8()) }
+    out
+}
+
+test "IpcRingBuffer roundtrips frames with CRC32C and FNV1a64 and handles wrap-around" {
+    for mode in [ChecksumMode.Crc32c, ChecksumMode.Fnv1a64] {
+        let ring = IpcRingBuffer.with_exact_capacity(256, mode)?
+        assert ring.capacity() == 256 && ring.is_empty()
+        let scratch = std.bytes.Bytes.with_capacity(128)
+        for seq in 0..300 {
+            let plen = (seq % 47) + 1
+            let payload = mk_seq_payload(seq, plen)
+            ring.push_frame((seq & 7).to_u8(), seq, payload.view_of())?
+            scratch.clear()
+            let .Some(meta) = ring.pop_frame_into(mut scratch)? else { assert false; return }
+            assert meta.msg_kind == (seq & 7).to_u8() && meta.seq == seq && meta.payload_len == plen && meta.checksum_mode == mode
+            assert scratch.view_of() == payload.view_of()
+        }
+        assert ring.is_empty() && ring.frames_pushed() == 300 && ring.frames_popped() == 300
+    }
+}
+
+test "IpcRingBuffer enforces WouldBlock backpressure and atomic/partial batching" {
+    let ring = IpcRingBuffer.with_exact_capacity(64, .Crc32c)?
+    let payload: Vec<u8> = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8, 90u8, 100u8]
+    for seq in 1..4u64 { ring.push_frame(1u8, seq, payload.view_of())? }
+    assert ring.used_bytes() == 57 && ring.free_bytes() == 7
+    assert (try ring.push_frame(1u8, 4, payload.view_of())) is .Err(.WouldBlock)
+    assert ring.used_bytes() == 57 && ring.frames_pushed() == 3
+
+    let batch2 = ring.pop_batch(2)?
+    assert batch2.len() == 2 && batch2[0].seq == 1 && batch2[1].seq == 2 && ring.used_bytes() == 19
+
+    let too_big: Vec<RingFrame> = [
+        RingFrame { msg_kind: 2u8, seq: 10, payload: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8] },
+        RingFrame { msg_kind: 2u8, seq: 11, payload: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8] },
+        RingFrame { msg_kind: 2u8, seq: 12, payload: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8] },
+    ]
+    assert (try ring.push_batch_atomic(too_big.view_of())) is .Err(.WouldBlock) && ring.used_bytes() == 19
+    assert ring.push_batch(too_big.view_of())? == 2 && ring.used_bytes() == 57
+    let rem = ring.pop_batch(10)?
+    assert rem.len() == 3 && rem[0].seq == 3 && rem[1].seq == 10 && rem[2].seq == 11 && ring.is_empty()
+}
+
+test "IpcRingBuffer and wire batch codec reject bit-flips, bad magic, and truncated payloads" {
+    // 1-3. Ring payload CRC32C bit-flip, FNV1a64 trailer bit-flip, and header magic corruption.
+    let ring = IpcRingBuffer.with_exact_capacity(128, .Crc32c)?
+    ring.push_frame(3u8, 42, std.bytes.of_str("hello-ring").view_of())?
+    ring.corrupt_byte_at(6, 0x01u8)
+    assert (try ring.pop_frame()) is .Err(.ChecksumMismatch { .. })
+
+    let ring_fnv = IpcRingBuffer.with_exact_capacity(128, .Fnv1a64)?
+    ring_fnv.push_frame(4u8, 99, std.bytes.of_str("hello-fnv").view_of())?
+    ring_fnv.corrupt_byte_at(ring_fnv.used_bytes() - 1, 0x80u8)
+    assert (try ring_fnv.pop_frame()) is .Err(.ChecksumMismatch { .. })
+
+    let ring_magic = IpcRingBuffer.with_exact_capacity(128, .Crc32c)?
+    ring_magic.push_frame(1u8, 1, [7u8, 8u8])?
+    ring_magic.corrupt_byte_at(0, 0xFFu8)
+    assert (try ring_magic.pop_frame()) is .Err(.CorruptFrame(_))
+
+    // 4. Wire batch codec roundtrip + corruption/truncation + invalid capacities.
+    let frames: Vec<RingFrame> = [
+        RingFrame { msg_kind: 1u8, seq: 0, payload: std.bytes.of_str("alpha") },
+        RingFrame { msg_kind: 2u8, seq: 1, payload: std.bytes.of_str("beta-payload") },
+        RingFrame { msg_kind: 3u8, seq: 2, payload: [] },
+    ]
+    let wire_crc = encode_batch_wire(frames.view_of(), .Crc32c)?
+    let wire_fnv = encode_batch_wire(frames.view_of(), .Fnv1a64)?
+    assert decode_batch_wire(wire_crc.view_of())? == frames && decode_batch_wire(wire_fnv.view_of())? == frames
+    wire_crc[10] = wire_crc[10] ^ 0x40u8
+    assert (try decode_batch_wire(wire_crc.view_of())) is .Err(.ChecksumMismatch { .. })
+    let trunc = wire_fnv.slice(0, wire_fnv.len() - 3)
+    assert (try decode_batch_wire(trunc.view_of())).is_err()
+    for bad_cap in [100u64, 32u64] {
+        assert (try IpcRingBuffer.with_exact_capacity(bad_cap, .Crc32c)) is .Err(.InvalidCapacity(c)) && c == bad_cap
+    }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct TestKv { key: str = "", value: str = "" }
+
+@derive(Eq, Show, std.Json)
+priv enum TestRpcMsg {
+    Ping { id: u64 }
+    Request { id: u64, target: str, method: str, headers: Vec<TestKv>, body: str, origin: str }
+}
+
+test "IpcRingBuffer typed JSON roundtrip works for generic RPC payloads" {
+    let ring = IpcRingBuffer.new(4096, .Crc32c)
+    let msgs: Vec<(u8, u64, TestRpcMsg)> = [
+        (0u8, 1000u64, TestRpcMsg.Ping { id: 1 }),
+        (1u8, 1001u64, TestRpcMsg.Request {
+            id: 77, target: "https://example.com/data", method: "POST"
+            headers: [TestKv { key: "Content-Type", value: "application/json" }]
+            body: "{\"ok\":true}", origin: "https://example.com"
+        }),
+    ]
+    for (k, s, m) in msgs {
+        ring.push_json(k, s, m)?
+        let .Some((dk, ds, dm)) = ring.pop_json<TestRpcMsg>()? else { assert false; return }
+        assert dk == k && ds == s && dm == m
+    }
+}
+
+test "OriginCapToken blocks forgery, privilege escalation, origin spoofing, PID mismatch, and expiry" {
+    let auth = CapAuthority.from_seed(std.bytes.of_str("coordinator-master-secret-2026").view_of())
+    let attacker_auth = CapAuthority.from_seed(std.bytes.of_str("attacker-guessed-secret").view_of())
+    let origin = "https://bank.example:443"
+    let token = auth.mint(origin, 4242u32, CAP_STORAGE | CAP_NAV, 10_000, 60_000, 9001)
+
+    auth.verify(token, origin, CAP_STORAGE, 25_000)?
+    auth.verify(token, origin, CAP_STORAGE | CAP_NAV, 60_000)?
+    auth.verify_with_pid(token, origin, 4242u32, CAP_NAV, 10_000)?
+
+    assert (try auth.verify(token, origin, CAP_AUTOMATION, 25_000)) is .Err(.PermissionDenied { required: 4u32, granted: 3u32 })
+    assert (try auth.verify(token, "https://other.example:443", CAP_STORAGE, 25_000)) is .Err(.OriginMismatch { .. })
+    assert (try auth.verify_with_pid(token, origin, 9999u32, CAP_STORAGE, 25_000)) is .Err(.PidMismatch { expected: 9999u32, actual: 4242u32 })
+    assert (try auth.verify(token, origin, CAP_STORAGE, 60_001)) is .Err(.TokenExpired { .. })
+    assert (try auth.verify(token, origin, CAP_STORAGE, 9_999)) is .Err(.TokenExpired { .. })
+
+    // Tampered perms, origin, MAC byte, and attacker-minted token all fail MAC check.
+    let escalated = token.clone(); escalated.perms = CAP_ALL
+    let forged_origin = token.clone(); forged_origin.origin = "https://victim.example:443"
+    let flipped = token.clone(); flipped.mac[0] = flipped.mac[0] ^ 0x01u8
+    let attacker_tok = attacker_auth.mint(origin, 4242u32, CAP_ALL, 10_000, 60_000, 9001)
+    assert (try auth.verify(escalated, origin, CAP_AUTOMATION, 25_000)) is .Err(.InvalidCapToken(_))
+    assert (try auth.verify(forged_origin, "https://victim.example:443", CAP_STORAGE, 25_000)) is .Err(.InvalidCapToken(_))
+    assert (try auth.verify(flipped, origin, CAP_STORAGE, 25_000)) is .Err(.InvalidCapToken(_))
+    assert (try auth.verify(attacker_tok, origin, CAP_STORAGE, 25_000)) is .Err(.InvalidCapToken(_))
+
+    // Authorized ring dispatch enforces token verification before returning payload.
+    let ring = IpcRingBuffer.new(2048, .Crc32c)
+    ring.push_authorized(token, 5u8, 1, std.bytes.of_str("idb.put(k,v)").view_of())?
+    let .Some(af) = ring.pop_authorized_for_pid(auth, origin, 4242u32, CAP_STORAGE, 25_000)? else { assert false; return }
+    assert af.msg_kind == 5u8 && af.seq == 1 && af.payload == std.bytes.of_str("idb.put(k,v)")
+    ring.push_authorized(attacker_tok, 5u8, 2, std.bytes.of_str("steal()").view_of())?
+    assert (try ring.pop_authorized(auth, origin, CAP_STORAGE, 25_000)) is .Err(.InvalidCapToken(_))
+}
+
+test "verify ring buffer batch wrap-around and cap token non-forgery property" {
+    verify.property(name: "ipc_ring_wrap_and_cap", seed: 2026, trials: 150) { mut t =>
+        let mode = if t.bool() { ChecksumMode.Crc32c } else { ChecksumMode.Fnv1a64 }
+        let ring = IpcRingBuffer.new(512, mode)
+        let n = t.uint_span(1, 20)
+        let sent: Vec<RingFrame> = Vec.with_capacity(n)
+        for i in 0..n {
+            let frame = RingFrame { msg_kind: t.uint_span(0, 255).to_u8(), seq: i, payload: t.bytes(48) }
+            if ring.free_bytes() < 96 {
+                let drained = (try ring.pop_batch(8)).ok() ?? []
+                if drained.is_empty() { return false }
+            }
+            if (try ring.push_frame(frame.msg_kind, frame.seq, frame.payload.view_of())).is_err() { return false }
+            sent.push(move frame)
+        }
+        let _ = (try ring.pop_batch(n)).ok() ?? []
+        if !ring.is_empty() || ring.frames_pushed() != ring.frames_popped() { return false }
+        let .Ok(wire) = try encode_batch_wire(sent.view_of(), mode) else { return false }
+        let .Ok(dec) = try decode_batch_wire(wire.view_of()) else { return false }
+        dec == sent
+    }
+}
+
+test "LEB128 varints roundtrip boundaries and report truncation overflow and corruption" {
+    let values: [u64; 10] = [
+        0u64, 1u64, 127u64, 128u64, 16383u64, 16384u64,
+        (1u64 << 63u64) - 1u64, 1u64 << 63u64, std.u64.MAX - 1u64, std.u64.MAX,
+    ]
+    for v in values {
+        let out = std.bytes.Bytes.with_capacity(16u64)
+        encode_varint_u64(mut out, v)
+        let n = out.len()
+        assert n == varint_encoded_len(v) && n >= 1u64 && n <= 10u64
+        let (dec, end) = decode_varint_u64(out.view_of(), 0u64)?
+        assert dec == v && end == n
+        let padded = std.bytes.Bytes.with_capacity(24u64)
+        padded.push_bytes([0xAAu8, 0xBBu8])
+        padded.push_bytes(out.view_of())
+        let (dec2, end2) = decode_varint_u64(padded.view_of(), 2u64)?
+        assert dec2 == v && end2 == 2u64 + n
+        if n > 1u64 {
+            let prefix = out.view_of()[0..(n - 1u64)]
+            assert (try decode_varint_u64(prefix, 0u64)) is .Err(.CorruptFrame(_))
+        }
+    }
+    let overlong: [u8; 2] = [0x80u8, 0x00u8]
+    let (z, zn) = decode_varint_u64(overlong, 0u64)?
+    assert z == 0u64 && zn == 2u64
+    let hi10: [u8; 10] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x01u8]
+    let (hi, hn) = decode_varint_u64(hi10, 0u64)?
+    assert hi == (1u64 << 63u64) && hn == 10u64
+    let overflow: [u8; 10] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x02u8]
+    assert (try decode_varint_u64(overflow, 0u64)) is .Err(.CorruptFrame("varint overflow"))
+    let cont: [u8; 10] = [0x80u8; 10]
+    assert (try decode_varint_u64(cont, 0u64)) is .Err(.CorruptFrame("varint overflow"))
+    let empty: [u8; 0] = []
+    assert (try decode_varint_u64(empty, 0u64)) is .Err(.CorruptFrame("truncated varint"))
+    assert (try decode_varint_u64([0x01u8, 0x02u8], 3u64)) is .Err(.CorruptFrame("truncated varint"))
+    let single = std.bytes.Bytes.with_capacity(16u64)
+    single.push_byte(0x7Fu8)
+    let (sv, sn) = decode_varint_u64(single.view_of(), 0u64)?
+    assert sv == 127u64 && sn == 1u64
+
+    // Corrupting a ring frame's seq varint is rejected without panicking.
+    let ring = IpcRingBuffer.with_exact_capacity(128u64, .Crc32c)?
+    ring.push_frame(1u8, 300u64, std.bytes.of_str("varint").view_of())?
+    ring.corrupt_byte_at(3u64, 0x80u8)
+    assert (try ring.pop_frame()).is_err()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_ring_frame_wire_size(seq: u64, plen: u64, mode: ChecksumMode) -> u64 {
+    ring_frame_wire_size(seq, plen, mode)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_varint_encoded_len(v: u64) -> u64 { varint_encoded_len(v) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_varint_encode(mut out: std.bytes.Bytes, v: u64) -> u64 {
+    let before = out.len()
+    encode_varint_u64(mut out, v)
+    out.len() - before
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_varint_decode(src: [u8], off: u64) -> (u64, u64) fails { RingError } {
+    decode_varint_u64(src, off)?
+}
+
+test "budget pure ring wire size and varint helpers allocate zero heap" {
+    assert budget_ring_frame_wire_size(42u64, 10u64, .Crc32c) == ring_frame_wire_size(42u64, 10u64, .Crc32c)
+    assert budget_ring_frame_wire_size(std.u64.MAX, 1_048_576u64, .Fnv1a64) == ring_frame_wire_size(std.u64.MAX, 1_048_576u64, .Fnv1a64)
+    let encoded = std.bytes.Bytes.with_capacity(32u64)
+    let n = budget_varint_encode(mut encoded, std.u64.MAX)
+    assert n == budget_varint_encoded_len(std.u64.MAX) && n == 10u64
+    let (v, end) = budget_varint_decode(encoded.view_of(), 0u64)?
+    assert v == std.u64.MAX && end == 10u64
+}
+
+pub fn bench_ipc_ring_batch_10k(mut b: std.perf.Bencher) -> u64 {
+    let ring = IpcRingBuffer.new(65536, .Crc32c)
+    let payload = std.bytes.of_str("{\"op\":\"idb_put\",\"k\":\"item:42\",\"v\":\"payload-bytes-0123456789\"}")
+    let payload_view = payload.view_of()
+    let scratch = std.bytes.Bytes.with_capacity(128)
+    let acc: u64 = 0
+    while b.step() {
+        let seq: u64 = 0
+        while seq < 10_000 {
+            let batch_end = std.num.min(seq + 128, 10_000)
+            for s in seq..batch_end {
+                let .Ok(_) = try ring.push_frame(1u8, s, payload_view) else { return 0 }
+            }
+            for _ in seq..batch_end {
+                scratch.clear()
+                let .Ok(.Some(meta)) = try ring.pop_frame_into(mut scratch) else { return 0 }
+                acc = acc.wrapping_add(meta.payload_len)
+            }
+            seq = batch_end
+        }
+    }
+    acc
+}
+
+priv fn make_ring_wire(mode: ChecksumMode, kind: u8, seq: u64, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64 + payload.len())
+    out.push_byte(0xF1u8)
+    out.push_byte(if mode == .Crc32c { 0u8 } else { 1u8 })
+    out.push_byte(kind)
+    encode_varint_u64(mut out, seq)
+    encode_varint_u64(mut out, payload.len())
+    out.push_bytes(payload)
+    let body = std.slice.to_vec(out.view_of())
+    match mode {
+        .Crc32c => out.push_u32_le(std.hash.crc32c(body.view_of()))
+        .Fnv1a64 => out.push_u64_le(std.hash.fnv1a(body.view_of()))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn encode_token_vec(token: OriginCapToken) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    encode_cap_token_into(token, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "IpcRingBuffer pop_authorized verifies before committing ring head" {
+    let auth = CapAuthority.from_seed(std.bytes.of_str("ring-pop-verify-secret").view_of())
+    let attacker = CapAuthority.from_seed(std.bytes.of_str("ring-pop-attacker-secret").view_of())
+    let origin = "https://pop-verify.example:443"
+    let ring = IpcRingBuffer.new(2048u64, .Crc32c)
+
+    let bad_tok = attacker.mint(origin, 4242u32, CAP_STORAGE, 1000u64, 9000u64, 11u64)
+    ring.push_authorized(bad_tok, 3u8, 41u64, std.bytes.of_str("forged").view_of())?
+    let used = ring.used_bytes()
+    let pushed = ring.frames_pushed()
+    let popped = ring.frames_popped()
+    assert (try ring.pop_authorized(auth, origin, CAP_STORAGE, 2000u64)) is .Err(.InvalidCapToken(_))
+    assert ring.used_bytes() == used && ring.frames_pushed() == pushed && ring.frames_popped() == popped
+    let .Some(raw_bad) = ring.pop_frame()? else { assert false; return }
+    assert raw_bad.msg_kind == 3u8 && raw_bad.seq == 41u64 && raw_bad.payload.len() > 6u64 && ring.is_empty()
+    assert raw_bad.payload.view_of()[(raw_bad.payload.len() - 6u64)..raw_bad.payload.len()] == b"forged"
+
+    let good_tok = auth.mint(origin, 4242u32, CAP_STORAGE, 1000u64, 9000u64, 12u64)
+    ring.push_authorized(good_tok, 4u8, 42u64, std.bytes.of_str("scoped").view_of())?
+    let used2 = ring.used_bytes()
+    assert (try ring.pop_authorized(auth, origin, CAP_STORAGE, 9001u64)) is .Err(.TokenExpired { .. })
+    assert ring.used_bytes() == used2 && !ring.is_empty()
+    assert (try ring.pop_authorized_for_pid(auth, origin, 4243u32, CAP_STORAGE, 2000u64)) is .Err(.PidMismatch { .. })
+    assert ring.used_bytes() == used2
+    assert (try ring.pop_authorized(auth, "https://other-pop.example:443", CAP_STORAGE, 2000u64)) is .Err(.OriginMismatch { .. })
+    assert ring.used_bytes() == used2
+    let .Some(af) = ring.pop_authorized_for_pid(auth, origin, 4242u32, CAP_STORAGE, 2000u64)? else { assert false; return }
+    assert af.msg_kind == 4u8 && af.seq == 42u64 && af.payload == std.bytes.of_str("scoped") && ring.is_empty()
+}
+
+test "FrameHeader and RingFrame parse validated wire frames and reject malformed bytes" {
+    let payload = std.bytes.of_str("parse-once-frame")
+    for mode in [ChecksumMode.Crc32c, ChecksumMode.Fnv1a64] {
+        let wire = make_ring_wire(mode, 19u8, 300u64, payload.view_of())
+        let (hdr, payload_off) = FrameHeader.parse(wire.view_of(), 0u64)?
+        assert hdr.msg_kind == 19u8 && hdr.seq == 300u64 && hdr.payload_len == payload.len()
+        assert hdr.checksum_mode == mode && hdr.header_len() == payload_off && hdr.total_len() == wire.len()
+        assert hdr.payload_offset(0u64) == payload_off
+        let (frame, next) = RingFrame.parse(wire.view_of(), 0u64)?
+        assert frame.msg_kind == 19u8 && frame.seq == 300u64 && frame.payload.view_of() == payload.view_of()
+        assert next == wire.len()
+
+        let body_len = wire.len() - mode.trailer_len()
+        let truncated = wire.view_of()[0..(wire.len() - 1u64)]
+        assert (try RingFrame.parse(truncated, 0u64)) is .Err(.CorruptFrame(_))
+        assert (try FrameHeader.parse([], 0u64)) is .Err(.CorruptFrame(_))
+        assert (try FrameHeader.parse(wire.view_of(), wire.len())) is .Err(.CorruptFrame(_))
+
+        let bad_magic = std.slice.to_vec(wire.view_of()); bad_magic[0] = bad_magic[0] ^ 0x01u8
+        assert (try FrameHeader.parse(bad_magic.view_of(), 0u64)) is .Err(.CorruptFrame(_))
+        let bad_flags = std.slice.to_vec(wire.view_of()); bad_flags[1] = 0x02u8
+        assert (try FrameHeader.parse(bad_flags.view_of(), 0u64)) is .Err(.CorruptFrame(_))
+        let bad_sum = std.slice.to_vec(wire.view_of()); bad_sum[body_len - 1u64] = bad_sum[body_len - 1u64] ^ 0x01u8
+        assert (try RingFrame.parse(bad_sum.view_of(), 0u64)) is .Err(.ChecksumMismatch { .. })
+    }
+    let padded = std.bytes.Bytes.with_capacity(64u64)
+    padded.push_bytes([0xAAu8, 0xBBu8, 0xCCu8])
+    padded.push_bytes(make_ring_wire(.Crc32c, 7u8, 9u64, std.bytes.of_str("offset").view_of()).view_of())
+    let (off_frame, off_next) = RingFrame.parse(padded.view_of(), 3u64)?
+    assert off_frame.msg_kind == 7u8 && off_frame.seq == 9u64 && off_frame.payload == std.bytes.of_str("offset") && off_next == padded.len()
+}
+
+test "OriginCapToken.parse_at validates mint window permissions origin and UTF-8" {
+    let auth = CapAuthority.from_seed(std.bytes.of_str("ring-cap-parse-secret").view_of())
+    let origin = "https://cap-parse.example:443"
+    let pid = 5151u32
+    let tok = auth.try_mint(origin, pid, CAP_STORAGE | CAP_NAV, 1000u64, 9000u64, 77u64)?
+    tok.validate()?
+    let wire = encode_token_vec(tok)
+    let (dec, next) = OriginCapToken.parse_at(wire.view_of(), 0u64)?
+    assert dec == tok && next == wire.len()
+    let (dec2, next2) = decode_cap_token_at(wire.view_of(), 0u64)?
+    assert dec2 == tok && next2 == wire.len()
+
+    assert (try auth.try_mint("", pid, CAP_STORAGE, 1000u64, 9000u64, 1u64)) is .Err(.InvalidCapToken(_))
+    assert (try auth.try_mint("https://*.example:443", pid, CAP_STORAGE, 1000u64, 9000u64, 1u64)) is .Err(.InvalidCapToken(_))
+    assert (try auth.try_mint(origin, pid, CAP_STORAGE | 8u32, 1000u64, 9000u64, 1u64)) is .Err(.InvalidCapToken(_))
+    assert (try auth.try_mint(origin, 0u32, CAP_STORAGE, 1000u64, 9000u64, 1u64)) is .Err(.InvalidCapToken(_))
+    assert (try auth.try_mint(origin, pid, CAP_STORAGE, 9000u64, 1000u64, 1u64)) is .Err(.InvalidCapToken(_))
+    assert (try auth.try_mint(origin, pid, CAP_STORAGE, 1000u64, 1000u64, 1u64)) is .Err(.InvalidCapToken(_))
+
+    let legacy_bad: [OriginCapToken; 4] = [
+        auth.mint("", pid, CAP_STORAGE, 1000u64, 9000u64, 1u64),
+        auth.mint(origin, pid, CAP_ALL | 8u32, 1000u64, 9000u64, 1u64),
+        auth.mint(origin, pid, CAP_STORAGE, 9000u64, 1000u64, 1u64),
+        auth.mint(origin, 0u32, CAP_STORAGE, 1000u64, 9000u64, 1u64),
+    ]
+    for bad in legacy_bad {
+        assert (try bad.validate()) is .Err(.InvalidCapToken(_))
+        let bad_wire = encode_token_vec(bad)
+        assert (try OriginCapToken.parse_at(bad_wire.view_of(), 0u64)) is .Err(.InvalidCapToken(_))
+        assert (try auth.verify(bad, origin, CAP_STORAGE, 2000u64)) is .Err(.InvalidCapToken(_))
+    }
+
+    let expired = auth.try_mint(origin, pid, CAP_STORAGE, 1000u64, 1500u64, 78u64)?
+    let exp_wire = encode_token_vec(expired)
+    let (exp_dec, _) = OriginCapToken.parse_at(exp_wire.view_of(), 0u64)?
+    assert (try auth.verify(exp_dec, origin, CAP_STORAGE, 2000u64)) is .Err(.TokenExpired { .. })
+    assert (try auth.verify(exp_dec, origin, CAP_STORAGE, 500u64)) is .Err(.TokenExpired { .. })
+    assert (try auth.verify(exp_dec, origin, CAP_STORAGE, 1500u64)).is_ok()
+
+    let bad_utf8: [u8; 6] = [0xC7u8, 0x01u8, 0xFFu8, 0u8, 0u8, 0u8]
+    assert (try OriginCapToken.parse_at(bad_utf8, 0u64)) is .Err(.InvalidCapToken(_))
+    assert (try OriginCapToken.parse_at(wire.view_of()[0..20u64], 0u64)) is .Err(.InvalidCapToken(_))
+    let tok_wire = encode_token_vec(tok)
+    let padded = std.bytes.Bytes.with_capacity(160u64)
+    padded.push_bytes([1u8, 2u8, 3u8])
+    padded.push_bytes(tok_wire.view_of())
+    let (off_tok, off_end) = OriginCapToken.parse_at(padded.view_of(), 3u64)?
+    assert off_tok == tok && off_end == 3u64 + wire.len()
+}

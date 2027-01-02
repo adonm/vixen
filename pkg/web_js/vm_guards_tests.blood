@@ -1,0 +1,117 @@
+namespace web_js
+
+priv fn assert_vm_clean(vm: Vm) {
+    assert vm.call_depth == 0u32 && vm.trace_frames.is_empty() && vm.spread_buf.is_empty()
+    assert vm.current_priv_env.is_none() && vm.current_realm_global.is_none()
+}
+
+priv fn assert_eval_err_priv_none(mut vm: Vm, src: str) {
+    assert (try vm.eval_standalone(src)).is_err()
+    assert vm.current_priv_env.is_none()
+}
+
+test "linear guards: call_depth, trace_frames, spread_buf, and pools recover on throw, stack overflow, and fuel exhaustion" {
+    let vm = Vm.new()
+    assert (try vm.eval_standalone("function inner() { throw new Error('boom'); } function outer() { return inner(); } outer();")).is_err()
+    assert_vm_clean(vm); assert !vm.reg_pool.is_empty() && !vm.reg_frame_pool.is_empty()
+
+    assert (try vm.eval_standalone("function* g() { yield 1; throw new Error('gen boom'); } const it = g(); it.next(); it.next();")).is_err()
+    assert_vm_clean(vm); assert !vm.stack_pool.is_empty() && !vm.frame_pool.is_empty()
+
+    assert (try vm.eval_standalone("JSON.parse('{bad');")).is_err()
+    assert vm.call_depth == 0u32 && vm.trace_frames.is_empty()
+
+    assert (try vm.eval_standalone("function rec(n) { return rec(n + 1); } rec(0);")).is_err()
+    assert_vm_clean(vm)
+    assert vm.eval_standalone("20 + 22")?.to_display(vm.heap) == "42"
+
+    let vm_fuel = Vm.new(); vm_fuel.max_instructions = 2000u64
+    assert (try vm_fuel.eval_standalone("function spin() { let i = 0; while (true) { i++; } } spin();")) is .Err(.FuelExhausted)
+    assert_vm_clean(vm_fuel); assert !vm_fuel.reg_pool.is_empty()
+
+    vm_fuel.instructions = 0u64; vm_fuel.max_instructions = 2000u64
+    assert (try vm_fuel.eval_standalone("function* spin() { while (true) {} } spin().next();")) is .Err(.FuelExhausted)
+    assert_vm_clean(vm_fuel); assert !vm_fuel.stack_pool.is_empty()
+}
+
+test "linear guards: PrivEnvGuard restores current_priv_env on throwing private getter, setter, method, and brand check" {
+    let vm = Vm.new()
+    assert_eval_err_priv_none(mut vm, "class A { get #x() { throw new Error('get boom'); } read() { return this.#x; } } new A().read();")
+    assert_eval_err_priv_none(mut vm, "class B { set #x(v) { throw new Error('set boom'); } write() { this.#x = 1; } } new B().write();")
+    assert_eval_err_priv_none(mut vm, "class C { #m() { throw new Error('meth boom'); } run() { return this.#m(); } } new C().run();")
+
+    let nested_ok = vm.eval_standalone("""
+        class Inner { #secret = 99; get #boom() { throw new Error("inner"); } trigger() { return this.#boom; } read() { return this.#secret; } }
+        class Outer { #val = 7; test(inn) { let caught = false; try { inn.trigger(); } catch (e) { caught = e.message === "inner"; } return (caught ? 100 : 0) + this.#val + inn.read(); } }
+        new Outer().test(new Inner());
+    """)?
+    assert nested_ok.to_display(vm.heap) == "206" && vm.current_priv_env.is_none()
+}
+
+test "linear guards: SpreadBufGuard and TryHandler.spread_depth prevent stale spread arguments on throw and preserve yield" {
+    let vm = Vm.new()
+    let caught_spread = vm.eval_standalone("""
+        function collect(...xs) { return xs.join(","); }
+        const badIter = { [Symbol.iterator]() { let n = 0; return { next() { if (n++ === 0) return { value: 99, done: false }; throw new Error("iter boom"); } }; } };
+        let threw = false;
+        try { collect(...[1, 2], ...badIter); } catch (e) { threw = e.message === "iter boom"; }
+        threw + "|" + collect(...[10, 20]);
+    """)?
+    assert caught_spread.to_display(vm.heap) == "true|10,20" && vm.spread_buf.is_empty()
+
+    assert (try vm.eval_standalone("collect(...[3, 4], ...badIter);")).is_err() && vm.spread_buf.is_empty()
+    assert vm.eval_standalone("collect(...[5, 6]);")?.to_display(vm.heap) == "5,6" && vm.spread_buf.is_empty()
+
+    let gen_spread = vm.eval_standalone("""
+        function* g() { return collect(...[1, 2], yield "pause", 4); }
+        const it = g(); const first = it.next(); const second = it.next(3); first.value + "|" + second.value;
+    """)?
+    assert gen_spread.to_display(vm.heap) == "pause|1,2,3,4" && vm.spread_buf.is_empty()
+}
+
+test "linear guards: MicrotaskCheckpointGuard, GcRootScope, and RealmGlobalGuard recover on fuel exhaustion and throws" {
+    let vm = Vm.new(); vm.max_instructions = 3000u64
+    assert (try vm.eval_standalone("globalThis.doneAfter = 0; Promise.resolve(1).then(() => { while (true) {} });")) is .Err(.FuelExhausted)
+    assert !vm.performing_microtask_checkpoint && vm.gc_active_roots.is_empty() && vm.call_depth == 0u32 && vm.current_realm_global.is_none()
+
+    vm.max_instructions = vm.instructions + 500_000u64
+    let _ = vm.eval_standalone("Promise.resolve(7).then(v => { globalThis.doneAfter = v * 6; });")?
+    assert vm.eval_standalone("globalThis.doneAfter")?.to_display(vm.heap) == "42"
+    assert !vm.performing_microtask_checkpoint && vm.gc_active_roots.is_empty()
+
+    let sr_res = vm.eval_standalone("""
+        const r1 = new ShadowRealm(); const r2 = new ShadowRealm();
+        const boom2 = r2.evaluate("() => { throw new RangeError('r2 boom'); }");
+        const callNested = r1.evaluate("(fn) => () => fn()")(boom2);
+        let sawTypeErr = false; try { callNested(); } catch (e) { sawTypeErr = e instanceof TypeError; }
+        sawTypeErr + "|" + (r1.evaluate("() => 123")());
+    """)?
+    assert sr_res.to_display(vm.heap) == "true|123" && vm.current_realm_global.is_none() && vm.call_depth == 0u32
+}
+
+test "linear RegSession: normal finish, throw, fuel exhaustion, and mid-call abandonment restore VM state and pools" {
+    let vm = Vm.new()
+    let cid = vm.compile_script_for_tier2("function add(a, b) { return a + b; } add(19, 23);")?
+    let .Some(sess) = vm.start_reg_session(cid, [], vm.global_lex_env_id(), vm.global_env_id(), 0u32, 0u32) else { assert false; return }
+    let ev_res = try vm.step_reg_session(mut sess); vm.finish_reg_session(move sess)
+    assert ev_res is .Ok(.Done(v)) && v.to_display(vm.heap) == "42"
+    assert vm.call_depth == 0u32 && vm.trace_frames.is_empty() && !vm.reg_pool.is_empty() && !vm.reg_frame_pool.is_empty()
+
+    let cid_err = vm.compile_script_for_tier2("function f() { throw new Error('sess boom'); } f();")?
+    let .Some(sess_err) = vm.start_reg_session(cid_err, [], vm.global_lex_env_id(), vm.global_env_id(), 0u32, 0u32) else { assert false; return }
+    let err_res = try vm.step_reg_session(mut sess_err); vm.finish_reg_session(move sess_err)
+    assert err_res.is_err() && vm.call_depth == 0u32 && vm.trace_frames.is_empty() && vm.current_realm_global.is_none()
+
+    let cid_hot = vm.compile_script_for_tier2("function sq(x) { return x * x; } let s = 0; for (let i = 0; i < 5; i++) s += sq(i); s;")?
+    let .Some(sess_hot) = vm.start_reg_session(cid_hot, [], vm.global_lex_env_id(), vm.global_env_id(), 1u32, 0u32) else { assert false; return }
+    let hot_ev_res = try vm.step_reg_session(mut sess_hot); vm.finish_reg_session(move sess_hot)
+    assert hot_ev_res is .Ok(.NeedTier2Call { .. }) && vm.call_depth == 0u32 && vm.trace_frames.is_empty() && vm.current_realm_global.is_none() && !vm.reg_pool.is_empty()
+}
+
+test "vm snapshot_report" {
+    let vm = Vm.new()
+    let _ = vm.eval_standalone("const a = [1, 2]; const b = new ArrayBuffer(8); const u = new Uint8Array(b); console.log('ok');")?
+    let rep = vm.snapshot_report()
+    assert rep.console_logs.len() == 1u64 && rep.console_logs[0] == "ok" && rep.instructions > 0u64
+    assert rep.gc_stats.live_objects > 0u64 && rep.gc_stats.live_arrays > 0u64
+}

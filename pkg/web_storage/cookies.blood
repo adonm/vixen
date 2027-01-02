@@ -1,0 +1,289 @@
+namespace web_storage
+
+@derive(Eq, Show)
+pub struct Cookie {
+    pub name: str
+    pub value: str
+    pub domain: str
+    pub path: str
+    pub expires_ms: Option<u64> = .None
+    pub secure: bool = false
+    pub http_only: bool = false
+    pub same_site: str = "Lax"
+    pub host_only: bool = false
+}
+
+/// Typed SameSite cookie attribute (RFC 6265bis).
+@derive(Copy, Eq, Show)
+pub enum SameSite { Strict, Lax, None }
+
+pub fn SameSite.parse(raw: str) -> Option<SameSite> {
+    let t = raw.trim()
+    if web_cap.eq_ignore_ascii_case(t, "strict") { return .Some(.Strict) }
+    if web_cap.eq_ignore_ascii_case(t, "lax") { return .Some(.Lax) }
+    if web_cap.eq_ignore_ascii_case(t, "none") { return .Some(.None) }
+    .None
+}
+
+pub fn SameSite.as_str(s: SameSite) -> str {
+    match s { .Strict => "Strict", .Lax => "Lax", .None => "None" }
+}
+
+pub fn Cookie.same_site_value(c: Cookie) -> SameSite {
+    SameSite.parse(c.same_site) ?? .Lax
+}
+
+pub struct CookieJar { pub cookies: Vec<Cookie> = [] }
+pub fn CookieJar.new() -> CookieJar { CookieJar {} }
+pub fn CookieJar.len(jar: CookieJar) -> u64 { jar.cookies.len() }
+pub fn CookieJar.is_empty(jar: CookieJar) -> bool { jar.cookies.is_empty() }
+pub fn CookieJar.clear(mut jar: CookieJar) { jar.cookies.clear() }
+
+priv fn find_byte(s: str, needle: u8) -> Option<u64> {
+    let b: [u8] = s; let hit = std.bytes.find_byte(b, 0u64, b.len(), needle); if hit < b.len() { .Some(hit) } else { .None }
+}
+
+priv fn rfind_byte(s: str, needle: u8) -> Option<u64> {
+    let b: [u8] = s
+    std.bytes.rfind_byte(b, needle)
+}
+
+priv fn has_ctl_or_ws(s: str) -> bool {
+    for i in 0..s.len() { let b = s.byte(i); if b <= 0x20 || b >= 0x7f { return true } }
+    false
+}
+
+priv fn has_ctl(s: str) -> bool {
+    for i in 0..s.len() { let b = s.byte(i); if b < 0x20 || b == 0x7f { return true } }
+    false
+}
+
+priv fn is_ip_literal(host: str) -> bool {
+    if host.is_empty() { return false }
+    match (try web_cap.HostClass.parse(host)).ok() {
+        .Some(hc) => hc.is_ip(),
+        .None => false,
+    }
+}
+
+priv fn is_public_suffix(domain: str) -> bool { web_cap.SiteKey.is_public_suffix(domain) }
+
+priv fn domain_matches(request_host: str, cookie_domain: str) -> bool {
+    if request_host.is_empty() || cookie_domain.is_empty() { return false }
+    if request_host == cookie_domain { return true }
+    if is_ip_literal(request_host) || is_ip_literal(cookie_domain) || request_host.len() <= cookie_domain.len() { return false }
+    request_host.ends_with(cookie_domain) && request_host.byte(request_host.len() - cookie_domain.len() - 1) == '.'
+}
+
+priv fn cookie_matches_host(request_host: str, c: Cookie) -> bool {
+    if c.host_only { request_host == c.domain } else { domain_matches(request_host, c.domain) }
+}
+
+priv fn registrable_site(host: str) -> str { web_cap.SiteKey.registrable_domain(host) }
+
+priv fn is_same_site_url(a: web_cap.Url, b: web_cap.Url) -> bool {
+    if !web_cap.eq_ignore_ascii_case(a.scheme, b.scheme) { return false }
+    let ha = web_cap.to_ascii_lower(a.host.trim()); let hb = web_cap.to_ascii_lower(b.host.trim())
+    if ha.is_empty() || hb.is_empty() { return false }
+    if is_ip_literal(ha) || is_ip_literal(hb) || ha == "localhost" || hb == "localhost" { return ha == hb }
+    registrable_site(ha) == registrable_site(hb)
+}
+
+priv fn default_cookie_path(request_path: str) -> str {
+    if request_path.is_empty() || !request_path.starts_with("/") { return "/" }
+    let .Some(last_slash) = rfind_byte(request_path, '/') else { return "/" }
+    if last_slash == 0 { "/" } else { request_path[0..last_slash].clone() }
+}
+
+priv fn path_matches(request_path: str, cookie_path: str) -> bool {
+    let req = if request_path.is_empty() { "/" } else { request_path.clone() }
+    if req == cookie_path { return true }
+    if !req.starts_with(cookie_path) { return false }
+    cookie_path.ends_with("/") || (req.len() > cookie_path.len() && req.byte(cookie_path.len()) == '/')
+}
+
+priv fn parse_max_age_seconds(raw: str) -> Option<i64> {
+    if raw.is_empty() { return .None }
+    let start: u64 = if raw.byte(0) == '-' { 1 } else { 0 }
+    if start >= raw.len() { return .None }
+    for i in start..raw.len() { if !std.text.is_ascii_digit(raw.byte(i)) { return .None } }
+    try { .Some(std.text.parse_i64(raw)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .Some(if raw.byte(0) == '-' { -1 } else { 9_000_000_000_000_000 })
+    }
+}
+
+priv fn month_number(s: str) -> Option<i64> {
+    let months: [str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+    for i in 0..12 { if web_cap.eq_ignore_ascii_case(s, months[i]) { return .Some(i.to_i64() + 1) } }
+    .None
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try { .Some(std.text.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn parse_http_date_ms(raw: str) -> Option<u64> {
+    let work = raw.trim()
+    if work.is_empty() { return .None }
+    if find_byte(work, ',') is .Some(ci) { work = work[ci + 1..].trim() }
+    let parts: Vec<str> = []
+    for p in work.replace("-", " ").split(" ") { let t = p.trim(); if !t.is_empty() { parts.push(move t) } }
+    if parts.len() < 4 { return .None }
+    let is_asc = parts.len() >= 5 && !std.text.is_ascii_digit(parts[0].byte(0)) && month_number(parts[1]).is_some() && parts[3].contains(":")
+    let day_s = if is_asc { parts[2] } else { parts[0] }
+    let mon_s = parts[1]
+    let year_s = if is_asc { parts[4] } else { parts[2] }
+    let time_s = parts[3]
+    let day = (parse_u64_opt(day_s) ?? return .None).to_i64()
+    let month = month_number(mon_s) ?? return .None
+    let year_u = parse_u64_opt(year_s) ?? return .None
+    let year: i64 = if year_u < 70 { year_u.to_i64() + 2000 } else if year_u < 100 { year_u.to_i64() + 1900 } else { year_u.to_i64() }
+    if year < 1601 || year > 9999 || day < 1 || day > 31 { return .None }
+    let .Some(valid_date) = (try { .Some(std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8()))?) } catch { std.Malformed { .. } => .None }) else { return .None }
+    let tp = time_s.split(":")
+    if tp.len() != 3 { return .None }
+    let hour = (parse_u64_opt(tp[0]) ?? return .None).to_i64()
+    let minute = (parse_u64_opt(tp[1]) ?? return .None).to_i64()
+    let second = (parse_u64_opt(tp[2]) ?? return .None).to_i64()
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    if year < 1970 { return .Some(0) }
+    let days = std.time.days_from_civil(valid_date)
+    if days < 0 { return .Some(0) }
+    let secs = days * 86400 + hour * 3600 + minute * 60 + second
+    if secs < 0 { .Some(0) } else { .Some(secs.to_u64() * 1000) }
+}
+
+priv fn saturating_add_seconds_ms(now_ms: u64, delta_secs: u64) -> u64 {
+    if delta_secs >= (std.u64.MAX - now_ms) / 1000 { std.u64.MAX } else { now_ms + delta_secs * 1000 }
+}
+
+priv fn is_cookie_expired(c: Cookie, now_ms: u64) -> bool { c.expires_ms is .Some(exp) && exp <= now_ms }
+
+priv fn split_cookie_attr_segment(seg: str) -> (str, str) {
+    match find_byte(seg, '=') {
+        .Some(aeq) => (seg[0..aeq].trim(), seg[aeq + 1..].trim())
+        .None => (seg.clone(), "")
+    }
+}
+
+priv fn apply_cookie_attr_segment(
+    seg: str, req_host: str, now_ms: u64, mut c: Cookie, mut has_domain_attr: bool, mut has_max_age: bool,
+) -> bool {
+    let (attr_name, attr_val) = split_cookie_attr_segment(seg)
+    let lo = web_cap.to_ascii_lower(attr_name)
+    if lo == "domain" {
+        if attr_val.is_empty() { return true }
+        let cand = web_cap.to_ascii_lower(if attr_val.starts_with(".") { attr_val[1..].clone() } else { attr_val })
+        if has_ctl_or_ws(cand) || is_public_suffix(cand) || !domain_matches(req_host, cand) { return false }
+        c.domain = move cand; has_domain_attr = true
+    } else if lo == "path" {
+        if !attr_val.is_empty() && attr_val.starts_with("/") && !has_ctl(attr_val) { c.path = move attr_val }
+    } else if lo == "max-age" {
+        if parse_max_age_seconds(attr_val) is .Some(delta) {
+            has_max_age = true
+            c.expires_ms = .Some(if delta <= 0 { 0 } else { saturating_add_seconds_ms(now_ms, delta.to_u64()) })
+        }
+    } else if lo == "expires" {
+        if !has_max_age && parse_http_date_ms(attr_val) is .Some(exp) { c.expires_ms = .Some(exp) }
+    } else if lo == "secure" { c.secure = true }
+    else if lo == "httponly" { c.http_only = true }
+    else if lo == "samesite" {
+        if SameSite.parse(attr_val) is .Some(ss) { c.same_site = ss.as_str() }
+    }
+    true
+}
+
+priv fn cookie_security_rules_valid(c: Cookie, is_https: bool, has_domain_attr: bool) -> bool {
+    if (c.secure && !is_https) || (c.same_site_value() is .None && !c.secure) { return false }
+    if c.name.starts_with("__Secure-") && (!c.secure || !is_https) { return false }
+    if c.name.starts_with("__Host-") && (!c.secure || !is_https || has_domain_attr || c.path != "/") { return false }
+    true
+}
+
+pub fn parse_set_cookie(header: str, request_url: web_cap.Url, now_ms: u64) -> Option<Cookie> {
+    let req_host = web_cap.to_ascii_lower(request_url.host.trim())
+    if req_host.is_empty() { return .None }
+    let segments = header.split(";")
+    if segments.is_empty() { return .None }
+    let pair = segments[0].trim()
+    let .Some(eq) = find_byte(pair, '=') else { return .None }
+    let name = pair[0..eq].trim(); let value = pair[eq + 1..].trim()
+    if name.is_empty() || has_ctl_or_ws(name) || has_ctl(value) { return .None }
+    let c = Cookie { name: move name, value: move value, domain: req_host.clone(), path: default_cookie_path(request_url.path) }
+    let has_domain_attr = false; let has_max_age = false
+    for i in 1..segments.len() {
+        let seg = segments[i].trim()
+        if !seg.is_empty() && !apply_cookie_attr_segment(seg, req_host, now_ms, mut c, mut has_domain_attr, mut has_max_age) { return .None }
+    }
+    if !cookie_security_rules_valid(c, web_cap.eq_ignore_ascii_case(request_url.scheme, "https"), has_domain_attr) { return .None }
+    c.host_only = !has_domain_attr
+    .Some(move c)
+}
+
+pub fn CookieJar.set(mut jar: CookieJar, move cookie: Cookie, now_ms: u64) {
+    let kept: Vec<Cookie> = Vec.with_capacity(jar.cookies.len() + 1)
+    for existing in jar.cookies {
+        if !(existing.name == cookie.name && existing.domain == cookie.domain && existing.path == cookie.path) { kept.push(existing.clone()) }
+    }
+    if !is_cookie_expired(cookie, now_ms) { kept.push(move cookie) }
+    jar.cookies = move kept
+}
+
+pub fn CookieJar.store_header(mut jar: CookieJar, header: str, request_url: web_cap.Url, now_ms: u64) {
+    if parse_set_cookie(header, request_url, now_ms) is .Some(cookie) { jar.set(move cookie, now_ms) }
+}
+
+pub fn CookieJar.cookie_header_for_context(
+    jar: CookieJar, url: web_cap.Url, site_for_cookies: Option<web_cap.Url>, is_top_level_safe_nav: bool, now_ms: u64,
+) -> Option<str> {
+    if jar.cookies.is_empty() { return .None }
+    let req_host = web_cap.to_ascii_lower(url.host.trim())
+    if req_host.is_empty() { return .None }
+    let req_path = if url.path.is_empty() { "/" } else { url.path.clone() }
+    let is_https = web_cap.eq_ignore_ascii_case(url.scheme, "https")
+    let is_same_site = match site_for_cookies { .None => true, .Some(sfc) => is_same_site_url(url, sfc) }
+    let matched: Vec<u64> = []
+    for i in 0..jar.cookies.len() {
+        let c = jar.cookies[i]
+        if is_cookie_expired(c, now_ms) || (c.secure && !is_https) || !cookie_matches_host(req_host, c) || !path_matches(req_path, c.path) { continue }
+        if !is_same_site {
+            let ss = c.same_site_value()
+            if ss is .Strict || (ss is .Lax && !is_top_level_safe_nav) || (ss is .None && !c.secure) { continue }
+        }
+        matched.push(i)
+    }
+    if matched.is_empty() { return .None }
+    for i in 1..matched.len() {
+        let key_idx = matched[i]; let key_plen = jar.cookies[key_idx].path.len(); let j = i
+        while j > 0 && jar.cookies[matched[j - 1]].path.len() < key_plen { matched[j] = matched[j - 1]; j -= 1 }
+        matched[j] = key_idx
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..matched.len() {
+        if i > 0 { out.push_str("; ") }
+        let c = jar.cookies[matched[i]]
+        out.push_str(c.name); out.push_byte('='); out.push_str(c.value)
+    }
+    .Some(out.to_str() ?? "")
+}
+
+pub fn CookieJar.cookie_header_for(jar: CookieJar, url: web_cap.Url, now_ms: u64) -> Option<str> {
+    jar.cookie_header_for_context(url, .None, true, now_ms)
+}
+
+/// Whether `c` is scoped to `request_host` (host-only exact match or domain suffix).
+pub fn Cookie.matches_host(c: Cookie, request_host: str) -> bool {
+    cookie_matches_host(web_cap.to_ascii_lower(request_host.trim()), c)
+}
+
+/// Whether `request_path` is within `c.path` (RFC 6265bis path-match).
+pub fn Cookie.matches_path(c: Cookie, request_path: str) -> bool {
+    path_matches(request_path, c.path)
+}
+
+/// Whether `c` would be sent to `url` ignoring expiry and SameSite context.
+pub fn Cookie.matches_url(c: Cookie, url: web_cap.Url) -> bool {
+    (!c.secure || web_cap.eq_ignore_ascii_case(url.scheme, "https"))
+        && Cookie.matches_host(c, url.host) && Cookie.matches_path(c, url.path)
+}

@@ -1,0 +1,1334 @@
+namespace web_runtime
+
+// Wave 3 Round 3 Shard A: Pure-Blood In-Memory IndexedDB Engine,
+// BroadcastChannel, Window/WebIDL/WebSocket/EventSource Prototype Wiring.
+// Pure Blood (caps: [], zero unsafe, zero extern).
+
+pub struct IdbDatabaseData {
+    pub name: str
+    pub version: u64 = 0
+    pub stores: Vec<IdbStoreData> = []
+}
+
+pub struct IdbDbConn {
+    pub id: u32
+    pub obj_id: web_js.ObjId
+    pub db_name: str
+    pub version: u64 = 0
+    pub closed: bool = false
+    pub close_pending: bool = false
+    pub upgrade_tx_id: Option<u32> = .None
+    pub closed_store_names: Option<Vec<str>> = .None
+}
+
+@derive(Copy, Eq)
+pub enum IdbTxState {
+    Active
+    Inactive
+    Committing
+    Finished
+}
+
+pub struct IdbTransactionData {
+    pub id: u32
+    pub obj_id: web_js.ObjId
+    pub conn_id: u32
+    pub db_name: str
+    pub mode: str
+    pub durability: str = "default"
+    pub scope: Vec<str> = []
+    pub state: IdbTxState = .Active
+    pub aborted: bool = false
+    pub error: web_js.Value = .Null
+    pub pending_requests: u32 = 0
+    pub open_req_id: Option<u32> = .None
+    pub old_version: u64 = 0
+    pub existed_before: bool = false
+    pub db_snapshot: Option<IdbDatabaseData> = .None
+    pub store_snapshots: Vec<IdbStoreData> = []
+    pub store_handles: Map<str, web_js.ObjId> = Map.new()
+    pub renamed_handles: Vec<(web_js.ObjId, str, str)> = []
+    pub finish_dispatched: bool = false
+}
+
+pub enum IdbRequestAction {
+    None
+    Put { store_name: str, value: web_js.Value, explicit_key: Option<IdbKey>, no_overwrite: bool }
+    Delete { store_name: str, range: IdbKeyRangeData }
+    Clear { store_name: str }
+    StoreGet { store_name: str, range: IdbKeyRangeData, key_only: bool }
+    StoreGetAll { store_name: str, opts: IdbQueryOptions, keys_only: bool }
+    StoreGetAllRecords { store_name: str, opts: IdbQueryOptions }
+    StoreCount { store_name: str, range: IdbKeyRangeData }
+    IndexGet { store_name: str, index_name: str, range: IdbKeyRangeData, key_only: bool }
+    IndexGetAll { store_name: str, index_name: str, opts: IdbQueryOptions, keys_only: bool }
+    IndexGetAllRecords { store_name: str, index_name: str, opts: IdbQueryOptions }
+    IndexCount { store_name: str, index_name: str, range: IdbKeyRangeData }
+    CursorIterate { cursor_id: u32, count: u32, target_key: Option<IdbKey>, target_pk: Option<IdbKey> }
+    PopulateIndex { store_name: str, index_name: str }
+    DeactivateIndex { store_name: str, index_name: str }
+}
+
+pub struct IdbRequestData {
+    pub id: u32
+    pub obj_id: web_js.ObjId
+    pub tx_id: Option<u32> = .None
+    pub source_obj: Option<web_js.ObjId> = .None
+    pub done: bool = false
+    pub result: web_js.Value = .Undefined
+    pub error: web_js.Value = .Null
+    pub action: IdbRequestAction = .None
+    pub open_db_name: str = ""
+    pub open_version: Option<u64> = .None
+    pub is_open_req: bool = false
+}
+
+pub struct IdbState {
+    pub databases: Vec<IdbDatabaseData> = []
+    pub conns: Vec<IdbDbConn> = []
+    pub transactions: Vec<IdbTransactionData> = []
+    pub requests: Vec<IdbRequestData> = []
+    pub cursors: Vec<IdbCursorData> = []
+    pub key_ranges: Map<u32, IdbKeyRangeData> = Map.new()
+    pub next_conn_id: u32 = 1
+    pub next_tx_id: u32 = 1
+    pub next_req_id: u32 = 1
+    pub next_cursor_id: u32 = 1
+    pub next_key_range_id: u32 = 1
+}
+
+// GC Root Tracing & Lookup Helpers
+
+priv fn collect_r3_store_roots(store: IdbStoreData, mut roots: Vec<web_js.Value>) { for rec in store.records { roots.push(rec.value) } }
+
+priv fn collect_r3_idb_gc_roots(web: WebState, mut roots: Vec<web_js.Value>) {
+    for bc in web.r3_broadcast_channels { roots.push(.Object(bc.obj_id)) }
+    for db in web.r3_idb.databases { for st in db.stores { collect_r3_store_roots(st, mut roots) } }
+    for conn in web.r3_idb.conns { roots.push(.Object(conn.obj_id)) }
+    for tx in web.r3_idb.transactions {
+        roots.push(.Object(tx.obj_id)); roots.push(tx.error)
+        tx.store_handles.for_each { _, soid => roots.push(.Object(soid)) }
+        for (rh_oid, _, _) in tx.renamed_handles { roots.push(.Object(rh_oid)) }
+        for st in tx.store_snapshots { collect_r3_store_roots(st, mut roots) }
+        if tx.db_snapshot is .Some(snap) { for st in snap.stores { collect_r3_store_roots(st, mut roots) } }
+    }
+    for req in web.r3_idb.requests {
+        roots.push(.Object(req.obj_id)); roots.push(req.result); roots.push(req.error)
+        if req.source_obj is .Some(soid) { roots.push(.Object(soid)) }
+        if req.action is .Put { value: pv, .. } { roots.push(pv) }
+    }
+    for cur in web.r3_idb.cursors {
+        roots.push(.Object(cur.obj_id)); roots.push(.Object(cur.source_obj)); roots.push(cur.current_key_val); roots.push(cur.current_pk_val); roots.push(cur.current_val)
+    }
+}
+
+priv fn idb_find_db_idx(web: WebState, name: str) -> Option<u64> { for i in 0..web.r3_idb.databases.len() { if web.r3_idb.databases[i].name == name { return .Some(i) } }; .None }
+priv fn idb_find_store_idx(web: WebState, db_idx: u64, name: str) -> Option<u64> { let s = web.r3_idb.databases[db_idx].stores; for i in 0..s.len() { if s[i].name == name { return .Some(i) } }; .None }
+priv fn idb_find_index_idx(web: WebState, db_idx: u64, store_idx: u64, name: str) -> Option<u64> { let ix = web.r3_idb.databases[db_idx].stores[store_idx].indexes; for i in 0..ix.len() { if !ix[i].schema_deleted && ix[i].name == name { return .Some(i) } }; .None }
+priv fn idb_find_conn_idx(web: WebState, conn_id: u32) -> Option<u64> { for i in 0..web.r3_idb.conns.len() { if web.r3_idb.conns[i].id == conn_id { return .Some(i) } }; .None }
+priv fn idb_find_tx_idx(web: WebState, tx_id: u32) -> Option<u64> { for i in 0..web.r3_idb.transactions.len() { if web.r3_idb.transactions[i].id == tx_id { return .Some(i) } }; .None }
+priv fn idb_find_req_idx(web: WebState, req_id: u32) -> Option<u64> { for i in 0..web.r3_idb.requests.len() { if web.r3_idb.requests[i].id == req_id { return .Some(i) } }; .None }
+
+priv fn idb_remove_db_by_name(mut web: WebState, name: str) {
+    let out: Vec<IdbDatabaseData> = []
+    for db in web.r3_idb.databases { if db.name != name { out.push(db.clone()) } }
+    web.r3_idb.databases = move out
+}
+
+priv fn idb_store_names_of_db(web: WebState, db_name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if idb_find_db_idx(web, db_name) is .Some(di) { for st in web.r3_idb.databases[di].stores { out.push(st.name.clone()) } }
+    out
+}
+
+priv fn idb_require_tx_active(mut vm: web_js.Vm, mut web: WebState, tx_id: u32) -> () fails { web_js.ExecError } {
+    let .Some(ti) = idb_find_tx_idx(web, tx_id) else { fail web_dom_ex_err(mut vm, mut web, "TransactionInactiveError", "The transaction is not active.") }
+    if web.r3_idb.transactions[ti].state != .Active { fail web_dom_ex_err(mut vm, mut web, "TransactionInactiveError", "The transaction is not active.") }
+}
+
+priv fn idb_require_tx_writable(mut vm: web_js.Vm, mut web: WebState, tx_id: u32) -> () fails { web_js.ExecError } {
+    let .Some(ti) = idb_find_tx_idx(web, tx_id) else { fail web_dom_ex_err(mut vm, mut web, "ReadOnlyError", "The transaction is read-only.") }
+    if web.r3_idb.transactions[ti].mode == "readonly" { fail web_dom_ex_err(mut vm, mut web, "ReadOnlyError", "The transaction is read-only.") }
+}
+
+// Prototype & Global Installation (Window, WebSocket/ES/CloseEvent, BC, IDB)
+
+priv fn r3_ctor_fn_opt(vm: web_js.Vm, name: str) -> Option<web_js.FnId> {
+    match vm.heap.env_get(vm.global_env, name) { .Some(.Function(fid)) => .Some(fid), _ => .None }
+}
+
+priv fn r3_install_proto(
+    mut vm: web_js.Vm, protos: web_js.ObjId, name: str, ctor_id: u32, arity: u32,
+    parent_proto: Option<web_js.ObjId>, parent_ctor: Option<web_js.FnId>,
+    same_get_id: u32, getters: [str], methods: Vec<(str, u32, u32)>, eh_key: str, eh_names: Vec<str>,
+) -> (web_js.FnId, web_js.ObjId, web_js.ObjId) {
+    let (ctor, props, proto) = webapi_idl_install_iface(mut vm.heap, vm.global_env, vm.global_obj, vm.sym_to_string_tag, name, ctor_id, arity, parent_proto, "", true)
+    if parent_ctor is .Some(pfid) { vm.heap.functions[ctor.raw.to_u64()].fn_proto_override = .Some(.Function(pfid)) }
+    if same_get_id != 0u32 && !getters.is_empty() { webapi_idl_bind_same_getters(mut vm.heap, proto, same_get_id, getters) }
+    if !methods.is_empty() { webapi_idl_bind_methods(mut vm.heap, proto, methods) }
+    if !eh_key.is_empty() { r3_bind_event_handlers(mut vm.heap, proto, eh_key, eh_names) }
+    vm.heap.set_prop(protos, name, .Object(proto))
+    (ctor, props, proto)
+}
+
+priv fn r3_install_window_and_webidl(mut vm: web_js.Vm, web: WebState) {
+    let et_ctor = r3_ctor_fn_opt(vm, "EventTarget")
+    let win_props = vm.heap.alloc_object_with_proto(.Some(web.event_target_proto))
+    web_js.set_to_string_tag(mut vm.heap, win_props, vm.sym_to_string_tag, "WindowProperties")
+    let (win_ctor, _, win_proto) = webapi_idl_install_iface(mut vm.heap, vm.global_env, vm.global_obj, vm.sym_to_string_tag, "Window", NAT_R3_ILLEGAL_CTOR, 0, .Some(win_props), "\0window_proto", true)
+    if et_ctor is .Some(et_fid) { vm.heap.functions[win_ctor.raw.to_u64()].fn_proto_override = .Some(.Function(et_fid)) }
+    vm.heap.set_proto(vm.global_obj, .Some(win_proto))
+    let _ = vm.heap.delete_sym_prop(vm.global_obj, vm.sym_to_string_tag)
+    let (_, _, loc_proto) = webapi_idl_install_iface(mut vm.heap, vm.global_env, vm.global_obj, vm.sym_to_string_tag, "Location", NAT_R3_ILLEGAL_CTOR, 0, .None, "\0location_proto", true)
+    vm.heap.set_proto(web.location_obj, .Some(loc_proto))
+    let old_nf_opt = vm.heap.env_get(vm.global_env, "NodeFilter")
+    let nf_fn = web_js.bind_native_global_meta(mut vm.heap, vm.global_env, "NodeFilter", NAT_R3_ILLEGAL_CTOR, 0, false)
+    if old_nf_opt is .Some(.Object(old_nf_oid)) { reclaim_manifest_obj(mut vm.heap, old_nf_oid) }
+    webidl_gen_bind_consts(mut vm.heap, vm.heap.ensure_fn_props(nf_fn), .None, "NodeFilter")
+    webapi_idl_bind_same_getters(mut vm.heap, web.websocket_proto, NAT_R3_WS_ATTR_GET, ["url", "readyState", "bufferedAmount", "extensions", "protocol"])
+    webapi_idl_bind_accessor(mut vm.heap, web.websocket_proto, "binaryType", NAT_R3_WS_ATTR_GET, NAT_R3_WS_BINARY_TYPE_SET)
+    r3_bind_event_handlers(mut vm.heap, web.websocket_proto, "\0ws_id", ["open", "message", "error", "close"])
+    webapi_idl_bind_same_getters(mut vm.heap, web.close_event_proto, NAT_R3_CLOSE_EVENT_GET, ["code", "reason", "wasClean"])
+    webapi_idl_bind_same_getters(mut vm.heap, web.event_source_proto, NAT_R3_ES_ATTR_GET, ["url", "readyState", "withCredentials"])
+    r3_bind_event_handlers(mut vm.heap, web.event_source_proto, "\0es_id", ["open", "message", "error"])
+}
+
+priv fn r3_install_idb_interfaces(mut vm: web_js.Vm, web: WebState, protos: web_js.ObjId) {
+    let et_ctor = r3_ctor_fn_opt(vm, "EventTarget"); let ev_ctor = r3_ctor_fn_opt(vm, "Event")
+    let _ = r3_install_proto(mut vm, protos, "BroadcastChannel", NAT_R3_BC_CTOR, 1, .Some(web.event_target_proto), et_ctor, NAT_R3_BC_NAME_GET, ["name"], [("postMessage", NAT_R3_BC_POST_MESSAGE, 1), ("close", NAT_R3_BC_CLOSE, 0)], "\0bc_id", ["message", "messageerror"])
+    let (_, _, dsl_proto) = r3_install_proto(mut vm, protos, "DOMStringList", NAT_R3_ILLEGAL_CTOR, 0, .None, .None, NAT_R3_IDB_STRING_LIST_LENGTH, ["length"], [("item", NAT_R3_IDB_STRING_LIST_ITEM, 1), ("contains", NAT_R3_IDB_STRING_LIST_CONTAINS, 1)], "", [])
+    if vm.heap.get_own_sym_prop(vm.array_proto, vm.sym_iterator) is .Some(arr_iter) {
+        vm.heap.set_sym_prop(dsl_proto, vm.sym_iterator, arr_iter)
+        vm.heap.set_sym_prop_meta(dsl_proto, vm.sym_iterator, web_js.PropMeta { writable: true, enumerable: false, configurable: true })
+    }
+    let (_, kr_props, _) = r3_install_proto(mut vm, protos, "IDBKeyRange", NAT_R3_ILLEGAL_CTOR, 0, .None, .None, NAT_R3_IDB_KEYRANGE_GET, ["lower", "upper", "lowerOpen", "upperOpen"], [("includes", NAT_R3_IDB_KEYRANGE_INCLUDES, 1)], "", [])
+    webapi_idl_bind_methods(mut vm.heap, kr_props, [("only", NAT_R3_IDB_KEYRANGE_ONLY, 1), ("lowerBound", NAT_R3_IDB_KEYRANGE_LOWER, 1), ("upperBound", NAT_R3_IDB_KEYRANGE_UPPER, 1), ("bound", NAT_R3_IDB_KEYRANGE_BOUND, 2)])
+    let _ = r3_install_proto(mut vm, protos, "IDBVersionChangeEvent", NAT_R3_IDB_VCE_CTOR, 1, .Some(web.event_proto), ev_ctor, NAT_R3_IDB_VCE_GET, ["oldVersion", "newVersion"], [], "", [])
+    let (req_ctor, _, req_proto) = r3_install_proto(mut vm, protos, "IDBRequest", NAT_R3_ILLEGAL_CTOR, 0, .Some(web.event_target_proto), et_ctor, NAT_R3_IDB_REQ_GET, ["result", "error", "source", "transaction", "readyState"], [], "\0idb_req_id", ["success", "error"])
+    let _ = r3_install_proto(mut vm, protos, "IDBOpenDBRequest", NAT_R3_ILLEGAL_CTOR, 0, .Some(req_proto), .Some(req_ctor), 0u32, [], [], "\0idb_req_id", ["blocked", "upgradeneeded"])
+    let (_, _, fac_proto) = r3_install_proto(mut vm, protos, "IDBFactory", NAT_R3_ILLEGAL_CTOR, 0, .None, .None, 0u32, [], [("open", NAT_R3_IDB_FACTORY_OPEN, 1), ("deleteDatabase", NAT_R3_IDB_FACTORY_DELETE_DB, 1), ("cmp", NAT_R3_IDB_FACTORY_CMP, 2), ("databases", NAT_R3_IDB_FACTORY_DATABASES, 0)], "", [])
+    let idb_obj = vm.heap.alloc_object_with_proto(.Some(fac_proto))
+    idb_set_hidden_ro(mut vm.heap, idb_obj, "\0is_idb_factory", .Bool(true))
+    vm.heap.env_define(vm.global_env, "indexedDB", .Object(idb_obj)); vm.heap.set_prop(vm.global_obj, "indexedDB", .Object(idb_obj))
+    let _ = r3_install_proto(mut vm, protos, "IDBDatabase", NAT_R3_ILLEGAL_CTOR, 0, .Some(web.event_target_proto), et_ctor, NAT_R3_IDB_DB_GET, ["name", "version", "objectStoreNames"], [("createObjectStore", NAT_R3_IDB_DB_CREATE_STORE, 1), ("deleteObjectStore", NAT_R3_IDB_DB_DELETE_STORE, 1), ("transaction", NAT_R3_IDB_DB_TRANSACTION, 1), ("close", NAT_R3_IDB_DB_CLOSE, 0)], "\0idb_conn_id", ["abort", "close", "error", "versionchange"])
+    let _ = r3_install_proto(mut vm, protos, "IDBTransaction", NAT_R3_ILLEGAL_CTOR, 0, .Some(web.event_target_proto), et_ctor, NAT_R3_IDB_TX_GET, ["objectStoreNames", "mode", "durability", "db", "error"], [("objectStore", NAT_R3_IDB_TX_OBJECT_STORE, 1), ("abort", NAT_R3_IDB_TX_ABORT, 0), ("commit", NAT_R3_IDB_TX_COMMIT, 0)], "\0idb_tx_id", ["abort", "complete", "error"])
+    let (_, _, st_proto) = r3_install_proto(mut vm, protos, "IDBObjectStore", NAT_R3_ILLEGAL_CTOR, 0, .None, .None, NAT_R3_IDB_STORE_GET, ["keyPath", "indexNames", "transaction", "autoIncrement"], [
+        ("put", NAT_R3_IDB_STORE_PUT, 1), ("add", NAT_R3_IDB_STORE_ADD, 1), ("delete", NAT_R3_IDB_STORE_DELETE, 1), ("clear", NAT_R3_IDB_STORE_CLEAR, 0),
+        ("get", NAT_R3_IDB_STORE_GET_OP, 1), ("getKey", NAT_R3_IDB_STORE_GET_KEY, 1), ("getAll", NAT_R3_IDB_STORE_GET_ALL, 0),
+        ("getAllKeys", NAT_R3_IDB_STORE_GET_ALL_KEYS, 0), ("getAllRecords", NAT_R3_IDB_STORE_GET_ALL_RECORDS, 0), ("count", NAT_R3_IDB_STORE_COUNT, 0),
+        ("createIndex", NAT_R3_IDB_STORE_CREATE_INDEX, 2), ("deleteIndex", NAT_R3_IDB_STORE_DELETE_INDEX, 1), ("index", NAT_R3_IDB_STORE_INDEX, 1),
+        ("openCursor", NAT_R3_IDB_STORE_OPEN_CURSOR, 0), ("openKeyCursor", NAT_R3_IDB_STORE_OPEN_KEY_CURSOR, 0),
+    ], "", [])
+    webapi_idl_bind_accessor(mut vm.heap, st_proto, "name", NAT_R3_IDB_STORE_GET, NAT_R3_IDB_STORE_NAME_SET)
+    let (_, _, ix_proto) = r3_install_proto(mut vm, protos, "IDBIndex", NAT_R3_ILLEGAL_CTOR, 0, .None, .None, NAT_R3_IDB_INDEX_GET, ["objectStore", "keyPath", "multiEntry", "unique"], [
+        ("get", NAT_R3_IDB_INDEX_GET_OP, 1), ("getKey", NAT_R3_IDB_INDEX_GET_KEY, 1), ("getAll", NAT_R3_IDB_INDEX_GET_ALL, 0),
+        ("getAllKeys", NAT_R3_IDB_INDEX_GET_ALL_KEYS, 0), ("getAllRecords", NAT_R3_IDB_INDEX_GET_ALL_RECORDS, 0), ("count", NAT_R3_IDB_INDEX_COUNT, 0),
+        ("openCursor", NAT_R3_IDB_INDEX_OPEN_CURSOR, 0), ("openKeyCursor", NAT_R3_IDB_INDEX_OPEN_KEY_CURSOR, 0),
+    ], "", [])
+    webapi_idl_bind_accessor(mut vm.heap, ix_proto, "name", NAT_R3_IDB_INDEX_GET, NAT_R3_IDB_INDEX_NAME_SET)
+    let (cur_ctor, _, cur_proto) = r3_install_proto(mut vm, protos, "IDBCursor", NAT_R3_ILLEGAL_CTOR, 0, .None, .None, NAT_R3_IDB_CURSOR_GET, ["source", "direction", "key", "primaryKey", "request"], [
+        ("advance", NAT_R3_IDB_CURSOR_ADVANCE, 1), ("continue", NAT_R3_IDB_CURSOR_CONTINUE, 0), ("continuePrimaryKey", NAT_R3_IDB_CURSOR_CONTINUE_PK, 2),
+        ("update", NAT_R3_IDB_CURSOR_UPDATE, 1), ("delete", NAT_R3_IDB_CURSOR_DELETE, 0),
+    ], "", [])
+    let _ = r3_install_proto(mut vm, protos, "IDBCursorWithValue", NAT_R3_ILLEGAL_CTOR, 0, .Some(cur_proto), .Some(cur_ctor), NAT_R3_IDB_CURSOR_GET, ["value"], [], "", [])
+}
+
+priv fn install_r3_idb_and_channels(mut vm: web_js.Vm, mut web: WebState) {
+    vm.heap.building_builtins = true
+    r3_install_window_and_webidl(mut vm, web)
+    let protos = vm.heap.alloc_object_with_proto(.None)
+    idb_set_hidden_ro(mut vm.heap, vm.global_obj, "\0r3_idb_protos", .Object(protos))
+    r3_install_idb_interfaces(mut vm, web, protos)
+    vm.heap.building_builtins = false
+}
+
+// BroadcastChannel Implementation
+
+priv fn r3_bc_find_idx(web: WebState, bc_id: u32) -> Option<u64> { for i in 0..web.r3_broadcast_channels.len() { if web.r3_broadcast_channels[i].id == bc_id { return .Some(i) } }; .None }
+
+priv fn r3_bc_from_receiver(mut vm: web_js.Vm, web: WebState, receiver: web_js.Value) -> u64 fails { web_js.ExecError } {
+    let oid = webapi_require_obj(mut vm, receiver, "Illegal invocation on BroadcastChannel")?
+    let .Some(.Number(id_n)) = vm.heap.get_own_prop(oid, "\0bc_id") else { fail webapi_idl_type_error(mut vm, "Illegal invocation on BroadcastChannel") }
+    let .Some(idx) = r3_bc_find_idx(web, id_n.to_u32()) else { fail webapi_idl_type_error(mut vm, "Illegal invocation on BroadcastChannel") }
+    idx
+}
+
+priv fn r3_bc_ctor(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, args: Vec<web_js.Value>, is_construct: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if !is_construct { fail webapi_idl_type_error(mut vm, "Failed to construct 'BroadcastChannel': Please use the 'new' operator.") }
+    webapi_idl_require_args(mut vm, args, 1, "Failed to construct 'BroadcastChannel'")?
+    let name = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    let id = web.r3_next_bc_id; web.r3_next_bc_id += 1
+    let oid = vm.heap.alloc_object_with_proto(.Some(idb_get_proto(vm, "BroadcastChannel")))
+    idb_set_hidden_ro(mut vm.heap, oid, "\0bc_id", .Number(id.to_f64()))
+    web.r3_broadcast_channels.push(BroadcastChannelEntry { id, obj_id: oid, name, closed: false })
+    .Object(oid)
+}
+
+priv fn r3_bc_post_message(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let idx = r3_bc_from_receiver(mut vm, web, receiver)?
+    webapi_idl_require_args(mut vm, args, 1, "Failed to execute 'postMessage' on 'BroadcastChannel'")?
+    if web.r3_broadcast_channels[idx].closed { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "Channel is closed.") }
+    let sender_id = web.r3_broadcast_channels[idx].id; let ch_name = web.r3_broadcast_channels[idx].name.clone()
+    let seen0: Map<u64, web_js.Value> = Map.new()
+    let cloned0 = structured_clone_val(mut vm, mut web, mut dom, args[0], mut seen0, 0)?
+    let origin = origin_from_url(vm, web, r3_doc_base_url(vm, web))
+    let targets: Vec<(u32, web_js.ObjId)> = []
+    for bc in web.r3_broadcast_channels { if bc.id != sender_id && !bc.closed && bc.name == ch_name { targets.push((bc.id, bc.obj_id)) } }
+    for (tid, toid) in targets {
+        let seen_t: Map<u64, web_js.Value> = Map.new()
+        let msg_data = match try structured_clone_val(mut vm, mut web, mut dom, cloned0, mut seen_t, 0) { .Ok(v) => v, .Err(_) => cloned0 }
+        let ev_oid = make_message_event_object(mut vm, mut web, "message", msg_data, origin, "", true)
+        let holder = vm.heap.alloc_object_with_proto(.None)
+        vm.heap.set_prop(holder, "\0bc_target_id", .Number(tid.to_f64())); vm.heap.set_prop(holder, "\0bc_target_oid", .Object(toid)); vm.heap.set_prop(holder, "\0bc_event", .Object(ev_oid))
+        r3_queue_zero_timer(mut vm, mut web, NAT_R3_BC_DELIVER, .Object(holder))
+    }
+    .Undefined
+}
+
+priv fn r3_bc_deliver_task(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, fid: web_js.FnId) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } {
+    let .Some(.Object(holder)) = vm.heap.functions[fid.raw.to_u64()].bound_data else { return .Undefined }
+    let .Some(.Number(tid_n)) = vm.heap.get_own_prop(holder, "\0bc_target_id") else { return .Undefined }
+    let .Some(.Object(toid)) = vm.heap.get_own_prop(holder, "\0bc_target_oid") else { return .Undefined }
+    let .Some(.Object(ev_oid)) = vm.heap.get_own_prop(holder, "\0bc_event") else { return .Undefined }
+    if r3_bc_find_idx(web, tid_n.to_u32()) is .Some(idx) && web.r3_broadcast_channels[idx].closed { return .Undefined }
+    let _ = dispatch_target_event_fetch(mut vm, mut web, mut dom, toid, ev_oid, "message")
+    .Undefined
+}
+
+// IndexedDB Event Dispatch (Capture -> Target -> Bubble, Active Flag, Errors)
+
+priv fn idb_make_version_change_event(mut vm: web_js.Vm, mut web: WebState, ev_type: str, old_ver: u64, new_ver: Option<u64>) -> web_js.ObjId {
+    let ev_oid = make_event_object(mut vm, mut web, ev_type, false, false, false, false, .Undefined, true)
+    vm.heap.set_proto(ev_oid, .Some(idb_get_proto(vm, "IDBVersionChangeEvent")))
+    vm.heap.set_prop(ev_oid, "\0vce_old", .Number(old_ver.to_f64()))
+    vm.heap.set_prop(ev_oid, "\0vce_new", match new_ver { .Some(v) => .Number(v.to_f64()), .None => .Null })
+    ev_oid
+}
+
+priv fn idb_vce_ctor(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, args: Vec<web_js.Value>, is_construct: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if !is_construct { fail webapi_idl_type_error(mut vm, "Failed to construct 'IDBVersionChangeEvent': Please use the 'new' operator.") }
+    webapi_idl_require_args(mut vm, args, 1, "Failed to construct 'IDBVersionChangeEvent'")?
+    let ev_type = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    let old_v = 0u64; let new_v: Option<u64> = .None
+    if args.len() >= 2 && web_js.is_js_object_like(args[1]) {
+        let ov = dom_get_member(mut vm, mut web, mut dom, args[1], "oldVersion")?
+        if !(ov is .Undefined) { let n = dom_to_number_vm(mut vm, mut web, mut dom, ov)?; old_v = if std.f64.is_nan(n) || n <= 0.0 { 0u64 } else { n.to_u64() } }
+        let nv = dom_get_member(mut vm, mut web, mut dom, args[1], "newVersion")?
+        if !(nv is .Undefined) && !(nv is .Null) { let n = dom_to_number_vm(mut vm, mut web, mut dom, nv)?; new_v = .Some(if std.f64.is_nan(n) || n <= 0.0 { 0u64 } else { n.to_u64() }) }
+    }
+    .Object(idb_make_version_change_event(mut vm, mut web, ev_type, old_v, new_v))
+}
+
+priv fn idb_vce_get(mut vm: web_js.Vm, fid: web_js.FnId, receiver: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+    let oid = webapi_require_obj(mut vm, receiver, "Illegal invocation on IDBVersionChangeEvent")?
+    if vm.heap.get_own_prop(oid, "\0vce_old").is_none() { fail webapi_idl_type_error(mut vm, "Illegal invocation on IDBVersionChangeEvent") }
+    let name = vm.heap.functions[fid.raw.to_u64()].name.clone()
+    if name == "get oldVersion" { return vm.heap.get_own_prop(oid, "\0vce_old") ?? .Number(0.0) }
+    if name == "get newVersion" { return vm.heap.get_own_prop(oid, "\0vce_new") ?? .Null }
+    .Undefined
+}
+
+priv fn idb_invoke_handler_on_obj(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, obj_oid: web_js.ObjId, ev_oid: web_js.ObjId, ev_type: str, phase: f64, mut listeners_invoked: u64, mut errors: Vec<str>) needs { web_js.HostBridge, WebHostSlot } {
+    if heap_own_bool(vm.heap, ev_oid, "\0immediateStopped", false) { return }
+    let handler = r3_get_event_handler_val(vm.heap, obj_oid, ev_type)
+    if handler is .Function(_) || web_js.is_callable_proxy(vm, handler) {
+        vm.heap.set_prop(ev_oid, "currentTarget", .Object(obj_oid)); vm.heap.set_prop(ev_oid, "eventPhase", .Number(phase)); vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(false))
+        listeners_invoked += 1
+        let _ = invoke_user_event_listener(mut vm, mut web, handler, .Object(obj_oid), .Object(ev_oid), mut dom, mut errors)
+    }
+}
+
+priv fn idb_dispatch_event_path(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, path: Vec<web_js.ObjId>, ev_oid: web_js.ObjId, ev_type: str, bubbles: bool) -> (bool, bool) needs { web_js.HostBridge, WebHostSlot } {
+    if path.is_empty() { return (false, false) }
+    let target_oid = path[0]; let comp_vals: Vec<web_js.Value> = Vec.with_capacity(path.len())
+    for p in path { comp_vals.push(.Object(p)) }
+    vm.heap.set_prop(ev_oid, "\0dispatching", .Bool(true)); vm.heap.set_prop(ev_oid, "\0stopProp", .Bool(false)); vm.heap.set_prop(ev_oid, "\0immediateStopped", .Bool(false))
+    vm.heap.set_prop(ev_oid, "target", .Object(target_oid)); vm.heap.set_prop(ev_oid, "srcElement", .Object(target_oid))
+    vm.heap.set_prop(ev_oid, "\0composedPath", .Array(vm.heap.alloc_array_with(move comp_vals)))
+    let invoked: u64 = 0; let errors: Vec<str> = []; let n = path.len()
+    if n > 1 {
+        for step in 0..(n - 1) {
+            if heap_own_bool(vm.heap, ev_oid, "\0stopProp", false) { break }
+            let _ = invoke_user_obj_listeners_phase(mut vm, mut web, path[n - 1 - step], ev_oid, ev_type, true, 1.0, mut dom, mut invoked, mut errors)
+        }
+    }
+    if !heap_own_bool(vm.heap, ev_oid, "\0stopProp", false) {
+        let bub_snap = ev_snapshot_obj_listeners(vm, web, target_oid, ev_type, false)
+        let _ = invoke_user_obj_listeners_phase(mut vm, mut web, target_oid, ev_oid, ev_type, true, 2.0, mut dom, mut invoked, mut errors)
+        idb_invoke_handler_on_obj(mut vm, mut web, mut dom, target_oid, ev_oid, ev_type, 2.0, mut invoked, mut errors)
+        let ev_tx_id_opt = idb_target_tx_id(vm, web, target_oid)
+        for (cb, once, passive) in bub_snap {
+            if heap_own_bool(vm.heap, ev_oid, "\0immediateStopped", false) { break }
+            if !ev_check_and_consume_obj_listener(vm, mut web, target_oid, ev_type, false, cb, once) { continue }
+            vm.heap.set_prop(ev_oid, "currentTarget", .Object(target_oid)); vm.heap.set_prop(ev_oid, "eventPhase", .Number(2.0)); vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(passive))
+            invoked += 1
+            let _ = invoke_user_event_listener(mut vm, mut web, cb, .Object(target_oid), .Object(ev_oid), mut dom, mut errors)
+            vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(false))
+            if (try dom_drain_microtasks(mut vm, mut web, mut dom)) is .Err(_) {}
+            idb_deactivate_other_txs(mut vm, mut web, ev_tx_id_opt)
+        }
+    }
+    if bubbles && n > 1 {
+        for idx in 1..n {
+            if heap_own_bool(vm.heap, ev_oid, "\0stopProp", false) { break }
+            idb_invoke_handler_on_obj(mut vm, mut web, mut dom, path[idx], ev_oid, ev_type, 3.0, mut invoked, mut errors)
+            if !heap_own_bool(vm.heap, ev_oid, "\0immediateStopped", false) {
+                let _ = invoke_user_obj_listeners_phase(mut vm, mut web, path[idx], ev_oid, ev_type, false, 3.0, mut dom, mut invoked, mut errors)
+            }
+        }
+    }
+    let default_prev = heap_own_bool(vm.heap, ev_oid, "defaultPrevented", false)
+    reset_event_dispatch_state(mut vm, ev_oid)
+    (default_prev, !errors.is_empty())
+}
+
+priv fn idb_dispatch_simple_ev(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, path: Vec<web_js.ObjId>, ev_type: str, bubbles: bool, cancelable: bool) -> (bool, bool) needs { web_js.HostBridge, WebHostSlot } {
+    let ev_oid = make_event_object(mut vm, mut web, ev_type, bubbles, cancelable, false, false, .Undefined, true)
+    idb_dispatch_event_path(mut vm, mut web, mut dom, path, ev_oid, ev_type, bubbles)
+}
+
+// Transaction Lifecycle: Deactivate, Rollback, Abort, Commit
+
+priv fn idb_rollback_tx(mut vm: web_js.Vm, mut web: WebState, ti: u64) {
+    let ri = web.r3_idb.transactions[ti].renamed_handles.len()
+    while ri > 0 { ri -= 1; let (rh_oid, prop_key, orig_name) = web.r3_idb.transactions[ti].renamed_handles[ri]; webapi_idl_set_str(mut vm, rh_oid, prop_key, orig_name) }
+    let mode = web.r3_idb.transactions[ti].mode.clone(); let db_name = web.r3_idb.transactions[ti].db_name.clone()
+    if mode == "versionchange" {
+        if !web.r3_idb.transactions[ti].existed_before { idb_remove_db_by_name(mut web, db_name) }
+        else if web.r3_idb.transactions[ti].db_snapshot is .Some(snap) {
+            if idb_find_db_idx(web, db_name) is .Some(di) { web.r3_idb.databases[di] = snap.clone() } else { web.r3_idb.databases.push(snap.clone()) }
+        }
+        let restored = idb_store_names_of_db(web, db_name)
+        web.r3_idb.transactions[ti].scope = restored.clone()
+        if idb_find_conn_idx(web, web.r3_idb.transactions[ti].conn_id) is .Some(ci) {
+            web.r3_idb.conns[ci].version = web.r3_idb.transactions[ti].old_version
+            web.r3_idb.conns[ci].upgrade_tx_id = .None; web.r3_idb.conns[ci].closed = true; web.r3_idb.conns[ci].closed_store_names = .Some(restored)
+        }
+    } else if mode == "readwrite" && idb_find_db_idx(web, db_name) is .Some(di) {
+        for snap_store in web.r3_idb.transactions[ti].store_snapshots {
+            if idb_find_store_idx(web, di, snap_store.name) is .Some(si) { web.r3_idb.databases[di].stores[si] = snap_store.clone() }
+        }
+    }
+}
+
+priv fn idb_abort_tx_internal(mut vm: web_js.Vm, mut web: WebState, tx_id: u32, err_val: web_js.Value) {
+    let .Some(ti) = idb_find_tx_idx(web, tx_id) else { return }
+    if web.r3_idb.transactions[ti].aborted || web.r3_idb.transactions[ti].state == .Finished { return }
+    web.r3_idb.transactions[ti].aborted = true; web.r3_idb.transactions[ti].state = .Finished; web.r3_idb.transactions[ti].error = err_val
+    idb_rollback_tx(mut vm, mut web, ti)
+    r3_queue_zero_timer(mut vm, mut web, NAT_R3_IDB_TASK_FINISH_TX, .Number(tx_id.to_f64()))
+}
+
+priv fn idb_target_tx_id(vm: web_js.Vm, web: WebState, target_oid: web_js.ObjId) -> Option<u32> {
+    if vm.heap.get_own_prop(target_oid, "\0idb_req_id") is .Some(.Number(rn)) && idb_find_req_idx(web, rn.to_u32()) is .Some(ri) { return web.r3_idb.requests[ri].tx_id }
+    if vm.heap.get_own_prop(target_oid, "\0idb_tx_id") is .Some(.Number(tn)) { return .Some(tn.to_u32()) }
+    .None
+}
+
+priv fn idb_deactivate_other_txs(mut vm: web_js.Vm, mut web: WebState, keep_tx_opt: Option<u32>) {
+    for i in 0..web.r3_idb.transactions.len() {
+        let tid = web.r3_idb.transactions[i].id
+        if keep_tx_opt == .Some(tid) || web.r3_idb.transactions[i].state != .Active || web.r3_idb.transactions[i].aborted { continue }
+        web.r3_idb.transactions[i].state = .Inactive
+        if web.r3_idb.transactions[i].pending_requests == 0u32 {
+            web.r3_idb.transactions[i].state = .Finished
+            r3_queue_zero_timer(mut vm, mut web, NAT_R3_IDB_TASK_FINISH_TX, .Number(tid.to_f64()))
+        }
+    }
+}
+
+priv fn idb_finish_task_microtask_checkpoint(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena) needs { web_js.HostBridge, WebHostSlot } {
+    if vm.has_pending_microtasks() { let _ = (try dom_drain_microtasks(mut vm, mut web, mut dom)).ok() }
+    idb_deactivate_other_txs(mut vm, mut web, .None)
+}
+
+priv fn idb_task_deactivate_tx(mut vm: web_js.Vm, mut web: WebState, fid: web_js.FnId) -> web_js.Value {
+    let .Some(.Number(tx_n)) = vm.heap.functions[fid.raw.to_u64()].bound_data else { return .Undefined }
+    let tx_id = tx_n.to_u32()
+    let .Some(ti) = idb_find_tx_idx(web, tx_id) else { return .Undefined }
+    if web.r3_idb.transactions[ti].state == .Finished || web.r3_idb.transactions[ti].aborted { return .Undefined }
+    if web.r3_idb.transactions[ti].state == .Active { web.r3_idb.transactions[ti].state = .Inactive }
+    if web.r3_idb.transactions[ti].pending_requests == 0u32 {
+        web.r3_idb.transactions[ti].state = .Finished
+        r3_queue_zero_timer(mut vm, mut web, NAT_R3_IDB_TASK_FINISH_TX, .Number(tx_id.to_f64()))
+    }
+    .Undefined
+}
+
+priv fn idb_task_finish_tx(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, fid: web_js.FnId) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } {
+    let .Some(.Number(tx_n)) = vm.heap.functions[fid.raw.to_u64()].bound_data else { return .Undefined }
+    let tx_id = tx_n.to_u32()
+    let .Some(ti) = idb_find_tx_idx(web, tx_id) else { return .Undefined }
+    let tx_oid = web.r3_idb.transactions[ti].obj_id; let conn_id = web.r3_idb.transactions[ti].conn_id
+    let aborted = web.r3_idb.transactions[ti].aborted; let open_req_opt = web.r3_idb.transactions[ti].open_req_id
+    if !aborted && idb_tx_is_blocked(web, tx_id) { r3_queue_zero_timer(mut vm, mut web, NAT_R3_IDB_TASK_FINISH_TX, .Number(tx_id.to_f64())); return .Undefined }
+    let path: Vec<web_js.ObjId> = [tx_oid]
+    if idb_find_conn_idx(web, conn_id) is .Some(ci) {
+        if web.r3_idb.conns[ci].upgrade_tx_id == .Some(tx_id) { web.r3_idb.conns[ci].upgrade_tx_id = .None }
+        path.push(web.r3_idb.conns[ci].obj_id)
+    }
+    let _ = idb_dispatch_simple_ev(mut vm, mut web, mut dom, path, if aborted { "abort" } else { "complete" }, aborted, false)
+    if open_req_opt is .Some(orid) && idb_find_req_idx(web, orid) is .Some(ri) {
+        web.r3_idb.requests[ri].done = true; web.r3_idb.requests[ri].tx_id = .None
+        if aborted {
+            web.r3_idb.requests[ri].result = .Undefined
+            web.r3_idb.requests[ri].error = make_dom_exception(mut vm, mut web, "AbortError", "The upgrade transaction was aborted.")
+        }
+        let _ = idb_dispatch_simple_ev(mut vm, mut web, mut dom, [web.r3_idb.requests[ri].obj_id], if aborted { "error" } else { "success" }, aborted, aborted)
+    }
+    if idb_find_tx_idx(web, tx_id) is .Some(ti_done) { web.r3_idb.transactions[ti_done].finish_dispatched = true }
+    idb_finish_task_microtask_checkpoint(mut vm, mut web, mut dom)
+    .Undefined
+}
+
+// IDBFactory: open, deleteDatabase, cmp, databases
+
+priv fn idb_require_factory(mut vm: web_js.Vm, receiver: web_js.Value) -> () fails { web_js.ExecError } {
+    let oid = webapi_require_obj(mut vm, receiver, "Illegal invocation on IDBFactory")?
+    if vm.heap.get_own_prop(oid, "\0is_idb_factory").is_none() { fail webapi_idl_type_error(mut vm, "Illegal invocation on IDBFactory") }
+}
+
+priv fn idb_alloc_request(mut vm: web_js.Vm, mut web: WebState, is_open: bool, tx_id: Option<u32>, source_obj: Option<web_js.ObjId>, move action: IdbRequestAction) -> (u32, web_js.ObjId) {
+    let rid = web.r3_idb.next_req_id; web.r3_idb.next_req_id += 1
+    let oid = vm.heap.alloc_object_with_proto(.Some(idb_get_proto(vm, if is_open { "IDBOpenDBRequest" } else { "IDBRequest" })))
+    idb_set_hidden_ro(mut vm.heap, oid, "\0idb_req_id", .Number(rid.to_f64()))
+    web.r3_idb.requests.push(IdbRequestData { id: rid, obj_id: oid, tx_id, source_obj, action: move action, is_open_req: is_open })
+    (rid, oid)
+}
+
+priv fn idb_factory_open_or_delete(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>, is_delete: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    idb_require_factory(mut vm, receiver)?
+    webapi_idl_require_args(mut vm, args, 1, if is_delete { "Failed to execute 'deleteDatabase' on 'IDBFactory'" } else { "Failed to execute 'open' on 'IDBFactory'" })?
+    let name = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    let ver_opt: Option<u64> = if !is_delete && args.len() >= 2 && !(args[1] is .Undefined) { .Some(r3_enforce_range_u64_version(mut vm, mut web, mut dom, args[1])?) } else { .None }
+    let (rid, oid) = idb_alloc_request(mut vm, mut web, true, .None, .None, .None)
+    if idb_find_req_idx(web, rid) is .Some(ri) { web.r3_idb.requests[ri].open_db_name = name; web.r3_idb.requests[ri].open_version = ver_opt }
+    r3_queue_zero_timer(mut vm, mut web, if is_delete { NAT_R3_IDB_TASK_DELETE_DB } else { NAT_R3_IDB_TASK_OPEN }, .Number(rid.to_f64()))
+    .Object(oid)
+}
+
+priv fn idb_factory_cmp(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    idb_require_factory(mut vm, receiver)?
+    webapi_idl_require_args(mut vm, args, 2, "Failed to execute 'cmp' on 'IDBFactory'")?
+    let k1 = idb_value_to_key(mut vm, mut web, mut dom, args[0])?; let k2 = idb_value_to_key(mut vm, mut web, mut dom, args[1])?
+    .Number(idb_key_cmp(k1, k2).to_f64())
+}
+
+priv fn idb_factory_databases(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+    idb_require_factory(mut vm, receiver)?
+    let opaque = if vm.current_realm_global is .Some(rg) {
+        if heap_own_bool(vm.heap, rg, "\0opaque_origin", false) { true } else {
+            let top_is_null = match vm.heap.get_own_prop(vm.global_obj, "origin") { .Some(.Str(tsid)) => vm.heap.get_str(tsid) == "null", _ => true }
+            !top_is_null && vm.heap.get_own_prop(rg, "origin") is .Some(.Str(osid)) && vm.heap.get_str(osid) == "null"
+        }
+    } else { false }
+    if opaque { return make_rejected_promise(mut vm, mut web, make_dom_exception(mut vm, mut web, "SecurityError", "Failed to execute 'databases' on 'IDBFactory': access to the Indexed Database API is denied in this context.")) }
+    let items: Vec<web_js.Value> = []
+    for db in web.r3_idb.databases {
+        if db.version == 0u64 { continue }
+        let entry = vm.heap.alloc_object()
+        webapi_idl_set_str(mut vm, entry, "name", db.name); vm.heap.set_prop(entry, "version", .Number(db.version.to_f64()))
+        items.push(.Object(entry))
+    }
+    make_fulfilled_promise(mut vm, mut web, .Array(vm.heap.alloc_array_with(move items)))
+}
+
+priv fn idb_fire_versionchange_on_others(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, db_name: str, exclude_conn_id: u32, old_ver: u64, new_ver: Option<u64>) needs { web_js.HostBridge, WebHostSlot } {
+    let targets: Vec<web_js.ObjId> = []
+    for c in web.r3_idb.conns { if c.db_name == db_name && c.id != exclude_conn_id && !c.closed && !c.close_pending { targets.push(c.obj_id) } }
+    for toid in targets {
+        let ev_oid = idb_make_version_change_event(mut vm, mut web, "versionchange", old_ver, new_ver)
+        let _ = idb_dispatch_event_path(mut vm, mut web, mut dom, [toid], ev_oid, "versionchange", false)
+    }
+}
+
+priv fn idb_alloc_db_conn(mut vm: web_js.Vm, mut web: WebState, db_name: str, version: u64) -> (u32, web_js.ObjId) {
+    let cid = web.r3_idb.next_conn_id; web.r3_idb.next_conn_id += 1
+    let oid = vm.heap.alloc_object_with_proto(.Some(idb_get_proto(vm, "IDBDatabase")))
+    idb_set_hidden_ro(mut vm.heap, oid, "\0idb_conn_id", .Number(cid.to_f64()))
+    web.r3_idb.conns.push(IdbDbConn { id: cid, obj_id: oid, db_name: db_name.clone(), version })
+    (cid, oid)
+}
+
+priv fn idb_alloc_tx_obj(mut vm: web_js.Vm, mut web: WebState) -> (u32, web_js.ObjId) {
+    let tx_id = web.r3_idb.next_tx_id; web.r3_idb.next_tx_id += 1
+    let tx_oid = vm.heap.alloc_object_with_proto(.Some(idb_get_proto(vm, "IDBTransaction")))
+    idb_set_hidden_ro(mut vm.heap, tx_oid, "\0idb_tx_id", .Number(tx_id.to_f64()))
+    (tx_id, tx_oid)
+}
+
+priv fn idb_task_open(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, fid: web_js.FnId) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } {
+    let .Some(.Number(rid_n)) = vm.heap.functions[fid.raw.to_u64()].bound_data else { return .Undefined }
+    let rid = rid_n.to_u32(); let .Some(ri) = idb_find_req_idx(web, rid) else { return .Undefined }
+    let db_name = web.r3_idb.requests[ri].open_db_name.clone(); let req_oid = web.r3_idb.requests[ri].obj_id
+    let existing_idx = idb_find_db_idx(web, db_name); let existed = existing_idx.is_some()
+    let old_ver = match existing_idx { .Some(di) => web.r3_idb.databases[di].version, .None => 0u64 }
+    let target_ver = match web.r3_idb.requests[ri].open_version { .Some(v) => v, .None => if old_ver == 0u64 { 1u64 } else { old_ver } }
+    if existed && target_ver < old_ver {
+        web.r3_idb.requests[ri].done = true; web.r3_idb.requests[ri].result = .Undefined
+        web.r3_idb.requests[ri].error = make_dom_exception(mut vm, mut web, "VersionError", "The requested version ($target_ver) is less than the existing version ($old_ver).")
+        let _ = idb_dispatch_simple_ev(mut vm, mut web, mut dom, [req_oid], "error", true, true)
+        return .Undefined
+    }
+    if existed && target_ver == old_ver {
+        let (_, conn_oid) = idb_alloc_db_conn(mut vm, mut web, db_name, old_ver)
+        web.r3_idb.requests[ri].done = true; web.r3_idb.requests[ri].result = .Object(conn_oid); web.r3_idb.requests[ri].error = .Null
+        let _ = idb_dispatch_simple_ev(mut vm, mut web, mut dom, [req_oid], "success", false, false)
+        idb_finish_task_microtask_checkpoint(mut vm, mut web, mut dom); return .Undefined
+    }
+    let db_snap: Option<IdbDatabaseData> = match existing_idx { .Some(di) => .Some(web.r3_idb.databases[di].clone()), .None => .None }
+    let (conn_id, conn_oid) = idb_alloc_db_conn(mut vm, mut web, db_name, target_ver)
+    if existed { idb_fire_versionchange_on_others(mut vm, mut web, mut dom, db_name, conn_id, old_ver, .Some(target_ver)) }
+    match idb_find_db_idx(web, db_name) {
+        .Some(di) => web.r3_idb.databases[di].version = target_ver
+        .None => web.r3_idb.databases.push(IdbDatabaseData { name: db_name.clone(), version: target_ver })
+    }
+    let (tx_id, tx_oid) = idb_alloc_tx_obj(mut vm, mut web)
+    web.r3_idb.transactions.push(IdbTransactionData {
+        id: tx_id, obj_id: tx_oid, conn_id, db_name: db_name.clone(), mode: "versionchange", scope: idb_store_names_of_db(web, db_name),
+        state: .Active, open_req_id: .Some(rid), old_version: old_ver, existed_before: existed, db_snapshot: move db_snap,
+    })
+    if idb_find_conn_idx(web, conn_id) is .Some(ci) { web.r3_idb.conns[ci].upgrade_tx_id = .Some(tx_id) }
+    web.r3_idb.requests[ri].done = true; web.r3_idb.requests[ri].result = .Object(conn_oid); web.r3_idb.requests[ri].tx_id = .Some(tx_id)
+    let ev_oid = idb_make_version_change_event(mut vm, mut web, "upgradeneeded", old_ver, .Some(target_ver))
+    let (_, had_exc) = idb_dispatch_event_path(mut vm, mut web, mut dom, [req_oid], ev_oid, "upgradeneeded", false)
+    if had_exc { idb_abort_tx_internal(mut vm, mut web, tx_id, make_dom_exception(mut vm, mut web, "AbortError", "Exception thrown in upgradeneeded handler.")) }
+    idb_finish_task_microtask_checkpoint(mut vm, mut web, mut dom)
+    .Undefined
+}
+
+priv fn idb_task_delete_db(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, fid: web_js.FnId) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } {
+    let .Some(.Number(rid_n)) = vm.heap.functions[fid.raw.to_u64()].bound_data else { return .Undefined }
+    let .Some(ri) = idb_find_req_idx(web, rid_n.to_u32()) else { return .Undefined }
+    let db_name = web.r3_idb.requests[ri].open_db_name.clone(); let req_oid = web.r3_idb.requests[ri].obj_id
+    let old_ver = match idb_find_db_idx(web, db_name) { .Some(di) => web.r3_idb.databases[di].version, .None => 0u64 }
+    if old_ver > 0u64 { idb_fire_versionchange_on_others(mut vm, mut web, mut dom, db_name, 0u32, old_ver, .None); idb_remove_db_by_name(mut web, db_name) }
+    web.r3_idb.requests[ri].done = true; web.r3_idb.requests[ri].result = .Undefined; web.r3_idb.requests[ri].error = .Null
+    let ev_oid = idb_make_version_change_event(mut vm, mut web, "success", old_ver, .None)
+    let _ = idb_dispatch_event_path(mut vm, mut web, mut dom, [req_oid], ev_oid, "success", false)
+    .Undefined
+}
+
+// IDBRequest Getters & Async Request Execution Task
+
+priv fn idb_req_attr_get(mut vm: web_js.Vm, mut web: WebState, fid: web_js.FnId, receiver: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+    let oid = webapi_require_obj(mut vm, receiver, "Illegal invocation on IDBRequest")?
+    let .Some(.Number(rid_n)) = vm.heap.get_own_prop(oid, "\0idb_req_id") else { fail webapi_idl_type_error(mut vm, "Illegal invocation on IDBRequest") }
+    let .Some(ri) = idb_find_req_idx(web, rid_n.to_u32()) else { fail webapi_idl_type_error(mut vm, "Illegal invocation on IDBRequest") }
+    let req = web.r3_idb.requests[ri]
+    match r3_fn_name(vm, fid) {
+        "get readyState" => webapi_idl_str_val(mut vm, if req.done { "done" } else { "pending" })
+        "get result" => { if !req.done { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "The request has not finished.") }; req.result }
+        "get error" => { if !req.done { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "The request has not finished.") }; req.error }
+        "get source" => match req.source_obj { .Some(soid) => .Object(soid), .None => .Null }
+        "get transaction" => match req.tx_id { .Some(tid) => match idb_find_tx_idx(web, tid) { .Some(ti) => .Object(web.r3_idb.transactions[ti].obj_id), .None => .Null }, .None => .Null }
+        _ => .Undefined
+    }
+}
+
+priv fn idb_enqueue_tx_request(mut vm: web_js.Vm, mut web: WebState, tx_id: u32, source_obj: Option<web_js.ObjId>, move action: IdbRequestAction) -> web_js.Value {
+    let (rid, oid) = idb_alloc_request(mut vm, mut web, false, .Some(tx_id), source_obj, move action)
+    if idb_find_tx_idx(web, tx_id) is .Some(ti) { web.r3_idb.transactions[ti].pending_requests += 1 }
+    r3_queue_zero_timer(mut vm, mut web, NAT_R3_IDB_TASK_REQ, .Number(rid.to_f64()))
+    .Object(oid)
+}
+
+priv fn idb_exec_put_action(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, db_idx: u64, store_name: str, val: web_js.Value, explicit_key: Option<IdbKey>, no_overwrite: bool) -> Result<web_js.Value, (str, str)> needs { web_js.HostBridge, WebHostSlot } {
+    let .Some(si) = idb_find_store_idx(web, db_idx, store_name) else { return .Ok(idb_key_to_value(mut vm, explicit_key ?? IdbKey.Number(1.0))) }
+    let prev_gen = web.r3_idb.databases[db_idx].stores[si].key_generator
+    let pk: IdbKey = match explicit_key {
+        .Some(k) => k
+        .None => {
+            if !web.r3_idb.databases[db_idx].stores[si].auto_increment { return .Err(("DataError", "No key provided and object store does not use autoIncrement.")) }
+            if prev_gen > 9007199254740992i64 { return .Err(("ConstraintError", "Key generator overflow.")) }
+            web.r3_idb.databases[db_idx].stores[si].key_generator = prev_gen + 1i64
+            let gen_k = IdbKey.Number(prev_gen.to_f64())
+            if web.r3_idb.databases[db_idx].stores[si].key_path is .Single(kp) && !idb_inject_key_into_value(mut vm, val, kp, gen_k) {
+                web.r3_idb.databases[db_idx].stores[si].key_generator = prev_gen
+                return .Err(("DataError", "Could not inject generated key into value."))
+            }
+            gen_k
+        }
+    }
+    match idb_store_put_record(mut vm, mut web, mut dom, db_idx, si, pk, val, no_overwrite) {
+        .Ok(saved_k) => .Ok(idb_key_to_value(mut vm, saved_k))
+        .Err(e) => { web.r3_idb.databases[db_idx].stores[si].key_generator = prev_gen; .Err(e) }
+    }
+}
+
+priv fn idb_resolve_query_target(web: WebState, di: u64, store_name: str, index_opt: Option<str>) -> Option<(u64, Option<u64>)> {
+    let .Some(si) = idb_find_store_idx(web, di, store_name) else { return .None }
+    match index_opt {
+        .None => .Some((si, .None))
+        .Some(iname) => match idb_find_index_idx(web, di, si, iname) { .Some(ii) => .Some((si, .Some(ii))), .None => .None }
+    }
+}
+
+priv fn idb_run_query_get(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, di: u64, store_name: str, idx_opt: Option<str>, range: IdbKeyRangeData, key_only: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } {
+    match idb_resolve_query_target(web, di, store_name, idx_opt) { .Some((si, ii)) => idb_exec_query_get(mut vm, mut web, mut dom, di, si, ii, range, key_only), .None => .Undefined }
+}
+
+priv fn idb_run_query_all(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, di: u64, store_name: str, idx_opt: Option<str>, opts: IdbQueryOptions, mode: u8) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } {
+    match idb_resolve_query_target(web, di, store_name, idx_opt) { .Some((si, ii)) => idb_exec_query_all(mut vm, mut web, mut dom, di, si, ii, opts, mode), .None => .Array(vm.heap.alloc_array()) }
+}
+
+priv fn idb_run_query_count(web: WebState, di: u64, store_name: str, idx_opt: Option<str>, range: IdbKeyRangeData) -> web_js.Value {
+    match idb_resolve_query_target(web, di, store_name, idx_opt) { .Some((si, ii)) => idb_exec_query_count(web, di, si, ii, range), .None => .Number(0.0) }
+}
+
+priv fn idb_exec_request_action(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, db_name: str, action: IdbRequestAction) -> Result<web_js.Value, (str, str)> needs { web_js.HostBridge, WebHostSlot } {
+    let .Some(di) = idb_find_db_idx(web, db_name) else { return .Err(("InvalidStateError", "Database not found.")) }
+    match action {
+        .None | .PopulateIndex { .. } | .DeactivateIndex { .. } => .Ok(.Undefined)
+        .Put { store_name, value, explicit_key, no_overwrite } => idb_exec_put_action(mut vm, mut web, mut dom, di, store_name, value, explicit_key, no_overwrite)
+        .Delete { store_name, range } => { if idb_find_store_idx(web, di, store_name) is .Some(si) { idb_store_delete_range(mut web, di, si, range) }; .Ok(.Undefined) }
+        .Clear { store_name } => { if idb_find_store_idx(web, di, store_name) is .Some(si) { idb_store_clear_all(mut web, di, si) }; .Ok(.Undefined) }
+        .StoreGet { store_name, range, key_only } => .Ok(idb_run_query_get(mut vm, mut web, mut dom, di, store_name, .None, range, key_only))
+        .IndexGet { store_name, index_name, range, key_only } => .Ok(idb_run_query_get(mut vm, mut web, mut dom, di, store_name, .Some(index_name.clone()), range, key_only))
+        .StoreGetAll { store_name, opts, keys_only } => .Ok(idb_run_query_all(mut vm, mut web, mut dom, di, store_name, .None, opts, if keys_only { 1u8 } else { 0u8 }))
+        .IndexGetAll { store_name, index_name, opts, keys_only } => .Ok(idb_run_query_all(mut vm, mut web, mut dom, di, store_name, .Some(index_name.clone()), opts, if keys_only { 1u8 } else { 0u8 }))
+        .StoreGetAllRecords { store_name, opts } => .Ok(idb_run_query_all(mut vm, mut web, mut dom, di, store_name, .None, opts, 2u8))
+        .IndexGetAllRecords { store_name, index_name, opts } => .Ok(idb_run_query_all(mut vm, mut web, mut dom, di, store_name, .Some(index_name.clone()), opts, 2u8))
+        .StoreCount { store_name, range } => .Ok(idb_run_query_count(web, di, store_name, .None, range))
+        .IndexCount { store_name, index_name, range } => .Ok(idb_run_query_count(web, di, store_name, .Some(index_name.clone()), range))
+        .CursorIterate { cursor_id, count, target_key, target_pk } => .Ok(idb_cursor_iterate(mut vm, mut web, mut dom, cursor_id, count, target_key, target_pk))
+    }
+}
+
+priv fn idb_tx_is_blocked(web: WebState, tx_id: u32) -> bool {
+    let .Some(ti) = idb_find_tx_idx(web, tx_id) else { return false }
+    let tx = web.r3_idb.transactions[ti]
+    for other in web.r3_idb.transactions {
+        if other.id >= tx.id || other.db_name != tx.db_name || other.finish_dispatched || (other.mode == "readonly" && tx.mode == "readonly") { continue }
+        for sa in other.scope { if tx.scope.contains(sa) { return true } }
+    }
+    false
+}
+
+priv fn idb_exec_schema_index_action(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, tx_id: u32, db_name: str, store_name: str, index_name: str, is_populate: bool) needs { web_js.HostBridge, WebHostSlot } {
+    if idb_find_db_idx(web, db_name) is .Some(di) && idb_find_store_idx(web, di, store_name) is .Some(si) {
+        if is_populate {
+            let idx_len = web.r3_idb.databases[di].stores[si].indexes.len()
+            for ii in 0..idx_len {
+                if web.r3_idb.databases[di].stores[si].indexes[ii].name == index_name && !web.r3_idb.databases[di].stores[si].indexes[ii].active {
+                    web.r3_idb.databases[di].stores[si].indexes[ii].active = true
+                    if idb_populate_new_index(mut vm, mut web, mut dom, di, si, ii) is .Err((en, em)) { idb_abort_tx_internal(mut vm, mut web, tx_id, make_dom_exception(mut vm, mut web, en, em)) }
+                    break
+                }
+            }
+        } else {
+            let kept: Vec<IdbIndexData> = []; let removed = false
+            for ix in web.r3_idb.databases[di].stores[si].indexes { if !removed && ix.schema_deleted && ix.name == index_name { removed = true } else { kept.push(ix.clone()) } }
+            web.r3_idb.databases[di].stores[si].indexes = move kept
+        }
+    }
+    if idb_find_tx_idx(web, tx_id) is .Some(ti2) && !web.r3_idb.transactions[ti2].aborted && web.r3_idb.transactions[ti2].state != .Finished { web.r3_idb.transactions[ti2].state = .Active }
+    idb_finish_task_microtask_checkpoint(mut vm, mut web, mut dom)
+}
+
+priv fn idb_task_run_req(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, fid: web_js.FnId) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } {
+    let .Some(.Number(rid_n)) = vm.heap.functions[fid.raw.to_u64()].bound_data else { return .Undefined }
+    let rid = rid_n.to_u32(); let .Some(ri) = idb_find_req_idx(web, rid) else { return .Undefined }
+    let .Some(tx_id) = web.r3_idb.requests[ri].tx_id else { return .Undefined }
+    let .Some(ti) = idb_find_tx_idx(web, tx_id) else { return .Undefined }
+    let path: Vec<web_js.ObjId> = [web.r3_idb.requests[ri].obj_id, web.r3_idb.transactions[ti].obj_id]
+    if idb_find_conn_idx(web, web.r3_idb.transactions[ti].conn_id) is .Some(ci) { path.push(web.r3_idb.conns[ci].obj_id) }
+    if !web.r3_idb.transactions[ti].aborted && idb_tx_is_blocked(web, tx_id) { r3_queue_zero_timer(mut vm, mut web, NAT_R3_IDB_TASK_REQ, .Number(rid.to_f64())); return .Undefined }
+    if web.r3_idb.transactions[ti].pending_requests > 0u32 { web.r3_idb.transactions[ti].pending_requests -= 1 }
+    if web.r3_idb.transactions[ti].aborted {
+        web.r3_idb.requests[ri].done = true; web.r3_idb.requests[ri].result = .Undefined
+        web.r3_idb.requests[ri].error = make_dom_exception(mut vm, mut web, "AbortError", "The transaction was aborted.")
+        let _ = idb_dispatch_simple_ev(mut vm, mut web, mut dom, path, "error", true, true); return .Undefined
+    }
+    let db_name = web.r3_idb.transactions[ti].db_name.clone(); let src_opt = web.r3_idb.requests[ri].source_obj
+    let action = std.mem.replace(mut web.r3_idb.requests[ri].action, .None)
+    if action is .PopulateIndex { store_name, index_name } { idb_exec_schema_index_action(mut vm, mut web, mut dom, tx_id, db_name, store_name, index_name, true); return .Undefined }
+    if action is .DeactivateIndex { store_name, index_name } { idb_exec_schema_index_action(mut vm, mut web, mut dom, tx_id, db_name, store_name, index_name, false); return .Undefined }
+    let res: Result<web_js.Value, (str, str)> = match (src_opt, action) {
+        (.Some(soid), .Put { explicit_key, .. }) if heap_own_bool(vm.heap, soid, "\0idb_deleted", false) => {
+            let cur_g = heap_own_num(vm.heap, soid, "\0idb_del_gen", 1.0).to_i64()
+            let pk = match explicit_key {
+                .Some(k) => { if k is .Number(n) && n >= cur_g.to_f64() { vm.heap.set_prop(soid, "\0idb_del_gen", .Number((std.f64.floor(n).to_i64() + 1i64).to_f64())) }; k }
+                .None => { vm.heap.set_prop(soid, "\0idb_del_gen", .Number((cur_g + 1i64).to_f64())); IdbKey.Number(cur_g.to_f64()) }
+            }
+            .Ok(idb_key_to_value(mut vm, pk))
+        }
+        (_, act) => idb_exec_request_action(mut vm, mut web, mut dom, db_name, act)
+    }
+    let .Some(ti2) = idb_find_tx_idx(web, tx_id) else { return .Undefined }
+    let .Some(ri2) = idb_find_req_idx(web, rid) else { return .Undefined }
+    web.r3_idb.requests[ri2].done = true
+    if web.r3_idb.transactions[ti2].state != .Finished { web.r3_idb.transactions[ti2].state = .Active }
+    match res {
+        .Ok(val) => {
+            web.r3_idb.requests[ri2].result = val; web.r3_idb.requests[ri2].error = .Null
+            let (_, had_exc) = idb_dispatch_simple_ev(mut vm, mut web, mut dom, path, "success", false, false)
+            if had_exc { idb_abort_tx_internal(mut vm, mut web, tx_id, make_dom_exception(mut vm, mut web, "AbortError", "Uncaught exception in request success handler.")) }
+        }
+        .Err((ename, emsg)) => {
+            let err_obj = make_dom_exception(mut vm, mut web, ename, emsg)
+            web.r3_idb.requests[ri2].result = .Undefined; web.r3_idb.requests[ri2].error = err_obj
+            let (default_prev, had_exc) = idb_dispatch_simple_ev(mut vm, mut web, mut dom, path, "error", true, true)
+            if had_exc { idb_abort_tx_internal(mut vm, mut web, tx_id, make_dom_exception(mut vm, mut web, "AbortError", "Uncaught exception in request error handler.")) }
+            else if !default_prev { idb_abort_tx_internal(mut vm, mut web, tx_id, err_obj) }
+        }
+    }
+    idb_finish_task_microtask_checkpoint(mut vm, mut web, mut dom)
+    .Undefined
+}
+
+// IDBDatabase & IDBTransaction Methods and Getters
+
+priv fn idb_conn_from_receiver(mut vm: web_js.Vm, web: WebState, receiver: web_js.Value) -> u64 fails { web_js.ExecError } {
+    let oid = webapi_require_obj(mut vm, receiver, "Illegal invocation on IDBDatabase")?
+    let .Some(.Number(cid_n)) = vm.heap.get_own_prop(oid, "\0idb_conn_id") else { fail webapi_idl_type_error(mut vm, "Illegal invocation on IDBDatabase") }
+    let .Some(ci) = idb_find_conn_idx(web, cid_n.to_u32()) else { fail webapi_idl_type_error(mut vm, "Illegal invocation on IDBDatabase") }
+    ci
+}
+
+priv fn idb_db_attr_get(mut vm: web_js.Vm, web: WebState, fid: web_js.FnId, receiver: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+    let conn = web.r3_idb.conns[idb_conn_from_receiver(mut vm, web, receiver)?]
+    match r3_fn_name(vm, fid) {
+        "get name" => webapi_idl_str_val(mut vm, conn.db_name)
+        "get version" => .Number(conn.version.to_f64())
+        "get objectStoreNames" => idb_make_dom_string_list(mut vm, match conn.closed_store_names { .Some(ns) => ns.clone(), .None => idb_store_names_of_db(web, conn.db_name) })
+        _ => .Undefined
+    }
+}
+
+priv fn idb_require_upgrade_tx_for_conn(mut vm: web_js.Vm, mut web: WebState, ci: u64) -> u32 fails { web_js.ExecError } {
+    let .Some(tx_id) = web.r3_idb.conns[ci].upgrade_tx_id else { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "Not running a versionchange transaction.") }
+    idb_require_tx_active(mut vm, mut web, tx_id)?; tx_id
+}
+
+priv fn idb_db_create_object_store(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let ci = idb_conn_from_receiver(mut vm, web, receiver)?
+    webapi_idl_require_args(mut vm, args, 1, "Failed to execute 'createObjectStore' on 'IDBDatabase'")?
+    let name = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    let kp = IdbKeyPath.None; let auto_inc = false
+    if args.len() >= 2 && !(args[1] is .Undefined) && !(args[1] is .Null) {
+        if !web_js.is_js_object_like(args[1]) { fail webapi_idl_type_error(mut vm, "Options argument must be an object.") }
+        let kpv = dom_get_member(mut vm, mut web, mut dom, args[1], "keyPath")?
+        if !(kpv is .Undefined) && !(kpv is .Null) { kp = idb_parse_key_path(mut vm, mut web, mut dom, kpv, true)? }
+        auto_inc = dom_get_member(mut vm, mut web, mut dom, args[1], "autoIncrement")?.is_truthy(vm.heap)
+    }
+    let tx_id = idb_require_upgrade_tx_for_conn(mut vm, mut web, ci)?
+    let .Some(di) = idb_find_db_idx(web, web.r3_idb.conns[ci].db_name.clone()) else { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "Database does not exist.") }
+    if idb_find_store_idx(web, di, name).is_some() { fail web_dom_ex_err(mut vm, mut web, "ConstraintError", "An object store with the specified name already exists.") }
+    if auto_inc && (match kp { .Single(s) => s.is_empty(), .Sequence(_) => true, .None => false }) {
+        fail web_dom_ex_err(mut vm, mut web, "InvalidAccessError", "The autoIncrement option was set but the keyPath option was empty or an array.")
+    }
+    web.r3_idb.databases[di].stores.push(IdbStoreData { name: name.clone(), key_path: move kp, auto_increment: auto_inc })
+    if idb_find_tx_idx(web, tx_id) is .Some(ti) { web.r3_idb.transactions[ti].scope.push(name.clone()) }
+    idb_get_or_create_store_handle(mut vm, mut web, tx_id, name)
+}
+
+priv fn idb_db_delete_object_store(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let ci = idb_conn_from_receiver(mut vm, web, receiver)?
+    webapi_idl_require_args(mut vm, args, 1, "Failed to execute 'deleteObjectStore' on 'IDBDatabase'")?
+    let name = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    let tx_id = idb_require_upgrade_tx_for_conn(mut vm, mut web, ci)?
+    let .Some(di) = idb_find_db_idx(web, web.r3_idb.conns[ci].db_name.clone()) else { fail web_dom_ex_err(mut vm, mut web, "NotFoundError", "The specified object store was not found.") }
+    if idb_find_store_idx(web, di, name).is_none() { fail web_dom_ex_err(mut vm, mut web, "NotFoundError", "The specified object store was not found.") }
+    let del_auto = false; let del_gen = 1i64; let kept: Vec<IdbStoreData> = []
+    for st in web.r3_idb.databases[di].stores { if st.name == name { del_auto = st.auto_increment; del_gen = st.key_generator } else { kept.push(st.clone()) } }
+    web.r3_idb.databases[di].stores = move kept
+    if idb_find_tx_idx(web, tx_id) is .Some(ti) {
+        if web.r3_idb.transactions[ti].store_handles.lookup(name) is .Some(old_oid) {
+            vm.heap.set_prop(old_oid, "\0idb_deleted", .Bool(true)); vm.heap.set_prop(old_oid, "\0idb_del_auto", .Bool(del_auto)); vm.heap.set_prop(old_oid, "\0idb_del_gen", .Number(del_gen.to_f64()))
+            let _ = web.r3_idb.transactions[ti].store_handles.remove(name)
+        }
+        let kept_sc: Vec<str> = []
+        for s in web.r3_idb.transactions[ti].scope { if s != name { kept_sc.push(s.clone()) } }
+        web.r3_idb.transactions[ti].scope = move kept_sc
+    }
+    .Undefined
+}
+
+priv fn idb_parse_tx_scope(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, arg: web_js.Value) -> Vec<str> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if arg is .Str(_) || arg is .Number(_) || arg is .Bool(_) || arg is .Null { return [dom_to_string_vm(mut vm, mut web, mut dom, arg)?] }
+    let out: Vec<str> = []
+    for item in dom_iterable_to_values(mut vm, mut web, mut dom, arg)? { let s = dom_to_string_vm(mut vm, mut web, mut dom, item)?; if !out.contains(s) { out.push(move s) } }
+    out
+}
+
+priv fn idb_db_transaction(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let ci = idb_conn_from_receiver(mut vm, web, receiver)?
+    webapi_idl_require_args(mut vm, args, 1, "Failed to execute 'transaction' on 'IDBDatabase'")?
+    let scope = idb_parse_tx_scope(mut vm, mut web, mut dom, args[0])?
+    let mode = if args.len() >= 2 && !(args[1] is .Undefined) { dom_to_string_vm(mut vm, mut web, mut dom, args[1])? } else { "readonly" }
+    let durability = "default"
+    if args.len() >= 3 && !(args[2] is .Undefined) && !(args[2] is .Null) {
+        if !web_js.is_js_object_like(args[2]) { fail webapi_idl_type_error(mut vm, "Transaction options must be an object.") }
+        let dv = dom_get_member(mut vm, mut web, mut dom, args[2], "durability")?
+        if !(dv is .Undefined) {
+            durability = dom_to_string_vm(mut vm, mut web, mut dom, dv)?
+            if durability != "default" && durability != "strict" && durability != "relaxed" { fail webapi_idl_type_error(mut vm, "Invalid durability '$durability'.") }
+        }
+    }
+    if mode != "readonly" && mode != "readwrite" { fail webapi_idl_type_error(mut vm, "The mode provided ('$mode') is not one of 'readonly' or 'readwrite'.") }
+    if web.r3_idb.conns[ci].upgrade_tx_id.is_some() { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "A version change transaction is running.") }
+    if web.r3_idb.conns[ci].closed || web.r3_idb.conns[ci].close_pending { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "The database connection is closing.") }
+    if scope.is_empty() { fail web_dom_ex_err(mut vm, mut web, "InvalidAccessError", "The storeNames parameter was empty.") }
+    let db_name = web.r3_idb.conns[ci].db_name.clone()
+    let .Some(di) = idb_find_db_idx(web, db_name) else { fail web_dom_ex_err(mut vm, mut web, "NotFoundError", "Database not found.") }
+    let snaps: Vec<IdbStoreData> = []
+    for sname in scope {
+        let .Some(si) = idb_find_store_idx(web, di, sname) else { fail web_dom_ex_err(mut vm, mut web, "NotFoundError", "One of the specified object stores was not found.") }
+        if mode == "readwrite" { snaps.push(web.r3_idb.databases[di].stores[si].clone()) }
+    }
+    let (tx_id, tx_oid) = idb_alloc_tx_obj(mut vm, mut web)
+    web.r3_idb.transactions.push(IdbTransactionData { id: tx_id, obj_id: tx_oid, conn_id: web.r3_idb.conns[ci].id, db_name, mode, durability, scope, state: .Active, store_snapshots: move snaps })
+    r3_queue_zero_timer(mut vm, mut web, NAT_R3_IDB_TASK_DEACTIVATE_TX, .Number(tx_id.to_f64()))
+    .Object(tx_oid)
+}
+
+priv fn idb_db_close(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+    let ci = idb_conn_from_receiver(mut vm, web, receiver)?
+    if web.r3_idb.conns[ci].closed_store_names.is_none() { web.r3_idb.conns[ci].closed_store_names = .Some(idb_store_names_of_db(web, web.r3_idb.conns[ci].db_name.clone())) }
+    web.r3_idb.conns[ci].close_pending = true; web.r3_idb.conns[ci].closed = true
+    .Undefined
+}
+
+priv fn idb_tx_from_receiver(mut vm: web_js.Vm, web: WebState, receiver: web_js.Value) -> u64 fails { web_js.ExecError } {
+    let oid = webapi_require_obj(mut vm, receiver, "Illegal invocation on IDBTransaction")?
+    let .Some(.Number(tid_n)) = vm.heap.get_own_prop(oid, "\0idb_tx_id") else { fail webapi_idl_type_error(mut vm, "Illegal invocation on IDBTransaction") }
+    let .Some(ti) = idb_find_tx_idx(web, tid_n.to_u32()) else { fail webapi_idl_type_error(mut vm, "Illegal invocation on IDBTransaction") }
+    ti
+}
+
+priv fn idb_tx_attr_get(mut vm: web_js.Vm, web: WebState, fid: web_js.FnId, receiver: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+    let tx = web.r3_idb.transactions[idb_tx_from_receiver(mut vm, web, receiver)?]
+    match r3_fn_name(vm, fid) {
+        "get mode" => webapi_idl_str_val(mut vm, tx.mode)
+        "get durability" => webapi_idl_str_val(mut vm, tx.durability)
+        "get error" => tx.error
+        "get db" => match idb_find_conn_idx(web, tx.conn_id) { .Some(ci) => .Object(web.r3_idb.conns[ci].obj_id), .None => .Null }
+        "get objectStoreNames" => idb_make_dom_string_list(mut vm, tx.scope)
+        _ => .Undefined
+    }
+}
+
+priv fn idb_get_or_create_store_handle(mut vm: web_js.Vm, mut web: WebState, tx_id: u32, store_name: str) -> web_js.Value {
+    let .Some(ti) = idb_find_tx_idx(web, tx_id) else { return .Undefined }
+    if web.r3_idb.transactions[ti].store_handles.lookup(store_name) is .Some(existing) { return .Object(existing) }
+    let oid = vm.heap.alloc_object_with_proto(.Some(idb_get_proto(vm, "IDBObjectStore")))
+    idb_set_hidden_ro(mut vm.heap, oid, "\0idb_store_tx", .Number(tx_id.to_f64()))
+    webapi_idl_set_str(mut vm, oid, "\0idb_store_name", store_name)
+    vm.heap.set_prop_meta(oid, "\0idb_store_name", web_js.PropMeta { writable: true, enumerable: false, configurable: false })
+    web.r3_idb.transactions[ti].store_handles.insert(store_name.clone(), oid)
+    .Object(oid)
+}
+
+priv fn idb_tx_object_store(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let ti = idb_tx_from_receiver(mut vm, web, receiver)?
+    webapi_idl_require_args(mut vm, args, 1, "Failed to execute 'objectStore' on 'IDBTransaction'")?
+    let name = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    if web.r3_idb.transactions[ti].state == .Finished || web.r3_idb.transactions[ti].aborted { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "The transaction has finished.") }
+    let in_scope = if web.r3_idb.transactions[ti].mode == "versionchange" {
+        match idb_find_db_idx(web, web.r3_idb.transactions[ti].db_name) { .Some(di) => idb_find_store_idx(web, di, name).is_some(), .None => false }
+    } else { web.r3_idb.transactions[ti].scope.contains(name) }
+    if !in_scope { fail web_dom_ex_err(mut vm, mut web, "NotFoundError", "The specified object store was not found in this transaction.") }
+    idb_get_or_create_store_handle(mut vm, mut web, web.r3_idb.transactions[ti].id, name)
+}
+
+priv fn idb_tx_abort(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+    let ti = idb_tx_from_receiver(mut vm, web, receiver)?
+    if web.r3_idb.transactions[ti].state == .Committing || web.r3_idb.transactions[ti].state == .Finished || web.r3_idb.transactions[ti].aborted {
+        fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "The transaction is already finishing or finished.")
+    }
+    idb_abort_tx_internal(mut vm, mut web, web.r3_idb.transactions[ti].id, .Null); .Undefined
+}
+
+priv fn idb_tx_commit(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+    let ti = idb_tx_from_receiver(mut vm, web, receiver)?
+    if web.r3_idb.transactions[ti].state != .Active { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "The transaction is not active.") }
+    let tx_id = web.r3_idb.transactions[ti].id; web.r3_idb.transactions[ti].state = .Committing
+    if web.r3_idb.transactions[ti].pending_requests == 0u32 { web.r3_idb.transactions[ti].state = .Finished; r3_queue_zero_timer(mut vm, mut web, NAT_R3_IDB_TASK_FINISH_TX, .Number(tx_id.to_f64())) }
+    .Undefined
+}
+
+// IDBObjectStore & IDBIndex Unified Handle, Attribute & Query Operations
+
+priv fn idb_store_handle_info(mut vm: web_js.Vm, web: WebState, receiver: web_js.Value) -> (web_js.ObjId, u32, u64, str) fails { web_js.ExecError } {
+    let oid = webapi_require_obj(mut vm, receiver, "Illegal invocation on IDBObjectStore")?
+    let .Some(.Number(tid_n)) = vm.heap.get_own_prop(oid, "\0idb_store_tx") else { fail webapi_idl_type_error(mut vm, "Illegal invocation on IDBObjectStore") }
+    let .Some(.Str(sn_sid)) = vm.heap.get_own_prop(oid, "\0idb_store_name") else { fail webapi_idl_type_error(mut vm, "Illegal invocation on IDBObjectStore") }
+    let tx_id = tid_n.to_u32()
+    let .Some(ti) = idb_find_tx_idx(web, tx_id) else { fail webapi_idl_type_error(mut vm, "Illegal invocation on IDBObjectStore") }
+    (oid, tx_id, ti, vm.heap.get_str(sn_sid))
+}
+
+priv fn idb_index_handle_info(mut vm: web_js.Vm, web: WebState, receiver: web_js.Value) -> (web_js.ObjId, web_js.ObjId, u32, u64, str, str) fails { web_js.ExecError } {
+    let oid = webapi_require_obj(mut vm, receiver, "Illegal invocation on IDBIndex")?
+    let .Some(.Object(store_oid)) = vm.heap.get_own_prop(oid, "\0idb_idx_store") else { fail webapi_idl_type_error(mut vm, "Illegal invocation on IDBIndex") }
+    let .Some(.Number(tid_n)) = vm.heap.get_own_prop(oid, "\0idb_idx_tx") else { fail webapi_idl_type_error(mut vm, "Illegal invocation on IDBIndex") }
+    let .Some(.Str(in_sid)) = vm.heap.get_own_prop(oid, "\0idb_idx_name") else { fail webapi_idl_type_error(mut vm, "Illegal invocation on IDBIndex") }
+    let .Some(.Str(sn_sid)) = vm.heap.get_own_prop(store_oid, "\0idb_store_name") else { fail webapi_idl_type_error(mut vm, "Illegal invocation on IDBIndex") }
+    let tx_id = tid_n.to_u32()
+    let .Some(ti) = idb_find_tx_idx(web, tx_id) else { fail webapi_idl_type_error(mut vm, "Illegal invocation on IDBIndex") }
+    (oid, store_oid, tx_id, ti, vm.heap.get_str(sn_sid), vm.heap.get_str(in_sid))
+}
+
+priv fn idb_key_path_to_js(mut vm: web_js.Vm, kp: IdbKeyPath) -> web_js.Value {
+    match kp {
+        .None => .Null
+        .Single(s) => webapi_idl_str_val(mut vm, s)
+        .Sequence(seq) => {
+            let vals: Vec<web_js.Value> = Vec.with_capacity(seq.len())
+            for s in seq { vals.push(webapi_idl_str_val(mut vm, s)) }
+            .Array(vm.heap.alloc_array_with(move vals))
+        }
+    }
+}
+
+priv fn idb_cached_key_path(mut vm: web_js.Vm, oid: web_js.ObjId, kp_opt: Option<IdbKeyPath>) -> web_js.Value {
+    if vm.heap.get_own_prop(oid, "\0idb_kp_cached") is .Some(cached) { return cached }
+    let kv: web_js.Value = match kp_opt { .Some(kp) => idb_key_path_to_js(mut vm, kp), .None => .Null }
+    vm.heap.set_prop(oid, "\0idb_kp_cached", kv); kv
+}
+
+priv fn idb_store_attr_get(mut vm: web_js.Vm, web: WebState, fid: web_js.FnId, receiver: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+    let (oid, _, ti, sname) = idb_store_handle_info(mut vm, web, receiver)?
+    let store_opt: Option<IdbStoreData> = match idb_find_db_idx(web, web.r3_idb.transactions[ti].db_name.clone()) {
+        .Some(di) => match idb_find_store_idx(web, di, sname) { .Some(si) => .Some(web.r3_idb.databases[di].stores[si].clone()), .None => .None }
+        .None => .None
+    }
+    match r3_fn_name(vm, fid) {
+        "get name" => webapi_idl_str_val(mut vm, sname)
+        "get transaction" => .Object(web.r3_idb.transactions[ti].obj_id)
+        "get keyPath" => idb_cached_key_path(mut vm, oid, match store_opt { .Some(st) => .Some(st.key_path), .None => .None })
+        "get autoIncrement" => .Bool(match store_opt { .Some(st) => st.auto_increment, .None => false })
+        "get indexNames" => {
+            let names: Vec<str> = []; if store_opt is .Some(st) { for ix in st.indexes { if !ix.schema_deleted { names.push(ix.name.clone()) } } }
+            idb_make_dom_string_list(mut vm, names)
+        }
+        _ => .Undefined
+    }
+}
+
+priv fn idb_index_attr_get(mut vm: web_js.Vm, web: WebState, fid: web_js.FnId, receiver: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+    let (oid, store_oid, _, ti, sname, iname) = idb_index_handle_info(mut vm, web, receiver)?
+    let idx_opt: Option<IdbIndexData> = match idb_find_db_idx(web, web.r3_idb.transactions[ti].db_name.clone()) {
+        .Some(di) => match idb_resolve_query_target(web, di, sname, .Some(iname.clone())) { .Some((si, .Some(ii))) => .Some(web.r3_idb.databases[di].stores[si].indexes[ii].clone()), _ => .None }
+        .None => .None
+    }
+    match r3_fn_name(vm, fid) {
+        "get name" => webapi_idl_str_val(mut vm, iname)
+        "get objectStore" => .Object(store_oid)
+        "get keyPath" => idb_cached_key_path(mut vm, oid, match idx_opt { .Some(ix) => .Some(ix.key_path), .None => .None })
+        "get unique" => .Bool(match idx_opt { .Some(ix) => ix.unique, .None => false })
+        "get multiEntry" => .Bool(match idx_opt { .Some(ix) => ix.multi_entry, .None => false })
+        _ => .Undefined
+    }
+}
+
+priv fn idb_check_not_deleted_handle(mut vm: web_js.Vm, mut web: WebState, oid: web_js.ObjId) -> () fails { web_js.ExecError } {
+    if heap_own_bool(vm.heap, oid, "\0idb_deleted", false) { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "The object store or index has been deleted.") }
+}
+
+priv fn idb_clone_with_inactive_tx(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, tx_id: u32, val: web_js.Value) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if idb_find_tx_idx(web, tx_id) is .Some(ti) { web.r3_idb.transactions[ti].state = .Inactive }
+    let seen: Map<u64, web_js.Value> = Map.new()
+    let res = try structured_clone_val(mut vm, mut web, mut dom, val, mut seen, 0)
+    if idb_find_tx_idx(web, tx_id) is .Some(ti) && web.r3_idb.transactions[ti].state == .Inactive && !web.r3_idb.transactions[ti].aborted { web.r3_idb.transactions[ti].state = .Active }
+    match res { .Ok(v) => v, .Err(e) => fail e }
+}
+
+priv fn idb_require_live_store(mut vm: web_js.Vm, mut web: WebState, ti: u64, sname: str) -> (u64, u64) fails { web_js.ExecError } {
+    let .Some(di) = idb_find_db_idx(web, web.r3_idb.transactions[ti].db_name.clone()) else { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "The object store has been deleted.") }
+    let .Some(si) = idb_find_store_idx(web, di, sname) else { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "The object store has been deleted.") }
+    (di, si)
+}
+
+priv fn idb_require_live_target(mut vm: web_js.Vm, mut web: WebState, ti: u64, sname: str, iname_opt: Option<str>) -> (u64, u64, Option<u64>) fails { web_js.ExecError } {
+    let (di, si) = idb_require_live_store(mut vm, mut web, ti, sname)?
+    match iname_opt {
+        .None => (di, si, .None)
+        .Some(iname) => {
+            let .Some(ii) = idb_find_index_idx(web, di, si, iname) else { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "The index has been deleted.") }
+            (di, si, .Some(ii))
+        }
+    }
+}
+
+priv fn idb_rename_handle_op(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>, is_index: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let new_name = if args.is_empty() { "undefined" } else { dom_to_string_vm(mut vm, mut web, mut dom, args[0])? }
+    if !is_index {
+        let (oid, tx_id, ti, old_name) = idb_store_handle_info(mut vm, web, receiver)?
+        if web.r3_idb.transactions[ti].mode != "versionchange" { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "Cannot rename object store outside versionchange transaction.") }
+        idb_require_tx_active(mut vm, mut web, tx_id)?
+        let (di, si) = idb_require_live_store(mut vm, mut web, ti, old_name)?
+        if new_name == old_name { return .Undefined }
+        if idb_find_store_idx(web, di, new_name).is_some() { fail web_dom_ex_err(mut vm, mut web, "ConstraintError", "An object store with that name already exists.") }
+        if !heap_own_bool(vm.heap, oid, "\0idb_created_in_tx", false) { web.r3_idb.transactions[ti].renamed_handles.push((oid, "\0idb_store_name", old_name.clone())) }
+        web.r3_idb.databases[di].stores[si].name = new_name.clone()
+        for sci in 0..web.r3_idb.transactions[ti].scope.len() { if web.r3_idb.transactions[ti].scope[sci] == old_name { web.r3_idb.transactions[ti].scope[sci] = new_name.clone() } }
+        webapi_idl_set_str(mut vm, oid, "\0idb_store_name", new_name)
+        web.r3_idb.transactions[ti].store_handles.insert(new_name, oid)
+        return .Undefined
+    }
+    let (oid, store_oid, tx_id, ti, sname, old_name) = idb_index_handle_info(mut vm, web, receiver)?
+    if web.r3_idb.transactions[ti].mode != "versionchange" { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "Cannot rename index outside versionchange transaction.") }
+    idb_require_tx_active(mut vm, mut web, tx_id)?
+    let (di, si, ii_opt) = idb_require_live_target(mut vm, mut web, ti, sname, .Some(old_name.clone()))?
+    let .Some(ii) = ii_opt else { return .Undefined }
+    if new_name == old_name { return .Undefined }
+    if idb_find_index_idx(web, di, si, new_name).is_some() { fail web_dom_ex_err(mut vm, mut web, "ConstraintError", "An index with that name already exists.") }
+    if !heap_own_bool(vm.heap, oid, "\0idb_created_in_tx", false) { web.r3_idb.transactions[ti].renamed_handles.push((oid, "\0idb_idx_name", old_name.clone())) }
+    web.r3_idb.databases[di].stores[si].indexes[ii].name = new_name.clone()
+    webapi_idl_set_str(mut vm, oid, "\0idb_idx_name", new_name)
+    vm.heap.set_prop(store_oid, "\0idb_idx_h_$new_name", .Object(oid))
+    .Undefined
+}
+
+priv fn idb_store_put_or_add(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>, no_overwrite: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let (oid, tx_id, ti, sname) = idb_store_handle_info(mut vm, web, receiver)?
+    webapi_idl_require_args(mut vm, args, 1, if no_overwrite { "Failed to execute 'add' on 'IDBObjectStore'" } else { "Failed to execute 'put' on 'IDBObjectStore'" })?
+    idb_check_not_deleted_handle(mut vm, mut web, oid)?
+    let (di, si) = idb_require_live_store(mut vm, mut web, ti, sname)?
+    idb_require_tx_active(mut vm, mut web, tx_id)?; idb_require_tx_writable(mut vm, mut web, tx_id)?
+    let has_key_arg = args.len() >= 2 && !(args[1] is .Undefined)
+    let kp = web.r3_idb.databases[di].stores[si].key_path.clone(); let auto_inc = web.r3_idb.databases[di].stores[si].auto_increment
+    let uses_inline = !(kp is .None)
+    if uses_inline && has_key_arg { fail web_dom_ex_err(mut vm, mut web, "DataError", "The object store uses in-line keys and the key parameter was provided.") }
+    if !uses_inline && !auto_inc && !has_key_arg { fail web_dom_ex_err(mut vm, mut web, "DataError", "The object store uses out-of-line keys and has no key generator and the key parameter was not provided.") }
+    let explicit_k: Option<IdbKey> = if has_key_arg { .Some(idb_value_to_key(mut vm, mut web, mut dom, args[1])?) } else { .None }
+    let cloned = idb_clone_with_inactive_tx(mut vm, mut web, mut dom, tx_id, args[0])?
+    let final_k: Option<IdbKey> = if uses_inline {
+        match idb_extract_key_detailed(mut vm, mut web, mut dom, cloned, kp)? {
+            .Key(ek) => .Some(move ek)
+            .Invalid => fail web_dom_ex_err(mut vm, mut web, "DataError", "Evaluating the object store's key path yielded an invalid key.")
+            .Missing => {
+                if !auto_inc { fail web_dom_ex_err(mut vm, mut web, "DataError", "Evaluating the object store's key path did not yield a value.") }
+                if kp is .Single(kp_s) && !idb_check_key_path_injectable(vm, cloned, kp_s) { fail web_dom_ex_err(mut vm, mut web, "DataError", "Key path is not injectable on value.") }
+                .None
+            }
+        }
+    } else { move explicit_k }
+    idb_enqueue_tx_request(mut vm, mut web, tx_id, .Some(oid), .Put { store_name: sname, value: cloned, explicit_key: move final_k, no_overwrite })
+}
+
+priv fn idb_store_delete_or_clear(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>, is_clear: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let (oid, tx_id, ti, sname) = idb_store_handle_info(mut vm, web, receiver)?
+    if !is_clear { webapi_idl_require_args(mut vm, args, 1, "Failed to execute 'delete' on 'IDBObjectStore'")? }
+    let _ = idb_require_live_store(mut vm, mut web, ti, sname)?
+    idb_require_tx_active(mut vm, mut web, tx_id)?; idb_require_tx_writable(mut vm, mut web, tx_id)?
+    let act = if is_clear { IdbRequestAction.Clear { store_name: sname } } else { IdbRequestAction.Delete { store_name: sname, range: idb_query_to_key_range(mut vm, mut web, mut dom, args[0], false)? } }
+    idb_enqueue_tx_request(mut vm, mut web, tx_id, .Some(oid), move act)
+}
+
+priv fn idb_query_source(mut vm: web_js.Vm, web: WebState, receiver: web_js.Value, is_index: bool) -> (web_js.ObjId, web_js.ObjId, u32, u64, str, Option<str>) fails { web_js.ExecError } {
+    if is_index { let (oid, store_oid, tx_id, ti, sname, iname) = idb_index_handle_info(mut vm, web, receiver)?; return (oid, store_oid, tx_id, ti, sname, .Some(iname)) }
+    let (oid, tx_id, ti, sname) = idb_store_handle_info(mut vm, web, receiver)?
+    (oid, oid, tx_id, ti, sname, .None)
+}
+
+// Unified Store/Index query operations (get, getKey, getAll, getAllKeys, getAllRecords, count, openCursor, openKeyCursor)
+
+priv fn idb_query_get_op(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>, is_index: bool, key_only: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let (oid, _, tx_id, ti, sname, iname_opt) = idb_query_source(mut vm, web, receiver, is_index)?
+    webapi_idl_require_args(mut vm, args, 1, if is_index { "Failed to execute 'get' on 'IDBIndex'" } else { "Failed to execute 'get' on 'IDBObjectStore'" })?
+    let _ = idb_require_live_target(mut vm, mut web, ti, sname, iname_opt)?
+    idb_require_tx_active(mut vm, mut web, tx_id)?
+    let range = idb_query_to_key_range(mut vm, mut web, mut dom, args[0], false)?
+    let act: IdbRequestAction = match iname_opt { .Some(index_name) => IdbRequestAction.IndexGet { store_name: sname, index_name, range, key_only }, .None => .StoreGet { store_name: sname, range, key_only } }
+    idb_enqueue_tx_request(mut vm, mut web, tx_id, .Some(oid), move act)
+}
+
+priv fn idb_query_get_all_op(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>, is_index: bool, mode: u8) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let (oid, del_oid, tx_id, ti, sname, iname_opt) = idb_query_source(mut vm, web, receiver, is_index)?
+    if mode == 2u8 { idb_check_not_deleted_handle(mut vm, mut web, del_oid)? }
+    else if args.len() >= 2 && !(args[1] is .Undefined) { let _ = r3_enforce_range_u32(mut vm, mut web, mut dom, args[1])? }
+    let _ = idb_require_live_target(mut vm, mut web, ti, sname, iname_opt)?
+    idb_require_tx_active(mut vm, mut web, tx_id)?
+    let opts = idb_parse_get_all_args(mut vm, mut web, mut dom, args)?
+    let act: IdbRequestAction = match (iname_opt, mode) {
+        (.Some(index_name), 2u8) => .IndexGetAllRecords { store_name: sname, index_name, opts }
+        (.Some(index_name), m) => .IndexGetAll { store_name: sname, index_name, opts, keys_only: m == 1u8 }
+        (.None, 2u8) => .StoreGetAllRecords { store_name: sname, opts }
+        (.None, m) => .StoreGetAll { store_name: sname, opts, keys_only: m == 1u8 }
+    }
+    idb_enqueue_tx_request(mut vm, mut web, tx_id, .Some(oid), move act)
+}
+
+priv fn idb_query_count_op(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>, is_index: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let (oid, _, tx_id, ti, sname, iname_opt) = idb_query_source(mut vm, web, receiver, is_index)?
+    let _ = idb_require_live_target(mut vm, mut web, ti, sname, iname_opt)?
+    idb_require_tx_active(mut vm, mut web, tx_id)?
+    let range = idb_query_to_key_range(mut vm, mut web, mut dom, if args.is_empty() { .Undefined } else { args[0] }, true)?
+    let act: IdbRequestAction = match iname_opt { .Some(index_name) => IdbRequestAction.IndexCount { store_name: sname, index_name, range }, .None => .StoreCount { store_name: sname, range } }
+    idb_enqueue_tx_request(mut vm, mut web, tx_id, .Some(oid), move act)
+}
+
+priv fn idb_query_open_cursor_op(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>, is_index: bool, key_only: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let (source_obj, _, tx_id, ti, store_name, index_name) = idb_query_source(mut vm, web, receiver, is_index)?
+    let dir = if args.len() >= 2 && !(args[1] is .Undefined) { idb_validate_cursor_direction(mut vm, dom_to_string_vm(mut vm, mut web, mut dom, args[1])?)? } else { "next" }
+    let _ = idb_require_live_target(mut vm, mut web, ti, store_name, index_name)?
+    idb_require_tx_active(mut vm, mut web, tx_id)?
+    let range = idb_query_to_key_range(mut vm, mut web, mut dom, if args.is_empty() { .Undefined } else { args[0] }, true)?
+    let cid = web.r3_idb.next_cursor_id; web.r3_idb.next_cursor_id += 1
+    let coid = vm.heap.alloc_object_with_proto(.Some(idb_get_proto(vm, if key_only { "IDBCursor" } else { "IDBCursorWithValue" })))
+    idb_set_hidden_ro(mut vm.heap, coid, "\0idb_cursor_id", .Number(cid.to_f64()))
+    let (rid, req_oid) = idb_alloc_request(mut vm, mut web, false, .Some(tx_id), .Some(source_obj), .CursorIterate { cursor_id: cid, count: 1u32, target_key: .None, target_pk: .None })
+    web.r3_idb.cursors.push(IdbCursorData { id: cid, obj_id: coid, req_id: rid, tx_id, db_name: web.r3_idb.transactions[ti].db_name.clone(), store_name, index_name, source_obj, direction: dir, range, key_only })
+    web.r3_idb.transactions[ti].pending_requests += 1
+    r3_queue_zero_timer(mut vm, mut web, NAT_R3_IDB_TASK_REQ, .Number(rid.to_f64()))
+    .Object(req_oid)
+}
+
+priv fn idb_make_index_handle(mut vm: web_js.Vm, store_oid: web_js.ObjId, tx_id: u32, iname: str) -> web_js.Value {
+    let key = "\0idb_idx_h_$iname"
+    if vm.heap.get_own_prop(store_oid, key) is .Some(.Object(existing)) { return .Object(existing) }
+    let oid = vm.heap.alloc_object_with_proto(.Some(idb_get_proto(vm, "IDBIndex")))
+    idb_set_hidden_ro(mut vm.heap, oid, "\0idb_idx_store", .Object(store_oid))
+    idb_set_hidden_ro(mut vm.heap, oid, "\0idb_idx_tx", .Number(tx_id.to_f64()))
+    webapi_idl_set_str(mut vm, oid, "\0idb_idx_name", iname)
+    vm.heap.set_prop_meta(oid, "\0idb_idx_name", web_js.PropMeta { writable: true, enumerable: false, configurable: false })
+    vm.heap.set_prop(store_oid, key, .Object(oid)); .Object(oid)
+}
+
+priv fn idb_store_create_index(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let (oid, tx_id, ti, sname) = idb_store_handle_info(mut vm, web, receiver)?
+    webapi_idl_require_args(mut vm, args, 2, "Failed to execute 'createIndex' on 'IDBObjectStore'")?
+    let iname = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    let unique = false; let multi_entry = false
+    if args.len() >= 3 && !(args[2] is .Undefined) && !(args[2] is .Null) {
+        if !web_js.is_js_object_like(args[2]) { fail webapi_idl_type_error(mut vm, "Options argument must be an object.") }
+        unique = dom_get_member(mut vm, mut web, mut dom, args[2], "unique")?.is_truthy(vm.heap)
+        multi_entry = dom_get_member(mut vm, mut web, mut dom, args[2], "multiEntry")?.is_truthy(vm.heap)
+    }
+    if web.r3_idb.transactions[ti].mode != "versionchange" { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "The database is not running a version change transaction.") }
+    idb_check_not_deleted_handle(mut vm, mut web, oid)?
+    let (di, si) = idb_require_live_store(mut vm, mut web, ti, sname)?
+    idb_require_tx_active(mut vm, mut web, tx_id)?
+    if idb_find_index_idx(web, di, si, iname).is_some() { fail web_dom_ex_err(mut vm, mut web, "ConstraintError", "An index with the specified name already exists.") }
+    let kp = idb_parse_key_path(mut vm, mut web, mut dom, args[1], false)?
+    if multi_entry && kp is .Sequence(_) { fail web_dom_ex_err(mut vm, mut web, "InvalidAccessError", "The keyPath argument was an array and the multiEntry option is true.") }
+    let has_pending = web.r3_idb.transactions[ti].pending_requests > 0u32
+    let new_ii = web.r3_idb.databases[di].stores[si].indexes.len()
+    web.r3_idb.databases[di].stores[si].indexes.push(IdbIndexData { name: iname.clone(), key_path: move kp, unique, multi_entry, active: !has_pending })
+    if has_pending { let _ = idb_enqueue_tx_request(mut vm, mut web, tx_id, .None, .PopulateIndex { store_name: sname.clone(), index_name: iname.clone() }) }
+    else if idb_populate_new_index(mut vm, mut web, mut dom, di, si, new_ii) is .Err((en, em)) { idb_abort_tx_internal(mut vm, mut web, tx_id, make_dom_exception(mut vm, mut web, en, em)) }
+    let idx_h = idb_make_index_handle(mut vm, oid, tx_id, iname)
+    if idx_h is .Object(ih_oid) { vm.heap.set_prop(ih_oid, "\0idb_created_in_tx", .Bool(true)) }
+    idx_h
+}
+
+priv fn idb_store_delete_index(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let (_, tx_id, ti, sname) = idb_store_handle_info(mut vm, web, receiver)?
+    webapi_idl_require_args(mut vm, args, 1, "Failed to execute 'deleteIndex' on 'IDBObjectStore'")?
+    let iname = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    if web.r3_idb.transactions[ti].mode != "versionchange" { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "The database is not running a version change transaction.") }
+    let (di, si) = idb_require_live_store(mut vm, mut web, ti, sname)?
+    idb_require_tx_active(mut vm, mut web, tx_id)?
+    let .Some(del_ii) = idb_find_index_idx(web, di, si, iname) else { fail web_dom_ex_err(mut vm, mut web, "NotFoundError", "The specified index was not found.") }
+    if web.r3_idb.transactions[ti].pending_requests > 0u32 {
+        web.r3_idb.databases[di].stores[si].indexes[del_ii].schema_deleted = true
+        let _ = idb_enqueue_tx_request(mut vm, mut web, tx_id, .None, .DeactivateIndex { store_name: sname.clone(), index_name: iname.clone() })
+    } else {
+        let kept: Vec<IdbIndexData> = []
+        for idx_i in 0..web.r3_idb.databases[di].stores[si].indexes.len() { if idx_i != del_ii { kept.push(web.r3_idb.databases[di].stores[si].indexes[idx_i].clone()) } }
+        web.r3_idb.databases[di].stores[si].indexes = move kept
+    }
+    .Undefined
+}
+
+priv fn idb_store_index_op(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let (oid, tx_id, ti, sname) = idb_store_handle_info(mut vm, web, receiver)?
+    webapi_idl_require_args(mut vm, args, 1, "Failed to execute 'index' on 'IDBObjectStore'")?
+    let iname = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    idb_check_not_deleted_handle(mut vm, mut web, oid)?
+    let (di, si) = idb_require_live_store(mut vm, mut web, ti, sname)?
+    if web.r3_idb.transactions[ti].state == .Finished || web.r3_idb.transactions[ti].aborted { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "The transaction has finished.") }
+    if idb_find_index_idx(web, di, si, iname).is_none() { fail web_dom_ex_err(mut vm, mut web, "NotFoundError", "The specified index was not found.") }
+    idb_make_index_handle(mut vm, oid, tx_id, iname)
+}
+
+// Native ID Dispatcher (4500..4599)
+
+priv fn dispatch_r3_ws_bc_op(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, is_construct: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id == NAT_R3_ILLEGAL_CTOR { fail webapi_idl_type_error(mut vm, "Illegal constructor") }
+    if native_id == NAT_R3_EVENT_HANDLER_GET { return r3_event_handler_get(mut vm, fid, receiver)? }
+    if native_id == NAT_R3_EVENT_HANDLER_SET { return r3_event_handler_set(mut vm, fid, receiver, args)? }
+    if native_id == NAT_R3_WS_ATTR_GET { return r3_ws_attr_get(mut vm, web, fid, receiver)? }
+    if native_id == NAT_R3_WS_BINARY_TYPE_SET { return r3_ws_binary_type_set(mut vm, mut web, mut dom, receiver, args)? }
+    if native_id == NAT_R3_WS_FINISH_CLOSE { return r3_ws_finish_close_task(mut vm, mut web, mut dom, fid) }
+    if native_id == NAT_R3_CLOSE_EVENT_GET { return r3_close_event_get(mut vm, fid, receiver)? }
+    if native_id == NAT_R3_ES_ATTR_GET { return r3_es_attr_get(mut vm, web, fid, receiver)? }
+    if native_id == NAT_R3_ES_FAIL_CONNECT { return r3_es_fail_connect_task(mut vm, mut web, mut dom, fid) }
+    if native_id == NAT_R3_BC_CTOR { return r3_bc_ctor(mut vm, mut web, mut dom, args, is_construct)? }
+    if native_id == NAT_R3_BC_NAME_GET { return webapi_idl_str_val(mut vm, web.r3_broadcast_channels[r3_bc_from_receiver(mut vm, web, receiver)?].name.clone()) }
+    if native_id == NAT_R3_BC_POST_MESSAGE { return r3_bc_post_message(mut vm, mut web, mut dom, receiver, args)? }
+    if native_id == NAT_R3_BC_CLOSE { web.r3_broadcast_channels[r3_bc_from_receiver(mut vm, web, receiver)?].closed = true; return .Undefined }
+    if native_id == NAT_R3_BC_DELIVER { return r3_bc_deliver_task(mut vm, mut web, mut dom, fid) }
+    .Undefined
+}
+
+priv fn dispatch_r3_idb_core_op(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, is_construct: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id == NAT_R3_IDB_FACTORY_OPEN { return idb_factory_open_or_delete(mut vm, mut web, mut dom, receiver, args, false)? }
+    if native_id == NAT_R3_IDB_FACTORY_DELETE_DB { return idb_factory_open_or_delete(mut vm, mut web, mut dom, receiver, args, true)? }
+    if native_id == NAT_R3_IDB_FACTORY_CMP { return idb_factory_cmp(mut vm, mut web, mut dom, receiver, args)? }
+    if native_id == NAT_R3_IDB_FACTORY_DATABASES { return idb_factory_databases(mut vm, mut web, receiver)? }
+    if native_id >= NAT_R3_IDB_KEYRANGE_ONLY && native_id <= NAT_R3_IDB_KEYRANGE_BOUND { return idb_keyrange_ctor_op(mut vm, mut web, mut dom, native_id, args)? }
+    if native_id == NAT_R3_IDB_KEYRANGE_INCLUDES { return idb_keyrange_includes(mut vm, mut web, mut dom, receiver, args)? }
+    if native_id == NAT_R3_IDB_KEYRANGE_GET { return idb_keyrange_attr_get(mut vm, web, fid, receiver)? }
+    if native_id == NAT_R3_IDB_VCE_CTOR { return idb_vce_ctor(mut vm, mut web, mut dom, args, is_construct)? }
+    if native_id == NAT_R3_IDB_VCE_GET { return idb_vce_get(mut vm, fid, receiver)? }
+    if native_id == NAT_R3_IDB_REQ_GET { return idb_req_attr_get(mut vm, mut web, fid, receiver)? }
+    if native_id == NAT_R3_IDB_DB_GET { return idb_db_attr_get(mut vm, web, fid, receiver)? }
+    if native_id == NAT_R3_IDB_DB_CREATE_STORE { return idb_db_create_object_store(mut vm, mut web, mut dom, receiver, args)? }
+    if native_id == NAT_R3_IDB_DB_DELETE_STORE { return idb_db_delete_object_store(mut vm, mut web, mut dom, receiver, args)? }
+    if native_id == NAT_R3_IDB_DB_TRANSACTION { return idb_db_transaction(mut vm, mut web, mut dom, receiver, args)? }
+    if native_id == NAT_R3_IDB_DB_CLOSE { return idb_db_close(mut vm, mut web, receiver)? }
+    if native_id == NAT_R3_IDB_TX_GET { return idb_tx_attr_get(mut vm, web, fid, receiver)? }
+    if native_id == NAT_R3_IDB_TX_OBJECT_STORE { return idb_tx_object_store(mut vm, mut web, mut dom, receiver, args)? }
+    if native_id == NAT_R3_IDB_TX_ABORT { return idb_tx_abort(mut vm, mut web, receiver)? }
+    if native_id == NAT_R3_IDB_TX_COMMIT { return idb_tx_commit(mut vm, mut web, receiver)? }
+    .Undefined
+}
+
+priv fn dispatch_r3_idb_store_op(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id == NAT_R3_IDB_STORE_GET { return idb_store_attr_get(mut vm, web, fid, receiver)? }
+    if native_id == NAT_R3_IDB_STORE_NAME_SET { return idb_rename_handle_op(mut vm, mut web, mut dom, receiver, args, false)? }
+    if native_id == NAT_R3_IDB_STORE_PUT || native_id == NAT_R3_IDB_STORE_ADD { return idb_store_put_or_add(mut vm, mut web, mut dom, receiver, args, native_id == NAT_R3_IDB_STORE_ADD)? }
+    if native_id == NAT_R3_IDB_STORE_DELETE || native_id == NAT_R3_IDB_STORE_CLEAR { return idb_store_delete_or_clear(mut vm, mut web, mut dom, receiver, args, native_id == NAT_R3_IDB_STORE_CLEAR)? }
+    if native_id == NAT_R3_IDB_STORE_GET_OP || native_id == NAT_R3_IDB_STORE_GET_KEY { return idb_query_get_op(mut vm, mut web, mut dom, receiver, args, false, native_id == NAT_R3_IDB_STORE_GET_KEY)? }
+    if native_id == NAT_R3_IDB_STORE_GET_ALL || native_id == NAT_R3_IDB_STORE_GET_ALL_KEYS { return idb_query_get_all_op(mut vm, mut web, mut dom, receiver, args, false, if native_id == NAT_R3_IDB_STORE_GET_ALL_KEYS { 1u8 } else { 0u8 })? }
+    if native_id == NAT_R3_IDB_STORE_COUNT { return idb_query_count_op(mut vm, mut web, mut dom, receiver, args, false)? }
+    if native_id == NAT_R3_IDB_STORE_CREATE_INDEX { return idb_store_create_index(mut vm, mut web, mut dom, receiver, args)? }
+    if native_id == NAT_R3_IDB_STORE_DELETE_INDEX { return idb_store_delete_index(mut vm, mut web, mut dom, receiver, args)? }
+    if native_id == NAT_R3_IDB_STORE_INDEX { return idb_store_index_op(mut vm, mut web, mut dom, receiver, args)? }
+    if native_id == NAT_R3_IDB_STORE_OPEN_CURSOR || native_id == NAT_R3_IDB_STORE_OPEN_KEY_CURSOR { return idb_query_open_cursor_op(mut vm, mut web, mut dom, receiver, args, false, native_id == NAT_R3_IDB_STORE_OPEN_KEY_CURSOR)? }
+    .Undefined
+}
+
+priv fn dispatch_r3_idb_index_cursor_op(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id == NAT_R3_IDB_INDEX_GET { return idb_index_attr_get(mut vm, web, fid, receiver)? }
+    if native_id == NAT_R3_IDB_INDEX_NAME_SET { return idb_rename_handle_op(mut vm, mut web, mut dom, receiver, args, true)? }
+    if native_id == NAT_R3_IDB_INDEX_GET_OP || native_id == NAT_R3_IDB_INDEX_GET_KEY { return idb_query_get_op(mut vm, mut web, mut dom, receiver, args, true, native_id == NAT_R3_IDB_INDEX_GET_KEY)? }
+    if native_id == NAT_R3_IDB_INDEX_GET_ALL || native_id == NAT_R3_IDB_INDEX_GET_ALL_KEYS { return idb_query_get_all_op(mut vm, mut web, mut dom, receiver, args, true, if native_id == NAT_R3_IDB_INDEX_GET_ALL_KEYS { 1u8 } else { 0u8 })? }
+    if native_id == NAT_R3_IDB_INDEX_COUNT { return idb_query_count_op(mut vm, mut web, mut dom, receiver, args, true)? }
+    if native_id == NAT_R3_IDB_INDEX_OPEN_CURSOR || native_id == NAT_R3_IDB_INDEX_OPEN_KEY_CURSOR { return idb_query_open_cursor_op(mut vm, mut web, mut dom, receiver, args, true, native_id == NAT_R3_IDB_INDEX_OPEN_KEY_CURSOR)? }
+    if native_id == NAT_R3_IDB_CURSOR_GET { return idb_cursor_attr_get(mut vm, web, fid, receiver)? }
+    if native_id == NAT_R3_IDB_CURSOR_ADVANCE { return idb_cursor_advance(mut vm, mut web, mut dom, receiver, args)? }
+    if native_id == NAT_R3_IDB_CURSOR_CONTINUE { return idb_cursor_continue(mut vm, mut web, mut dom, receiver, args)? }
+    if native_id == NAT_R3_IDB_CURSOR_CONTINUE_PK { return idb_cursor_continue_pk(mut vm, mut web, mut dom, receiver, args)? }
+    if native_id == NAT_R3_IDB_CURSOR_UPDATE { return idb_cursor_update(mut vm, mut web, mut dom, receiver, args)? }
+    if native_id == NAT_R3_IDB_CURSOR_DELETE { return idb_cursor_delete(mut vm, mut web, receiver)? }
+    if native_id == NAT_R3_IDB_STRING_LIST_ITEM || native_id == NAT_R3_IDB_STRING_LIST_CONTAINS || native_id == NAT_R3_IDB_STRING_LIST_LENGTH { return idb_dsl_op(mut vm, mut web, mut dom, native_id, receiver, args)? }
+    if native_id == NAT_R3_IDB_STORE_GET_ALL_RECORDS || native_id == NAT_R3_IDB_INDEX_GET_ALL_RECORDS { return idb_query_get_all_op(mut vm, mut web, mut dom, receiver, args, native_id == NAT_R3_IDB_INDEX_GET_ALL_RECORDS, 2u8)? }
+    if native_id == NAT_R3_IDB_TASK_OPEN { return idb_task_open(mut vm, mut web, mut dom, fid) }
+    if native_id == NAT_R3_IDB_TASK_DELETE_DB { return idb_task_delete_db(mut vm, mut web, mut dom, fid) }
+    if native_id == NAT_R3_IDB_TASK_REQ { return idb_task_run_req(mut vm, mut web, mut dom, fid) }
+    if native_id == NAT_R3_IDB_TASK_DEACTIVATE_TX { return idb_task_deactivate_tx(mut vm, mut web, fid) }
+    if native_id == NAT_R3_IDB_TASK_FINISH_TX { return idb_task_finish_tx(mut vm, mut web, mut dom, fid) }
+    .Undefined
+}
+
+priv fn dispatch_r3_idb_op(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, _has_dom: bool, fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, is_construct: bool, _new_target: web_js.Value) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id < 4520 { return dispatch_r3_ws_bc_op(mut vm, mut web, mut dom, fid, native_id, receiver, args, is_construct)? }
+    if native_id < 4542 { return dispatch_r3_idb_core_op(mut vm, mut web, mut dom, fid, native_id, receiver, args, is_construct)? }
+    if native_id < 4558 { return dispatch_r3_idb_store_op(mut vm, mut web, mut dom, fid, native_id, receiver, args)? }
+    dispatch_r3_idb_index_cursor_op(mut vm, mut web, mut dom, fid, native_id, receiver, args)?
+}

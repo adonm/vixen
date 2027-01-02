@@ -1,0 +1,504 @@
+namespace web_js
+
+// --- Lexer Scanners ---
+
+priv struct LexState {
+    tokens: Vec<Tok> = [], paren_kind_stack: Vec<u8> = [], brace_is_expr_stack: Vec<bool> = [],
+    last_rparen_kind: u8 = 0, last_rbrace_is_expr: bool = false, pending_fn_expr_params: bool = false,
+    i: u64 = 0, line: u32 = 1, at_line_start: bool = true,
+}
+
+priv fn LexState.emit(mut lx: LexState, move kind: Token, len: u64) {
+    lx.tokens.push(Tok { kind: move kind, line: lx.line, end_line: lx.line, start: lx.i.to_u32(), end: (lx.i + len).to_u32() })
+    lx.i += len
+}
+
+priv fn skip_to_line_term(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    while i < n {
+        let cb = src.byte(i)
+        if cb == '\n' || cb == '\r' { break }
+        if cb >= 0x80 { let dec = std.text.decode_char(src, i); if is_unicode_line_term(dec.c) { break }; i += dec.len }
+        else { i += 1 }
+    }
+    i
+}
+
+priv fn lex_block_comment(src: str, mut lx: LexState) -> () fails { Error } {
+    let n = src.len(); let c_start = lx.i
+    lx.i += 2
+    while lx.i + 1 < n {
+        if src.byte(lx.i) == '*' && src.byte(lx.i + 1) == '/' { lx.i += 2; return }
+        let cb = src.byte(lx.i)
+        if cb == '\n' || cb == '\r' { lx.line += 1; lx.at_line_start = true; lx.i += 1 }
+        else if cb >= 0x80 {
+            let dec = std.text.decode_char(src, lx.i)
+            if is_unicode_line_term(dec.c) { lx.line += 1; lx.at_line_start = true }
+            lx.i += dec.len
+        } else { lx.i += 1 }
+    }
+    fail Error.parse_syntax(lex_span(src, c_start, lx.i), "unterminated comment")
+}
+
+priv fn lex_skip_trivia(src: str, mut lx: LexState, allow_html_comments: bool) -> bool fails { Error } {
+    let n = src.len()
+    let b = src.byte(lx.i)
+    if is_ws(b) {
+        if b == '\n' || b == '\r' { lx.line += 1; lx.at_line_start = true }
+        lx.i += 1; return true
+    }
+    if b >= 0x80 {
+        let dec = std.text.decode_char(src, lx.i)
+        if is_unicode_line_term(dec.c) { lx.line += 1; lx.at_line_start = true; lx.i += dec.len; return true }
+        if is_unicode_ws(dec.c) { lx.i += dec.len; return true }
+        return false
+    }
+    if b == '/' && lx.i + 1 < n {
+        let b2 = src.byte(lx.i + 1)
+        if b2 == '/' { lx.i = skip_to_line_term(src, lx.i + 2); return true }
+        if b2 == '*' { lex_block_comment(src, mut lx)?; return true }
+    }
+    if !allow_html_comments { return false }
+    if b == '<' && lx.i + 3 < n && src.byte(lx.i + 1) == '!' && src.byte(lx.i + 2) == '-' && src.byte(lx.i + 3) == '-' {
+        lx.i = skip_to_line_term(src, lx.i + 4); return true
+    }
+    if lx.at_line_start && b == '-' && lx.i + 2 < n && src.byte(lx.i + 1) == '-' && src.byte(lx.i + 2) == '>' {
+        lx.i = skip_to_line_term(src, lx.i + 3); return true
+    }
+    false
+}
+
+priv fn lex_regex_literal(src: str, mut lx: LexState) -> () fails { Error } {
+    let n = src.len()
+    let regex_start = lx.i; let start_line = lx.line; lx.i += 1
+    let pat = ""; let in_class = false; let closed = false
+    while lx.i < n {
+        let c = src.byte(lx.i)
+        if c == '\n' || c == '\r' { fail Error.parse_syntax(lex_span(src, regex_start, lx.i), "unterminated regular expression") }
+        if c == '\\' && lx.i + 1 < n {
+            pat.push("\\"); lx.i += 1
+            let dec = std.text.decode_char(src, lx.i)
+            if dec.c == 10 || dec.c == 13 || is_unicode_line_term(dec.c) { fail Error.parse_syntax(lex_span(src, regex_start, lx.i), "unterminated regular expression") }
+            std.text.push_char(mut pat, dec.c); lx.i += dec.len
+        } else if c == '[' { in_class = true; pat.push("["); lx.i += 1 }
+        else if c == ']' { in_class = false; pat.push("]"); lx.i += 1 }
+        else if c == '/' && !in_class { lx.i += 1; closed = true; break }
+        else {
+            let dec = std.text.decode_char(src, lx.i)
+            if is_unicode_line_term(dec.c) { fail Error.parse_syntax(lex_span(src, regex_start, lx.i), "unterminated regular expression") }
+            std.text.push_char(mut pat, dec.c); lx.i += dec.len
+        }
+    }
+    if !closed { fail Error.parse_syntax(lex_span(src, regex_start, lx.i), "unterminated regular expression") }
+    let flags_start = lx.i
+    while lx.i < n && is_ident_cont(src.byte(lx.i)) { lx.i += 1 }
+    let fv: view str = src[flags_start..lx.i]
+    let flags_s = fv.to_owned()
+    let _ = validate_js_regexp(pat, flags_s) catch {
+        e => {
+            match e {
+                .Parse(pe) => {
+                    let sp = match pe.span { .Some(existing) => existing, .None => lex_span(src, regex_start, lx.i) }
+                    fail Error.Parse(ParseError { kind: pe.kind, span: .Some(sp), message: pe.message.clone() })
+                }
+                _ => fail e,
+            }
+        }
+    }
+    lx.tokens.push(Tok { kind: .RegExp { pattern: move pat, flags: move flags_s }, line: start_line, end_line: lx.line, start: regex_start.to_u32(), end: lx.i.to_u32() })
+}
+
+priv fn lex_string_literal(src: str, mut lx: LexState, q: u8) -> () fails { Error } {
+    let n = src.len()
+    let str_start = lx.i; let start_line = lx.line; lx.i += 1
+    let out = ""; let had_esc = false; let has_oct = false
+    while lx.i < n && src.byte(lx.i) != q {
+        let c = src.byte(lx.i)
+        if c == '\n' || c == '\r' { fail Error.parse_syntax(lex_span(src, str_start, lx.i), "unterminated string") }
+        if c == '\\' {
+            if lx.i + 1 >= n { fail Error.parse_syntax(lex_span(src, str_start, lx.i), "unterminated string") }
+            had_esc = true
+            let (next_i, oct) = decode_escape_checked(src, lx.i + 1, false, mut out, mut lx.line)?
+            if oct { has_oct = true }
+            lx.i = next_i
+        } else { let dec = std.text.decode_char(src, lx.i); std.text.push_char(mut out, dec.c); lx.i += dec.len }
+    }
+    if lx.i >= n { fail Error.parse_syntax(lex_span(src, str_start, lx.i), "unterminated string") }
+    lx.i += 1
+    lx.tokens.push(Tok { kind: .Str(move out), line: start_line, end_line: lx.line, start: str_start.to_u32(), end: lx.i.to_u32(), had_escape: had_esc, has_legacy_octal: has_oct })
+}
+
+priv fn is_tpl_regex_prev(b: u8) -> bool {
+    match b { '(' | '[' | '{' | ',' | ';' | ':' | '=' | '!' | '?' | '&' | '|' | '^' | '+' | '-' | '*' | '%' | '<' | '>' | '~' => true, _ => false }
+}
+
+priv fn skip_tpl_regex(src: str, start: u64) -> u64 {
+    let n = src.len(); let i = start + 1; let in_cls = false
+    while i < n {
+        let rc = src.byte(i)
+        if rc == '\\' && i + 1 < n { i += 2 }
+        else if rc == '[' { in_cls = true; i += 1 }
+        else if rc == ']' { in_cls = false; i += 1 }
+        else if rc == '/' && !in_cls { return i + 1 }
+        else if rc == '\n' || rc == '\r' { return i }
+        else { i += 1 }
+    }
+    i
+}
+
+priv fn skip_tpl_string(src: str, start: u64, sq: u8) -> u64 {
+    let n = src.len(); let i = start + 1
+    while i < n && src.byte(i) != sq { i += if src.byte(i) == '\\' && i + 1 < n { 2 } else { 1 } }
+    if i < n { i + 1 } else { i }
+}
+
+priv fn skip_tpl_backtick(src: str, start: u64) -> u64 {
+    let n = src.len(); let i = start + 1; let inner_d: u32 = 0
+    while i < n {
+        let tc = src.byte(i)
+        if tc == '\\' && i + 1 < n { i += 2 }
+        else if tc == '`' && inner_d == 0 { return i + 1 }
+        else if tc == '$' && i + 1 < n && src.byte(i + 1) == '{' { inner_d += 1; i += 2 }
+        else if tc == '}' && inner_d > 0 { inner_d -= 1; i += 1 }
+        else { i += 1 }
+    }
+    i
+}
+
+priv fn skip_tpl_slash(src: str, mut lx: LexState, mut prev_non_ws: u8) -> bool {
+    let n = src.len()
+    if lx.i + 1 < n && src.byte(lx.i + 1) == '/' {
+        lx.i += 2
+        while lx.i < n && src.byte(lx.i) != '\n' && src.byte(lx.i) != '\r' { lx.i += 1 }
+        return true
+    }
+    if lx.i + 1 < n && src.byte(lx.i + 1) == '*' {
+        lx.i += 2
+        while lx.i + 1 < n && !(src.byte(lx.i) == '*' && src.byte(lx.i + 1) == '/') {
+            if src.byte(lx.i) == '\n' { lx.line += 1 }
+            lx.i += 1
+        }
+        lx.i = if lx.i + 1 < n { lx.i + 2 } else { n }
+        return true
+    }
+    if is_tpl_regex_prev(prev_non_ws) { lx.i = skip_tpl_regex(src, lx.i); prev_non_ws = '/'; return true }
+    false
+}
+
+priv fn lex_template_expr(src: str, mut lx: LexState, allow_html_comments: bool) -> u64 fails { Error } {
+    let n = src.len(); let expr_start = lx.i; let expr_line = lx.line; let depth: u32 = 1; let prev_non_ws: u8 = '{'
+    while lx.i < n && depth > 0 {
+        let ch = src.byte(lx.i)
+        if ch == '\n' { lx.line += 1 }
+        if ch == '/' && skip_tpl_slash(src, mut lx, mut prev_non_ws) { continue }
+        if ch == '"' || ch == '\'' { lx.i = skip_tpl_string(src, lx.i, ch); prev_non_ws = ch; continue }
+        if ch == '`' { lx.i = skip_tpl_backtick(src, lx.i); prev_non_ws = '`'; continue }
+        if ch == '{' { depth += 1 } else if ch == '}' { depth -= 1 }
+        if ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' { prev_non_ws = ch }
+        if depth > 0 { lx.i += 1 }
+    }
+    if depth != 0 { fail Error.parse_syntax(lex_span(src, expr_start, lx.i), "unterminated template expression") }
+    let ev: view str = src[expr_start..lx.i]
+    for it in tokenize(ev.to_owned(), false, allow_html_comments)? {
+        if it.kind != .Eof {
+            let rel_line = if it.line > 0u32 { it.line } else { 1u32 }
+            let abs_line = expr_line + rel_line - 1u32
+            let rel_el = if it.end_line != 0u32 { it.end_line } else { rel_line }
+            let abs_el = expr_line + rel_el - 1u32
+            lx.tokens.push(Tok {
+                kind: it.kind.clone(), line: abs_line, end_line: abs_el,
+                start: (expr_start + it.start.to_u64()).to_u32(), end: (expr_start + it.end.to_u64()).to_u32(),
+                was_template: it.was_template, had_escape: it.had_escape, has_legacy_octal: it.has_legacy_octal,
+            })
+        }
+    }
+    let close_pos = lx.i
+    lx.i += 1
+    close_pos
+}
+
+priv fn lex_template_escape(src: str, mut lx: LexState, mut seg: str, mut raw_seg: str) -> bool fails { Error } {
+    let n = src.len()
+    if lx.i + 1 >= n { fail Error.parse_syntax(lex_span(src, lx.i, n), "unterminated template literal") }
+    let esc_start = lx.i
+    let invalid = false
+    let next_i: u64 = match try decode_escape_checked(src, lx.i + 1, true, mut seg, mut lx.line) {
+        .Ok((ni, _)) => ni
+        .Err(_) => {
+            invalid = true
+            let c1 = src.byte(lx.i + 1)
+            if c1 == '\r' { lx.line += 1; if lx.i + 2 < n && src.byte(lx.i + 2) == '\n' { lx.i + 3 } else { lx.i + 2 } }
+            else if c1 == '\n' { lx.line += 1; lx.i + 2 }
+            else if c1 >= 0x80 { lx.i + 1 + std.text.decode_char(src, lx.i + 1).len }
+            else { lx.i + 2 }
+        }
+    }
+    let k = esc_start
+    while k < next_i {
+        if src.byte(k) == '\r' { raw_seg.push("\n"); k += 1; if k < next_i && src.byte(k) == '\n' { k += 1 } }
+        else { let dec = std.text.decode_char(src, k); std.text.push_char(mut raw_seg, dec.c); k += dec.len }
+    }
+    lx.i = next_i
+    invalid
+}
+
+priv fn lex_template_literal(src: str, mut lx: LexState, allow_html_comments: bool) -> () fails { Error } {
+    let n = src.len(); let start_line = lx.line; let tok_start = lx.i; lx.i += 1
+    let seg = ""; let raw_seg = ""; let seg_invalid = false; let has_interp = false
+    let seg_start = tok_start
+    while lx.i < n && src.byte(lx.i) != '`' {
+        let c = src.byte(lx.i)
+        if c == '\r' || c == '\n' {
+            lx.line += 1; seg.push("\n"); raw_seg.push("\n"); lx.i += 1
+            if c == '\r' && lx.i < n && src.byte(lx.i) == '\n' { lx.i += 1 }
+        } else if c == '\\' {
+            if lex_template_escape(src, mut lx, mut seg, mut raw_seg)? { seg_invalid = true }
+        } else if c == '$' && lx.i + 1 < n && src.byte(lx.i + 1) == '{' {
+            let cooked: TplCooked = if seg_invalid { .InvalidEscape } else { .Valid(move seg) }
+            let tok_end = (lx.i + 2u64).to_u32()
+            if !has_interp {
+                has_interp = true
+                lx.tokens.push(Tok { kind: .TplHead { cooked: move cooked, raw: move raw_seg }, line: start_line, end_line: lx.line, start: seg_start.to_u32(), end: tok_end, was_template: true })
+            } else {
+                lx.tokens.push(Tok { kind: .TplMid { cooked: move cooked, raw: move raw_seg }, line: lx.line, end_line: lx.line, start: seg_start.to_u32(), end: tok_end })
+            }
+            seg = ""; raw_seg = ""; seg_invalid = false; lx.i += 2
+            let close_pos = lex_template_expr(src, mut lx, allow_html_comments)?
+            seg_start = close_pos
+        } else {
+            let dec = std.text.decode_char(src, lx.i)
+            std.text.push_char(mut seg, dec.c); std.text.push_char(mut raw_seg, dec.c); lx.i += dec.len
+        }
+    }
+    if lx.i >= n { fail Error.parse_syntax(lex_span(src, tok_start, n), "unterminated template literal") }
+    lx.i += 1
+    let tail_cooked: TplCooked = if seg_invalid { .InvalidEscape } else { .Valid(move seg) }
+    if has_interp {
+        lx.tokens.push(Tok { kind: .TplTail { cooked: move tail_cooked, raw: move raw_seg }, line: lx.line, end_line: lx.line, start: seg_start.to_u32(), end: lx.i.to_u32() })
+    } else {
+        lx.tokens.push(Tok { kind: .TplNoSub { cooked: move tail_cooked, raw: move raw_seg }, line: start_line, end_line: lx.line, start: tok_start.to_u32(), end: lx.i.to_u32(), was_template: true })
+    }
+}
+
+priv fn is_radix_digit(b: u8, radix: u32) -> bool {
+    if b == '_' { true } else if radix == 16 { is_hex_digit(b) } else if radix == 8 { b >= '0' && b <= '7' } else { b == '0' || b == '1' }
+}
+
+priv fn lex_radix_number(src: str, mut lx: LexState, start: u64, radix: u32) -> () fails { Error } {
+    let n = src.len(); lx.i += 2; let ds = lx.i
+    while lx.i < n && is_radix_digit(src.byte(lx.i), radix) { lx.i += 1 }
+    let dv: view str = src[ds..lx.i]
+    let digits = dv.to_owned()
+    let label = if radix == 16 { "hex" } else if radix == 8 { "octal" } else { "binary" }
+    let .Some(clean_digits) = strip_num_seps(digits) else { fail Error.parse_syntax(lex_span(src, start, lx.i), "invalid $label literal") }
+    let kind: Token = if lx.i < n && src.byte(lx.i) == 'n' {
+        lx.i += 1; check_no_ident_after_num(src, lx.i)?
+        let pfx = if radix == 16 { "0x" } else if radix == 8 { "0o" } else { "0b" }
+        .BigInt("$pfx$clean_digits")
+    } else {
+        check_no_ident_after_num(src, lx.i)?
+        .Number(parse_radix_f64(clean_digits, radix))
+    }
+    lx.tokens.push(Tok { kind: move kind, line: lx.line, end_line: lx.line, start: start.to_u32(), end: lx.i.to_u32() })
+}
+
+priv fn parse_decimal_num_value(src: str, start: u64, end: u64, int_part: str, is_legacy_octal: bool, has_dot_or_exp: bool) -> f64 fails { Error } {
+    if is_legacy_octal && !has_dot_or_exp {
+        let all_oct = for k in 0..int_part.len() { if int_part.byte(k) > '7' { break false } } else { true }
+        if all_oct { return parse_radix_f64(int_part, 8) }
+        return try { std.num.parse_f64(int_part)? } catch { std.Malformed { .. } => fail Error.parse_syntax(lex_span(src, start, end), "invalid number `$int_part`") }
+    }
+    let nv: view str = src[start..end]
+    let raw = nv.to_owned().replace("_", "")
+    if raw.contains(".e") { raw = raw.replace(".e", ".0e") }
+    if raw.contains(".E") { raw = raw.replace(".E", ".0E") }
+    try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => fail Error.parse_syntax(lex_span(src, start, end), "invalid number `$raw`") }
+}
+
+priv fn lex_number_literal(src: str, mut lx: LexState, first_b: u8) -> () fails { Error } {
+    let n = src.len(); let s = lx.i
+    if first_b == '0' && lx.i + 1 < n {
+        let b2 = src.byte(lx.i + 1)
+        if b2 == 'x' || b2 == 'X' { lex_radix_number(src, mut lx, s, 16)?; return }
+        if b2 == 'b' || b2 == 'B' { lex_radix_number(src, mut lx, s, 2)?; return }
+        if b2 == 'o' || b2 == 'O' { lex_radix_number(src, mut lx, s, 8)?; return }
+    }
+    let int_start = lx.i
+    while lx.i < n && (is_digit(src.byte(lx.i)) || src.byte(lx.i) == '_') { lx.i += 1 }
+    let int_v: view str = src[int_start..lx.i]
+    let int_part = int_v.to_owned()
+    if !int_part.is_empty() {
+        let .Some(_clean_int) = strip_num_seps(int_part) else { fail Error.parse_syntax(lex_span(src, int_start, lx.i), "invalid numeric separator") }
+        if int_part.len() > 1 && int_part.byte(0) == '0' && int_part.contains("_") { fail Error.parse_syntax(lex_span(src, int_start, lx.i), "numeric separator not allowed after leading zero") }
+    }
+    if lx.i < n && src.byte(lx.i) == 'n' && first_b != '.' {
+        if int_part.len() > 1 && int_part.byte(0) == '0' { fail Error.parse_syntax(lex_span(src, s, lx.i), "invalid BigInt literal with leading zero") }
+        lx.i += 1; check_no_ident_after_num(src, lx.i)?
+        lx.tokens.push(Tok { kind: .BigInt(move int_part), line: lx.line, end_line: lx.line, start: s.to_u32(), end: lx.i.to_u32() })
+        return
+    }
+    let has_dot = lex_number_frac(src, mut lx)?
+    let has_exp = lex_number_exp(src, mut lx)?
+    check_no_ident_after_num(src, lx.i)?
+    let is_legacy_octal = int_part.len() > 1 && int_part.byte(0) == '0'
+    let num = parse_decimal_num_value(src, s, lx.i, int_part, is_legacy_octal, has_dot || has_exp)?
+    lx.tokens.push(Tok { kind: .Number(num), line: lx.line, end_line: lx.line, start: s.to_u32(), end: lx.i.to_u32(), has_legacy_octal: is_legacy_octal })
+}
+
+priv fn lex_number_frac(src: str, mut lx: LexState) -> bool fails { Error } {
+    let n = src.len()
+    if lx.i >= n || src.byte(lx.i) != '.' { return false }
+    let nb_dot = if lx.i + 1 < n { src.byte(lx.i + 1) } else { 0u8 }
+    if !(lx.i + 1 >= n || is_digit(nb_dot) || nb_dot == '_' || nb_dot == 'e' || nb_dot == 'E' || !is_ident_start(nb_dot)) { return false }
+    lx.i += 1; let frac_start = lx.i
+    while lx.i < n && (is_digit(src.byte(lx.i)) || src.byte(lx.i) == '_') { lx.i += 1 }
+    if lx.i > frac_start {
+        let fv: view str = src[frac_start..lx.i]
+        let .Some(_clean_frac) = strip_num_seps(fv.to_owned()) else { fail Error.parse_syntax(lex_span(src, frac_start, lx.i), "invalid numeric separator") }
+    }
+    true
+}
+
+priv fn lex_number_exp(src: str, mut lx: LexState) -> bool fails { Error } {
+    let n = src.len()
+    if lx.i >= n || (src.byte(lx.i) != 'e' && src.byte(lx.i) != 'E') { return false }
+    lx.i += 1
+    if lx.i < n && (src.byte(lx.i) == '+' || src.byte(lx.i) == '-') { lx.i += 1 }
+    let exp_start = lx.i
+    while lx.i < n && (is_digit(src.byte(lx.i)) || src.byte(lx.i) == '_') { lx.i += 1 }
+    let ev: view str = src[exp_start..lx.i]
+    let .Some(_clean_exp) = strip_num_seps(ev.to_owned()) else { fail Error.parse_syntax(lex_span(src, exp_start, lx.i), "invalid exponent") }
+    true
+}
+
+priv fn check_ident_cp(cp: u32, is_first: bool, is_private: bool, is_escape: bool, line: u32, sp: Span) -> () fails { Error } {
+    let kind_s = if is_private { "private identifier" } else { "identifier" }
+    let src_s = if is_escape { "escape" } else { "character" }
+    if is_first {
+        if !is_unicode_id_start(cp) { fail Error.parse_syntax(sp, "invalid $kind_s start $src_s at line $line") }
+    } else if !is_unicode_id_continue(cp) {
+        fail Error.parse_syntax(sp, "invalid $kind_s continue $src_s at line $line")
+    }
+}
+
+priv fn lex_ident_body(src: str, mut lx: LexState, is_private: bool) -> (str, bool) fails { Error } {
+    let n = src.len(); let out = if is_private { "#" } else { "" }; let had_esc = false; let is_first = true
+    while lx.i < n {
+        let cb = src.byte(lx.i)
+        if is_ident_cont(cb) {
+            if is_first && !is_ident_start(cb) { break }
+            std.text.push_scalar(mut out, cb.to_u32()); is_first = false; lx.i += 1
+        } else if cb == '\\' {
+            let .Some((code, next_i)) = decode_ident_escape(src, lx.i) else {
+                let kind_s = if is_private { "private identifier" } else { "identifier" }
+                fail Error.parse_syntax(lex_span(src, lx.i, if lx.i + 2u64 < n { lx.i + 2u64 } else { n }), "invalid unicode escape in $kind_s at line ${lx.line}")
+            }
+            check_ident_cp(code, is_first, is_private, true, lx.line, lex_span(src, lx.i, next_i))?
+            is_first = false; had_esc = true; std.text.push_scalar(mut out, code); lx.i = next_i
+        } else if cb >= 0x80 {
+            let dec = std.text.decode_char(src, lx.i)
+            if is_unicode_ws(dec.c) || is_unicode_line_term(dec.c) { break }
+            check_ident_cp(dec.c, is_first, is_private, false, lx.line, lex_span(src, lx.i, lx.i + dec.len))?
+            is_first = false; std.text.push_char(mut out, dec.c); lx.i += dec.len
+        } else { break }
+    }
+    (move out, had_esc)
+}
+
+priv fn lex_punct_3(b: u8, b2: u8, b3: u8) -> Option<Token> {
+    if b3 == '=' {
+        return match b {
+            '?' => if b2 == '?' { .Some(.QuestionQuestionEq) } else { .None }
+            '&' => if b2 == '&' { .Some(.AndAndEq) } else { .None }
+            '|' => if b2 == '|' { .Some(.OrOrEq) } else { .None }
+            '=' => if b2 == '=' { .Some(.EqEqEq) } else { .None }
+            '!' => if b2 == '=' { .Some(.BangEqEq) } else { .None }
+            '*' => if b2 == '*' { .Some(.StarStarEq) } else { .None }
+            '<' => if b2 == '<' { .Some(.LtLtEq) } else { .None }
+            '>' => if b2 == '>' { .Some(.GtGtEq) } else { .None }
+            _ => .None
+        }
+    }
+    if b == '.' && b2 == '.' && b3 == '.' { return .Some(.DotDotDot) }
+    if b == '>' && b2 == '>' && b3 == '>' { return .Some(.GtGtGt) }
+    .None
+}
+
+priv fn lex_punct_2(b: u8, b2: u8) -> Option<Token> {
+    if b2 == '=' {
+        return match b {
+            '=' => .Some(.EqEq), '!' => .Some(.BangEq), '<' => .Some(.Le), '>' => .Some(.Ge),
+            '&' => .Some(.AmpEq), '|' => .Some(.PipeEq), '^' => .Some(.CaretEq),
+            '+' => .Some(.PlusEq), '-' => .Some(.MinusEq), '*' => .Some(.StarEq), '/' => .Some(.SlashEq), '%' => .Some(.PercentEq),
+            _ => .None
+        }
+    }
+    if b == b2 {
+        return match b {
+            '?' => .Some(.QuestionQuestion), '<' => .Some(.LtLt), '>' => .Some(.GtGt), '*' => .Some(.StarStar),
+            '&' => .Some(.AndAnd), '|' => .Some(.OrOr), '+' => .Some(.PlusPlus), '-' => .Some(.MinusMinus),
+            _ => .None
+        }
+    }
+    if b == '=' && b2 == '>' { .Some(.Arrow) } else { .None }
+}
+
+priv fn lex_punct_delim(mut lx: LexState, b: u8) -> bool {
+    if b == '(' {
+        let pkind: u8 = if lx.pending_fn_expr_params { lx.pending_fn_expr_params = false; 2u8 }
+            else if !lx.tokens.is_empty() && lx.tokens[lx.tokens.len() - 1].kind is .Ident(w) && (w == "if" || w == "while" || w == "for" || w == "with") { 1u8 }
+            else { 0u8 }
+        lx.paren_kind_stack.push(pkind); lx.emit(.LParen, 1); return true
+    }
+    if b == ')' { lx.last_rparen_kind = lx.paren_kind_stack.try_pop() ?? 0u8; lx.emit(.RParen, 1); return true }
+    if b == '{' { lx.pending_fn_expr_params = false; lx.brace_is_expr_stack.push(is_expr_before_brace(lx.tokens, lx.last_rparen_kind)); lx.emit(.LBrace, 1); return true }
+    if b == '}' { lx.last_rbrace_is_expr = lx.brace_is_expr_stack.try_pop() ?? false; lx.emit(.RBrace, 1); return true }
+    false
+}
+
+priv fn lex_punctuator(src: str, mut lx: LexState, b: u8) -> () fails { Error } {
+    let n = src.len()
+    if lx.i + 3 < n && b == '>' && src.byte(lx.i + 1) == '>' && src.byte(lx.i + 2) == '>' && src.byte(lx.i + 3) == '=' { lx.emit(.GtGtGtEq, 4); return }
+    if lx.i + 2 < n && lex_punct_3(b, src.byte(lx.i + 1), src.byte(lx.i + 2)) is .Some(tok3) { lx.emit(move tok3, 3); return }
+    if lx.i + 1 < n {
+        let b2 = src.byte(lx.i + 1)
+        if b == '?' && b2 == '.' && !(lx.i + 2 < n && is_digit(src.byte(lx.i + 2))) { lx.emit(.QuestionDot, 2); return }
+        if lex_punct_2(b, b2) is .Some(tok2) { lx.emit(move tok2, 2); return }
+    }
+    if lex_punct_delim(mut lx, b) { return }
+    let kind: Token = match b {
+        '[' => .LBracket, ']' => .RBracket, ',' => .Comma, '.' => .Dot, ':' => .Colon, ';' => .Semi, '?' => .Question,
+        '+' => .Plus, '-' => .Minus, '*' => .Star, '/' => .Slash, '%' => .Percent, '!' => .Bang, '=' => .Assign,
+        '<' => .Lt, '>' => .Gt, '&' => .Amp, '|' => .Pipe, '^' => .Caret, '~' => .Tilde, '@' => .At,
+        _ => fail Error.parse_syntax(lex_span(src, lx.i, lx.i + 1u64), "unexpected character at line ${lx.line}")
+    }
+    lx.emit(move kind, 1)
+}
+
+priv fn can_start_ident(src: str, pos: u64) -> bool {
+    let b = src.byte(pos)
+    is_ident_start(b) || (b == '\\' && pos + 1 < src.len() && src.byte(pos + 1) == 'u') || b >= 0x80
+}
+
+priv fn lex_next_token(src: str, mut lx: LexState, allow_html_comments: bool) -> () fails { Error } {
+    let n = src.len(); let b = src.byte(lx.i)
+    if b == '/' && can_start_regex(lx.tokens, lx.last_rparen_kind, lx.last_rbrace_is_expr) { lex_regex_literal(src, mut lx)?; return }
+    if b == '"' || b == '\'' { lex_string_literal(src, mut lx, b)?; return }
+    if b == '`' { lex_template_literal(src, mut lx, allow_html_comments)?; return }
+    if is_digit(b) || (b == '.' && lx.i + 1 < n && is_digit(src.byte(lx.i + 1))) { lex_number_literal(src, mut lx, b)?; return }
+    if b == '#' && lx.i + 1 < n && can_start_ident(src, lx.i + 1) {
+        let tok_start = lx.i; lx.i += 1
+        let (pident, _) = lex_ident_body(src, mut lx, true)?
+        lx.tokens.push(Tok { kind: .PrivateIdent(move pident), line: lx.line, end_line: lx.line, start: tok_start.to_u32(), end: lx.i.to_u32() })
+        return
+    }
+    if can_start_ident(src, lx.i) {
+        let ident_start = lx.i
+        let (ident, had_esc) = lex_ident_body(src, mut lx, false)?
+        if !had_esc && ident == "function" && is_expr_before_fn(lx.tokens) { lx.pending_fn_expr_params = true }
+        lx.tokens.push(Tok { kind: .Ident(move ident), line: lx.line, end_line: lx.line, start: ident_start.to_u32(), end: lx.i.to_u32(), had_escape: had_esc })
+        return
+    }
+    lex_punctuator(src, mut lx, b)?
+}

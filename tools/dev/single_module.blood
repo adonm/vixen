@@ -1,0 +1,306 @@
+namespace dev
+
+pub struct NativeSourceSpec { pub cflags: Vec<str>, pub path: str }
+pub struct IrManifest { pub cflags: Vec<str>, pub ll_files: Vec<str>, pub native_sources: Vec<NativeSourceSpec>, pub link_target: str }
+pub struct SingleModuleSpec { pub label: str, pub entry: str, pub out_prefix: str, pub use_pgo: bool, pub use_order: bool, pub profdata_override: str }
+pub struct BuildCmdArgs { pub mode: str, pub profdata: str, pub no_order: bool, pub help: bool }
+pub struct ClangLinkSpec {
+    pub manifest_cflags: Vec<str>
+    pub opt_override: str
+    pub use_tail_dup: bool
+    pub pgo_flag: str
+    pub order_file: str
+    pub link_target: str
+    pub bc_path: str
+    pub native_objs: Vec<str>
+    pub out_bin: str
+}
+
+priv fn parse_u64_decimal(s: str) -> Option<u64> {
+    let trimmed = s.trim()
+    if trimmed.starts_with("+") { return .None }
+    try { .Some(std.text.parse_u64(trimmed)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn last_byte_index(s: str, needle: u8) -> Option<u64> {
+    let raw: [u8] = s
+    std.bytes.rfind_byte(raw, needle)
+}
+
+priv fn sanitize_manifest_cflags(tokens: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for tok in tokens {
+        if tok == "-Werror=frame-larger-than" || tok.starts_with("-Werror=frame-larger-than=") { continue }
+        out.push(tok.clone())
+    }
+    out
+}
+
+pub fn parse_ir_manifest(text: str) -> IrManifest {
+    let (cflags, ll_files, cur_native_cflags): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    let native_sources: Vec<NativeSourceSpec> = []
+    let link_target = ""
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        if line.starts_with("cflags: ") {
+            for tok in sanitize_manifest_cflags(std.text.split_whitespace(str_slice(line, 8u64, line.len()))) {
+                if tok.starts_with("--target=") { link_target = if tok.contains("-apple-macosx") { tok.clone() } else { "" } }
+                cflags.push(tok.clone())
+            }
+            continue
+        }
+        if line.starts_with("native-cflags: ") { cur_native_cflags = std.text.split_whitespace(str_slice(line, 15u64, line.len())); continue }
+        if line.starts_with("native-src: ") {
+            let toks = std.text.split_whitespace(str_slice(line, 12u64, line.len()))
+            if toks.len() >= 2u64 && parse_u64_decimal(toks[1]).is_some() {
+                native_sources.push(NativeSourceSpec { cflags: cur_native_cflags.clone(), path: toks[0].clone() })
+            }
+            continue
+        }
+        let toks = std.text.split_whitespace(line)
+        if toks.len() >= 2u64 && toks[0].ends_with(".ll") && parse_u64_decimal(toks[1]).is_some() { ll_files.push(toks[0].clone()) }
+    }
+    IrManifest { cflags, ll_files, native_sources, link_target }
+}
+
+priv fn normalize_profdata_symbol(raw_name: str) -> str {
+    let s = raw_name.trim()
+    if s.is_empty() { return "" }
+    if last_byte_index(s, ';') is .Some(idx) { s = str_slice(s, idx + 1u64, s.len()).trim() }
+    else if !s.contains("::") {
+        if last_byte_index(s, ':') is .Some(idx) { s = str_slice(s, idx + 1u64, s.len()).trim() }
+    }
+    if s.is_empty() || s.starts_with(".") { return "" }
+    let bytes: [u8] = s
+    for i in 0..bytes.len { if bytes[i] <= 32u8 || bytes[i] == 127u8 { return "" } }
+    s
+}
+
+pub fn parse_profdata_topn_symbols(text: str, max_symbols: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let marker = ", max count = "
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let idx = (try line.find(marker)).ok() ?? continue
+        let count = parse_u64_decimal(str_slice(line, idx + marker.len(), line.len()).trim()) ?? continue
+        if count == 0u64 { continue }
+        let sym = normalize_profdata_symbol(str_slice(line, 0u64, idx))
+        if sym.is_empty() || seen.contains(sym) { continue }
+        seen.insert(sym.clone())
+        out.push(sym)
+        if max_symbols > 0u64 && out.len() >= max_symbols { break }
+    }
+    out
+}
+
+pub fn single_module_tail_dup_flags() -> Vec<str> {
+    ["-mllvm", "-tail-dup-indirect-size=24", "-mllvm", "-tail-dup-pred-size=300", "-mllvm", "-tail-dup-succ-size=300", "-mllvm", "-tail-dup-placement-threshold=16", "-mllvm", "-tail-dup-placement-aggressive-threshold=16"]
+}
+
+pub fn build_single_module_clang_args(spec: ClangLinkSpec) -> Vec<str> {
+    let args: Vec<str> = []
+    let (has_opt, has_fn_sec, has_data_sec) = (false, false, false)
+    for f in spec.manifest_cflags {
+        if f == "-O0" || f == "-O1" || f == "-O2" || f == "-O3" || f == "-Os" || f == "-Oz" {
+            args.push(if !spec.opt_override.is_empty() { spec.opt_override.clone() } else { f.clone() })
+            has_opt = true
+        } else {
+            if f == "-ffunction-sections" { has_fn_sec = true }
+            if f == "-fdata-sections" { has_data_sec = true }
+            args.push(f.clone())
+        }
+    }
+    if !has_opt { args.push(if !spec.opt_override.is_empty() { spec.opt_override.clone() } else { "-O3" }) }
+    if !has_fn_sec { args.push("-ffunction-sections") }
+    if !has_data_sec { args.push("-fdata-sections") }
+    if spec.use_tail_dup { for tf in single_module_tail_dup_flags() { args.push(tf.clone()) } }
+    if !spec.pgo_flag.is_empty() {
+        args.push(spec.pgo_flag.clone())
+        if spec.pgo_flag.starts_with("-fprofile-use=") {
+            args.push("-Wno-profile-instr-out-of-date"); args.push("-Wno-profile-instr-unprofiled")
+        }
+    }
+    args.push("-fuse-ld=lld"); args.push("-Wl,--gc-sections")
+    if !spec.order_file.is_empty() { args.push("-Wl,--symbol-ordering-file=${spec.order_file}"); args.push("-Wl,--no-warn-symbol-ordering") }
+    if !spec.link_target.is_empty() { args.push(spec.link_target.clone()) }
+    args.push(spec.bc_path.clone())
+    for obj in spec.native_objs { args.push(obj.clone()) }
+    args.push("-o"); args.push(spec.out_bin.clone()); args.push("-lm")
+    if !spec.native_objs.is_empty() && spec.link_target.is_empty() { args.push("-ldl") }
+    args
+}
+
+pub fn parse_build_cmd_args(args: Vec<str>, default_mode: str, default_profdata: str, cmd_label: str) -> Result<BuildCmdArgs, str> {
+    let (mode, profdata, no_order, i) = (default_mode.clone(), default_profdata.clone(), false, 0u64)
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--dev" => { mode = "dev"; i += 1 }
+            "--fast" => { mode = "fast"; i += 1 }
+            "--release" => { mode = "release"; i += 1 }
+            "--pgo" => { mode = "pgo"; i += 1 }
+            "--single" => { mode = "single"; i += 1 }
+            "--single-pgo" => { mode = "single-pgo"; i += 1 }
+            "--no-order" => { no_order = true; i += 1 }
+            "-h" | "--help" => return .Ok(BuildCmdArgs { mode, profdata, no_order, help: true })
+            "--profdata" if i + 1u64 < args.len() => { profdata = args[i + 1u64].clone(); i += 2 }
+            _ if a.starts_with("--profdata=") => { profdata = str_slice(a, 11u64, a.len()); i += 1 }
+            _ => return .Err("$cmd_label: unknown option: $a")
+        }
+    }
+    .Ok(BuildCmdArgs { mode, profdata, no_order, help: false })
+}
+
+priv fn elapsed_secs(t0: u64, t1: u64) -> f64 { if t1 <= t0 { 0.0 } else { (t1 - t0).to_f64() / 1_000_000_000.0 } }
+
+priv fn collect_sorted_ll_files(ir_dir: str, manifest_ll: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    if !manifest_ll.is_empty() {
+        for name in manifest_ll { let full = std.path.join(ir_dir, name); if is_file(full) { paths.push(full) } }
+        if !paths.is_empty() { return paths }
+    }
+    let names: Vec<str> = []
+    if (try std.sys.Fs.list(ir_dir)).ok() is .Some(entries) {
+        for ent in entries { if ent.name.ends_with(".ll") { names.push(ent.name.clone()) } }
+    }
+    names.sort()
+    for name in names { paths.push(std.path.join(ir_dir, name)) }
+    paths
+}
+
+priv fn generate_symbol_ordering_file(label: str, root: str, env_list: Vec<str>, profdata: str, order_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let res = match run_capture("llvm-profdata", ["show", "--topn=2048", profdata.clone()], root, env_list) {
+        .Ok(out) => out
+        .Err(e) => { write_err("[$label] warning: llvm-profdata show failed (${e.kind.message()}); skipping symbol ordering"); return .None }
+    }
+    if exit_to_u8(res.status) != 0u8 { write_err("[$label] warning: llvm-profdata show exited non-zero; skipping symbol ordering"); return .None }
+    let syms = parse_profdata_topn_symbols(res.stdout, 2048u64)
+    if syms.is_empty() { write_err("[$label] warning: no hot symbols extracted from $profdata; skipping symbol ordering"); return .None }
+    try { std.sys.write_text(order_path, "${std.text.join(syms, "\n")}\n")? } catch {
+        std.sys.IoError { .. } => { write_err("[$label] warning: failed to write symbol ordering file $order_path"); return .None }
+    }
+    write_out("[$label] extracted ${syms.len()} hot symbols -> $order_path\n")
+    .Some(order_path.clone())
+}
+
+priv fn recreate_clean_dir(label: str, dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if is_dir(dir) {
+        try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => write_err("[$label] warning: could not clear $dir") }
+    }
+    try { std.sys.Fs.make_dir_all(dir)?; 0u8 } catch { std.sys.IoError { .. } => { write_err("[$label] failed to create $dir"); 1u8 } }
+}
+
+priv fn compile_manifest_native_objs(label: str, root: str, env_list: Vec<str>, ir_dir: str, native_sources: Vec<NativeSourceSpec>) -> Result<Vec<str>, u8> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let native_objs: Vec<str> = []
+    let ni: u64 = 0
+    for ns in native_sources {
+        ni += 1
+        let src_path = if ns.path.starts_with("/") { ns.path.clone() } else { std.path.join(ir_dir, ns.path) }
+        let obj_path = std.path.join(ir_dir, "native-$ni.o")
+        let c_args: Vec<str> = ["-c"]
+        for cf in ns.cflags { c_args.push(cf.clone()) }
+        c_args.push(src_path); c_args.push("-o"); c_args.push(obj_path.clone())
+        let rc_c = run_inherit("clang", c_args, root, env_list)
+        if rc_c != 0u8 { write_err("[$label] error: compiling native source ${ns.path} failed"); return .Err(rc_c) }
+        native_objs.push(obj_path)
+    }
+    .Ok(move native_objs)
+}
+
+priv fn collect_single_module_pgo_profile(
+    root: str, env_map: Map<str, str>, env_list: Vec<str>, label: str, out_prefix: str,
+    tmp_dir: str, manifest: IrManifest, merged_bc: str, native_objs: Vec<str>, profdata: str,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Dns } {
+    let pgo_raw_dir = std.path.join(tmp_dir, "pgo-single-$out_prefix")
+    let rc_dir = recreate_clean_dir(label, pgo_raw_dir)
+    if rc_dir != 0u8 { return rc_dir }
+    let gen_bin = std.path.join(tmp_dir, "$out_prefix-single-pgo-gen")
+    write_out("[$label] (single-pgo) step 3a: building instrumented single-module binary -> $gen_bin\n")
+    let t_gen_0 = std.sys.Clock.now()
+    let gen_args = build_single_module_clang_args(ClangLinkSpec {
+        manifest_cflags: manifest.cflags.clone(), opt_override: "-O3", use_tail_dup: false,
+        pgo_flag: "-fprofile-generate=$pgo_raw_dir", order_file: "", link_target: manifest.link_target.clone(),
+        bc_path: merged_bc.clone(), native_objs: native_objs.clone(), out_bin: gen_bin.clone(),
+    })
+    let rc_gen = run_inherit("clang", gen_args, root, env_list)
+    if rc_gen != 0u8 { return rc_gen }
+    write_out("[$label] (single-pgo) instrumented build finished in ${format_fixed_2(elapsed_secs(t_gen_0, std.sys.Clock.now()))}s\n")
+    write_out("[$label] (single-pgo) step 3b: collecting training profile...\n")
+    let train_env_map = env_map.clone()
+    train_env_map.insert("LLVM_PROFILE_FILE", "$pgo_raw_dir/default_%p_%m.profraw")
+    let train_env = env_map_to_list(train_env_map)
+    if out_prefix == "wpt-runner" {
+        let train_rc = cmd_wpt(root, train_env_map, ["--bin", gen_bin.clone(), "--no-build", "--smoke", "--jobs", "4"])
+        if train_rc != 0u8 { write_err("[$label] (single-pgo) training run returned $train_rc (continuing profile merge)") }
+    } else if out_prefix == "js-bench" { let _ = run_inherit(gen_bin, ["--suite", "--realworld"], root, train_env) }
+    else { let _ = run_inherit(gen_bin, [], root, train_env) }
+
+    let profraws: Vec<str> = []
+    if (try std.sys.Fs.list(pgo_raw_dir)).ok() is .Some(entries) {
+        for ent in entries { if ent.name.ends_with(".profraw") { profraws.push(std.path.join(pgo_raw_dir, ent.name)) } }
+    }
+    if profraws.is_empty() { write_err("[$label] (single-pgo) error: no .profraw files produced in $pgo_raw_dir"); return 1u8 }
+    let merge_args: Vec<str> = ["merge", "-o", profdata.clone()]
+    for pr in profraws { merge_args.push(pr.clone()) }
+    let rc_merge = run_inherit("llvm-profdata", merge_args, root, env_list)
+    if rc_merge != 0u8 { write_err("[$label] (single-pgo) error: llvm-profdata merge failed") }
+    rc_merge
+}
+
+pub fn build_single_module_binary(root: str, env_map: Map<str, str>, env_list: Vec<str>, spec: SingleModuleSpec) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Dns } {
+    let (label, entry, out_prefix, mode_tag) = (spec.label.clone(), spec.entry.clone(), spec.out_prefix.clone(), if spec.use_pgo { "single-pgo" } else { "single" })
+    let tmp_dir = std.path.join(root, ".tmp")
+    try { std.sys.Fs.make_dir_all(tmp_dir)? } catch { std.sys.IoError { .. } => { write_err("[$label] failed to create $tmp_dir"); return 1u8 } }
+    let (out_bin, ir_dir, t_total_0) = (std.path.join(tmp_dir, "$out_prefix-$mode_tag"), std.path.join(tmp_dir, "ir-$out_prefix"), std.sys.Clock.now())
+    let rc_ir = recreate_clean_dir(label, ir_dir)
+    if rc_ir != 0u8 { return rc_ir }
+
+    write_out("[$label] ($mode_tag) step 1: emitting LLVM IR shards -> $ir_dir\n")
+    let t_emit_0 = std.sys.Clock.now()
+    let rc_emit = run_inherit("blood", ["build", "--release", "--emit", "ir", entry.clone(), "-o", ir_dir.clone()], root, env_list)
+    if rc_emit != 0u8 { return rc_emit }
+    let t_emit_1 = std.sys.Clock.now()
+
+    let manifest = parse_ir_manifest(read_text_lossy(std.path.join(ir_dir, "MANIFEST.txt")) ?? "")
+    let ll_paths = collect_sorted_ll_files(ir_dir, manifest.ll_files)
+    if ll_paths.is_empty() { write_err("[$label] error: no .ll IR shards found in $ir_dir"); return 1u8 }
+    let native_objs = match compile_manifest_native_objs(label, root, env_list, ir_dir, manifest.native_sources) { .Ok(objs) => objs, .Err(rc) => return rc }
+
+    let merged_bc = std.path.join(ir_dir, "merged.bc")
+    write_out("[$label] ($mode_tag) step 2: llvm-link (${ll_paths.len()} shards) -> $merged_bc\n")
+    let t_link_0 = std.sys.Clock.now()
+    let link_args: Vec<str> = ["-o", merged_bc.clone()]
+    for lp in ll_paths { link_args.push(lp.clone()) }
+    let rc_link = run_inherit("llvm-link", link_args, root, env_list)
+    if rc_link != 0u8 { write_err("[$label] error: llvm-link failed"); return rc_link }
+    let t_link_1 = std.sys.Clock.now()
+
+    let (pgo_flag, order_file) = ("", "")
+    if spec.use_pgo {
+        let profdata = if !spec.profdata_override.is_empty() { spec.profdata_override.clone() } else { std.path.join(tmp_dir, "$out_prefix-single.profdata") }
+        if !is_file(profdata) {
+            let rc_pgo = collect_single_module_pgo_profile(root, env_map, env_list, label, out_prefix, tmp_dir, manifest, merged_bc, native_objs, profdata)
+            if rc_pgo != 0u8 { return rc_pgo }
+        }
+        if spec.use_order { order_file = generate_symbol_ordering_file(label, root, env_list, profdata, std.path.join(tmp_dir, "$out_prefix-single.order")) ?? "" }
+        pgo_flag = "-fprofile-use=$profdata"
+        write_out("[$label] (single-pgo) step 4: clang -O3 + PGO + tail-dup + lld -> $out_bin\n")
+    } else {
+        write_out("[$label] (single) step 3: clang -O3 + tail-dup + lld -> $out_bin\n")
+    }
+    let t_cc_0 = std.sys.Clock.now()
+    let cc_args = build_single_module_clang_args(ClangLinkSpec {
+        manifest_cflags: manifest.cflags, opt_override: "-O3", use_tail_dup: true, pgo_flag,
+        order_file: order_file.clone(), link_target: manifest.link_target, bc_path: merged_bc, native_objs, out_bin: out_bin.clone(),
+    })
+    let rc_cc = run_inherit("clang", cc_args, root, env_list)
+    if rc_cc != 0u8 { return rc_cc }
+    let t_cc_1 = std.sys.Clock.now()
+    let tag = if spec.use_pgo { "single-pgo/${if order_file.is_empty() { "no-order" } else { "ordered" }}" } else { "single" }
+    let step_lbl = if spec.use_pgo { "final" } else { "clang" }
+    write_out("[$label] built ($tag: ${ll_paths.len()} shards) -> $out_bin (emit=${format_fixed_2(elapsed_secs(t_emit_0, t_emit_1))}s, link=${format_fixed_2(elapsed_secs(t_link_0, t_link_1))}s, $step_lbl=${format_fixed_2(elapsed_secs(t_cc_0, t_cc_1))}s, total=${format_fixed_2(elapsed_secs(t_total_0, t_cc_1))}s)\n")
+    0u8
+}

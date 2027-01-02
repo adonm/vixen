@@ -1,0 +1,142 @@
+namespace test262_runner
+
+priv struct RunnerError { pub message: str }
+
+priv struct Options {
+    pub corpus: str = "", pub manifest: str = "", pub paths: Vec<str> = [],
+    pub filter: str = "", pub json: str = "", pub jobs: u64 = 8,
+    pub timeout: u64 = 30, pub budget: u64 = 500_000_000, pub list: bool = false,
+}
+
+@derive(std.Json)
+priv struct Report {
+    pub revision: str, pub manifest: str, pub filter: str, pub selected: u64,
+    pub executed: u64 = 0, pub passed: u64 = 0, pub failed: u64 = 0, pub blocked: u64 = 0,
+    pub results: Vec<TestResult> = [],
+}
+
+priv fn usage() -> str {
+    r#"Usage: test262 --corpus PATH [options]
+  --manifest FILE       Select paths by manifest (default: conformance/es2025-core.txt)
+  --smoke               Use conformance/smoke.txt
+  --path PREFIX         Select tracked test/ directory (trailing /) or test/...js file (repeatable)
+  --filter TEXT         Run only selected paths containing TEXT
+  --list                Print selected paths instead of running tests
+  --json FILE           Write a per-path and per-scenario JSON report
+  --jobs N              Concurrent isolated workers (default: 8, range: 1–64)
+  --timeout SECONDS     Wall-clock limit per path (default: 30)
+  --max-instructions N  Instruction budget per scenario (default: 500000000)
+"#
+}
+
+priv fn number(value: str, option: str, max: u64) -> u64 fails { RunnerError } {
+    let n = (try std.num.parse_u64(value)).ok() ?? 0u64
+    if n == 0 || n > max { fail RunnerError { message: "invalid $option: expected an integer in 1..$max" } }
+    n
+}
+
+priv fn parse_options(args: Vec<str>) -> Options fails { RunnerError } {
+    let opts = Options {}; let i: u64 = 0
+    while i < args.len() {
+        let key = args[i]; i += 1
+        if key == "--smoke" { opts.manifest = "conformance/smoke.txt"; continue }
+        if key == "--list" { opts.list = true; continue }
+        if i >= args.len() || args[i].starts_with("--") { fail RunnerError { message: "missing value for $key" } }
+        let value = args[i]; i += 1
+        match key {
+            "--corpus" => opts.corpus = value.clone(),
+            "--manifest" => opts.manifest = value.clone(),
+            "--path" => {
+                if !valid_rule_path(value) { fail RunnerError { message: "invalid --path: expected a test/.../ directory or test/...js file" } }
+                opts.paths.push(value.clone())
+            },
+            "--filter" => opts.filter = value.clone(),
+            "--json" => opts.json = value.clone(),
+            "--jobs" => opts.jobs = number(value, key, 64)?,
+            "--timeout" => opts.timeout = number(value, key, std.u64.MAX / 1_000_000_000u64)?,
+            "--max-instructions" => opts.budget = number(value, key, std.u64.MAX)?,
+            _ => fail RunnerError { message: "unknown option: $key" },
+        }
+    }
+    if opts.corpus.is_empty() { fail RunnerError { message: "--corpus is required" } }
+    if !opts.paths.is_empty() && !opts.manifest.is_empty() { fail RunnerError { message: "--path cannot be combined with --manifest or --smoke" } }
+    if opts.paths.is_empty() && opts.manifest.is_empty() { opts.manifest = "conformance/es2025-core.txt" }
+    opts
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { RunnerError } {
+    try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => fail RunnerError { message: "cannot write stdout" } }
+}
+
+priv fn run_worker(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { RunnerError } {
+    if args.len() != 4 || !test_path(args[2]) { fail RunnerError { message: "invalid worker arguments" } }
+    let budget = number(args[3], "instruction budget", std.u64.MAX)?
+    write_stdout(std.json.encode(run_test(args[1], args[2], budget)))?; 0u8
+}
+
+priv fn worker_result(path: str, output: std.sys.BytesOutput) -> TestResult {
+    if output.timed_out { return TestResult { path: path.clone(), status: "blocked", detail: "worker timed out" } }
+    if output.spawn is .Some(error) { return TestResult { path: path.clone(), status: "blocked", detail: "worker spawn failed: ${error.kind.message()}" } }
+    if output.truncated || !(output.status is .Code { code: 0 }) {
+        return TestResult { path: path.clone(), status: "blocked", detail: "worker ${std.text.show(output.status)}: ${std.text.from_utf8_lossy(output.stderr)}" }
+    }
+    if (try std.json.decode<TestResult>(std.text.from_utf8_lossy(output.stdout))).ok() is .Some(result) && result.path == path { return result }
+    TestResult { path: path.clone(), status: "blocked", detail: "invalid worker report" }
+}
+
+priv fn run_paths(opts: Options, revision: str, paths: Vec<str>) -> Report needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { RunnerError } {
+    let arg0 = std.os.argv0_bytes() ?? fail RunnerError { message: "cannot locate the native runner executable" }
+    let program = std.text.from_utf8_lossy(arg0.view_of())
+    let report = Report { revision: revision.clone(), manifest: opts.manifest.clone(), filter: opts.filter.clone(), selected: paths.len() }
+    let start: u64 = 0; let timeout = opts.timeout * 1_000_000_000u64
+    while start < paths.len() {
+        let end = std.num.min(start + 1024u64, paths.len())
+        let commands: Vec<std.sys.Command> = []
+        for i in start..end {
+            let cmd = std.sys.command(program)
+            cmd.args = ["--worker", opts.corpus.clone(), paths[i].clone(), "${opts.budget}"]; cmd.timeout_ns = timeout
+            commands.push(cmd)
+        }
+        let outputs = try { std.sys.run_capture_batch(commands, opts.jobs)? } catch { e => fail RunnerError { message: "running workers: ${e.kind.message()}" } }
+        for i in 0..outputs.len() {
+            let res = worker_result(paths[start + i], outputs[i])
+            match res.status { "pass" => report.passed += 1, "fail" => report.failed += 1, _ => report.blocked += 1 }
+            report.results.push(res)
+        }
+        start = end
+        if paths.len() > 1024 { std.sys.Stdio.eprintln("Test262: $start/${paths.len()} paths (${report.passed} passed, ${report.failed} failed, ${report.blocked} blocked)") }
+    }
+    report.executed = report.passed + report.failed; report
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { RunnerError } {
+    if args.contains("--help") || args.contains("-h") { write_stdout(usage())?; return 0u8 }
+    if !args.is_empty() && args[0] == "--worker" { return run_worker(args)? }
+    let opts = parse_options(args)?
+    let (revision, paths) = if !opts.paths.is_empty() {
+        opts.manifest = std.text.join(opts.paths, ",")
+        select_paths_from_prefixes(opts.paths, opts.corpus, opts.filter)?
+    } else {
+        let manifest = read_manifest(opts.manifest)?
+        (manifest.revision.clone(), select_paths(manifest, opts.corpus, opts.filter)?)
+    }
+    if opts.list { write_stdout("${std.text.join(paths, "\n")}\n")?; return 0u8 }
+    let report = run_paths(opts, revision, paths)?
+    if !opts.json.is_empty() {
+        try { std.sys.write_text(opts.json, std.json.encode(report))? } catch { e => fail RunnerError { message: "cannot write ${opts.json}: ${e.kind.message()}" } }
+    } else {
+        for r in report.results {
+            if r.status == "pass" { continue }
+            std.sys.Stdio.eprintln("${r.status}: ${r.path} ${r.detail}")
+            for s in r.scenarios { if s.status != "pass" { std.sys.Stdio.eprintln("  ${s.mode}: ${s.detail}") } }
+        }
+    }
+    write_stdout("Test262: ${report.passed}/${report.selected} paths passed, ${report.failed} failed, ${report.blocked} blocked (${report.executed} executed)\n")?
+    if report.passed == report.selected { 0u8 } else { 1u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        try { run(std.os.args())? } catch { e => { std.sys.Stdio.eprintln("test262: ${e.message}"); 2u8 } }
+    }
+}

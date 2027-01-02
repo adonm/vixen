@@ -1,0 +1,520 @@
+namespace wasm
+
+/// Configuration for emitting a standalone Pure Safe Blood AOT package.
+@derive(Eq, Show)
+pub struct EmitConfig {
+    pub package_name: str = "wasm_aot"
+    pub namespace_name: str = "wasm_aot"
+    pub instance_name: str = "WasmAotInstance"
+}
+
+/// Output of the Wasm -> Pure Safe Blood AOT compiler.
+@derive(Eq, Show)
+pub struct EmittedModule {
+    pub package_name: str
+    pub namespace_name: str
+    pub manifest: str
+    pub source: str
+    pub func_count: u32
+    pub export_names: Vec<str>
+    pub structured_funcs: u32
+    pub simd_op_count: u32
+}
+
+@derive(Copy, Eq)
+priv enum SimdFlavor { Generic, F64x2, F32x4, I32x4 }
+
+priv struct AotVal {
+    priv expr: str, priv ty: ValType, priv flavor: SimdFlavor,
+    priv mut_local: Option<u32>, priv mut_slot: Option<str>,
+}
+
+priv enum AotTerm {
+    Unset,
+    Jump(u32),
+    CondJump { cond: str, then_bb: u32, else_bb: u32 },
+    Switch { index: str, targets: Vec<u32>, default_bb: u32 },
+    Return(Vec<str>),
+    Trap(str),
+}
+
+priv struct AotBlock { priv id: u32, priv stmts: Vec<str>, priv term: AotTerm }
+
+priv fn valtype_blood_name(ty: ValType, flavor: SimdFlavor) -> str {
+    match ty {
+        .I32 => "i32", .I64 => "i64", .F32 => "f32", .F64 => "f64",
+        .V128 => match flavor { .F64x2 => "simd<f64, 2>", .F32x4 => "simd<f32, 4>", .I32x4 => "simd<i32, 4>", .Generic => "WasmV128" },
+        .FuncRef | .ExternRef => "u64",
+    }
+}
+
+priv fn valtype_zero_lit(ty: ValType, flavor: SimdFlavor) -> str {
+    match ty {
+        .I32 => "0i32", .I64 => "0i64", .F32 => "0.0f32", .F64 => "0.0",
+        .V128 => match flavor {
+            .F64x2 => "std.simd.f64x2.splat(0.0)", .F32x4 => "std.simd.f32x4.splat(0.0f32)",
+            .I32x4 => "std.simd.i32x4.splat(0i32)", .Generic => "WasmV128 { lo: 0u64, hi: 0u64 }",
+        },
+        .FuncRef | .ExternRef => "0xFFFF_FFFF_FFFF_FFFFu64",
+    }
+}
+
+priv fn valtype_slot_suffix(ty: ValType, flavor: SimdFlavor) -> str {
+    match ty {
+        .I32 => "i32", .I64 => "i64", .F32 => "f32", .F64 => "f64",
+        .V128 => match flavor { .F64x2 => "f64x2", .F32x4 => "f32x4", .I32x4 => "i32x4", .Generic => "v128" },
+        .FuncRef | .ExternRef => "ref",
+    }
+}
+
+priv fn fmt_i32_lit(v: i32) -> str { if v == std.i32.MIN { "std.i32.MIN" } else { "${v}i32" } }
+priv fn fmt_i64_lit(v: i64) -> str { if v == std.i64.MIN { "std.i64.MIN" } else { "${v}i64" } }
+
+priv fn fmt_hex(v: u64, bits: u64, suf: str) -> str {
+    let hex: [u8] = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(22)
+    out.push_str("0x")
+    let shift = bits
+    while shift > 0 { shift -= 4; out.push_byte(hex[(v >> shift) & 0xFu64]) }
+    out.push_str(suf)
+    out.into_str_lossy()
+}
+priv fn fmt_u32_hex(v: u32) -> str { fmt_hex(v.to_u64(), 32u64, "u32") }
+priv fn fmt_u64_hex(v: u64) -> str { fmt_hex(v, 64u64, "u64") }
+
+@derive(Copy)
+priv struct FuncMeta {
+    priv type_idx: u32, priv uses_inst: bool, priv uses_depth: bool,
+    priv can_trap: bool, priv needs_wrap: bool, priv uses_host: bool,
+}
+
+priv fn instr_touches_inst(ins: RawInstr) -> bool {
+    match ins {
+        .GlobalGet(_) | .GlobalSet(_) | .TableGet(_) | .TableSet(_) | .TableInit { .. } | .ElemDrop(_)
+        | .TableCopy { .. } | .TableGrow(_) | .TableSize(_) | .TableFill(_) | .MemLoad { .. } | .MemStore { .. }
+        | .MemorySize(_) | .MemoryGrow(_) | .MemoryInit { .. } | .DataDrop(_) | .MemoryCopy { .. } | .MemoryFill(_)
+        | .SimdMemLoad { .. } | .SimdMemStore { .. } | .SimdMemLane { .. } | .CallIndirect { .. } | .ReturnCallIndirect { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn instr_can_trap(ins: RawInstr) -> bool {
+    match ins {
+        .Unreachable | .BrTable { .. } | .CallIndirect { .. } | .ReturnCallIndirect { .. }
+        | .TableGet(_) | .TableSet(_) | .TableInit { .. } | .TableCopy { .. } | .TableFill(_)
+        | .MemLoad { .. } | .MemStore { .. } | .MemoryInit { .. } | .MemoryCopy { .. } | .MemoryFill(_)
+        | .SimdMemLoad { .. } | .SimdMemStore { .. } | .SimdMemLane { .. } => true,
+        .Numeric(op) => (op >= OP_I32_DIV_S && op <= OP_I32_REM_U) || (op >= OP_I64_DIV_S && op <= OP_I64_REM_U)
+            || (op >= OP_I32_TRUNC_F32_S && op <= OP_I32_TRUNC_F64_U)
+            || (op >= OP_I64_TRUNC_F32_S && op <= OP_I64_TRUNC_F64_U),
+        _ => false,
+    }
+}
+
+priv fn instr_needs_wrap(ins: RawInstr) -> bool {
+    match ins {
+        .Numeric(op) => op == OP_I32_ADD || op == OP_I32_SUB || op == OP_I32_MUL || op == OP_I32_SHL
+            || op == OP_I64_ADD || op == OP_I64_SUB || op == OP_I64_MUL || op == OP_I64_SHL,
+        .SimdOp(op) => op == OP_I64X2_ADD || op == OP_I64X2_SUB || op == OP_I64X2_MUL || op == OP_I64X2_NEG,
+        _ => false,
+    }
+}
+
+priv fn scan_func_meta(type_idx: u32, instrs: [RawInstr], imported_funcs: u32) -> (FuncMeta, Vec<u32>) {
+    let touches = false; let has_call = false; let traps = false; let wraps = false; let uses_host = false
+    let cs: Vec<u32> = []
+    for ins in instrs {
+        if instr_touches_inst(ins) { touches = true }
+        if instr_can_trap(ins) { traps = true }
+        if instr_needs_wrap(ins) { wraps = true }
+        match ins {
+            .Call(fidx) | .ReturnCall(fidx) => {
+                has_call = true; traps = true
+                if fidx < imported_funcs { uses_host = true } else { wraps = true }
+                cs.push(fidx)
+            },
+            .CallIndirect { .. } | .ReturnCallIndirect { .. } => {
+                has_call = true; touches = true; traps = true; wraps = true
+                if imported_funcs > 0u32 { uses_host = true }
+            },
+            _ => (),
+        }
+    }
+    (FuncMeta { type_idx, uses_inst: touches, uses_depth: has_call, can_trap: traps, needs_wrap: wraps, uses_host }, cs)
+}
+
+priv fn propagate_callee_meta(mut metas: Vec<FuncMeta>, caller_i: u64, fidx: u32, imported_funcs: u32) -> bool {
+    if fidx < imported_funcs {
+        if !metas[caller_i].uses_host { metas[caller_i].uses_host = true; return true }
+        return false
+    }
+    let li = (fidx - imported_funcs).to_u64()
+    if li >= metas.len() { return false }
+    let changed = false
+    if metas[li].uses_inst && !metas[caller_i].uses_inst { metas[caller_i].uses_inst = true; changed = true }
+    if metas[li].uses_depth && !metas[caller_i].uses_depth {
+        metas[caller_i].uses_depth = true; metas[caller_i].can_trap = true; metas[caller_i].needs_wrap = true; changed = true
+    }
+    if metas[li].can_trap && !metas[caller_i].can_trap { metas[caller_i].can_trap = true; changed = true }
+    if metas[li].uses_host && !metas[caller_i].uses_host { metas[caller_i].uses_host = true; changed = true }
+    changed
+}
+
+priv fn analyze_func_metas(m: Module) -> Vec<FuncMeta> {
+    let n = m.codes.len(); let imported_funcs = count_imported_funcs(m)
+    let metas: Vec<FuncMeta> = Vec.with_capacity(n)
+    let callees: Vec<Vec<u32>> = Vec.with_capacity(n)
+    for i in 0..n {
+        let (meta, cs) = scan_func_meta(m.funcs[i], m.codes[i].instrs, imported_funcs)
+        metas.push(meta); callees.push(move cs)
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..n {
+            for fidx in callees[i] {
+                if propagate_callee_meta(mut metas, i, fidx, imported_funcs) { changed = true }
+            }
+        }
+    }
+    metas
+}
+
+priv fn count_imported_funcs(m: Module) -> u32 {
+    let c: u32 = 0
+    for imp in m.imports { if imp.desc is .Func(_) { c += 1 } }
+    c
+}
+
+priv fn all_func_type_indices(m: Module) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for imp in m.imports { if imp.desc is .Func(tidx) { out.push(tidx) } }
+    for tidx in m.funcs { out.push(tidx) }
+    out
+}
+
+priv fn all_global_types(m: Module) -> Vec<GlobalType> {
+    let out: Vec<GlobalType> = []
+    for imp in m.imports { if imp.desc is .Global(gt) { out.push(gt) } }
+    for g in m.globals { out.push(g.ty) }
+    out
+}
+
+priv fn resolve_jump_target(blocks: [AotBlock], start: u32) -> u32 {
+    let cur = start
+    for _ in 0..32 {
+        let b = blocks[cur.to_u64()]
+        if b.stmts.is_empty() && b.term is .Jump(next) && next != cur { cur = next; continue }
+        break
+    }
+    cur
+}
+
+priv fn simplify_cfg_jumps(mut blocks: Vec<AotBlock>) {
+    for i in 0..blocks.len() {
+        match blocks[i].term {
+            .Jump(t) => blocks[i].term = .Jump(resolve_jump_target(blocks, t)),
+            .CondJump { cond, then_bb, else_bb } => {
+                let nt = resolve_jump_target(blocks, then_bb); let ne = resolve_jump_target(blocks, else_bb)
+                blocks[i].term = .CondJump { cond: cond.clone(), then_bb: nt, else_bb: ne }
+            },
+            .Switch { index, targets, default_bb } => {
+                let new_t: Vec<u32> = Vec.with_capacity(targets.len())
+                for t in targets { new_t.push(resolve_jump_target(blocks, t)) }
+                let nd = resolve_jump_target(blocks, default_bb)
+                blocks[i].term = .Switch { index: index.clone(), targets: move new_t, default_bb: nd }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn mark_term_succs(term: AotTerm, mut seen: Vec<bool>, mut work: Vec<u32>) {
+    match term {
+        .Jump(t) => if !seen[t.to_u64()] { seen[t.to_u64()] = true; work.push(t) },
+        .CondJump { then_bb, else_bb, .. } => {
+            if !seen[then_bb.to_u64()] { seen[then_bb.to_u64()] = true; work.push(then_bb) }
+            if !seen[else_bb.to_u64()] { seen[else_bb.to_u64()] = true; work.push(else_bb) }
+        },
+        .Switch { targets, default_bb, .. } => {
+            for t in targets { if !seen[t.to_u64()] { seen[t.to_u64()] = true; work.push(t) } }
+            if !seen[default_bb.to_u64()] { seen[default_bb.to_u64()] = true; work.push(default_bb) }
+        },
+        _ => (),
+    }
+}
+
+priv fn compute_reachable_blocks(blocks: [AotBlock]) -> Vec<bool> {
+    let reach = Vec.filled(blocks.len(), false)
+    if blocks.is_empty() { return reach }
+    let work: Vec<u32> = [0]; reach[0] = true
+    while !work.is_empty() {
+        let cur = work.pop() catch { NotFound => break }
+        mark_term_succs(blocks[cur.to_u64()].term, mut reach, mut work)
+    }
+    reach
+}
+
+priv fn can_reach_target(blocks: [AotBlock], start: u32, target: u32, stop: Option<u32>) -> bool {
+    let seen = Vec.filled(blocks.len(), false)
+    let work: Vec<u32> = [start]; seen[start.to_u64()] = true
+    while !work.is_empty() {
+        let cur = work.pop() catch { NotFound => break }
+        if cur == target { return true }
+        if stop == .Some(cur) { continue }
+        mark_term_succs(blocks[cur.to_u64()].term, mut seen, mut work)
+    }
+    false
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, depth: u32) {
+    for _ in 0..depth { out.push_str("    ") }
+}
+
+priv fn emit_return_stmt(mut out: std.bytes.Bytes, depth: u32, vals: [str]) {
+    push_indent(mut out, depth)
+    if vals.is_empty() { out.push_str("return\n") }
+    else if vals.len() == 1 { out.push_str("return ${vals[0]}\n") }
+    else {
+        out.push_str("return (")
+        for i in 0..vals.len() { if i > 0 { out.push_str(", ") }; out.push_str(vals[i]) }
+        out.push_str(")\n")
+    }
+}
+
+priv fn find_loop_header_pattern(blocks: [AotBlock], hdr: u32) -> Option<(u32, u32, bool)> {
+    let .CondJump { then_bb, else_bb, .. } = blocks[hdr.to_u64()].term else { return .None }
+    let then_loops = can_reach_target(blocks, then_bb, hdr, .Some(else_bb))
+    let else_loops = can_reach_target(blocks, else_bb, hdr, .Some(then_bb))
+    if then_loops && !else_loops { .Some((then_bb, else_bb, false)) }
+    else if else_loops && !then_loops { .Some((else_bb, then_bb, true)) }
+    else { .None }
+}
+
+priv fn find_diamond_merge(blocks: [AotBlock], t_bb: u32, e_bb: u32, stop: Option<u32>) -> Option<u32> {
+    let t_next: Option<u32> = match blocks[t_bb.to_u64()].term { .Jump(n) => .Some(n), _ => .None }
+    let e_next: Option<u32> = match blocks[e_bb.to_u64()].term { .Jump(n) => .Some(n), _ => .None }
+    if t_next is .Some(m) && e_next == .Some(m) && stop != .Some(m) { return .Some(m) }
+    if t_next == .Some(e_bb) && stop != .Some(e_bb) { return .Some(e_bb) }
+    if e_next == .Some(t_bb) && stop != .Some(t_bb) { return .Some(t_bb) }
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum CondJumpStep { Failed, Done, Continue(u32) }
+
+priv fn emit_block_stmts(mut out: std.bytes.Bytes, stmts: [str], depth: u32) {
+    for s in stmts { push_indent(mut out, depth); out.push_str("$s\n") }
+}
+
+priv fn try_emit_structured_loop_header(
+    blocks: [AotBlock], mut out: std.bytes.Bytes, cur: u32, body_bb: u32, exit_bb: u32,
+    break_on_true: bool, depth: u32, budget: u32,
+) -> bool {
+    let b = blocks[cur.to_u64()]
+    let .CondJump { cond, .. } = b.term else { return false }
+    push_indent(mut out, depth); out.push_str("loop {\n")
+    emit_block_stmts(mut out, b.stmts, depth + 1)
+    push_indent(mut out, depth + 1)
+    out.push_str(if break_on_true { "if $cond { break }\n" } else { "if !($cond) { break }\n" })
+    if !try_emit_structured_region(blocks, mut out, body_bb, .Some(cur), .Some(cur), .Some(exit_bb), depth + 1, budget - 1) { return false }
+    push_indent(mut out, depth); out.push_str("}\n")
+    true
+}
+
+priv fn try_emit_structured_cond_jump(
+    blocks: [AotBlock], mut out: std.bytes.Bytes, cond: str, then_bb: u32, else_bb: u32,
+    stop_bb: Option<u32>, loop_hdr: Option<u32>, loop_exit: Option<u32>, depth: u32, budget: u32,
+) -> CondJumpStep {
+    if loop_exit == .Some(then_bb) { push_indent(mut out, depth); out.push_str("if $cond { break }\n"); return .Continue(else_bb) }
+    if loop_exit == .Some(else_bb) { push_indent(mut out, depth); out.push_str("if !($cond) { break }\n"); return .Continue(then_bb) }
+    let merge = find_diamond_merge(blocks, then_bb, else_bb, stop_bb)
+    let branch_stop = if merge is .Some(_) { merge } else { stop_bb }
+    push_indent(mut out, depth); out.push_str("if $cond {\n")
+    if !try_emit_structured_region(blocks, mut out, then_bb, branch_stop, loop_hdr, loop_exit, depth + 1, budget - 1) { return .Failed }
+    if branch_stop != .Some(else_bb) {
+        push_indent(mut out, depth); out.push_str("} else {\n")
+        if !try_emit_structured_region(blocks, mut out, else_bb, branch_stop, loop_hdr, loop_exit, depth + 1, budget - 1) { return .Failed }
+    }
+    push_indent(mut out, depth); out.push_str("}\n")
+    match merge { .Some(mbb) => .Continue(mbb), .None => .Done }
+}
+
+priv fn try_emit_structured_region(
+    blocks: [AotBlock], mut out: std.bytes.Bytes, start_bb: u32,
+    stop_bb: Option<u32>, loop_hdr: Option<u32>, loop_exit: Option<u32>, depth: u32, budget: u32,
+) -> bool {
+    if budget == 0 { return false }
+    let cur = start_bb; let steps: u32 = 0
+    loop {
+        if steps > 128 { return false }
+        steps += 1
+        if stop_bb == .Some(cur) { return true }
+        if loop_hdr == .Some(cur) { push_indent(mut out, depth); out.push_str("continue\n"); return true }
+        if loop_exit == .Some(cur) { push_indent(mut out, depth); out.push_str("break\n"); return true }
+        if find_loop_header_pattern(blocks, cur) is .Some((body_bb, exit_bb, break_on_true)) {
+            if !try_emit_structured_loop_header(blocks, mut out, cur, body_bb, exit_bb, break_on_true, depth, budget) { return false }
+            cur = exit_bb; continue
+        }
+        let b = blocks[cur.to_u64()]
+        emit_block_stmts(mut out, b.stmts, depth)
+        match b.term {
+            .Unset | .Switch { .. } => return false,
+            .Trap(kind) => { push_indent(mut out, depth); out.push_str("fail .$kind\n"); return true },
+            .Return(vals) => { emit_return_stmt(mut out, depth, vals); return true },
+            .Jump(next) => if next == cur { return false } else { cur = next },
+            .CondJump { cond, then_bb, else_bb } => match try_emit_structured_cond_jump(
+                blocks, mut out, cond, then_bb, else_bb, stop_bb, loop_hdr, loop_exit, depth, budget,
+            ) { .Failed => return false, .Done => return true, .Continue(next) => cur = next },
+        }
+    }
+}
+
+priv fn emit_state_machine_body(blocks: [AotBlock], mut out: std.bytes.Bytes, depth: u32) {
+    let reach = compute_reachable_blocks(blocks)
+    push_indent(mut out, depth); out.push_str("let bb: u32 = 0u32\n")
+    push_indent(mut out, depth); out.push_str("loop {\n")
+    push_indent(mut out, depth + 1); out.push_str("match bb {\n")
+    for i in 0..blocks.len() {
+        if !reach[i] { continue }
+        let b = blocks[i]
+        push_indent(mut out, depth + 2); out.push_str("${b.id}u32 => {\n")
+        emit_block_stmts(mut out, b.stmts, depth + 3)
+        match b.term {
+            .Unset => { push_indent(mut out, depth + 3); out.push_str("fail .Unreachable\n") },
+            .Trap(kind) => { push_indent(mut out, depth + 3); out.push_str("fail .$kind\n") },
+            .Return(vals) => emit_return_stmt(mut out, depth + 3, vals),
+            .Jump(t) => { push_indent(mut out, depth + 3); out.push_str("bb = ${t}u32\n") },
+            .CondJump { cond, then_bb, else_bb } => {
+                push_indent(mut out, depth + 3)
+                out.push_str("if $cond { bb = ${then_bb}u32 } else { bb = ${else_bb}u32 }\n")
+            },
+            .Switch { index, targets, default_bb } => {
+                push_indent(mut out, depth + 3); out.push_str("match $index.cast_unsigned() {\n")
+                for ti in 0..targets.len() { push_indent(mut out, depth + 4); out.push_str("${ti}u32 => bb = ${targets[ti]}u32,\n") }
+                push_indent(mut out, depth + 4); out.push_str("_ => bb = ${default_bb}u32,\n")
+                push_indent(mut out, depth + 3); out.push_str("}\n")
+            },
+        }
+        push_indent(mut out, depth + 2); out.push_str("},\n")
+    }
+    push_indent(mut out, depth + 2); out.push_str("_ => fail .Unreachable,\n")
+    push_indent(mut out, depth + 1); out.push_str("}\n")
+    push_indent(mut out, depth); out.push_str("}\n")
+}
+
+priv fn is_blood_reserved(s: str) -> bool {
+    let kws: [str; 33] = [
+        "fn", "let", "if", "else", "match", "loop", "while", "for", "in", "break", "continue",
+        "return", "fail", "try", "catch", "pub", "priv", "mut", "move", "struct", "enum", "type",
+        "trait", "impl", "const", "true", "false", "as", "is", "new", "call_export", "namespace", "test",
+    ]
+    for k in kws { if s == k { return true } }
+    false
+}
+
+priv fn sanitize_export_method_name(raw: str, used: Map<str, bool>) -> str {
+    let bs: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bs.len() + 8)
+    for i in 0..bs.len() {
+        let c = bs[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (i > 0 && c >= '0' && c <= '9')
+        out.push_byte(if ok { c } else { '_' })
+    }
+    let name = out.into_str_lossy()
+    if name.is_empty() || is_blood_reserved(name) || name.starts_with("_") { name = "wasm_$name" }
+    if !used.contains_str(name) { return name }
+    let k: u32 = 2
+    loop { let cand = "${name}_$k"; if !used.contains_str(cand) { return cand }; k += 1 }
+}
+
+priv fn escape_blood_str(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len() + 4)
+    for b in bs {
+        if b == '"' { out.push_str("\\\"") } else if b == '\\' { out.push_str("\\\\") }
+        else if b == '$' { out.push_str("\\$") } else { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
+priv fn format_ret_type(results: [ValType]) -> str {
+    if results.is_empty() { return "" }
+    if results.len() == 1 { return " -> ${valtype_blood_name(results[0], .Generic)}" }
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str(" -> (")
+    for i in 0..results.len() { if i > 0 { out.push_str(", ") }; out.push_str(valtype_blood_name(results[i], .Generic)) }
+    out.push_str(")")
+    out.into_str_lossy()
+}
+
+priv fn pop_init_u64(mut stack: Vec<u64>) -> u64 { stack.pop() catch { NotFound => 0u64 } }
+
+@overflow(wrap)
+priv fn eval_extended_init_expr(ops: [ConstInstr], g_scalars: [u64]) -> u64 {
+    let stack: Vec<u64> = []
+    for op in ops {
+        match op {
+            .I32Const(v) => stack.push(v.cast_unsigned().to_u64()),
+            .I64Const(v) => stack.push(v.cast_unsigned()),
+            .F32Const(bits) => stack.push(bits.to_u64()),
+            .F64Const(bits) => stack.push(bits),
+            .V128Const(_) => stack.push(0),
+            .RefNull(_) => stack.push(REF_NULL),
+            .RefFunc(fidx) => stack.push(fidx.to_u64()),
+            .GlobalGet(gidx) => stack.push(g_scalars[gidx.to_u64()]),
+            .I32Add | .I32Sub | .I32Mul => {
+                let b = pop_init_u64(mut stack).to_u32(); let a = pop_init_u64(mut stack).to_u32()
+                let r = if op is .I32Add { a + b } else if op is .I32Sub { a - b } else { a * b }
+                stack.push(r.to_u64())
+            },
+            .I64Add | .I64Sub | .I64Mul => {
+                let b = pop_init_u64(mut stack); let a = pop_init_u64(mut stack)
+                stack.push(if op is .I64Add { a + b } else if op is .I64Sub { a - b } else { a * b })
+            },
+        }
+    }
+    if stack.is_empty() { 0u64 } else { stack[stack.len() - 1] }
+}
+
+priv fn eval_init_expr_to_scalar(expr: InitExpr, g_scalars: [u64]) -> u64 {
+    match expr {
+        .I32Const(v) => v.cast_unsigned().to_u64(), .I64Const(v) => v.cast_unsigned(),
+        .F32Const(bits) => bits.to_u64(), .F64Const(bits) => bits, .V128Const(_) => 0,
+        .RefNull(_) => REF_NULL, .RefFunc(fidx) => fidx.to_u64(),
+        .GlobalGet(gidx) => g_scalars[gidx.to_u64()], .Extended(ops) => eval_extended_init_expr(ops, g_scalars),
+    }
+}
+
+priv fn eval_init_expr_to_v128(expr: InitExpr, g_v128s: [V128]) -> V128 {
+    match expr {
+        .V128Const(v) => v, .GlobalGet(gidx) => g_v128s[gidx.to_u64()],
+        .Extended(ops) => if ops.len() == 1 {
+            match ops[0] { .V128Const(v) => v, .GlobalGet(gidx) => g_v128s[gidx.to_u64()], _ => V128.zero() }
+        } else { V128.zero() },
+        _ => V128.zero(),
+    }
+}
+
+priv fn resolve_export_func(
+    m: Module, imported_funcs: u32, imported_types: [u32], metas: [FuncMeta], fidx: u64,
+) -> (u64, FuncMeta, str) {
+    let imp_n = imported_funcs.to_u64()
+    if fidx < imp_n {
+        let meta = FuncMeta { type_idx: 0u32, uses_inst: false, uses_depth: false, can_trap: true, needs_wrap: false, uses_host: true }
+        (imported_types[fidx].to_u64(), meta, "wasm_import_$fidx")
+    } else {
+        let lidx = fidx - imp_n
+        (m.funcs[lidx].to_u64(), metas[lidx], "wasm_fn_$lidx")
+    }
+}
+
+priv fn format_export_call_args(meta: FuncMeta, param_count: u64, prefix: str) -> str {
+    let cargs = std.bytes.Bytes.with_capacity(64)
+    let first = true
+    if meta.uses_inst { cargs.push_str("mut inst"); first = false }
+    if meta.uses_depth { if !first { cargs.push_str(", ") }; cargs.push_str("0u32"); first = false }
+    if meta.uses_host { if !first { cargs.push_str(", ") }; cargs.push_str("host"); first = false }
+    for pi in 0..param_count { if !first { cargs.push_str(", ") }; cargs.push_str("$prefix$pi"); first = false }
+    cargs.into_str_lossy()
+}

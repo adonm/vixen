@@ -1,0 +1,530 @@
+namespace js_bench
+
+@derive(std.Json)
+pub struct BenchResult {
+    pub ok: bool, pub name: str, pub result: str, pub parse_ms: f64, pub exec_ms: f64
+    pub median_ms: f64, pub min_ms: f64, pub max_ms: f64, pub instructions: u64, pub ic_hits: u64
+    pub ic_misses: u64, pub gc_reclaimed: u64, pub tier2_hits: u64 = 0, pub tier2_compiles: u64 = 0
+    pub deopts: u64 = 0, pub iters: u64, pub warmup: u64, pub console_logs: Vec<str>, pub error: str
+}
+
+@derive(std.Json)
+priv struct SuiteReport {
+    ok: bool, tier2: bool, realworld: bool, total_ms: f64, total_instructions: u64
+    total_tier2_hits: u64, total_tier2_compiles: u64, total_deopts: u64, benchmarks: Vec<BenchResult>
+}
+
+pub struct CliOptions {
+    pub help: bool, pub list: bool, pub mode: str, pub target: str, pub diff_base_only: str, pub diff_cur_only: str
+    pub label: str, pub iters_set: bool, pub iters: u64, pub warmup_set: bool, pub warmup: u64, pub rounds: u64
+    pub max_insns: u64, pub req_engines: Vec<str>, pub filters: Vec<str>, pub no_dom: bool, pub include_optional: bool
+    pub out_path: str, pub diff_path: str, pub diff_engine: str, pub bin_release: str, pub bin_pgo: str
+    pub bin_single: str, pub bin_single_pgo: str, pub enable_tier2: bool, pub tier2_cache: str, pub tier2_opt: str
+    pub realworld: bool, pub fuzz_count: u64, pub fuzz_seed: u64, pub fuzz_node: bool
+}
+
+pub fn write_stdout(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("js_bench: stdout write error") }
+}
+
+priv fn usage_text() -> str {
+    "js_bench CLI (pure Blood):\n  js_bench <file.js> [--tier2] [--tier2-cache DIR] [--tier2-opt peak|fast|dev] [--iters N] [--warmup W] [--max-instructions N] [--name LABEL]\n  js_bench --inline <code> [--tier2] [--iters N] [--warmup W]\n  js_bench --dom <file.html> [--iters N] [--warmup W]\n  js_bench --suite [--realworld] [--tier2] [--tier2-cache DIR] [--tier2-opt peak|fast|dev] [--iters N] [--warmup W]\n  js_bench --realworld [--tier2] [--iters N] [--warmup W]\n  js_bench --compare [--realworld] [--tier2] [--tier2-cache DIR] [--tier2-opt peak|fast|dev]\n                     [--engines LIST] [--rounds N] [--iters N] [--warmup W]\n                     [--filter SUBSTR] [--no-dom] [--no-optional]\n                     [--out PATH] [--diff BASE.json] [--diff-engine NAME]\n                     [--blood-release PATH] [--blood-pgo PATH]\n                     [--blood-single PATH] [--blood-single-pgo PATH]\n  js_bench --fuzz [N] [--fuzz-seed SEED] [--fuzz-node] [--tier2-cache DIR] [--tier2-opt peak|fast|dev]\n  js_bench --diff-only <base.json> <cur.json> [--diff-engine NAME]\n  js_bench --list [--realworld]"
+}
+
+pub fn parse_opt_tier(raw: str) -> Result<js_blood_aot.OptTier, str> {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "peak" => .Ok(.Peak)
+        "fast" => .Ok(.Fast)
+        "dev" => .Ok(.Dev)
+        _ => .Err("js_bench: invalid --tier2-opt `$raw` (expected peak|fast|dev)")
+    }
+}
+
+pub fn median_of(xs: Vec<f64>) -> f64 {
+    if xs.is_empty() { return 0.0 }
+    let copy = xs.clone()
+    std.perf.stats.sort_f64(mut copy)
+    std.perf.stats.median_sorted(copy.view_of())
+}
+
+pub fn min_of(xs: Vec<f64>) -> f64 {
+    if xs.is_empty() { return 0.0 }
+    let m = xs[0]
+    for i in 1..xs.len() { if std.f64.min(m, xs[i]) < m { m = xs[i] } }
+    m
+}
+
+pub fn max_of(xs: Vec<f64>) -> f64 {
+    if xs.is_empty() { return 0.0 }
+    let m = xs[0]
+    for i in 1..xs.len() { if std.f64.max(m, xs[i]) > m { m = xs[i] } }
+    m
+}
+
+pub fn ns_to_ms(ns: u64) -> f64 { ns.to_f64() / 1_000_000.0 }
+
+priv fn measure_js_parse_median(source: str, iters: u64) -> f64 {
+    let probe = "function __js_bench_parse_probe__() {\n$source\n}"
+    let samples: Vec<f64> = []
+    let runs: u64 = if iters >= 3 { 3 } else { 1 }
+    for _ in 0..runs {
+        let vm = web_js.Vm.new()
+        let t0 = std.perf.now_ns()
+        let res = try vm.eval_standalone(probe)
+        let t1 = std.perf.now_ns()
+        samples.push(if res.is_ok() { ns_to_ms(t1 - t0) } else { 0.0 })
+    }
+    median_of(samples)
+}
+
+priv fn pick_result_str(val: web_js.Value, heap: web_js.Heap, logs: Vec<str>) -> str {
+    if val is .Undefined && !logs.is_empty() { logs[logs.len() - 1].clone() } else { val.to_display(heap) }
+}
+
+pub fn error_result(name: str, msg: str, iters: u64, warmup: u64) -> BenchResult {
+    BenchResult {
+        ok: false, name: name.clone(), result: "", parse_ms: 0.0, exec_ms: 0.0,
+        median_ms: 0.0, min_ms: 0.0, max_ms: 0.0, instructions: 0, ic_hits: 0,
+        ic_misses: 0, gc_reclaimed: 0, tier2_hits: 0, tier2_compiles: 0, deopts: 0,
+        iters, warmup, console_logs: [], error: msg.clone(),
+    }
+}
+
+priv fn finish_bench_result(
+    name: str, parse_ms: f64, samples: Vec<f64>, result: str,
+    insns: u64, ic_hits: u64, ic_misses: u64, gc: u64,
+    t2_hits: u64, t2_compiles: u64, deopts: u64,
+    iters: u64, warmup: u64, move logs: Vec<str>,
+) -> BenchResult {
+    let med = median_of(samples)
+    let clamped_parse = if parse_ms > med { med } else { parse_ms }
+    BenchResult {
+        ok: true, name: name.clone(), result: result.clone(),
+        parse_ms: clamped_parse, exec_ms: if med > clamped_parse { med - clamped_parse } else { 0.0 },
+        median_ms: med, min_ms: min_of(samples), max_ms: max_of(samples),
+        instructions: insns, ic_hits, ic_misses, gc_reclaimed: gc,
+        tier2_hits: t2_hits, tier2_compiles: t2_compiles, deopts,
+        iters, warmup, console_logs: move logs, error: "",
+    }
+}
+
+pub fn bench_js_source(name: str, source: str, iters: u64, warmup: u64, max_insns: u64) -> BenchResult {
+    let parse_ms = measure_js_parse_median(source, iters)
+    let total_runs = warmup + iters
+    let samples: Vec<f64> = []
+    let last_result = ""
+    let (last_insns, last_ic_hits, last_ic_misses, last_gc): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let last_logs: Vec<str> = []
+    for i in 0..total_runs {
+        let vm = web_js.Vm.new()
+        vm.max_instructions = max_insns
+        let t0 = std.perf.now_ns()
+        let eval_res = try vm.eval_standalone(source)
+        let t1 = std.perf.now_ns()
+        let val = match move eval_res { .Ok(v) => v, .Err(e) => return error_result(name, e.message(), iters, warmup) }
+        if i >= warmup { samples.push(ns_to_ms(t1 - t0)) }
+        if i + 1 == total_runs {
+            last_result = pick_result_str(val, vm.heap, vm.console_logs)
+            last_insns = vm.instructions; last_ic_hits = vm.ic_hits; last_ic_misses = vm.ic_misses
+            last_logs = vm.console_logs.clone()
+            last_gc = vm.collect_garbage().reclaimed_objects
+        }
+    }
+    finish_bench_result(name, parse_ms, samples, last_result, last_insns, last_ic_hits, last_ic_misses, last_gc, 0, 0, 0, iters, warmup, move last_logs)
+}
+
+pub fn bench_js_source_tier2(name: str, source: str, iters: u64, warmup: u64, max_insns: u64, mut eng: js_blood_aot.Tier2Engine) -> BenchResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, js_aot_dl.Tier2Loader } {
+    let parse_ms = measure_js_parse_median(source, iters)
+    let (hits_start, compiles_start, deopts_start) = (eng.tier2_hits, eng.tier2_compiles, eng.deopt_count)
+    let total_runs = warmup + iters
+    let samples: Vec<f64> = []
+    let last_result = ""
+    let (last_insns, last_ic_hits, last_ic_misses, last_gc): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let last_logs: Vec<str> = []
+    for i in 0..total_runs {
+        let vm = web_js.Vm.new()
+        vm.max_instructions = max_insns
+        let t0 = std.perf.now_ns()
+        let val = match (try eng.eval_js(mut vm, source)) {
+            .Ok(v) => {
+                if (try vm.drain_microtasks_es()) is .Err(me) { return error_result(name, me.message(), iters, warmup) }
+                v
+            }
+            .Err(e) => {
+                let msg = e.message()
+                if msg.contains("not eligible for RegVM session") {
+                    match (try vm.eval_standalone(source)) { .Ok(v2) => v2, .Err(e2) => return error_result(name, e2.message(), iters, warmup) }
+                } else { return error_result(name, msg, iters, warmup) }
+            }
+        }
+        let t1 = std.perf.now_ns()
+        if i >= warmup { samples.push(ns_to_ms(t1 - t0)) }
+        if i + 1 == total_runs {
+            last_result = pick_result_str(val, vm.heap, vm.console_logs)
+            last_insns = vm.instructions; last_ic_hits = vm.ic_hits; last_ic_misses = vm.ic_misses
+            last_logs = vm.console_logs.clone()
+            last_gc = vm.collect_garbage().reclaimed_objects
+        }
+    }
+    finish_bench_result(name, parse_ms, samples, last_result, last_insns, last_ic_hits, last_ic_misses, last_gc, eng.tier2_hits - hits_start, eng.tier2_compiles - compiles_start, eng.deopt_count - deopts_start, iters, warmup, move last_logs)
+}
+
+priv fn extract_inline_scripts(dom: web_html.Arena) -> Vec<str> {
+    let out: Vec<str> = []
+    for sid in dom.get_elements_by_tag_name(web_html.ROOT_NODE, "script") {
+        if dom.get_element_attr(sid, "src").is_some() { continue }
+        let body = dom.text_content(sid)
+        if !body.trim().is_empty() { out.push(body) }
+    }
+    out
+}
+
+pub fn bench_dom_source(name: str, markup: str, iters: u64, warmup: u64, max_insns: u64) -> BenchResult {
+    let total_runs = warmup + iters
+    let parse_samples: Vec<f64> = []
+    let total_samples: Vec<f64> = []
+    let last_result = ""
+    let (last_insns, last_ic_hits, last_ic_misses, last_gc): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let last_logs: Vec<str> = []
+    for i in 0..total_runs {
+        let vm = web_runtime.WebRuntime.new()
+        vm.vm.max_instructions = max_insns
+        vm.set_user_agent("Vixen/0.9 (Blood)")
+        let t0 = std.perf.now_ns()
+        let dom = web_html.parse_html(markup)
+        let t_parse = std.perf.now_ns()
+        let last_val: web_js.Value = .Undefined
+        for src in extract_inline_scripts(dom) {
+            match (try vm.eval(src, mut dom)) {
+                .Ok(v) => last_val = v
+                .Err(e) => return error_result(name, e.message(), iters, warmup)
+            }
+        }
+        let t1 = std.perf.now_ns()
+        if i >= warmup { parse_samples.push(ns_to_ms(t_parse - t0)); total_samples.push(ns_to_ms(t1 - t0)) }
+        if i + 1 == total_runs {
+            last_result = pick_result_str(last_val, vm.vm.heap, vm.vm.console_logs)
+            last_insns = vm.vm.instructions; last_ic_hits = vm.vm.ic_hits; last_ic_misses = vm.vm.ic_misses
+            last_logs = vm.vm.console_logs.clone()
+            last_gc = vm.collect_garbage().reclaimed_objects
+        }
+    }
+    finish_bench_result(name, median_of(parse_samples), total_samples, last_result, last_insns, last_ic_hits, last_ic_misses, last_gc, 0, 0, 0, iters, warmup, move last_logs)
+}
+
+priv fn run_suite(
+    entries: Vec<SuiteEntry>, realworld: bool, enable_tier2: bool, cache_dir: str,
+    opt_tier: js_blood_aot.OptTier, iters: u64, warmup: u64, max_insns: u64,
+) -> SuiteReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, js_aot_dl.Tier2Loader } {
+    let results: Vec<BenchResult> = []
+    let all_ok = true
+    let (total_insns, total_t2_hits, total_t2_compiles, total_deopts): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let t0 = std.perf.now_ns()
+    if enable_tier2 {
+        let dir = if cache_dir.is_empty() { js_blood_aot.default_cache_dir() } else { cache_dir.clone() }
+        let eng = js_blood_aot.Tier2Engine.new(dir, opt_tier)
+        defer js_blood_aot.Tier2Engine.close(move eng)
+        let _ = prewarm_engine_best_effort(mut eng)
+        for entry in entries {
+            let res = if entry.is_dom { bench_dom_source(entry.name, entry.source, iters, warmup, max_insns) }
+                else { bench_js_source_tier2(entry.name, entry.source, iters, warmup, max_insns, mut eng) }
+            if !res.ok { all_ok = false }
+            total_insns += res.instructions; total_t2_hits += res.tier2_hits
+            total_t2_compiles += res.tier2_compiles; total_deopts += res.deopts
+            results.push(move res)
+        }
+    } else {
+        for entry in entries {
+            let res = if entry.is_dom { bench_dom_source(entry.name, entry.source, iters, warmup, max_insns) }
+                else { bench_js_source(entry.name, entry.source, iters, warmup, max_insns) }
+            if !res.ok { all_ok = false }
+            total_insns += res.instructions
+            results.push(move res)
+        }
+    }
+    SuiteReport {
+        ok: all_ok, tier2: enable_tier2, realworld, total_ms: ns_to_ms(std.perf.now_ns() - t0),
+        total_instructions: total_insns, total_tier2_hits: total_t2_hits,
+        total_tier2_compiles: total_t2_compiles, total_deopts, benchmarks: move results,
+    }
+}
+
+pub fn read_file_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try { .Ok(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .Err("js_bench: cannot read `$path`")
+        std.Malformed { .. } => .Err("js_bench: invalid UTF-8 in `$path`")
+    }
+}
+
+priv fn parse_u64_arg(flag: str, raw: str) -> Result<u64, str> {
+    try { .Ok(std.num.parse_u64(raw)?) } catch {
+        std.Malformed { .. } => .Err("js_bench: invalid integer for $flag: `$raw`")
+        std.Overflow { .. } => .Err("js_bench: integer overflow for $flag: `$raw`")
+    }
+}
+
+priv fn split_csv_items(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() { out.push(move trimmed) }
+    }
+    out
+}
+
+priv fn need_next_arg(args: Vec<str>, i: u64, msg: str) -> Result<str, str> {
+    if i + 1 >= args.len() { .Err(msg.clone()) } else { .Ok(args[i + 1].clone()) }
+}
+
+priv fn parse_pos_u64_flag(args: Vec<str>, i: u64, flag: str) -> Result<u64, str> {
+    let raw = need_next_arg(args, i, "js_bench: $flag requires a positive integer")?
+    let n = parse_u64_arg(flag, raw)?
+    if n > 0 { .Ok(n) } else { .Err("js_bench: $flag must be >= 1") }
+}
+
+priv fn apply_bool_flag(arg: str, mut opts: CliOptions) -> bool {
+    match arg {
+        "--list" => opts.list = true
+        "--suite" => opts.mode = "suite"
+        "--realworld" => { opts.realworld = true; if opts.mode.is_empty() { opts.mode = "suite" } }
+        "--compare" => opts.mode = "compare"
+        "--tier2" => opts.enable_tier2 = true
+        "--fuzz-node" => opts.fuzz_node = true
+        "--no-dom" => opts.no_dom = true
+        "--no-optional" => opts.include_optional = false
+        _ => return false
+    }
+    true
+}
+
+priv fn apply_str_value_flag(arg: str, val: str, mut opts: CliOptions) -> Result<bool, str> {
+    match arg {
+        "--tier2-cache" => opts.tier2_cache = val.clone()
+        "--tier2-opt" => { let _ = parse_opt_tier(val)?; opts.tier2_opt = std.text.ascii_lower_str(val.trim()) }
+        "--inline" => { opts.mode = "inline"; opts.target = val.clone() }
+        "--dom" => { opts.mode = "dom"; opts.target = val.clone() }
+        "--file" => { opts.mode = "file"; opts.target = val.clone() }
+        "--name" => opts.label = val.clone()
+        "--engines" => opts.req_engines = split_csv_items(val)
+        "--filter" => opts.filters = split_csv_items(val)
+        "--out" => opts.out_path = val.clone()
+        "--diff" => opts.diff_path = val.clone()
+        "--diff-engine" => opts.diff_engine = val.clone()
+        "--bin-release" | "--blood-release" => opts.bin_release = val.clone()
+        "--bin-pgo" | "--blood-pgo" => opts.bin_pgo = val.clone()
+        "--bin-single" | "--blood-single" => opts.bin_single = val.clone()
+        "--bin-single-pgo" | "--blood-single-pgo" => opts.bin_single_pgo = val.clone()
+        _ => return .Ok(false)
+    }
+    .Ok(true)
+}
+
+priv fn value_flag_missing_msg(arg: str) -> Option<str> {
+    match arg {
+        "--tier2-cache" => .Some("js_bench: --tier2-cache requires a directory path")
+        "--tier2-opt" => .Some("js_bench: --tier2-opt requires peak|fast|dev")
+        "--inline" => .Some("js_bench: --inline requires a JS source string")
+        "--dom" => .Some("js_bench: --dom requires an HTML file path")
+        "--file" => .Some("js_bench: --file requires a JS file path")
+        "--name" => .Some("js_bench: --name requires a label")
+        "--engines" => .Some("js_bench: --engines requires a comma-separated list")
+        "--filter" => .Some("js_bench: --filter requires a substring")
+        "--out" => .Some("js_bench: --out requires a file path")
+        "--diff" => .Some("js_bench: --diff requires a baseline JSON path")
+        "--diff-engine" => .Some("js_bench: --diff-engine requires an engine name")
+        "--bin-release" | "--blood-release" | "--bin-pgo" | "--blood-pgo"
+            | "--bin-single" | "--blood-single" | "--bin-single-pgo" | "--blood-single-pgo" => .Some("js_bench: $arg requires a binary path")
+        _ => .None
+    }
+}
+
+priv fn apply_numeric_flag(args: Vec<str>, i: u64, mut opts: CliOptions) -> Result<u64, str> {
+    match args[i] {
+        "--fuzz" => {
+            opts.mode = "fuzz"
+            if i + 1 < args.len() && !args[i + 1].starts_with("-") {
+                opts.fuzz_count = parse_pos_u64_flag(args, i, "--fuzz")?
+                return .Ok(2)
+            }
+            .Ok(1)
+        }
+        "--fuzz-seed" => { opts.fuzz_seed = parse_u64_arg("--fuzz-seed", need_next_arg(args, i, "js_bench: --fuzz-seed requires an integer")?)?; .Ok(2) }
+        "--rounds" => { opts.rounds = parse_pos_u64_flag(args, i, "--rounds")?; .Ok(2) }
+        "--iters" => { opts.iters = parse_pos_u64_flag(args, i, "--iters")?; opts.iters_set = true; .Ok(2) }
+        "--warmup" => { opts.warmup = parse_u64_arg("--warmup", need_next_arg(args, i, "js_bench: --warmup requires a non-negative integer")?)?; opts.warmup_set = true; .Ok(2) }
+        "--max-instructions" => { opts.max_insns = parse_u64_arg("--max-instructions", need_next_arg(args, i, "js_bench: --max-instructions requires an integer")?)?; .Ok(2) }
+        _ => .Ok(0)
+    }
+}
+
+pub fn parse_cli_args(args: Vec<str>) -> Result<CliOptions, str> {
+    let opts = CliOptions {
+        help: false, list: false, mode: "", target: "", diff_base_only: "", diff_cur_only: "",
+        label: "", iters_set: false, iters: 1, warmup_set: false, warmup: 0, rounds: 4,
+        max_insns: 500_000_000, req_engines: [], filters: [], no_dom: false,
+        include_optional: true, out_path: "/tmp/s17_js_bench_baseline.json",
+        diff_path: "", diff_engine: "", bin_release: "", bin_pgo: "", bin_single: "",
+        bin_single_pgo: "", enable_tier2: false, tier2_cache: "", tier2_opt: "peak",
+        realworld: false, fuzz_count: 50, fuzz_seed: 0x5EED_20C2_19B2u64, fuzz_node: false,
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" { opts.help = true; return .Ok(move opts) }
+        if apply_bool_flag(arg, mut opts) { i += 1; continue }
+        if arg == "--diff-only" {
+            if i + 2 >= args.len() { return .Err("js_bench: --diff-only requires <base.json> <cur.json>") }
+            opts.mode = "diff-only"; opts.diff_base_only = args[i + 1].clone(); opts.diff_cur_only = args[i + 2].clone()
+            i += 3; continue
+        }
+        if value_flag_missing_msg(arg) is .Some(missing) {
+            let val = need_next_arg(args, i, missing)?
+            let _ = apply_str_value_flag(arg, val, mut opts)?
+            i += 2; continue
+        }
+        let step = apply_numeric_flag(args, i, mut opts)?
+        if step > 0 { i += step; continue }
+        if arg.starts_with("-") { return .Err("js_bench: unknown option `$arg`") }
+        if opts.mode.is_empty() { opts.mode = "file"; opts.target = arg.clone(); i += 1 }
+        else { return .Err("js_bench: unexpected positional argument `$arg`") }
+    }
+    .Ok(move opts)
+}
+
+priv fn run_js_bench_source(nm: str, src: str, opts: CliOptions, opt_tier: js_blood_aot.OptTier, warmup: u64) -> BenchResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, js_aot_dl.Tier2Loader } {
+    if !opts.enable_tier2 { return bench_js_source(nm, src, opts.iters, warmup, opts.max_insns) }
+    let dir = if opts.tier2_cache.is_empty() { js_blood_aot.default_cache_dir() } else { opts.tier2_cache }
+    let eng = js_blood_aot.Tier2Engine.new(dir, opt_tier)
+    defer js_blood_aot.Tier2Engine.close(move eng)
+    let _ = prewarm_engine_best_effort(mut eng)
+    bench_js_source_tier2(nm, src, opts.iters, warmup, opts.max_insns, mut eng)
+}
+
+priv fn emit_json_status<T: std.Json>(val: T, ok: bool) -> u8 needs { std.sys.Stdio } {
+    write_stdout("${std.json.encode(val)}\n")
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn dispatch_cli_options(move opts: CliOptions, opt_tier: js_blood_aot.OptTier) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, js_aot_dl.Tier2Loader } {
+    if opts.mode == "diff-only" { return run_diff_only_cli(opts.diff_base_only, opts.diff_cur_only, opts.diff_engine) }
+    if opts.mode == "fuzz" {
+        let rep = run_differential_fuzz(FuzzConfig { count: opts.fuzz_count, seed: opts.fuzz_seed, check_node: opts.fuzz_node, cache_dir: opts.tier2_cache.clone(), opt_tier, max_instructions: opts.max_insns })
+        let ok = rep.ok
+        return emit_json_status(rep, ok)
+    }
+    if opts.mode == "compare" {
+        return run_compare_cli(CompareConfig {
+            requested_engines: opts.req_engines, include_optional: opts.include_optional, filters: opts.filters,
+            no_dom: opts.no_dom, rounds: opts.rounds, iters: if opts.iters_set { opts.iters } else { 3 },
+            warmup: if opts.warmup_set { opts.warmup } else { 1 }, out_path: opts.out_path, diff_path: opts.diff_path,
+            diff_engine: opts.diff_engine, bin_release: opts.bin_release, bin_pgo: opts.bin_pgo,
+            bin_single: opts.bin_single, bin_single_pgo: opts.bin_single_pgo, enable_tier2: opts.enable_tier2,
+            tier2_cache: opts.tier2_cache, tier2_opt: opts.tier2_opt, realworld: opts.realworld,
+        })
+    }
+    let warmup = if !opts.warmup_set && (opts.iters > 1 || opts.enable_tier2) { 1 } else { opts.warmup }
+    if opts.mode == "suite" {
+        let entries = if opts.realworld { realworld_corpus() } else { builtin_corpus() }
+        let rep = run_suite(entries, opts.realworld, opts.enable_tier2, opts.tier2_cache, opt_tier, opts.iters, warmup, opts.max_insns)
+        let ok = rep.ok
+        return emit_json_status(rep, ok)
+    }
+    if opts.mode == "inline" {
+        let res = run_js_bench_source(if opts.label.is_empty() { "<inline>" } else { opts.label }, opts.target, opts, opt_tier, warmup)
+        let ok = res.ok
+        return emit_json_status(res, ok)
+    }
+    if opts.mode == "file" || opts.mode == "dom" {
+        let src = match read_file_text(opts.target) {
+            .Ok(s) => s
+            .Err(e) => return emit_json_status(error_result(opts.target, e, opts.iters, warmup), false)
+        }
+        let nm = if opts.label.is_empty() { opts.target } else { opts.label }
+        let res = if opts.mode == "file" { run_js_bench_source(nm, src, opts, opt_tier, warmup) } else { bench_dom_source(nm, src, opts.iters, warmup, opts.max_insns) }
+        let ok = res.ok
+        return emit_json_status(res, ok)
+    }
+    write_stdout("${usage_text()}\n")
+    2u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        let args = std.os.args()
+        if args.is_empty() { write_stdout("${usage_text()}\n"); return 0u8 }
+        let opts = match parse_cli_args(args) { .Ok(o) => o, .Err(e) => { std.sys.Stdio.eprintln(e); return 2u8 } }
+        if opts.help { write_stdout("${usage_text()}\n"); return 0u8 }
+        if opts.list {
+            for b in (if opts.realworld { realworld_corpus() } else { builtin_corpus() }) {
+                let kind = if b.is_dom { "DOM" } else { "JS " }
+                write_stdout("${b.name}\t[$kind]\t(${b.category})\t${b.description}\n")
+            }
+            return 0u8
+        }
+        let opt_tier = match parse_opt_tier(opts.tier2_opt) { .Ok(t) => t, .Err(e) => { std.sys.Stdio.eprintln(e); return 2u8 } }
+        dispatch_cli_options(move opts, opt_tier)
+    }
+}
+
+test "median_of, min/max, geomean_of, and fixed formatting compute exact stats" {
+    let xs: Vec<f64> = [9.0, 2.0, 5.0, 1.0, 7.0]
+    assert median_of(xs) == 5.0 && min_of(xs) == 1.0 && max_of(xs) == 9.0
+    assert median_of([10.0, 2.0, 6.0, 4.0]) == 5.0
+    let gm = geomean_of([4.0, 9.0]) ?? 0.0
+    assert gm > 5.999 && gm < 6.001
+    assert fmt_fixed(12.346, 2) == "12.35" && fmt_fixed(0.05, 2) == "0.05"
+    assert fmt_signed_fixed(-3.45, 1) == "-3.5" && fmt_signed_fixed(3.45, 1) == "+3.5"
+}
+
+test "bench_js_source runs JS with metrics and JSON roundtrip" {
+    let res = bench_js_source("smoke-add", "let s = 0; for (let i = 1; i <= 100; i++) s += i; s;", 2, 1, 10_000_000)
+    assert res.ok && res.result == "5050" && res.instructions > 0 && res.median_ms >= 0.0
+    let encoded = std.json.encode(res)
+    assert encoded.contains("\"result\":\"5050\"") && (try std.json.decode<BenchResult>(encoded)).ok().is_some()
+}
+
+test "bench_dom_source executes inline DOM script and reports result" {
+    let doc = "<!doctype html><html><body><div id='a'></div><script>const d = document.getElementById('a'); d.setAttribute('data-k', 'ok'); d.getAttribute('data-k');</script></body></html>"
+    let res = bench_dom_source("smoke-dom", doc, 1, 0, 10_000_000)
+    assert res.ok && res.result == "ok" && res.instructions > 0
+}
+
+test "builtin_corpus provides all 13 canonical JS + DOM workloads" {
+    let corpus = builtin_corpus()
+    assert corpus.len() == 13
+    let dom_count: u64 = 0
+    for c in corpus { if c.is_dom { dom_count += 1 } }
+    assert dom_count == 1
+}
+
+test "parse_cli_args handles --tier2, --realworld, --fuzz, and validation errors" {
+    let .Ok(o1) = parse_cli_args(["--compare", "--realworld", "--tier2", "--tier2-cache", "/tmp/opencode/t2-cache", "--tier2-opt", "fast", "--blood-release", ".tmp/js-bench-release", "--rounds", "3", "--iters", "5", "--warmup", "2", "--out", "/tmp/out.json"]) else { assert false; return }
+    assert o1.mode == "compare" && o1.realworld && o1.enable_tier2 && o1.tier2_cache == "/tmp/opencode/t2-cache" && o1.tier2_opt == "fast" && o1.bin_release == ".tmp/js-bench-release" && o1.rounds == 3 && o1.iters == 5 && o1.warmup == 2 && o1.out_path == "/tmp/out.json"
+    let .Ok(o2) = parse_cli_args(["--fuzz", "20", "--fuzz-seed", "42", "--fuzz-node", "--tier2-opt", "dev"]) else { assert false; return }
+    assert o2.mode == "fuzz" && o2.fuzz_count == 20 && o2.fuzz_seed == 42 && o2.fuzz_node && o2.tier2_opt == "dev"
+    let .Ok(o3) = parse_cli_args(["--fuzz", "--fuzz-node"]) else { assert false; return }
+    assert o3.mode == "fuzz" && o3.fuzz_count == 50 && o3.fuzz_node
+    let .Ok(o4) = parse_cli_args(["--realworld"]) else { assert false; return }
+    assert o4.mode == "suite" && o4.realworld
+    let bads: Vec<Vec<str>> = [["--tier2-opt", "bogus"], ["--fuzz", "0"], ["--tier2-cache"], ["--unknown-flag"]]
+    for bad in bads { assert parse_cli_args(bad).is_err() }
+}
+
+test "realworld_corpus runs all 8 real-world JS workloads cleanly with non-empty checksums" {
+    let rw = realworld_corpus()
+    assert rw.len() == 8
+    for entry in rw {
+        assert !entry.is_dom && entry.category == "realworld"
+        let res = bench_js_source(entry.name, entry.source, 1, 0, 200_000_000)
+        assert res.ok && !res.result.is_empty() && res.instructions > 0
+    }
+}
+
+test "differential fuzzer achieves 20/20 Tier-0 == Live Tier-2 parity and passes stack safety checks" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, js_aot_dl.Tier2Loader } {
+        let cache_dir = "/tmp/opencode/js-bench-fuzz-test-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+        defer { let _ = cleanup_dir_best_effort(cache_dir) }
+        let rep = run_differential_fuzz(FuzzConfig { count: 20, seed: 0x1234_5678u64, check_node: false, cache_dir: cache_dir.clone(), opt_tier: .Dev, max_instructions: 10_000_000 })
+        assert rep.ok && rep.passed == 20 && rep.failed == 0 && rep.safety_checks_ok && rep.tier2_hits > 0
+    }
+}

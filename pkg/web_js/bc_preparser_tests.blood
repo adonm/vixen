@@ -1,0 +1,514 @@
+namespace web_js
+
+priv fn test_compile_with_mode(source: str, source_name: str, enable_preparse: bool, mut ast: AstArena, mut chunks: Vec<Chunk>, mut heap: Heap) -> u32 fails { Error } {
+    let tokens = tokenize(source, true, true)?; let line_starts = compute_line_starts(source)
+    let p = Parser { src: source.clone(), line_starts: move line_starts, tokens: move tokens, pos: 0u64, enable_preparse }
+    let roots = parse_program(mut p, mut ast)?; let start_idx = chunks.len()
+    let cid = compile_stmts_to_chunk("<script>", "", false, false, false, p.in_strict, [], roots, true, [], ast, mut chunks, mut heap)?
+    chunks[cid.to_u64()].is_toplevel = true
+    for i in start_idx..chunks.len() { chunks[i].source_name = source_name.clone() }
+    cid
+}
+
+priv fn compile_mode_ok(source: str, source_name: str, enable_preparse: bool) -> bool {
+    let ast = AstArena {}; let ch: Vec<Chunk> = []; let hp = Heap.new()
+    (try test_compile_with_mode(source, source_name, enable_preparse, mut ast, mut ch, mut hp)).is_ok()
+}
+
+priv fn test_eval_with_mode(source: str, source_name: str, enable_preparse: bool) -> (str, Vec<str>) {
+    let vm = Vm.new()
+    let cid = match try test_compile_with_mode(source, source_name, enable_preparse, mut vm.ast, mut vm.chunks, mut vm.heap) {
+        .Ok(c) => c, .Err(e) => return ("ERR:${e.message()}", [])
+    }
+    let gle = vm.global_lex_env; let ge = vm.global_env
+    let res = provide { HostBridge.None } {
+        let r = try run_chunk(mut vm, cid, gle, ge)
+        if r.is_ok() { let _ = try drain_microtasks_es(mut vm) }
+        r
+    }
+    let logs = vm.take_console()
+    let out = match move res {
+        .Ok(v) => "OK:${v.to_display(vm.heap)}"
+        .Err(.JsThrow(tv)) => "THROW:${format_uncaught(vm.heap, tv)}"
+        .Err(.VmError(e)) => "ERR:${e.message()}"
+    }
+    (out, move logs)
+}
+
+priv fn assert_lazy_matches_eager(source: str, source_name: str) {
+    let (lazy_out, lazy_logs) = test_eval_with_mode(source, source_name, true)
+    let (eager_out, eager_logs) = test_eval_with_mode(source, source_name, false)
+    assert lazy_out == eager_out && lazy_logs == eager_logs
+}
+
+priv fn make_padded_body(core: str) -> str {
+    "{\n    let __pad_a = 10 + 20; let __pad_b = __pad_a * 2 - 5; let __pad_c = (__pad_b > 10) ? (__pad_b + 1) : 0; if (__pad_c < 0) { return -1; }\n    $core\n}"
+}
+
+priv fn make_padded_strict_body(core: str) -> str {
+    "{\n    \"use strict\";\n    let __pad_a = 10 + 20; let __pad_b = __pad_a * 2 - 5; let __pad_c = (__pad_b > 10) ? (__pad_b + 1) : 0; if (__pad_c < 0) { return -1; }\n    $core\n}"
+}
+
+priv fn make_helper_library(count: u64, invoke_idx: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(count * 320u64 + 256u64)
+    for i in 0u64..count {
+        out.push_str("function helper_$i(x, y) {\n    let acc = (x | 0) + (y | 0) + $i;\n    const scale = [1, 2, 3, 4];\n    for (let k = 0; k < scale.length; k++) {\n        if ((k & 1) === 0) { acc += scale[k] * 3; } else { acc -= scale[k]; }\n    }\n    const obj = { base: acc, tag: 'h_$i', bonus: (acc > 0 ? 7 : 2) };\n    return obj.base + obj.bonus;\n}\n")
+    }
+    out.push_str("helper_$invoke_idx(10, 5);")
+    out.to_str() ?? ""
+}
+
+test "preparser defers uncalled helpers and materializes only on first call" {
+    let src = make_helper_library(60u64, 37u64)
+    let vm = Vm.new()
+    let cid = test_compile_with_mode(src, "lib.js", true, mut vm.ast, mut vm.chunks, mut vm.heap)?
+    assert vm.chunks.len() == 61u64
+    let deferred_before: u64 = 0u64
+    for ch in vm.chunks { if ch.lazy_desc.is_some() { assert ch.ops.is_empty(); deferred_before += 1u64 } }
+    assert deferred_before == 60u64
+
+    let meta_src = "$src\nconst _meta = [helper_0.length, helper_0.name, helper_0.toString().indexOf('helper_0') >= 0]; _meta.join(',');"
+    let vm2 = Vm.new()
+    let cid2 = test_compile_with_mode(meta_src, "lib.js", true, mut vm2.ast, mut vm2.chunks, mut vm2.heap)?
+    let gle2 = vm2.global_lex_env; let ge2 = vm2.global_env
+    let res2 = provide { HostBridge.None } { match try run_chunk(mut vm2, cid2, gle2, ge2) { .Ok(v) => v, .Err(_) => { assert false; Value.Undefined } } }
+    assert res2.to_display(vm2.heap) == "2,helper_0,true"
+
+    let compiled_helpers: u64 = 0u64; let still_deferred: u64 = 0u64
+    for ch in vm2.chunks {
+        if ch.is_toplevel { continue }
+        if ch.lazy_desc.is_some() { assert ch.ops.is_empty(); still_deferred += 1u64 }
+        else { assert !ch.ops.is_empty() && ch.name == "helper_37"; compiled_helpers += 1u64 }
+    }
+    assert compiled_helpers == 1u64 && still_deferred == 59u64
+
+    let repeat_src = make_helper_library(20u64, 5u64)
+    assert_lazy_matches_eager("$repeat_src\nhelper_5(10, 5) + helper_5(1, 2);", "repeat.js")
+    assert cid == 60u32
+}
+
+test "preparser eligibility: tiny functions, IIFEs, class ctors, and sloppy Annex B block fns stay eager" {
+    let big = make_padded_body("return x + 1;")
+    let src = """
+function tiny(x) { return x + 1; }
+const iife1 = (function(x) $big)(41);
+const iife2 = ((x) => $big)(41);
+const iife3 = (function(x) $big).call(null, 41);
+class Box { constructor(x) $big compute(x) $big }
+{ function annexB(x) $big }
+function deferred(x) $big
+iife1 + iife2 + iife3 + new Box(1).compute(5);
+"""
+    let vm = Vm.new()
+    let _ = test_compile_with_mode(src, "elig.js", true, mut vm.ast, mut vm.chunks, mut vm.heap)?
+    let saw_tiny = false; let saw_ctor = false; let saw_method = false; let saw_annex_b = false; let saw_deferred = false; let eager_iifes: u64 = 0u64
+    for ch in vm.chunks {
+        if ch.name == "tiny" { assert ch.lazy_desc.is_none(); saw_tiny = true }
+        else if ch.name == "Box" { assert ch.lazy_desc.is_none(); saw_ctor = true }
+        else if ch.name == "compute" { assert ch.lazy_desc.is_some() && ch.ops.is_empty(); saw_method = true }
+        else if ch.name == "annexB" { assert ch.lazy_desc.is_none(); saw_annex_b = true }
+        else if ch.name == "deferred" { assert ch.lazy_desc.is_some() && ch.ops.is_empty(); saw_deferred = true }
+        else if ch.name.is_empty() && !ch.is_toplevel && ch.lazy_desc.is_none() { eager_iifes += 1u64 }
+    }
+    assert saw_tiny && saw_ctor && saw_method && saw_annex_b && saw_deferred && eager_iifes >= 3u64
+    assert_lazy_matches_eager(src, "elig.js")
+}
+
+test "preparser differential: nested closures, arrows, arguments, eval, strict directives, async, generators" {
+    let src = """
+function makeAccumulator(seed) {
+    let total = seed; const history = [];
+    const pad1 = (seed * 3 + 7) - (seed % 2); if (pad1 < -999999) { return null; }
+    function innerStep(delta, ...extra) {
+        const pad2 = delta + extra.length + 100; if (pad2 === -999999) { return 0; }
+        let sum = delta; for (const v of extra) { sum += v; } total += sum; history.push(total); return total;
+    }
+    const readArgsViaArrow = () => {
+        const pad3 = history.length + 10 + 20 + 30 + 40; if (pad3 < 0) { return -1; }
+        return arguments[0] + total;
+    };
+    return { step: innerStep, read: readArgsViaArrow, hist: history };
+}
+function sloppyArgsAndEval(a, b) {
+    let x = a + b + 100; const obj = { first: a, second: b, sum: x }; if (obj.sum < -99999) { return -1; }
+    arguments[0] = 50; const fromEval = eval("a + b + x"); return a * 1000 + fromEval;
+}
+function strictFn(a, b) {
+    "use strict";
+    let acc = a * 2 + b * 3; const items = [a, b, acc];
+    for (let i = 0; i < items.length; i++) { switch (i) { case 0: acc += 1; break; case 1: acc += 2; break; default: acc += 3; break; } }
+    return (this === undefined ? "strict:" : "sloppy:") + acc + ":" + arguments.length;
+}
+function* genSeq(n) {
+    let cur = 0; const tag = "generator-padding-for-lazy-preparser-threshold"; if (tag.length === 0) { return -1; }
+    while (cur < n) { yield cur * cur; cur++; } yield* [100, 200]; return cur;
+}
+function exprCoverage(input) {
+    let res = input?.nested?.val ?? 42; const { a, b: [c, ...rest] } = { a: 10, b: [20, 30, 40] };
+    let t = 0; do { t += 1; } while (t < 3);
+    const mapObj = {
+        get dbl() { return this.n * 2; }, set dbl(v) { this.n = v; }, n: 5,
+        calc(k) { const p = k + 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10; return this.n + p + (k ** 2); },
+        ...{ extra: 9 }
+    };
+    let keys = 0; for (const k in mapObj) { keys += k.length; }
+    try { if (res < 0) { throw new Error("neg"); } } catch (e) { res = -1; } finally { t += 1; }
+    const re = /ab+c/i; const tpl = `v=$${res}:$${a}:$${c}:$${rest.length}:$${re.test("abbc")}`;
+    return tpl + ":" + mapObj.calc(3) + ":" + mapObj.dbl + ":" + keys + ":" + t;
+}
+const acc = makeAccumulator(10); const s1 = acc.step(5, 1, 2); const s2 = acc.step(3); const rd = acc.read();
+const g = genSeq(3); const gvals = [g.next().value, g.next().value, g.next().value, g.next().value, g.next().value];
+[s1, s2, rd, sloppyArgsAndEval(2, 3), strictFn(4, 5), gvals.join("|"), exprCoverage({ nested: { val: 7 } }), makeAccumulator.length, makeAccumulator.name, strictFn.toString().indexOf('"use strict"') > 0].join(" // ");
+"""
+    assert_lazy_matches_eager(src, "diff_suite.js")
+}
+
+test "preparser differential: async functions, promises, tail calls, and direct eval inside lazy" {
+    let src = """
+"use strict";
+function tailTarget(n, acc) {
+    const padA = n + acc + 1000; const padB = (padA > 0) ? (padA - 1000) : 0; if (padB < -999999) { return -1; }
+    if (n <= 0) { return acc; } return tailTarget(n - 1, acc + n);
+}
+async function asyncCompute(x) {
+    const pad1 = x * 2 + 100; const pad2 = pad1 - 100; if (pad2 < -999999) { return -1; }
+    const a = await Promise.resolve(x + 10); return await Promise.resolve(a * 2);
+}
+const asyncArrow = async (k) => {
+    const pad1 = k + 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9; const pad2 = pad1 * 2 - pad1; if (pad2 < -999999) { return 0; }
+    return (await Promise.resolve(k * 3)) + 1;
+};
+asyncCompute(5).then(v => { console.log("A:" + v); });
+asyncArrow(7).then(v => { console.log("B:" + v); });
+const tc = tailTarget(20, 0); console.log("tc=" + tc); tc;
+"""
+    let vm = Vm.new()
+    let _ = test_compile_with_mode(src, "async_ptc.js", true, mut vm.ast, mut vm.chunks, mut vm.heap)?
+    let saw_tail = false; let saw_async = false
+    for ch in vm.chunks {
+        if ch.name == "tailTarget" { assert ch.lazy_desc.is_some(); saw_tail = true }
+        if ch.name == "asyncCompute" { assert ch.lazy_desc.is_some(); saw_async = true }
+    }
+    assert saw_tail && saw_async
+    assert_lazy_matches_eager(src, "async_ptc.js")
+}
+
+test "preparser preserves exact Error.stack line and column numbers across nested deferred functions" {
+    let src = """
+// line 1
+// line 2
+function outerBoom(x) {
+    const p1 = x + 1 + 2 + 3 + 4 + 5;
+    const p2 = p1 * 2 + 10;
+    const p3 = (p2 > 0) ? p2 : 0;
+    if (p3 < -1000) { return 0; }
+    function innerBoom(y) {
+        const q1 = y + 10 + 20 + 30 + 40;
+        const q2 = q1 * 3 - 5;
+        const q3 = (q2 > 0) ? q2 : 0;
+        if (q3 < -1000) { return 0; }
+        throw new Error("boom:" + y);
+    }
+    return innerBoom(x + 1);
+}
+let stackOut = "";
+try { outerBoom(41); } catch (e) { stackOut = e.stack; }
+stackOut;
+"""
+    let (lazy_out, _) = test_eval_with_mode(src, "stack_test.js", true)
+    let (eager_out, _) = test_eval_with_mode(src, "stack_test.js", false)
+    assert lazy_out == eager_out && lazy_out.contains("innerBoom") && lazy_out.contains("outerBoom") && lazy_out.contains("stack_test.js:13:")
+}
+
+test "preparser preserves Function.prototype.toString() and module deferred functions" {
+    let mod_src = """
+export function exportedHelper(a, b) {
+    const pad1 = a * 10 + b * 20;
+    const pad2 = pad1 + 30 + 40 + 50;
+    if (pad2 < -999999) { return 0; }
+    return a + b + 1;
+}
+export default function(x) {
+    const pad1 = x * 5 + 10 + 20 + 30;
+    const pad2 = pad1 + 40 + 50 + 60;
+    if (pad2 < -999999) { return 0; }
+    return x * 2;
+}
+"""
+    let vm = Vm.new()
+    let (_, meta) = compile_module_source(mod_src, mut vm.ast, mut vm.chunks, mut vm.heap)?
+    assert meta.hoist_fns.len() == 2u64
+    for hf in meta.hoist_fns {
+        let ch = vm.chunks[hf.chunk_id.to_u64()]
+        assert ch.lazy_desc.is_some() && ch.ops.is_empty() && !ch.source_text.is_empty()
+    }
+    let fn_str_src = """
+function myTarget(a, b) {
+    const alpha = a + b + 100;
+    const beta = alpha * 2 - 50;
+    if (beta < -999999) { return -1; }
+    return a * b + 1;
+}
+const before = myTarget.toString(); const val = myTarget(6, 7); const after = myTarget.toString();
+(before === after) + ":" + val + ":" + before;
+"""
+    assert_lazy_matches_eager(fn_str_src, "tostring.js")
+}
+
+test "preparser catches all early SyntaxErrors inside uncalled large functions up front" {
+    let bad_bodies: Vec<str> = [
+        "let x = 1; let x = 2;", "const a = 1; const a = 2;", "let p = 1;",
+        "{ let x = 1; var x = 2; }", "for (let i = 0; i < 1; i++) { var i = 2; }",
+        "try { 1; } catch ({e}) { var e = 2; }", "try { 1; } catch (e) { let e = 2; }",
+        "function inner(...r) { \"use strict\"; return r; }", "break;", "continue;",
+        "switch (p) { default: break; default: break; }", "throw\n1;", "try { 1; }",
+        "if (p) let x = 1;", "const noInit;", "let v = p ?? 1 && 2;", "let v = p || 1 ?? 2;",
+        "let v = -2 ** 3;", "let o = {}; o?.x = 1;", "new import('x');", "let o = {}; o?.x`hi`;",
+        "let t = `\\x`;", "for (async of [1]) {}", "for (const k = 1 of [1]) {}",
+        "let o = { __proto__: null, __proto__: null };", "let o = { a = 1 };", "let o = { this };",
+        "let v = this.#undeclared;", "super();", "let \\u0069f = 1;",
+        "let o = { get x(a) { return a; } };", "let o = { set x() {} };", "let x = (1 + 2;",
+    ]
+    let strict_bad_bodies: Vec<str> = [
+        "with ({}) { 1; }", "let o = 010;", "let s = \"\\010\";", "let z = 1; delete z;",
+        "eval = 1;", "arguments++;", "function inner(a, a) { return a; }", "let implements = 1;", "f() = 1;",
+    ]
+    for bad in bad_bodies {
+        let wrapped = "function uncalled(p) ${make_padded_body(bad)}"
+        assert !compile_mode_ok(wrapped, "bad.js", true) && !compile_mode_ok(wrapped, "bad.js", false)
+    }
+    for bad in strict_bad_bodies {
+        let wrapped = "function uncalledStrict(p) ${make_padded_strict_body(bad)}"
+        assert !compile_mode_ok(wrapped, "bad.js", true) && !compile_mode_ok(wrapped, "bad.js", false)
+    }
+    for extra_bad in [
+        "async function uAsync() ${make_padded_body("let await = 1;")}",
+        "function* uGen() ${make_padded_body("let yield = 1;")}",
+        "function* uGenArr() ${make_padded_body("const f = (yield) => 1;")}",
+        "class C { f = () => ${make_padded_body("return arguments;")}; }",
+    ] { assert !compile_mode_ok(extra_bad, "bad2.js", true) }
+}
+
+priv fn measure_compile_ns(src: str, enable_preparse: bool) -> u64 {
+    let ast = AstArena {}; let ch: Vec<Chunk> = []; let hp = Heap.new()
+    let t0 = std.perf.now_ns()
+    assert (try test_compile_with_mode(src, "bench_lib.js", enable_preparse, mut ast, mut ch, mut hp)).is_ok()
+    std.perf.now_ns() - t0
+}
+
+test "preparser reduces eagerly compiled bytecode ops and speeds up large helper-library parse" {
+    let src = make_helper_library(80u64, 12u64)
+    let ast_l = AstArena {}; let ch_l: Vec<Chunk> = []; let hp_l = Heap.new()
+    let _ = test_compile_with_mode(src, "bench_lib.js", true, mut ast_l, mut ch_l, mut hp_l)?
+    let ast_e = AstArena {}; let ch_e: Vec<Chunk> = []; let hp_e = Heap.new()
+    let _ = test_compile_with_mode(src, "bench_lib.js", false, mut ast_e, mut ch_e, mut hp_e)?
+    let lazy_ops: u64 = 0u64; for c in ch_l { lazy_ops += c.ops.len() }
+    let eager_ops: u64 = 0u64; for c in ch_e { eager_ops += c.ops.len() }
+    assert ast_l.stmts.len() * 4u64 < ast_e.stmts.len() && ast_l.exprs.len() * 4u64 < ast_e.exprs.len() && lazy_ops * 5u64 < eager_ops
+
+    let best_l: u64 = std.u64.MAX; let best_e: u64 = std.u64.MAX
+    for _ in 0u64..5u64 {
+        let dt_e = measure_compile_ns(src, false); let dt_l = measure_compile_ns(src, true)
+        if dt_e < best_e { best_e = dt_e }; if dt_l < best_l { best_l = dt_l }
+    }
+    assert best_l < best_e
+}
+
+priv fn verify_gen_preparser_fn_body(mut t: std.Tape) -> str {
+    let toks: Vec<str> = [
+        "let", "const", "var", "function", "return", "if", "else", "for", "while", "do",
+        "switch", "case", "default", "try", "catch", "finally", "throw", "break", "continue",
+        "async", "await", "yield", "new", "typeof", "void", "delete", "in", "of", "this",
+        "x", "y", "a", "b", "arguments", "eval", "true", "false", "null", "0", "42",
+        "'s'", r"`t${x}`", "/a/g", "(", ")", "{", "}", "[", "]", ";", ",", ".", "?.",
+        "=>", "=", "+=", "==", "===", "??", "&&", "||", "+", "-", "*", "**", "++", ":", "?"
+    ]
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("function f(p) { /* padding-to-exceed-128-byte-preparser-threshold-for-fuzzing-coverage-0123456789abcdef0123456789abcdef */ ")
+    let n = 6u64 + t.pick(28u64)
+    for _ in 0u64..n { out.push_str(toks[t.pick(toks.len())]); out.push_byte(if t.bool() { ' ' } else { '\n' }) }
+    out.push_str(" }")
+    out.to_str() ?? "function f(p) {}"
+}
+
+test "verify bc_preparser: panic-freedom and differential syntax parity on fuzzed function bodies" {
+    verify.property(verify.TrialOptions { name: "bc_preparser_panic_free_and_syntax_oracle", seed: 0x5052_4550_0001u64, trials: 200u64, shrink_replays: 32u64 }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "lazy_and_eager_syntax_classification_match")
+        let src = verify_gen_preparser_fn_body(mut t); t.show("src", src)
+        let ok = compile_mode_ok(src, "fuzz.js", true) == compile_mode_ok(src, "fuzz.js", false)
+        let _ = rt.always("lazy_and_eager_syntax_classification_match", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
+}
+
+priv fn verify_preparser_early_error_ok(src: str, mutant_accepts_lazy: bool) -> bool {
+    let lazy = if mutant_accepts_lazy { true } else { compile_mode_ok(src, "early.js", true) }
+    let eager = compile_mode_ok(src, "early.js", false)
+    !lazy && !eager
+}
+
+test "verify bc_preparser mutation gate: verify.breaks catches a lazy preparse that accepts early SyntaxErrors" {
+    let src = "function bad(p) { /* padding-to-exceed-128-byte-preparser-threshold-0123456789abcdef0123456789abcdef */ return ) }"
+    let sound = verify.check(verify.TrialOptions { name: "bc_preparser_early_error_sound", seed: 0x5052_4D55_0000u64, trials: 8u64, shrink_replays: 8u64 }) { mut t =>
+        let _ = t.pick(4u64)
+        verify_preparser_early_error_ok(src, false)
+    }
+    assert verify.breaks("bc_preparser_early_error_sound", sound, .{}) is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Sampled, .. }
+    let mutant = verify.check(verify.TrialOptions { name: "bc_preparser_early_error_mutant", seed: 0x5052_4D55_0001u64, trials: 8u64, shrink_replays: 8u64 }) { mut t =>
+        let _ = t.pick(4u64)
+        verify_preparser_early_error_ok(src, true)
+    }
+    verify.breaks("preparser_accepts_early_syntax_error", mutant, .{}).assert_caught()
+}
+
+test "bc_lexer tokens all carry complete byte spans and typed template segments" {
+    let src = "let t = `a$${x + 1}b`; // comment\nlet n = 0x1_0;"
+    let toks = tokenize(src, false, true)?
+    let first_sp = toks[0].span()
+    assert first_sp.start == 0u32 && first_sp.end == 3u32
+    for i in 0..toks.len() {
+        let t = toks[i]
+        assert t.end >= t.start
+        assert t.end.to_u64() <= src.len()
+        assert t.end_line >= t.line
+        if i + 1u64 < toks.len() { assert t.end > t.start }
+    }
+    let eof = toks[toks.len() - 1u64]
+    assert eof.kind == .Eof && eof.start.to_u64() == src.len() && eof.end.to_u64() == src.len()
+
+    let tsrc = "let s = `a$${x}b`;"
+    let ttoks = tokenize(tsrc, false, true)?
+    let head_start = 0u32; let head_end = 0u32; let tail_start = 0u32; let tail_end = 0u32
+    let x_start = 0u32; let x_end = 0u32
+    for i in 0..ttoks.len() {
+        let tk = ttoks[i]; let ts = tk.start; let te = tk.end
+        match tk.kind {
+            .TplHead { .. } => { head_start = ts; head_end = te }
+            .TplTail { .. } => { tail_start = ts; tail_end = te }
+            .Ident(nm) => if nm == "x" { x_start = ts; x_end = te }
+            _ => {}
+        }
+    }
+    assert head_start == 8u32 && head_end == 12u32
+    assert x_start == 12u32 && x_end == 13u32
+    assert tail_start == 13u32 && tail_end == 16u32
+
+    let bad_toks = tokenize("`\\x`", false, true)?
+    let saw_invalid = false
+    for i in 0..bad_toks.len() {
+        let tk = bad_toks[i]
+        match tk.kind {
+            .TplNoSub { cooked, .. } => match cooked { .InvalidEscape => saw_invalid = true, .Valid(_) => {} },
+            _ => {}
+        }
+    }
+    assert saw_invalid
+}
+
+test "lexer ParseErrors carry accurate source spans" {
+    let src = "let s = \"unterminated"
+    let err = match try tokenize(src, false, true) {
+        .Ok(_) => { assert false; return }
+        .Err(e) => e
+    }
+    match err {
+        .Parse(pe) => {
+            assert pe.kind == .Syntax
+            let .Some(sp) = pe.span else { assert false; return }
+            assert sp.start == 8u32 && sp.end == src.len().to_u32()
+            assert sp.len() == src.len().to_u32() - 8u32
+        }
+        _ => assert false
+    }
+}
+
+test "parser ParseErrors carry spans for invalid template escapes and strict-mode early errors" {
+    let untagged = "let t = `\\x`;"
+    let ast1 = AstArena {}; let ch1: Vec<Chunk> = []; let hp1 = Heap.new()
+    let res = try compile_source(untagged, mut ast1, mut ch1, mut hp1)
+    match move res {
+        .Ok(_) => assert false
+        .Err(.Parse(pe)) => {
+            assert pe.kind == .Syntax
+            let .Some(sp) = pe.span else { assert false; return }
+            assert sp.start == 8u32 && sp.end == 12u32 && sp.len() == 4u32
+            assert pe.message == "Invalid escape sequence in template string"
+        }
+        .Err(_) => assert false
+    }
+
+    let strict_bind = "\"use strict\"; let implements = 1;"
+    let ast2 = AstArena {}; let ch2: Vec<Chunk> = []; let hp2 = Heap.new()
+    let res2 = try compile_source(strict_bind, mut ast2, mut ch2, mut hp2)
+    match move res2 {
+        .Ok(_) => assert false
+        .Err(.Parse(pe)) => {
+            assert pe.kind == .Syntax
+            let .Some(sp) = pe.span else { assert false; return }
+            assert sp.start == 18u32 && sp.end == 28u32
+        }
+        .Err(_) => assert false
+    }
+
+    let strict_delete = "\"use strict\"; delete z;"
+    let ast3 = AstArena {}; let ch3: Vec<Chunk> = []; let hp3 = Heap.new()
+    let res3 = try compile_source(strict_delete, mut ast3, mut ch3, mut hp3)
+    match move res3 {
+        .Ok(_) => assert false
+        .Err(.Parse(pe)) => {
+            let .Some(sp) = pe.span else { assert false; return }
+            assert sp.start == 21u32 && sp.end == 22u32
+        }
+        .Err(_) => assert false
+    }
+
+    let strict_assign = "\"use strict\"; eval = 1;"
+    let ast4 = AstArena {}; let ch4: Vec<Chunk> = []; let hp4 = Heap.new()
+    let res4 = try compile_source(strict_assign, mut ast4, mut ch4, mut hp4)
+    match move res4 {
+        .Ok(_) => assert false
+        .Err(.Parse(pe)) => {
+            let .Some(sp) = pe.span else { assert false; return }
+            assert sp.start == 14u32 && sp.end == 18u32
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "tagged templates accept invalid escape sequences while untagged templates reject them" {
+    let vm = Vm.new()
+    let src = "function tag(s, v) { return (s[0] === undefined ? 'U' : 'X') + ':' + v; } tag`\\x$${7}`;"
+    let v = vm.eval_standalone(src) catch { _ => { assert false; return } }
+    assert v.to_display(vm.heap) == "U:7"
+    let bad = try compile_source("tag`\\x`;", mut vm.ast, mut vm.chunks, mut vm.heap)
+    assert bad.is_ok()
+}
+
+test "bc_early checks agree in eager parser and lazy preparser" {
+    let acceptable = "function f(p) ${make_padded_body("return tag`\\x$${7}`;")}"
+    let rejected_nullish = "function f(p) ${make_padded_body("let v = p ?? 1 || 2; return v;")}"
+    let rejected_strict = "function f(p) ${make_padded_strict_body("let implements = 1; return implements;")}"
+    let rejected_dup = "function f(p) ${make_padded_body("const g = (a, a) => a; return g(1, 2);")}"
+    let rejected_tpl = "function f(p) ${make_padded_body("return `\\x`;")}"
+    for src in [acceptable.clone(), rejected_nullish.clone(), rejected_strict.clone(), rejected_dup.clone(), rejected_tpl.clone()] {
+        assert compile_mode_ok(src, "parity.js", true) == compile_mode_ok(src, "parity.js", false)
+    }
+    assert compile_mode_ok(acceptable, "parity.js", true)
+    assert !compile_mode_ok(rejected_nullish, "parity.js", true)
+    assert !compile_mode_ok(rejected_strict, "parity.js", true)
+    assert !compile_mode_ok(rejected_dup, "parity.js", true)
+    assert !compile_mode_ok(rejected_tpl, "parity.js", true)
+
+    let cx = LangCx { strict: true, in_async: true, in_generator: true }
+    assert check_binding_ident(cx, "await", false).is_some()
+    assert check_binding_ident(LangCx {}, "x", false).is_none()
+    assert check_ident_ref(cx, "yield", false, .Ref).is_some()
+    assert check_lhs_strict(LangCx { strict: true }, "eval").is_some()
+    assert check_fn_params(LangCx { strict: true, body_has_strict: true, is_simple_params: false }, ["a"]).is_some()
+    assert check_nullish_mix(.QuestionQuestion, NullishMixCx { saw_logic: true }).is_some()
+    assert check_octal_strict(LangCx { strict: true }, true, .Number).is_some()
+    assert check_delete_strict(LangCx { strict: true }, "x").is_some()
+}

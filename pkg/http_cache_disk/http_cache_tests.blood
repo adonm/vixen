@@ -1,0 +1,669 @@
+namespace http_cache_disk
+
+priv fn disk_put(
+    mut c: DiskHttpCache, url: str, req: Vec<(str, str)>, resp: Vec<(str, str)>, body: Vec<u8>, now_ms: u64,
+) -> bool needs { std.sys.Fs } fails { DiskCacheError } {
+    c.store_with_expires("GET", url, 200u16, req, resp, body, now_ms, .None)?
+}
+
+test "v8 DiskHttpCache enforces no-store, max-age, immutable, and persists across reopen in TempDir" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-http-cache-persist")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("cache")?
+        let big_body = Vec.filled(24_000u64, 0x5Au8)
+        let small_body = std.bytes.of_str("body { margin: 0; }")
+
+        {
+            let cache = DiskHttpCache.open_dir(dir, DEFAULT_DISK_CACHE_MAX_BYTES)?
+            defer DiskHttpCache.close(move cache)
+            assert !disk_put(mut cache, "https://bank.test/secret", [], [("Cache-Control", "no-store, max-age=3600")], std.bytes.of_str("top-secret"), 10_000u64)?
+            assert !disk_put(mut cache, "https://bank.test/req-nostore", [("Cache-Control", "no-store")], [("Cache-Control", "max-age=3600")], std.bytes.of_str("nope"), 10_000u64)?
+            assert disk_put(mut cache, "https://cdn.test/style.css", [], [("Content-Type", "text/css"), ("Cache-Control", "public, max-age=60, immutable"), ("ETag", "\"css-1\"")], small_body, 10_000u64)?
+            assert disk_put(mut cache, "https://cdn.test/hero.bin", [], [("Content-Type", "application/octet-stream"), ("Cache-Control", "max-age=120"), ("ETag", "\"hero-1\"")], big_body, 10_000u64)?
+            let st = cache.stats()?
+            assert st.entry_count == 2u64 && st.inline_entries == 1u64 && st.blob_file_entries == 1u64 && st.total_bytes == small_body.len() + big_body.len()
+        }
+        {
+            let cache = DiskHttpCache.open_dir(dir, DEFAULT_DISK_CACHE_MAX_BYTES)?
+            defer DiskHttpCache.close(move cache)
+            assert cache.lookup("GET", "https://bank.test/secret", [], 11_000u64)? == .Miss
+            match cache.lookup("GET", "https://cdn.test/style.css", [("Cache-Control", "max-age=0")], 40_000u64)? {
+                .Fresh(e) => assert e.body == small_body && e.etag == .Some("\"css-1\"")
+                _ => assert false
+            }
+            match cache.lookup("GET", "https://cdn.test/hero.bin", [], 50_000u64)? {
+                .Fresh(e) => assert e.body.len() == 24_000u64 && e.body == big_body
+                _ => assert false
+            }
+            match cache.lookup("GET", "https://cdn.test/style.css", [], 70_000u64)? {
+                .Stale { entry, conditional } => assert entry.body == small_body && conditional.if_none_match == .Some("\"css-1\"")
+                _ => assert false
+            }
+        }
+    }
+}
+
+test "v8 DiskHttpCache handles ETag 304 revalidation, Vary multi-variant, Vary star refusal, and SWR" {
+    provide { std.sys.MemFs } {
+        let cache = DiskHttpCache.open_dir("/cache-rfc", DEFAULT_DISK_CACHE_MAX_BYTES)?
+        defer DiskHttpCache.close(move cache)
+        assert !disk_put(mut cache, "https://vary.test/star", [], [("Cache-Control", "max-age=3600"), ("Vary", "*")], std.bytes.of_str("unmatchable"), 1_000u64)?
+        assert cache.stats()?.entry_count == 0u64
+
+        let url = "https://vary.test/page"
+        let en_gz: Vec<(str, str)> = [("Accept-Encoding", "gzip"), ("Accept-Language", "en-US")]
+        let fr_br: Vec<(str, str)> = [("Accept-Encoding", "br"), ("Accept-Language", "fr")]
+        assert disk_put(mut cache, url, en_gz, [("Cache-Control", "max-age=60"), ("Vary", "Accept-Language, Accept-Encoding"), ("ETag", "\"en-gz\"")], std.bytes.of_str("hello-en-gzip"), 10_000u64)?
+        assert disk_put(mut cache, url, fr_br, [("Cache-Control", "max-age=60"), ("Vary", "Accept-Encoding, Accept-Language"), ("ETag", "\"fr-br\"")], std.bytes.of_str("bonjour-fr-br"), 10_000u64)?
+        assert cache.stats()?.entry_count == 2u64
+
+        match cache.lookup("GET", url, en_gz, 20_000u64)? { .Fresh(e) => assert e.body_text() == "hello-en-gzip", _ => assert false }
+        match cache.lookup("GET", url, fr_br, 20_000u64)? { .Fresh(e) => assert e.body_text() == "bonjour-fr-br", _ => assert false }
+        assert cache.lookup("GET", url, [("Accept-Encoding", "br"), ("Accept-Language", "en-US")], 20_000u64)? == .Miss
+        assert cache.lookup("GET", url, en_gz, 80_000u64)? is .Stale { .. }
+
+        let .Some(merged) = cache.merge_not_modified(url, en_gz, [("Cache-Control", "max-age=120"), ("ETag", "\"en-gz\""), ("X-Reval", "ok")], 80_000u64)? else { assert false; return }
+        assert merged.body_text() == "hello-en-gzip" && http_cache.header_get(merged.headers, "x-reval") == .Some("ok")
+        match cache.lookup("GET", url, en_gz, 150_000u64)? {
+            .Fresh(e) => assert e.body_text() == "hello-en-gzip" && http_cache.header_get(e.headers, "x-reval") == .Some("ok")
+            _ => assert false
+        }
+
+        let swr_url = "https://swr.test/feed.json"
+        assert disk_put(mut cache, swr_url, [], [("Cache-Control", "max-age=30, stale-while-revalidate=60"), ("ETag", "\"feed-1\""), ("Last-Modified", "Wed, 30 Dec 2026 00:00:00 GMT")], std.bytes.of_str("{\"v\":1}"), 100_000u64)?
+        assert cache.lookup("GET", swr_url, [], 120_000u64)? is .Fresh(_)
+        match cache.lookup("GET", swr_url, [], 150_000u64)? {
+            .StaleWhileRevalidate { entry, conditional } => {
+                assert entry.body_text() == "{\"v\":1}" && conditional.if_none_match == .Some("\"feed-1\"")
+                assert conditional.if_modified_since == .Some("Wed, 30 Dec 2026 00:00:00 GMT")
+            }
+            _ => assert false
+        }
+        assert cache.lookup("GET", swr_url, [], 190_000u64)? is .Stale { .. }
+    }
+}
+
+test "v8 DiskHttpCache enforces configurable LRU eviction and cleans up unreferenced blob files" {
+    provide { std.sys.MemFs } {
+        assert DEFAULT_DISK_CACHE_MAX_BYTES == 268_435_456u64
+        let cache = DiskHttpCache.open_dir_with_config("/cache-lru", DiskHttpCacheConfig { max_bytes: 1_000u64, inline_threshold_bytes: 100u64, is_shared: false })?
+        defer DiskHttpCache.close(move cache)
+
+        let hdrs: Vec<(str, str)> = [("Cache-Control", "max-age=600")]
+        let b1 = Vec.filled(400u64, 0x11u8); let b2 = Vec.filled(400u64, 0x22u8); let b3 = Vec.filled(400u64, 0x33u8)
+        assert disk_put(mut cache, "https://lru.test/a", [], hdrs, b1, 1_000u64)?
+        assert disk_put(mut cache, "https://lru.test/b", [], hdrs, b2, 2_000u64)?
+        let st0 = cache.stats()?
+        assert st0.entry_count == 2u64 && st0.blob_file_entries == 2u64 && st0.total_bytes == 800u64
+
+        assert cache.lookup("GET", "https://lru.test/a", [], 3_000u64)? is .Fresh(_)
+        assert disk_put(mut cache, "https://lru.test/c", [], hdrs, b3, 4_000u64)?
+        let st = cache.stats()?
+        assert st.entry_count == 2u64 && st.total_bytes == 800u64
+        assert cache.lookup("GET", "https://lru.test/b", [], 5_000u64)? == .Miss
+        assert cache.lookup("GET", "https://lru.test/a", [], 5_000u64)? is .Fresh(_)
+        assert cache.lookup("GET", "https://lru.test/c", [], 5_000u64)? is .Fresh(_)
+
+        assert !disk_put(mut cache, "https://lru.test/huge", [], hdrs, Vec.filled(1_500u64, 0xFFu8), 6_000u64)?
+        assert cache.stats()?.entry_count == 2u64
+        assert !(std.sys.Fs.exists(std.path.join("/cache-lru", blob_rel_path(blake3_hex(b2.view_of())))) ?? false)
+
+        assert !cache.store_with_expires("POST", "https://lru.test/a", 200u16, [], [], [], 7_000u64, .None)?
+        assert cache.lookup("GET", "https://lru.test/a", [], 7_000u64)? == .Miss && cache.stats()?.entry_count == 1u64
+    }
+}
+
+@derive(std.Json)
+priv struct LegacyPair { key: str = "", value: str = "" }
+
+test "golden pair pack wire bytes match tuple Pack and legacy JSON row encoding" {
+    let simple: Vec<(str, str)> = [("ab", "c"), ("", "λ")]
+    let raw_simple = encode_pairs_pack(simple)
+    assert raw_simple.view_of() == [2u8, 2u8, 97u8, 98u8, 1u8, 99u8, 0u8, 2u8, 206u8, 187u8]
+    assert decode_pairs_pack(raw_simple.view_of())? == simple
+
+    let long_key = std.text.repeat("k", 200u64)
+    let long_val = std.text.repeat("v", 300u64)
+    let pairs: Vec<(str, str)> = [("", ""), (long_key, long_val), ("Cache-Control", "max-age=60")]
+    let raw = encode_pairs_pack(pairs)
+    assert decode_pairs_pack(raw.view_of())? == pairs
+    let legacy = "[{\"key\":\"Cache-Control\",\"value\":\"max-age=300\"},{\"key\":\"X-Empty\",\"value\":\"\"}]"
+    assert decode_pairs_legacy_json(legacy)? == [("Cache-Control", "max-age=300"), ("X-Empty", "")]
+}
+
+test "verify pair pack and legacy JSON decode roundtrip generated pairs" {
+    verify.property(verify.TrialOptions { name: "http_cache_disk_pair_codec", trials: 48u64 }, { mut t =>
+        let n = t.uint_span(0u64, 8u64)
+        let pairs: Vec<(str, str)> = Vec.with_capacity(n)
+        for _ in 0..n {
+            let k = t.utf8(24u64)
+            let v = t.utf8(48u64)
+            pairs.push((k, v))
+        }
+        let packed = encode_pairs_pack(pairs)
+        let decoded = try { decode_pairs_pack(packed.view_of())? } catch { e => { let _ = std.text.show(e); return false } }
+        if decoded != pairs { return false }
+        let legacy: Vec<LegacyPair> = Vec.with_capacity(pairs.len())
+        for (k, v) in pairs { legacy.push(LegacyPair { key: k.clone(), value: v.clone() }) }
+        let encoded = std.json.encode<Vec<LegacyPair>>(legacy)
+        let decoded_legacy = try { decode_pairs_legacy_json(encoded)? } catch { e => { let _ = std.text.show(e); return false } }
+        decoded_legacy == pairs
+    })
+}
+
+test "http_cache persists headers via bind.Pack binary blobs and reads legacy JSON rows" {
+    let pairs: Vec<(str, str)> = [("Cache-Control", "max-age=600"), ("Content-Type", "text/html; charset=utf-8"), ("ETag", "\"pack-v1\"")]
+    assert decode_pairs_pack(encode_pairs_pack(pairs).view_of())? == pairs
+    let legacy_json = "[{\"key\":\"Cache-Control\",\"value\":\"max-age=300\"},{\"key\":\"Content-Type\",\"value\":\"text/plain\"}]"
+    assert decode_pairs_legacy_json(legacy_json)? == [("Cache-Control", "max-age=300"), ("Content-Type", "text/plain")]
+
+    provide { std.sys.MemFs } {
+        let cache = DiskHttpCache.open_dir_with_config("/cache-pack", DiskHttpCacheConfig { max_bytes: 1_048_576u64, inline_threshold_bytes: 4096u64, is_shared: false })?
+        defer DiskHttpCache.close(move cache)
+        assert disk_put(mut cache, "https://pack.test/bin", [("Accept-Encoding", "gzip")], [("Cache-Control", "max-age=600"), ("Vary", "Accept-Encoding")], std.bytes.of_str("packed-body"), 1_000u64)?
+        let raw_rows = cache.inner.query("SELECT headers_json FROM http_cache_entries WHERE url_key = 'https://pack.test/bin'")?
+        assert raw_rows.len() == 1u64
+        let .Some(c) = raw_rows.cell(0u64, 0u64) else { assert false; return }
+        assert c.as_blob().is_some()
+
+        let leg_body = std.bytes.of_str("legacy-body")
+        let leg_params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text("https://pack.test/legacy"), bsqlite.OwnedVal.text(""), bsqlite.OwnedVal.Int(200i64),
+            bsqlite.OwnedVal.text(legacy_json), bsqlite.OwnedVal.text("[]"), bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null,
+            bsqlite.OwnedVal.Int(1_000i64), bsqlite.OwnedVal.Int(601_000i64), bsqlite.OwnedVal.Null,
+            bsqlite.OwnedVal.text(blake3_hex(leg_body.view_of())), bsqlite.OwnedVal.Null, bsqlite.OwnedVal.blob(leg_body.view_of()),
+            bsqlite.OwnedVal.Int(11i64), bsqlite.OwnedVal.Int(1_000i64), bsqlite.OwnedVal.Int(99i64),
+        ]
+        let _ = cache.inner.exec_params(
+            "INSERT INTO http_cache_entries (url_key, vary_hash, status, headers_json, vary_values_json, etag, last_modified, stored_at_ms, expires_ms, stale_while_revalidate_ms, blob_hash, body_path, inline_body, byte_size, last_accessed_ms, access_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            leg_params.view_of(),
+        )?
+        assert cache.lookup("GET", "https://pack.test/legacy", [], 2_000u64)? is .Fresh(_)
+    }
+}
+
+test "b3 DiskHttpCache hot blob cache tier serves repeated lookups from RAM, rejects oversized, and purges on invalidate" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-http-cache-hot")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dc = DiskHttpCache.open_dir_with_config(tmp.join("cache")?, DiskHttpCacheConfig { max_bytes: 10_000u64, inline_threshold_bytes: 64u64, hot_max_bytes: 512u64, hot_max_entries: 4u64 })?
+        defer DiskHttpCache.close(move dc)
+
+        let hdrs: Vec<(str, str)> = [("Cache-Control", "public, max-age=300")]
+        let warm_body = Vec.filled(200u64, 0x33u8); let huge_body = Vec.filled(700u64, 0x44u8)
+        assert disk_put(mut dc, "https://cdn.test/warm.bin", [], hdrs, warm_body, 1_000u64)?
+        assert disk_put(mut dc, "https://cdn.test/huge.bin", [], hdrs, huge_body, 1_000u64)?
+
+        assert dc.lookup("GET", "https://cdn.test/warm.bin", [], 2_000u64)? is .Fresh(e1) && e1.body == warm_body
+        let s1 = dc.hot_cache_stats()
+        assert s1.misses == 1u64 && s1.hits == 0u64 && s1.entries == 1u64 && s1.weight == 200u64
+
+        assert dc.lookup("GET", "https://cdn.test/warm.bin", [], 3_000u64)? is .Fresh(e2) && e2.body == warm_body
+        let s2 = dc.hot_cache_stats()
+        assert s2.hits == 1u64 && s2.misses == 1u64
+
+        assert dc.lookup("GET", "https://cdn.test/huge.bin", [], 4_000u64)? is .Fresh(e3) && e3.body == huge_body
+        let s3 = dc.hot_cache_stats()
+        assert s3.rejected_oversized == 1u64 && s3.entries == 1u64 && s3.weight == 200u64
+
+        dc.invalidate("https://cdn.test/warm.bin")?
+        let s4 = dc.hot_cache_stats()
+        assert s4.entries == 0u64 && s4.weight == 0u64
+    }
+}
+
+priv struct ParityReq {
+    headers: Vec<(str, str)>
+    blocks_swr: bool
+}
+
+priv fn parity_req(mut t: std.Tape) -> ParityReq {
+    let enc = if t.bool() { "gzip" } else { "br" }
+    let lang = if t.bool() { "en-US" } else { "fr" }
+    let headers: Vec<(str, str)> = [("Accept-Encoding", enc), ("Accept-Language", lang)]
+    let kind = t.pick(6u64)
+    let blocks_swr = kind == 2u64 || kind == 3u64 || kind == 4u64
+    let cc = if kind == 0u64 { "" }
+        else if kind == 1u64 { "no-store" }
+        else if kind == 2u64 { "no-cache" }
+        else if kind == 3u64 { "max-age=${t.uint_span(0u64, 120u64)}" }
+        else if kind == 4u64 { "min-fresh=${t.uint_span(0u64, 120u64)}" }
+        else { "max-stale=${t.uint_span(0u64, 120u64)}" }
+    if !cc.is_empty() { headers.push(("Cache-Control", cc)) }
+    ParityReq { headers, blocks_swr }
+}
+
+priv fn parity_cc(mut t: std.Tape) -> str {
+    let parts: Vec<str> = []
+    if t.pick(8u64) == 0u64 { parts.push("no-store") }
+    if t.pick(8u64) == 0u64 { parts.push("no-cache") }
+    if t.pick(5u64) == 0u64 { parts.push("must-revalidate") }
+    if t.pick(7u64) == 0u64 { parts.push("proxy-revalidate") }
+    if t.pick(6u64) == 0u64 { parts.push("private") }
+    if t.pick(4u64) == 0u64 { parts.push("public") }
+    if t.pick(6u64) == 0u64 { parts.push("immutable") }
+    if t.pick(4u64) != 0u64 { parts.push("max-age=${t.uint_span(0u64, 220u64)}") }
+    if t.pick(4u64) != 0u64 { parts.push("s-maxage=${t.uint_span(0u64, 220u64)}") }
+    if t.pick(2u64) == 0u64 { parts.push("stale-while-revalidate=${t.uint_span(0u64, 120u64)}") }
+    std.text.join(parts, ", ")
+}
+
+priv fn parity_response_equal(me: http_cache.CachedResponse, de: http_cache.CachedResponse, now_secs: u64) -> bool {
+    me.url == de.url && me.status == de.status && me.body == de.body && me.headers == de.headers
+        && me.stored_at_secs == de.stored_at_secs && me.response_age_secs == de.response_age_secs
+        && me.cache_control == de.cache_control && me.etag == de.etag && me.last_modified == de.last_modified
+        && me.vary == de.vary && me.vary_star == de.vary_star && me.vary_values == de.vary_values
+        && me.age_at(now_secs) == de.age_at(now_secs)
+}
+
+priv fn parity_method(k: u64) -> str {
+    match k % 8u64 {
+        0u64 | 1u64 => "GET",
+        2u64 => "get",
+        3u64 => "HEAD",
+        4u64 => "POST",
+        5u64 => "OPTIONS",
+        6u64 => "PUT",
+        _ => "DELETE",
+    }
+}
+
+priv fn vary_key_probe(mut t: std.Tape, wrong_key: bool) -> bool {
+    let val = t.ascii(8u64)
+    let key = if wrong_key { "accept-language" } else { "accept-encoding" }
+    let got_pairs: Vec<(str, str)> = [(key, val.clone())]
+    let want_pairs: Vec<(str, str)> = [("accept-encoding", val)]
+    compute_vary_hash(got_pairs) == compute_vary_hash(want_pairs)
+}
+
+test "verify DiskHttpCache matches in-memory HttpCache lookup states" {
+    provide { std.sys.MemFs } {
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Sometimes, "fresh")
+        rt.expect(.Sometimes, "stale")
+        rt.expect(.Sometimes, "stale_swr")
+        rt.expect(.Sometimes, "miss")
+        rt.expect(.Sometimes, "stored")
+        rt.expect(.Sometimes, "not_stored")
+        rt.expect(.Sometimes, "merged")
+        rt.expect(.Sometimes, "merge_none")
+        rt.expect(.Sometimes, "invalidated")
+
+        verify.property(verify.TrialOptions { name: "http_cache_disk_parity", trials: 20u64, shrink_replays: 256u64 }, { mut t =>
+            let path_id = t.uint_span(0u64, 1_000_000_000u64)
+            let dir = "/parity-${path_id}"
+            let shared = t.bool()
+            let mem = if shared { http_cache.HttpCache.shared() } else { http_cache.HttpCache.new() }
+            let urls: Vec<str> = [
+                "https://parity.example.test/a", "https://parity.example.test/b", "https://parity.example.test/c",
+            ]
+            let varies: Vec<str> = ["Accept-Encoding", "Accept-Language, Accept-Encoding", ""]
+            let statuses: Vec<u16> = [200u16, 203u16, 204u16, 301u16, 302u16, 404u16]
+            let base = 1_700_000_000u64
+            try {
+                let disk = DiskHttpCache.open_dir_with_config(
+                    dir,
+                    DiskHttpCacheConfig { max_bytes: DEFAULT_DISK_CACHE_MAX_BYTES, inline_threshold_bytes: 4096u64, is_shared: shared },
+                )?
+                defer DiskHttpCache.close(move disk)
+                // Deterministic core exercising every lookup/revalidation branch.
+                let core_url = "https://parity.example.test/core"
+                let core_req: Vec<(str, str)> = [("Accept-Encoding", "gzip"), ("Accept-Language", "en-US")]
+                let core_resp: Vec<(str, str)> = [
+                    ("Cache-Control", "max-age=10, stale-while-revalidate=30"),
+                    ("ETag", "\"core\""), ("Vary", "Accept-Encoding"), ("X-Parity", "keep"),
+                ]
+                let core_body = std.bytes.of_str("core-body")
+                let now0 = 1_700_000_000u64
+                let m0 = mem.store_with_expires("GET", core_url, 200u16, core_req, core_resp, core_body, now0, .None)
+                let d0 = disk.store_with_expires("GET", core_url, 200u16, core_req, core_resp, core_body, now0 * 1000u64, .None)?
+                if !m0 || m0 != d0 { return false }
+                rt.sometimes("stored", true)
+                let m_ns = mem.store("GET", "https://parity.example.test/nostore", 200u16, [], [("Cache-Control", "no-store")], std.bytes.of_str("x"), now0)
+                let d_ns = disk.store_with_expires("GET", "https://parity.example.test/nostore", 200u16, [], [("Cache-Control", "no-store")], std.bytes.of_str("x"), now0 * 1000u64, .None)?
+                if m_ns || m_ns != d_ns { return false }
+                rt.sometimes("not_stored", true)
+
+                match (mem.lookup("GET", core_url, core_req, now0 + 5u64), disk.lookup("GET", core_url, core_req, (now0 + 5u64) * 1000u64)?) {
+                    (.Fresh(me), .Fresh(de)) => {
+                        if !parity_response_equal(me, de, now0 + 5u64) { return false }
+                        rt.sometimes("fresh", true)
+                    }
+                    _ => return false,
+                }
+                match (mem.lookup("GET", core_url, core_req, now0 + 20u64), disk.lookup("GET", core_url, core_req, (now0 + 20u64) * 1000u64)?) {
+                    (.Stale { entry: me, conditional: mc }, .StaleWhileRevalidate { entry: de, conditional: dc }) => {
+                        if !parity_response_equal(me, de, now0 + 20u64) || mc != dc { return false }
+                        if !me.can_serve_stale_while_revalidate(now0 + 20u64, shared) { return false }
+                        rt.sometimes("stale", true)
+                        rt.sometimes("stale_swr", true)
+                    }
+                    _ => return false,
+                }
+                match (mem.lookup("GET", core_url, core_req, now0 + 1000u64), disk.lookup("GET", core_url, core_req, (now0 + 1000u64) * 1000u64)?) {
+                    (.Stale { entry: me, conditional: mc }, .Stale { entry: de, conditional: dc }) => {
+                        if !parity_response_equal(me, de, now0 + 1000u64) || mc != dc { return false }
+                        if me.can_serve_stale_while_revalidate(now0 + 1000u64, shared) { return false }
+                        rt.sometimes("stale", true)
+                    }
+                    _ => return false,
+                }
+                match (mem.lookup("GET", "https://parity.example.test/missing", [], now0), disk.lookup("GET", "https://parity.example.test/missing", [], now0 * 1000u64)?) {
+                    (.Miss, .Miss) => rt.sometimes("miss", true),
+                    _ => return false,
+                }
+                let merge_resp304: Vec<(str, str)> = [("Cache-Control", "max-age=60"), ("ETag", "W/\"core\""), ("X-Reval", "yes")]
+                match (mem.merge_not_modified(core_url, core_req, merge_resp304, now0 + 100u64), disk.merge_not_modified(core_url, core_req, merge_resp304, (now0 + 100u64) * 1000u64)?) {
+                    (.Some(me), .Some(de)) => {
+                        if !parity_response_equal(me, de, now0 + 100u64) { return false }
+                        if http_cache.header_get(me.headers, "x-reval") != .Some("yes") { return false }
+                        rt.sometimes("merged", true)
+                    }
+                    _ => return false,
+                }
+                match (mem.merge_not_modified("https://parity.example.test/missing", [], [], now0), disk.merge_not_modified("https://parity.example.test/missing", [], [], now0 * 1000u64)?) {
+                    (.None, .None) => rt.sometimes("merge_none", true),
+                    _ => return false,
+                }
+                mem.invalidate(core_url)
+                disk.invalidate(core_url)?
+                rt.sometimes("invalidated", true)
+
+                let steps = t.uint_span(1u64, 5u64)
+                for step in 0..steps {
+                    let op = t.pick(4u64)
+                    if op == 0u64 {
+                        let ui = t.uint_span(0u64, 2u64)
+                        let url = urls[ui].clone()
+                        let vary_hdr = varies[ui].clone()
+                        let method = parity_method(t.uint_span(0u64, 7u64))
+                        let status = statuses[t.uint_span(0u64, 5u64)]
+                        let req = parity_req(mut t)
+                        let cc = parity_cc(mut t)
+                        let tag = "\"p${step}-${t.uint_span(0u64, 99u64)}\""
+                        let lm = "Wed, 30 Dec 2026 00:00:00 GMT"
+                        let age = if t.pick(4u64) == 0u64 { 0u64 } else { t.uint_span(0u64, 40u64) }
+                        let expires: Option<u64> = if t.pick(4u64) == 0u64 { Option<u64>.None } else { Option<u64>.Some(base + t.uint_span(0u64, 400u64)) }
+                        let now = base + t.uint_span(0u64, 300u64)
+                        let body = std.bytes.of_str("disk-body-${step}-${t.uint_span(0u64, 99999u64)}")
+                        let resp: Vec<(str, str)> = [("Cache-Control", cc), ("X-Parity", "keep")]
+                        if !vary_hdr.is_empty() { resp.push(("Vary", vary_hdr)) }
+                        if t.pick(4u64) != 0u64 { resp.push(("ETag", tag)) }
+                        if t.pick(3u64) != 0u64 { resp.push(("Last-Modified", lm)) }
+                        if age > 0u64 { resp.push(("Age", "${age}")) }
+                        let mem_stored = mem.store_with_expires(
+                            method, url, status, req.headers, resp, body, now, expires,
+                        )
+                        let disk_stored = disk.store_with_expires(
+                            method, url, status, req.headers, resp, body, now * 1000u64, expires,
+                        )?
+                        if mem_stored != disk_stored { return false }
+                        if mem_stored { rt.sometimes("stored", true) } else { rt.sometimes("not_stored", true) }
+                    } else if op == 1u64 {
+                        let ui = t.uint_span(0u64, 2u64)
+                        let url = urls[ui].clone()
+                        let method = parity_method(t.uint_span(0u64, 7u64))
+                        let req = parity_req(mut t)
+                        let now = base + t.uint_span(0u64, 1200u64)
+                        let mem_look = mem.lookup(method, url, req.headers, now)
+                        let disk_look = disk.lookup(method, url, req.headers, now * 1000u64)?
+                        match mem_look {
+                            .Miss => {
+                                if !(disk_look is .Miss) { return false }
+                                rt.sometimes("miss", true)
+                            }
+                            .Fresh(me) => {
+                                match disk_look {
+                                    .Fresh(de) => {
+                                        if !parity_response_equal(me, de, now) { return false }
+                                        rt.sometimes("fresh", true)
+                                    }
+                                    _ => return false,
+                                }
+                            }
+                            .Stale { entry: me, conditional: mc } => {
+                                let expect_swr = !req.blocks_swr && me.can_serve_stale_while_revalidate(now, shared)
+                                match disk_look {
+                                    .StaleWhileRevalidate { entry: de, conditional: dc } => {
+                                        if !expect_swr || !parity_response_equal(me, de, now) || mc != dc { return false }
+                                        rt.sometimes("stale", true)
+                                        rt.sometimes("stale_swr", true)
+                                    }
+                                    .Stale { entry: de, conditional: dc } => {
+                                        if expect_swr || !parity_response_equal(me, de, now) || mc != dc { return false }
+                                        rt.sometimes("stale", true)
+                                    }
+                                    _ => return false,
+                                }
+                            }
+                        }
+                    } else if op == 2u64 {
+                        let ui = t.uint_span(0u64, 2u64)
+                        let url = urls[ui].clone()
+                        let req = parity_req(mut t)
+                        let now = base + t.uint_span(0u64, 1300u64)
+                        let cc304 = parity_cc(mut t)
+                        let tag304: Option<str> = if t.pick(4u64) == 0u64 { Option<str>.None } else { Option<str>.Some("\"m${t.uint_span(0u64, 9u64)}\"") }
+                        let lm304: Option<str> = if t.bool() { Option<str>.Some("Thu, 31 Dec 2026 00:00:00 GMT") } else { Option<str>.None }
+                        let resp304: Vec<(str, str)> = [("Cache-Control", cc304), ("X-Reval", "yes")]
+                        if tag304 is .Some(tag) { resp304.push(("ETag", tag.clone())) }
+                        if lm304 is .Some(lm) { resp304.push(("Last-Modified", lm.clone())) }
+                        let mem_m = mem.merge_not_modified(url, req.headers, resp304, now)
+                        let disk_m = disk.merge_not_modified(url, req.headers, resp304, now * 1000u64)?
+                        match (mem_m, disk_m) {
+                            (.None, .None) => rt.sometimes("merge_none", true),
+                            (.Some(me), .Some(de)) => {
+                                if !parity_response_equal(me, de, now) { return false }
+                                if http_cache.header_get(me.headers, "x-reval") != .Some("yes")
+                                    || http_cache.header_get(de.headers, "x-reval") != .Some("yes") { return false }
+                                rt.sometimes("merged", true)
+                            }
+                            _ => return false,
+                        }
+                    } else {
+                        let ui = t.uint_span(0u64, 2u64)
+                        let url = urls[ui].clone()
+                        mem.invalidate(url)
+                        disk.invalidate(url)?
+                        rt.sometimes("invalidated", true)
+                    }
+                }
+                disk.stats()?.entry_count == mem.len()
+            } catch { e => { t.show("disk_cache_error", e); false } }
+        })
+        rt.assert_all()
+        verify.check(name: "http_cache_disk_vary_control", seed: 1u64, trials: 8u64) { mut t =>
+            vary_key_probe(mut t, false)
+        }.assert_ok()
+        let mutant_proof = verify.check(name: "http_cache_disk_vary_mutant", seed: 1u64, trials: 8u64, shrink_replays: 16u64) { mut t =>
+            vary_key_probe(mut t, true)
+        }
+        verify.assert_all_break([verify.breaks("wrong_vary_key", mutant_proof, .{})])
+    }
+}
+test "typed DiskKey validates URL and vary hash inputs" {
+    let url = "https://disk-key.test/a?x=1"
+    let k = DiskKey.parse(url, "")?
+    assert k.url_key() == url && k.vary_hash() == ""
+    let valid_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let k2 = DiskKey.parse(url, valid_hash)?
+    assert k2.url_key() == url && k2.vary_hash() == valid_hash
+    assert DiskKey.try_parse("", "") is .None
+    assert DiskKey.try_parse(" https://disk-key.test", "") is .None
+    assert DiskKey.try_parse("https://disk-key.test\n", "") is .None
+    assert DiskKey.try_parse(url, "abc") is .None
+    assert DiskKey.try_parse(url, std.text.ascii_upper_str(valid_hash)) is .None
+    let bad_hex = std.text.repeat("g123456789abcdef", 4u64)
+    assert bad_hex.len() == 64u64 && DiskKey.try_parse(url, bad_hex) is .None
+    match try DiskKey.parse("", "") {
+        .Ok(_) => assert false
+        .Err(e) => assert e is .EmptyUrl && !e.message().is_empty()
+    }
+    let spec = http_cache.VarySpec.parse([("Vary", "Accept-Encoding")])?
+    let key = spec.key([("Accept-Encoding", "gzip")])
+    let fk = DiskKey.from_vary_key(url, key)?
+    assert fk.url_key() == url && fk.vary_hash() == compute_vary_hash([("accept-encoding", "gzip")]) && fk.vary_hash().len() == 64u64
+    let empty_spec = http_cache.VarySpec.parse([("Vary", "")])?
+    let fk2 = DiskKey.from_vary_key(url, empty_spec.key([]))?
+    assert fk2.vary_hash() == ""
+}
+
+test "disk 304 revalidation requires matching VaryKey and refuses Vary: *" {
+    provide { std.sys.MemFs } {
+        let cache = DiskHttpCache.open_dir("/cache-304-vary", DEFAULT_DISK_CACHE_MAX_BYTES)?
+        defer DiskHttpCache.close(move cache)
+        let url = "https://disk304.test/page"
+        let gz: Vec<(str, str)> = [("Accept-Encoding", "gzip")]
+        let br: Vec<(str, str)> = [("Accept-Encoding", "br")]
+        assert disk_put(mut cache, url, gz, [("Cache-Control", "max-age=10"), ("Vary", "Accept-Encoding"), ("ETag", "\"gz\"")], std.bytes.of_str("gzip-body"), 1_000u64)?
+        assert disk_put(mut cache, url, br, [("Cache-Control", "max-age=10"), ("Vary", "Accept-Encoding"), ("ETag", "\"br\"")], std.bytes.of_str("br-body"), 1_000u64)?
+        assert cache.stats()?.entry_count == 2u64
+
+        assert cache.merge_not_modified(url, br, [("Cache-Control", "max-age=99"), ("ETag", "\"gz\"")], 2_000u64)? is .None
+        assert cache.merge_not_modified(url, gz, [("Cache-Control", "max-age=99"), ("ETag", "\"br\"")], 2_000u64)? is .None
+        assert cache.merge_not_modified(url, gz, [("Cache-Control", "max-age=99"), ("ETag", "\"gz\""), ("Vary", "*")], 2_000u64)? is .None
+        assert cache.merge_not_modified(url, gz, [("Cache-Control", "max-age=99"), ("ETag", "\"gz\""), ("Vary", "Accept Language")], 2_000u64)? is .None
+        match cache.lookup("GET", url, gz, 3_000u64)? {
+            .Fresh(e) => assert e.body_text() == "gzip-body" && e.cache_control.max_age == .Some(10u64)
+            _ => assert false
+        }
+        match cache.lookup("GET", url, br, 3_000u64)? {
+            .Fresh(e) => assert e.body_text() == "br-body" && e.cache_control.max_age == .Some(10u64)
+            _ => assert false
+        }
+        let merged = cache.merge_not_modified(url, gz, [("Cache-Control", "max-age=120"), ("ETag", "W/\"gz\""), ("X-Reval", "yes")], 4_000u64)?
+        let .Some(m) = merged else { assert false; return }
+        assert m.body_text() == "gzip-body" && http_cache.header_get(m.headers, "x-reval") == .Some("yes")
+        match cache.lookup("GET", url, gz, 5_000u64)? {
+            .Fresh(e) => assert e.body_text() == "gzip-body" && http_cache.header_get(e.headers, "x-reval") == .Some("yes")
+            _ => assert false
+        }
+        match cache.lookup("GET", url, br, 20_000u64)? {
+            .Stale { entry, .. } => assert entry.body_text() == "br-body" && entry.etag == .Some("\"br\"")
+            _ => assert false
+        }
+    }
+}
+
+priv fn insert_corrupt_row(
+    mut cache: DiskHttpCache, url_key: str, vary_hash: str, status: i64,
+    headers: Vec<(str, str)>, vary_values: Vec<(str, str)>,
+    blob_hash: str, body_path: Option<str>, inline_body: Option<Vec<u8>>,
+) -> () needs { std.sys.Fs } fails { DiskCacheError } {
+    let hdr_pack = encode_pairs_pack(headers)
+    let vary_pack = encode_pairs_pack(vary_values)
+    let inline_val = match inline_body {
+        .Some(bytes) => bsqlite.OwnedVal.blob(bytes.view_of())
+        .None => bsqlite.OwnedVal.Null
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(url_key), bsqlite.OwnedVal.text(vary_hash), bsqlite.OwnedVal.Int(status),
+        bsqlite.OwnedVal.blob(hdr_pack.view_of()), bsqlite.OwnedVal.blob(vary_pack.view_of()),
+        bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Int(1_000i64),
+        bsqlite.OwnedVal.Int(601_000i64), bsqlite.OwnedVal.Null, bsqlite.OwnedVal.text(blob_hash),
+        sql_opt_text(body_path), inline_val, bsqlite.OwnedVal.Int(2i64),
+        bsqlite.OwnedVal.Int(1_000i64), bsqlite.OwnedVal.Int(1i64),
+    ]
+    sql_exec(
+        mut cache.inner,
+        "INSERT INTO http_cache_entries (url_key, vary_hash, status, headers_json, vary_values_json, etag, last_modified, stored_at_ms, expires_ms, stale_while_revalidate_ms, blob_hash, body_path, inline_body, byte_size, last_accessed_ms, access_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        params.view_of(),
+    )?
+}
+
+priv fn lookup_row_is_invalid(mut cache: DiskHttpCache, url: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = cache.lookup("GET", url, [], 2_000u64)?
+        false
+    } catch { e =>
+        match e {
+            .InvalidData(msg) => !msg.is_empty()
+            .Sql(_) => false
+        }
+    }
+}
+
+test "typed disk row parsing rejects corrupt schema rows" {
+    provide { std.sys.MemFs } {
+        let cache = DiskHttpCache.open_dir("/cache-corrupt-rows", DEFAULT_DISK_CACHE_MAX_BYTES)?
+        defer DiskHttpCache.close(move cache)
+        let hdrs_valid: Vec<(str, str)> = [("Cache-Control", "max-age=60")]
+        let body = std.bytes.of_str("ok")
+        let bh = blake3_hex(body.view_of())
+        let vary_ae: Vec<(str, str)> = [("accept-encoding", "gzip")]
+        let ae_hash = compute_vary_hash(vary_ae)
+        let hdrs_ae: Vec<(str, str)> = [("Cache-Control", "max-age=60"), ("Vary", "Accept-Encoding")]
+
+        insert_corrupt_row(mut cache, "https://corrupt.test/valid", "", 200i64, hdrs_valid, [], bh.clone(), .None, .Some(body.clone()))?
+        match cache.lookup("GET", "https://corrupt.test/valid", [], 2_000u64)? {
+            .Fresh(e) => assert e.body_text() == "ok",
+            _ => assert false,
+        }
+
+        insert_corrupt_row(mut cache, "https://corrupt.test/status", "", 600i64, hdrs_valid, [], bh.clone(), .None, .Some(body.clone()))?
+        assert lookup_row_is_invalid(mut cache, "https://corrupt.test/status")
+
+        insert_corrupt_row(mut cache, "https://corrupt.test/star", "", 200i64, [("Cache-Control", "max-age=60"), ("Vary", "*")], [], bh.clone(), .None, .Some(body.clone()))?
+        assert lookup_row_is_invalid(mut cache, "https://corrupt.test/star")
+
+        let zeros = std.text.repeat("0", 64u64)
+        insert_corrupt_row(mut cache, "https://corrupt.test/hash-mismatch", zeros, 200i64, hdrs_ae, vary_ae, bh.clone(), .None, .Some(body.clone()))?
+        assert lookup_row_is_invalid(mut cache, "https://corrupt.test/hash-mismatch")
+
+        let vary_noncanon: Vec<(str, str)> = [("Accept-Encoding", "gzip")]
+        insert_corrupt_row(mut cache, "https://corrupt.test/noncanonical", ae_hash.clone(), 200i64, hdrs_ae, vary_noncanon, bh.clone(), .None, .Some(body.clone()))?
+        assert lookup_row_is_invalid(mut cache, "https://corrupt.test/noncanonical")
+
+        insert_corrupt_row(mut cache, "https://corrupt.test/vary-disagree", ae_hash.clone(), 200i64, hdrs_valid, vary_ae, bh.clone(), .None, .Some(body.clone()))?
+        assert lookup_row_is_invalid(mut cache, "https://corrupt.test/vary-disagree")
+
+        let bad_vary_hash = std.text.repeat("g", 64u64)
+        insert_corrupt_row(mut cache, "https://corrupt.test/bad-vary-hash", bad_vary_hash, 200i64, hdrs_valid, [], bh.clone(), .None, .Some(body.clone()))?
+        assert lookup_row_is_invalid(mut cache, "https://corrupt.test/bad-vary-hash")
+
+        insert_corrupt_row(mut cache, "https://corrupt.test/bad-path", "", 200i64, hdrs_valid, [], bh.clone(), .Some("blobs/../escape"), .None)?
+        assert lookup_row_is_invalid(mut cache, "https://corrupt.test/bad-path")
+
+        insert_corrupt_row(mut cache, "https://corrupt.test/path-no-hash", "", 200i64, hdrs_valid, [], "", .Some("blobs/ab/file.blob"), .None)?
+        assert lookup_row_is_invalid(mut cache, "https://corrupt.test/path-no-hash")
+
+        insert_corrupt_row(mut cache, "https://corrupt.test/no-body", "", 200i64, hdrs_valid, [], bh.clone(), .None, .None)?
+        assert lookup_row_is_invalid(mut cache, "https://corrupt.test/no-body")
+
+        let bad_blob_hash = std.text.repeat("Z", 64u64)
+        insert_corrupt_row(mut cache, "https://corrupt.test/bad-blob-hash", "", 200i64, hdrs_valid, [], bad_blob_hash, .None, .Some(body.clone()))?
+        assert lookup_row_is_invalid(mut cache, "https://corrupt.test/bad-blob-hash")
+    }
+}
+
+@tag("pbt")
+test "seeded property: typed DiskKey parse invariants" (seed: u64) {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "key_ok")
+    rt.expect(.Sometimes, "key_err")
+    verify.property(verify.TrialOptions { name: "disk_key_parse", seed, trials: 100u64, shrink_replays: 128u64 }, { mut t =>
+        let url = "https://disk-${t.uint_span(0u64, 99999u64)}.test/a"
+        let has_hash = t.bool()
+        let hash = if has_hash {
+            let alphabet = "0123456789abcdef"
+            let ab: [u8] = alphabet
+            let out = std.bytes.Bytes.with_capacity(64u64)
+            for _ in 0..64u64 { out.push_byte(ab[t.uint_span(0u64, 15u64)]) }
+            std.bytes.Bytes.into_str(move out) ?? ""
+        } else { "" }
+        let key = match try DiskKey.parse(url, hash.clone()) {
+            .Ok(k) => k
+            .Err(_) => return false
+        }
+        if key.url_key() != url || key.vary_hash() != hash { return false }
+        if DiskKey.try_parse(url, hash.clone()) is .None { return false }
+        rt.sometimes("key_ok", true)
+        let bad_url = if t.pick(3u64) == 0u64 { "" } else if t.pick(2u64) == 0u64 { " https://x.test" } else { "https://x.test\n" }
+        if DiskKey.try_parse(bad_url, hash) is .Some(_) { return false }
+        if DiskKey.try_parse(url, "not-a-hash") is .Some(_) { return false }
+        rt.sometimes("key_err", true)
+        true
+    })
+    rt.assert_all()
+}

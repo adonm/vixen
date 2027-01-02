@@ -1,0 +1,356 @@
+namespace wasm
+
+priv fn validate_limits(lim: Limits, max_bound: u32) fails { Error } {
+    if lim.min > max_bound { fail .Validate("limits min exceeds maximum allowed bound") }
+    if lim.max is .Some(m) {
+        if m > max_bound { fail .Validate("limits max exceeds maximum allowed bound") }
+        if m < lim.min { fail .Validate("limits min greater than max") }
+    }
+}
+
+priv fn pop_const_val(mut stack: Vec<ValType>, want: ValType) fails { Error } {
+    let got = stack.pop() catch { NotFound => fail .Validate("constant expression stack underflow") }
+    if got != want { fail .Validate("constant expression type mismatch: expected $want, got $got") }
+}
+
+priv fn validate_const_global_get(gidx: u32, imported_global_count: u32, all_globals: [GlobalType]) -> ValType fails { Error } {
+    if gidx >= imported_global_count { fail .Validate("global.get in constant expression must reference an imported global") }
+    let gt = all_globals[gidx.to_u64()]
+    if gt.mutable { fail .Validate("global.get in constant expression must reference an immutable global") }
+    gt.val_type
+}
+
+priv fn validate_extended_init_expr(ops: [ConstInstr], imported_global_count: u32, all_globals: [GlobalType], func_count: u32) -> ValType fails { Error } {
+    let stack: Vec<ValType> = []
+    for op in ops {
+        match op {
+            .I32Const(_) => stack.push(.I32),
+            .I64Const(_) => stack.push(.I64),
+            .F32Const(_) => stack.push(.F32),
+            .F64Const(_) => stack.push(.F64),
+            .V128Const(_) => stack.push(.V128),
+            .RefNull(rt) => stack.push(rt),
+            .RefFunc(fidx) => {
+                if fidx >= func_count { fail .Validate("ref.func index out of bounds in constant expression") }
+                stack.push(.FuncRef)
+            },
+            .GlobalGet(gidx) => stack.push(validate_const_global_get(gidx, imported_global_count, all_globals)?),
+            .I32Add | .I32Sub | .I32Mul => { pop_const_val(mut stack, .I32)?; pop_const_val(mut stack, .I32)?; stack.push(.I32) },
+            .I64Add | .I64Sub | .I64Mul => { pop_const_val(mut stack, .I64)?; pop_const_val(mut stack, .I64)?; stack.push(.I64) },
+        }
+    }
+    if stack.len() != 1 { fail .Validate("constant expression must produce exactly 1 value") }
+    stack[0]
+}
+
+priv fn validate_init_expr(expr: InitExpr, expected: ValType, imported_global_count: u32, all_globals: [GlobalType], func_count: u32) fails { Error } {
+    let actual: ValType = match expr {
+        .I32Const(_) => ValType.I32, .I64Const(_) => .I64, .F32Const(_) => .F32, .F64Const(_) => .F64, .V128Const(_) => .V128,
+        .RefNull(rt) => rt,
+        .RefFunc(fidx) => {
+            if fidx >= func_count { fail .Validate("ref.func index out of bounds in constant expression") }
+            ValType.FuncRef
+        },
+        .GlobalGet(gidx) => validate_const_global_get(gidx, imported_global_count, all_globals)?,
+        .Extended(ops) => validate_extended_init_expr(ops, imported_global_count, all_globals, func_count)?,
+    }
+    if actual != expected { fail .Validate("constant expression type mismatch: expected $expected, got $actual") }
+}
+
+priv fn fused_kind_of_alu(op: u16) -> Option<u16> {
+    match op {
+        OP_I32_ADD => .Some(FUSED_I32_ADD), OP_I32_SUB => .Some(FUSED_I32_SUB), OP_I32_MUL => .Some(FUSED_I32_MUL),
+        OP_I32_LT_S => .Some(FUSED_I32_LT_S), OP_I32_GT_S => .Some(FUSED_I32_GT_S),
+        OP_I32_LE_S => .Some(FUSED_I32_LE_S), OP_I32_GE_S => .Some(FUSED_I32_GE_S),
+        OP_I32_EQ => .Some(FUSED_I32_EQ), OP_I32_NE => .Some(FUSED_I32_NE),
+        OP_I64_ADD => .Some(FUSED_I64_ADD), OP_I64_SUB => .Some(FUSED_I64_SUB), OP_I64_MUL => .Some(FUSED_I64_MUL),
+        OP_I64_LT_S => .Some(FUSED_I64_LT_S), OP_I64_GT_S => .Some(FUSED_I64_GT_S),
+        OP_I64_LE_S => .Some(FUSED_I64_LE_S), OP_I64_GE_S => .Some(FUSED_I64_GE_S),
+        _ => .None,
+    }
+}
+
+priv fn fused_load_kind(op: u16) -> Option<u16> {
+    if op >= OP_I32_LOAD && op <= OP_I64_LOAD32_U { .Some(op - OP_I32_LOAD) } else { .None }
+}
+
+priv fn is_control_flow_op(op: u16) -> bool {
+    op == OP_UNREACHABLE || (op >= OP_JUMP && op <= OP_CALL_INDIRECT) || op == OP_RETURN_CALL || op == OP_RETURN_CALL_INDIRECT
+}
+
+priv fn compute_fusion_leaders(code: [Instr], br_tables: [BrTableData]) -> Vec<bool> {
+    let n = code.len()
+    let leaders: Vec<bool> = Vec.filled(n + 1u64, false)
+    leaders[0] = true
+    for i in 0u64..n {
+        let ins = code[i]
+        if is_control_flow_op(ins.op) && i + 1u64 <= n { leaders[i + 1u64] = true }
+        if ins.op >= OP_JUMP && ins.op <= OP_BR_IF && ins.b.to_u64() <= n {
+            leaders[ins.b.to_u64()] = true
+        } else if ins.op == OP_BR_TABLE && ins.b.to_u64() < br_tables.len() {
+            let tbl = br_tables[ins.b.to_u64()]
+            for t in tbl.targets { if t.pc.to_u64() <= n { leaders[t.pc.to_u64()] = true } }
+            if tbl.default.pc.to_u64() <= n { leaders[tbl.default.pc.to_u64()] = true }
+        }
+    }
+    leaders
+}
+
+priv fn try_fuse_4(code: [Instr], i: u64, mut out: Vec<Instr>) -> u64 {
+    let ins = code[i]
+    if ins.op != OP_LOCAL_GET_S || code[i + 3u64].op != OP_LOCAL_SET_S { return 0u64 }
+    let alu = code[i + 2u64].op
+    if code[i + 1u64].op == OP_CONST_S && ins.b == code[i + 3u64].b {
+        let add_sub: Option<u16> = match alu {
+            OP_I32_ADD => .Some(FUSED_I32_ADD), OP_I32_SUB => .Some(FUSED_I32_SUB),
+            OP_I64_ADD => .Some(FUSED_I64_ADD), OP_I64_SUB => .Some(FUSED_I64_SUB), _ => .None,
+        }
+        if add_sub is .Some(kind) {
+            out.push(Instr { op: OP_FUSED_ADD_CONST_LOCAL, a: kind, b: ins.b, imm: code[i + 1u64].imm })
+            return 4u64
+        }
+    }
+    if code[i + 1u64].op == OP_LOCAL_GET_S && fused_kind_of_alu(alu) is .Some(kind) {
+        let packed = code[i + 1u64].b.to_u64() | (code[i + 3u64].b.to_u64() << 32u64)
+        out.push(Instr { op: OP_FUSED_BIN_RR_SET, a: kind, b: ins.b, imm: packed })
+        return 4u64
+    }
+    0u64
+}
+
+priv fn try_fuse_3(code: [Instr], i: u64, mut out: Vec<Instr>) -> u64 {
+    let ins = code[i]
+    if ins.op != OP_LOCAL_GET_S { return 0u64 }
+    let .Some(kind) = fused_kind_of_alu(code[i + 2u64].op) else { return 0u64 }
+    if code[i + 1u64].op == OP_LOCAL_GET_S {
+        out.push(Instr { op: OP_FUSED_BIN_RR, a: kind, b: ins.b, imm: code[i + 1u64].b.to_u64() }); return 3u64
+    }
+    if code[i + 1u64].op == OP_CONST_S {
+        out.push(Instr { op: OP_FUSED_BIN_RC, a: kind, b: ins.b, imm: code[i + 1u64].imm }); return 3u64
+    }
+    0u64
+}
+
+priv fn try_fuse_2(code: [Instr], i: u64, mut out: Vec<Instr>) -> u64 {
+    let ins = code[i]
+    if ins.op != OP_LOCAL_GET_S { return 0u64 }
+    let lin = code[i + 1u64]
+    if fused_load_kind(lin.op) is .Some(subkind) && lin.a < 256u16 {
+        out.push(Instr { op: OP_FUSED_LOAD_LOCAL, a: (subkind << 8u16) | (lin.a & 0xFFu16), b: ins.b, imm: lin.b.to_u64() })
+        return 2u64
+    }
+    if lin.op == OP_V128_LOAD {
+        out.push(Instr { op: OP_FUSED_V128_LOAD_LOCAL, a: lin.a, b: ins.b, imm: lin.b.to_u64() })
+        return 2u64
+    }
+    0u64
+}
+
+priv fn try_fuse_at(code: [Instr], leaders: [bool], i: u64, mut out: Vec<Instr>) -> u64 {
+    let n = code.len()
+    if i + 3u64 < n && !leaders[i + 1u64] && !leaders[i + 2u64] && !leaders[i + 3u64] {
+        let c4 = try_fuse_4(code, i, mut out); if c4 > 0u64 { return c4 }
+    }
+    if i + 2u64 < n && !leaders[i + 1u64] && !leaders[i + 2u64] {
+        let c3 = try_fuse_3(code, i, mut out); if c3 > 0u64 { return c3 }
+    }
+    if i + 1u64 < n && !leaders[i + 1u64] {
+        let c2 = try_fuse_2(code, i, mut out); if c2 > 0u64 { return c2 }
+    }
+    1u64
+}
+
+priv fn remap_code_and_tables(mut out: Vec<Instr>, mut br_tables: Vec<BrTableData>, old_to_new: [u32], orig_len: u64) {
+    for oi in 0u64..out.len() {
+        let ins = out[oi]
+        if (ins.op == OP_JUMP || ins.op == OP_BR_IF_Z) && ins.b.to_u64() <= orig_len {
+            ins.b = old_to_new[ins.b.to_u64()]; out[oi] = ins
+        } else if (ins.op == OP_BR || ins.op == OP_BR_IF) && ins.b.to_u64() <= orig_len {
+            let bt = BrTarget.unpack(ins.b, ins.imm)
+            ins.b = old_to_new[bt.pc.to_u64()]
+            ins.imm = BrTarget { pc: ins.b, scalar_depth: bt.scalar_depth, v128_depth: bt.v128_depth, scalar_arity: bt.scalar_arity, v128_arity: bt.v128_arity }.pack_imm()
+            out[oi] = ins
+        }
+    }
+    for ti in 0u64..br_tables.len() {
+        let tbl = br_tables[ti]
+        let new_targets: Vec<BrTarget> = Vec.with_capacity(tbl.targets.len())
+        for t in tbl.targets {
+            let nt = t
+            if t.pc.to_u64() <= orig_len { nt.pc = old_to_new[t.pc.to_u64()] }
+            new_targets.push(nt)
+        }
+        let def = tbl.default
+        if def.pc.to_u64() <= orig_len { def.pc = old_to_new[def.pc.to_u64()] }
+        br_tables[ti] = BrTableData { targets: move new_targets, default: def }
+    }
+}
+
+priv fn fuse_compiled_code(move code: Vec<Instr>, move br_tables: Vec<BrTableData>) -> (Vec<Instr>, Vec<BrTableData>) {
+    let n = code.len()
+    if n < 2u64 { return (code, br_tables) }
+    let leaders = compute_fusion_leaders(code, br_tables)
+    let out: Vec<Instr> = Vec.with_capacity(n)
+    let old_to_new: Vec<u32> = Vec.filled(n + 1u64, 0u32)
+    let i: u64 = 0
+    while i < n {
+        let cur_new = out.len().to_u32()
+        old_to_new[i] = cur_new
+        let consumed = try_fuse_at(code, leaders, i, mut out)
+        if consumed == 1u64 { out.push(code[i]) }
+        else { for j in 1u64..consumed { old_to_new[i + j] = cur_new } }
+        i += consumed
+    }
+    old_to_new[n] = out.len().to_u32()
+    remap_code_and_tables(mut out, mut br_tables, old_to_new, n)
+    (out, br_tables)
+}
+
+priv fn mark_declared_in_init_expr(mut declared: Vec<bool>, expr: InitExpr) {
+    match expr {
+        .RefFunc(fidx) => declared[fidx.to_u64()] = true,
+        .Extended(ops) => for op in ops { if op is .RefFunc(fidx) { declared[fidx.to_u64()] = true } },
+        _ => (),
+    }
+}
+
+priv fn collect_declared_funcs(m: Module, total_funcs: u32) -> Vec<bool> {
+    let declared = Vec.filled(total_funcs.to_u64(), false)
+    for g in m.globals { mark_declared_in_init_expr(mut declared, g.init) }
+    for exp in m.exports { if exp.kind is .Func { declared[exp.idx.to_u64()] = true } }
+    for seg in m.elems { for item in seg.items { mark_declared_in_init_expr(mut declared, item) } }
+    declared
+}
+
+priv fn build_extra_scalar_defaults(body_locals: [(u32, ValType)], extra_scalar_locals: u32) -> Vec<u64> {
+    let has_ref = false
+    for decl in body_locals { if decl.0 > 0 && decl.1.is_ref() { has_ref = true } }
+    if !has_ref { return [] }
+    let defaults: Vec<u64> = Vec.with_capacity(extra_scalar_locals.to_u64())
+    for decl in body_locals {
+        if !decl.1.is_v128() {
+            let init_val = if decl.1.is_ref() { REF_NULL } else { 0u64 }
+            for _ in 0..decl.0.to_u64() { defaults.push(init_val) }
+        }
+    }
+    defaults
+}
+
+priv fn validate_module_sections(
+    m: Module,
+    mut all_func_types: Vec<u32>,
+    mut all_tables: Vec<TableType>,
+    mut all_mems: Vec<MemType>,
+    mut all_globals: Vec<GlobalType>,
+) -> (u32, u32, u32, u32) fails { Error } {
+    for imp in m.imports {
+        match imp.desc {
+            .Func(tidx) => {
+                if tidx.to_u64() >= m.types.len() { fail .Validate("imported function type index out of bounds: $tidx") }
+                all_func_types.push(tidx)
+            },
+            .Table(tt) => { validate_limits(tt.limits, std.u32.MAX)?; all_tables.push(tt) },
+            .Mem(mt) => { validate_limits(mt.limits, WASM_MAX_PAGES)?; all_mems.push(mt) },
+            .Global(gt) => all_globals.push(gt),
+        }
+    }
+    let imp_counts = (all_func_types.len().to_u32(), all_tables.len().to_u32(), all_mems.len().to_u32(), all_globals.len().to_u32())
+    for tidx in m.funcs {
+        if tidx.to_u64() >= m.types.len() { fail .Validate("function type index out of bounds: $tidx") }
+        all_func_types.push(tidx)
+    }
+    for tt in m.tables { validate_limits(tt.limits, std.u32.MAX)?; all_tables.push(tt) }
+    for mt in m.memories { validate_limits(mt.limits, WASM_MAX_PAGES)?; all_mems.push(mt) }
+    let total_funcs = all_func_types.len().to_u32()
+    for g in m.globals { validate_init_expr(g.init, g.ty.val_type, imp_counts.3, all_globals, total_funcs)?; all_globals.push(g.ty) }
+    imp_counts
+}
+
+priv fn validate_exports_start_segs(
+    m: Module,
+    all_func_types: [u32],
+    all_tables: [TableType],
+    all_mems: [MemType],
+    all_globals: [GlobalType],
+    imported_global_count: u32,
+) fails { Error } {
+    let export_names: Map<str, bool> = Map.new()
+    for exp in m.exports {
+        if export_names.contains_str(exp.name) { fail .Validate("duplicate export name: ${exp.name}") }
+        export_names.insert(exp.name.clone(), true)
+        let lim = match exp.kind { .Func => all_func_types.len(), .Table => all_tables.len(), .Mem => all_mems.len(), .Global => all_globals.len() }
+        if exp.idx.to_u64() >= lim { fail .Validate("exported index out of bounds") }
+    }
+    if m.start is .Some(sidx) {
+        if sidx.to_u64() >= all_func_types.len() { fail .Validate("start function index out of bounds") }
+        let sft = m.types[all_func_types[sidx.to_u64()].to_u64()]
+        if !sft.params.is_empty() || !sft.results.is_empty() { fail .Validate("start function must have signature () -> ()") }
+    }
+    let total_funcs = all_func_types.len().to_u32()
+    for seg in m.elems {
+        if seg.mode is .Active { table_idx, offset } {
+            if table_idx.to_u64() >= all_tables.len() { fail .Validate("element segment table index out of bounds") }
+            if all_tables[table_idx.to_u64()].elem_type != seg.elem_type { fail .Validate("element segment type does not match table element type") }
+            validate_init_expr(offset, .I32, imported_global_count, all_globals, total_funcs)?
+        }
+        for item in seg.items { validate_init_expr(item, seg.elem_type, imported_global_count, all_globals, total_funcs)? }
+    }
+    for seg in m.datas {
+        if seg.mode is .Active { mem_idx, offset } {
+            if mem_idx.to_u64() >= all_mems.len() { fail .Validate("data segment memory index out of bounds") }
+            validate_init_expr(offset, .I32, imported_global_count, all_globals, total_funcs)?
+        }
+    }
+}
+
+pub fn validate(move m: Module) -> CompiledModule fails { Error } {
+    if m.funcs.len() != m.codes.len() { fail .Validate("function section count does not match code section count") }
+    if m.data_count is .Some(dc) && dc.to_u64() != m.datas.len() { fail .Validate("data count section does not match data section count") }
+
+    let all_func_types: Vec<u32> = []; let all_tables: Vec<TableType> = []
+    let all_mems: Vec<MemType> = []; let all_globals: Vec<GlobalType> = []
+    let (imported_func_count, imported_table_count, imported_mem_count, imported_global_count) =
+        validate_module_sections(m, mut all_func_types, mut all_tables, mut all_mems, mut all_globals)?
+    validate_exports_start_segs(m, all_func_types, all_tables, all_mems, all_globals, imported_global_count)?
+
+    let declared_funcs = collect_declared_funcs(m, all_func_types.len().to_u32())
+    let elem_types: Vec<ValType> = Vec.with_capacity(m.elems.len())
+    for seg in m.elems { elem_types.push(seg.elem_type) }
+    let compiled_funcs: Vec<CompiledFunc> = Vec.with_capacity(m.codes.len())
+    for i in 0..m.codes.len() {
+        compiled_funcs.push(validate_and_compile_func(
+            m.funcs[i], m.codes[i], m.types, all_func_types, all_tables,
+            all_mems, all_globals, elem_types, declared_funcs, m.data_count,
+        )?)
+    }
+    CompiledModule {
+        types: move m.types, imports: move m.imports, func_types: move all_func_types,
+        compiled_funcs: move compiled_funcs, tables: move m.tables, memories: move m.memories,
+        globals: move m.globals, exports: move m.exports, start: m.start, elems: move m.elems,
+        datas: move m.datas, customs: move m.customs,
+        imported_func_count, imported_table_count, imported_mem_count, imported_global_count,
+    }
+}
+
+priv fn compile_error_from_wasm(e: Error) -> CompileError {
+    match e {
+        .Decode(m) => .Decode(m.clone()),
+        .Validate(m) => .Validate(m.clone()),
+        .Link(m) | .Trap(m) | .Host(m) => .Validate(m.clone()),
+        .HostCall => .Validate("unexpected host callback control error"),
+    }
+}
+
+/// Fused decode+validate path returning a sealed ValidatedModule or Typed CompileError.
+pub fn parse_module(bytes: [u8]) -> ValidatedModule fails { CompileError } {
+    let m = match try decode(bytes) { .Ok(m) => m, .Err(e) => fail compile_error_from_wasm(e) }
+    let cm = match try validate(move m) { .Ok(c) => c, .Err(e) => fail compile_error_from_wasm(e) }
+    ValidatedModule { compiled: cm }
+}
+
+pub fn compile(bytes: [u8]) -> CompiledModule fails { Error } {
+    match try parse_module(bytes) {
+        .Ok(v) => v.compiled,
+        .Err(e) => fail match e { .Decode(m) => Error.Decode(m), .Validate(m) => .Validate(m) },
+    }
+}

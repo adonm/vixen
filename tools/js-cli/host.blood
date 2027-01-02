@@ -1,0 +1,193 @@
+namespace js_cli
+
+priv struct ModuleHostState {
+    pub search_dirs: Vec<str> = []
+    pub canonical_to_spec: Map<str, str> = Map.new()
+    pub uncaught_microtask_errors: Vec<str> = []
+}
+
+priv fn format_error_header(vm: web_js.Vm, oid: web_js.ObjId, thrown: web_js.Value) -> str {
+    let nm_v = vm.heap.get_prop(oid, "name"); let msg_v = vm.heap.get_prop(oid, "message")
+    if nm_v is .Undefined && msg_v is .Undefined { return web_js.format_uncaught(vm.heap, thrown) }
+    let nm = if nm_v is .Undefined { "Error" } else { nm_v.to_display(vm.heap) }
+    let msg = if msg_v is .Undefined { "" } else { msg_v.to_display(vm.heap) }
+    if msg.is_empty() { nm } else { "$nm: $msg" }
+}
+
+priv fn read_own_str_prop(vm: web_js.Vm, oid: web_js.ObjId, key: str) -> Option<str> {
+    match vm.heap.get_own_prop(oid, key) { .Some(sv) if sv is .Str(_) => .Some(sv.to_display(vm.heap).trim()), _ => .None }
+}
+
+priv fn format_thrown_js_error(vm: web_js.Vm, thrown: web_js.Value) -> str {
+    let .Object(oid) = thrown else { return web_js.format_uncaught(vm.heap, thrown) }
+    if vm.heap.has_prop(oid, "\0is_error") || vm.heap.get_own_prop(oid, "\0stack_trace").is_some() {
+        let host_st = web_js.format_error_stack_host(vm, oid).trim()
+        if !host_st.is_empty() { return host_st }
+    }
+    let header = format_error_header(vm, oid, thrown)
+    let stack_opt: Option<str> = match read_own_str_prop(vm, oid, "stack") { .Some(st) => .Some(st), .None => read_own_str_prop(vm, oid, "\0stack_val") }
+    if stack_opt is .Some(st) && !st.is_empty() && st != header {
+        return if st.starts_with(header) { st } else { "$header\n$st" }
+    }
+    header
+}
+
+priv fn format_vm_error(e: web_js.Error) -> str {
+    match e {
+        .Syntax(s) => "SyntaxError: $s",
+        .Parse(pe) => pe.format(),
+        .Runtime(s) => if s.starts_with("Uncaught ") || s.contains("Error:") { s.clone() } else { "RuntimeError: $s" },
+        .FuelExhausted => "RangeError: script exceeded instruction budget",
+    }
+}
+
+priv fn drain_uncaught_microtask_errors(host_state: view std.sync.Mutex<ModuleHostState>) -> Vec<str> {
+    host_state.with { mut st => std.mem.replace(mut st.uncaught_microtask_errors, []) }
+}
+
+priv fn canonical_or_normalized(path: str) -> str needs { std.sys.Fs } {
+    (try std.sys.Fs.resolve(path)).ok() ?? std.path.normalize(path)
+}
+priv fn parent_dir(path: str) -> str {
+    let p = (try std.path.parent(path)).ok() ?? "."
+    if p.is_empty() { "." } else { p }
+}
+
+priv fn push_search_dir(mut state: ModuleHostState, dir: str) {
+    if dir.is_empty() { return }
+    let n = state.search_dirs.len()
+    if n > 0u64 && state.search_dirs[n - 1u64] == dir { return }
+    let kept: Vec<str> = Vec.with_capacity(n + 1u64)
+    for d in state.search_dirs { if d != dir { kept.push(d.clone()) } }
+    kept.push(dir.clone()); state.search_dirs = kept
+}
+
+priv fn try_file_with_ext(cand: str) -> Option<str> needs { std.sys.Fs } {
+    let cands: Vec<str> = [cand.clone()]
+    if !cand.ends_with(".mjs") && !cand.ends_with(".js") { cands.push("${cand}.mjs"); cands.push("${cand}.js") }
+    for path in cands {
+        if (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind == .File { return .Some(path.clone()) }
+    }
+    .None
+}
+
+priv fn resolve_module_specifier(specifier: str, search_dirs: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let raw = (try std.text.strip_prefix(specifier, "file://")).ok() ?? specifier.clone()
+    if raw.is_empty() { return .None }
+    if std.path.is_abs(raw) { return try_file_with_ext(std.path.normalize(raw)) }
+    let idx = search_dirs.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        if try_file_with_ext(std.path.normalize(std.path.join(search_dirs[idx], raw))) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+priv fn escape_js_string(s: str) -> str {
+    std.text.replace(std.text.replace(std.text.replace(std.text.replace(s, "\\", "\\\\"), "\"", "\\\""), "\n", "\\n"), "\r", "\\r")
+}
+
+priv fn format_module_namespace(vm: web_js.Vm, ns_oid: web_js.ObjId) -> str {
+    let keys = vm.heap.object_keys(ns_oid)
+    if keys.is_empty() { return "[Module {}]" }
+    keys.sort()
+    let parts: Vec<str> = Vec.with_capacity(keys.len())
+    for k in keys { parts.push("$k: ${vm.display(vm.heap.get_own_prop(ns_oid, k) ?? .Undefined)}") }
+    "[Module { ${std.text.join(parts, ", ")} }]"
+}
+
+priv layer CliHostLayer(
+    state: view std.sync.Mutex<ModuleHostState>, wasm_rt: view std.sync.Mutex<wasm_js.WasmRuntime>,
+): web_js.HostBridge needs { std.sys.Fs } {
+    fn call_host_native(mut _vm: web_js.Vm, _fid: web_js.FnId, native_id: u32, _r: web_js.Value, _a: Vec<web_js.Value>, _c: bool, _nt: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+        fail web_js.ExecError.VmError(web_js.Error.Runtime("unknown js_cli host native $native_id"))
+    }
+    // bandage-ignore-next-line code-duplication -- HostBridge layer must implement every no-op hook independently
+    fn host_get_member(mut _vm: web_js.Vm, _o: web_js.Value, _r: web_js.Value, _p: str, _ph: u8) -> Option<web_js.Value> fails { web_js.ExecError } { .None }
+    fn host_set_member(mut _vm: web_js.Vm, _o: web_js.Value, _r: web_js.Value, _p: str, _v: web_js.Value, _ph: u8) -> Option<bool> fails { web_js.ExecError } { .None }
+    fn host_delete_prop(mut _vm: web_js.Vm, _o: web_js.Value, _k: str) -> Option<bool> fails { web_js.ExecError } { .None }
+    fn host_has_prop(mut _vm: web_js.Vm, _t: web_js.Value, _l: web_js.Value, _k: str, _ph: u8) -> Option<bool> { .None }
+    fn host_enum_keys(mut _vm: web_js.Vm, _t: web_js.Value, _ek: str, _m: u8) -> Option<web_js.Value> { .None }
+    fn host_get_own_prop_desc(mut _vm: web_js.Vm, _o: web_js.ObjId, _k: str) -> Option<web_js.Value> { .None }
+    fn host_define_prop(mut _vm: web_js.Vm, _t: web_js.Value, _k: str, _d: web_js.Value, _ph: u8) -> () fails { web_js.ExecError } {}
+    fn host_get_proto(mut _vm: web_js.Vm, _v: web_js.Value) -> Option<web_js.Value> { .None }
+    fn host_set_proto(mut _vm: web_js.Vm, _v: web_js.Value, _p: web_js.Value) -> bool { false }
+    fn host_to_string_tag(mut _vm: web_js.Vm, _v: web_js.Value) -> Option<str> { .None }
+    fn host_iter_values(mut _vm: web_js.Vm, _v: web_js.Value) -> Option<Vec<web_js.Value>> { .None }
+    fn host_on_missing_global(mut _vm: web_js.Vm, _n: str) {}
+    fn host_lookup_global_fallback(mut _vm: web_js.Vm, _n: str) -> Option<web_js.Value> { .None }
+    fn host_on_array_mutated(mut _vm: web_js.Vm, _a: web_js.ArrId) {}
+
+    fn host_load_module(mut vm: web_js.Vm, specifier: str) -> Option<str> {
+        let dirs = state.with { st => st.search_dirs.clone() }
+        let found = resolve_module_specifier(specifier, dirs) ?? return .None
+        let canon = canonical_or_normalized(found)
+        let prior_spec: Option<str> = state.with { st => match st.canonical_to_spec.lookup(canon) { .Some(p) => .Some(p.clone()), .None => .None } }
+        if prior_spec is .Some(prev) && vm.modules.lookup(prev) is .Some(existing_oid) {
+            let esc = escape_js_string(prev)
+            return .Some(if vm.heap.get_own_prop(existing_oid, "default").is_some() {
+                "export * from \"$esc\";\nexport { default } from \"$esc\";\n"
+            } else { "export * from \"$esc\";\n" })
+        }
+        let body = (try std.sys.Fs.read_text(canon)).ok() ?? return .None
+        let dir = parent_dir(canon)
+        state.with { mut st => push_search_dir(mut st, dir); st.canonical_to_spec.insert(canon.clone(), specifier.clone()) }
+        .Some(body)
+    }
+
+    fn host_run_microtask(mut _vm: web_js.Vm, _k: u32, _p: u32) -> () fails { web_js.Error } {}
+    fn host_post_microtask_checkpoint(mut _vm: web_js.Vm) {}
+    fn host_report_uncaught_error(mut vm: web_js.Vm, _t: web_js.ObjId, thrown: web_js.Value) {
+        let msg = format_thrown_js_error(vm, thrown)
+        state.with { mut st => st.uncaught_microtask_errors.push(msg) }
+    }
+    fn host_drain_event_loop(mut vm: web_js.Vm) -> () fails { web_js.Error } {
+        provide { CliHostLayer(state, wasm_rt), wasm_js.LiveWasmBridge(wasm_rt) } {
+            provide { web_js.WasmHostBridge } { vm.drain_microtasks_with_host()? }
+        }
+    }
+    fn host_collect_gc_roots(_vm: web_js.Vm, mut _r: Vec<web_js.Value>) {}
+}
+
+priv fn eval_script_entry(
+    mut vm: web_js.Vm, host_state: view std.sync.Mutex<ModuleHostState>,
+    wasm_rt: view std.sync.Mutex<wasm_js.WasmRuntime>, source: str, source_name: str,
+) -> Result<web_js.Value, str> needs { std.sys.Fs } {
+    let cid = match try web_js.compile_source_named(source, source_name, mut vm.ast, mut vm.chunks, mut vm.heap) {
+        .Ok(c) => c, .Err(e) => return .Err(format_vm_error(e)),
+    }
+    let gle = vm.global_lex_env; let ge = vm.global_env
+    provide { CliHostLayer(host_state, wasm_rt), wasm_js.LiveWasmBridge(wasm_rt) } {
+        provide { web_js.WasmHostBridge } {
+            let val = match try web_js.run_chunk(mut vm, cid, gle, ge) {
+                .Ok(v) => v, .Err(.VmError(e)) => return .Err(format_vm_error(e)),
+                .Err(.JsThrow(t)) => return .Err(format_thrown_js_error(vm, t)),
+            }
+            if (try vm.drain_microtasks_with_host()) is .Err(e) { return .Err(format_vm_error(e)) }
+            .Ok(val)
+        }
+    }
+}
+
+priv fn eval_module_entry(
+    mut vm: web_js.Vm, host_state: view std.sync.Mutex<ModuleHostState>,
+    wasm_rt: view std.sync.Mutex<wasm_js.WasmRuntime>, specifier: str, source: str, base_dir: str,
+) -> Result<web_js.ObjId, str> needs { std.sys.Fs } {
+    let existing: Option<str> = host_state.with { st => match st.canonical_to_spec.lookup(specifier) { .Some(p) => .Some(p.clone()), .None => .None } }
+    if existing is .Some(prev) && vm.modules.lookup(prev) is .Some(oid) { return .Ok(oid) }
+    host_state.with { mut st =>
+        push_search_dir(mut st, base_dir)
+        if !specifier.starts_with("<") && !specifier.is_empty() { st.canonical_to_spec.insert(specifier.clone(), specifier.clone()) }
+    }
+    vm.register_module(specifier, source)
+    provide { CliHostLayer(host_state, wasm_rt), wasm_js.LiveWasmBridge(wasm_rt) } {
+        provide { web_js.WasmHostBridge } {
+            let ns = match try web_js.load_or_eval_module(mut vm, specifier) {
+                .Ok(oid) => oid, .Err(.VmError(e)) => return .Err(format_vm_error(e)),
+                .Err(.JsThrow(t)) => return .Err(format_thrown_js_error(vm, t)),
+            }
+            if (try vm.drain_microtasks_with_host()) is .Err(e) { return .Err(format_vm_error(e)) }
+            .Ok(ns)
+        }
+    }
+}

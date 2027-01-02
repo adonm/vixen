@@ -1,0 +1,307 @@
+namespace web_js
+
+// Single source of truth for JS frontend early-error rules & token lookahead
+// scanners shared by the eager parser (bc_parser_*) and the zero-AST lazy
+// preparser (bc_preparser). Keep this file allocation-free on the success path.
+
+@derive(Copy, Eq)
+pub struct LangCx {
+    pub strict: bool = false,
+    pub in_async: bool = false,
+    pub in_generator: bool = false,
+    pub in_static_block: bool = false,
+    pub in_field_init: bool = false,
+    pub allow_new_target: bool = false,
+    pub disallow_await: bool = false,
+    pub disallow_yield: bool = false,
+    pub no_in: bool = false,
+    pub body_has_strict: bool = false,
+    pub is_simple_params: bool = true,
+    pub is_arrow: bool = false,
+    pub is_method: bool = false,
+}
+
+@derive(Copy, Eq)
+pub enum OctalKind { Number, Str, Key }
+
+@derive(Copy, Eq)
+pub enum IdentRole { Ref, Label }
+
+@derive(Copy, Eq)
+pub struct BinPrecCx { pub had_escape: bool = false, pub no_in: bool = false }
+
+@derive(Copy, Eq)
+pub struct NullishMixCx { pub saw_nullish: bool = false, pub saw_logic: bool = false }
+
+@derive(Copy, Eq)
+pub struct ParenArrowScan { pub rparen_idx: u64, pub is_simple: bool }
+
+priv fn is_reserved_word(s: view str) -> bool {
+    match s {
+        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default" | "delete" | "do"
+        | "else" | "enum" | "export" | "extends" | "false" | "finally" | "for" | "function" | "if" | "import"
+        | "in" | "instanceof" | "new" | "null" | "return" | "super" | "switch" | "this" | "throw" | "true"
+        | "try" | "typeof" | "var" | "void" | "while" | "with" => true
+        _ => false
+    }
+}
+
+priv fn is_strict_reserved_word(s: view str) -> bool {
+    match s { "implements" | "interface" | "let" | "package" | "private" | "protected" | "public" | "static" | "yield" => true, _ => false }
+}
+
+priv fn check_binding_ident(cx: LangCx, name: view str, is_lexical: bool) -> Option<ParseError> {
+    if is_reserved_word(name) { return .Some(ParseError.syntax(.None, "Unexpected reserved word `$name`")) }
+    if is_lexical && name == "let" { return .Some(ParseError.syntax(.None, "`let` is disallowed as a lexically bound name")) }
+    if cx.strict {
+        if is_strict_reserved_word(name) { return .Some(ParseError.syntax(.None, "Unexpected strict mode reserved word `$name`")) }
+        if name == "eval" || name == "arguments" { return .Some(ParseError.syntax(.None, "Unexpected `$name` in strict mode")) }
+    }
+    if (cx.in_async || cx.in_static_block) && name == "await" {
+        return .Some(ParseError.syntax(.None, "`await` cannot be used as an identifier in an async function"))
+    }
+    if cx.in_generator && name == "yield" {
+        return .Some(ParseError.syntax(.None, "`yield` cannot be used as an identifier in a generator function"))
+    }
+    .None
+}
+
+priv fn check_ident_ref(cx: LangCx, name: view str, had_escape: bool, role: IdentRole) -> Option<ParseError> {
+    let is_label = role == .Label
+    if !is_label && name == "this" && !had_escape { return .None }
+    if is_reserved_word(name) {
+        let suffix = if is_label { " as label" } else { "" }
+        return .Some(ParseError.syntax(.None, "Unexpected reserved word `$name`$suffix"))
+    }
+    if cx.strict && is_strict_reserved_word(name) {
+        let suffix = if is_label { " as label" } else { "" }
+        return .Some(ParseError.syntax(.None, "Unexpected strict mode reserved word `$name`$suffix"))
+    }
+    if !is_label && name == "arguments" {
+        if cx.in_static_block { return .Some(ParseError.syntax(.None, "'arguments' is not allowed in class static initialization block")) }
+        if cx.in_field_init { return .Some(ParseError.syntax(.None, "'arguments' is not allowed in class field initializer")) }
+    }
+    if name == "await" {
+        if (cx.in_async || cx.in_static_block) && is_label {
+            return .Some(ParseError.syntax(.None, "`await` cannot be used as a label in an async function"))
+        }
+        if cx.in_async || cx.in_static_block || cx.disallow_await {
+            return .Some(ParseError.syntax(.None, "`await` cannot be used as an identifier in an async function"))
+        }
+    }
+    if cx.in_generator && name == "yield" {
+        return .Some(ParseError.syntax(.None, "`yield` cannot be used as an identifier in a generator function"))
+    }
+    .None
+}
+
+priv fn check_lhs_strict(cx: LangCx, name: view str) -> Option<ParseError> {
+    if cx.strict && (name == "eval" || name == "arguments") {
+        return .Some(ParseError.syntax(.None, "Assigning to `$name` in strict mode"))
+    }
+    .None
+}
+
+priv fn check_fn_params(cx: LangCx, names: Vec<str>) -> Option<ParseError> {
+    if cx.body_has_strict && !cx.is_simple_params {
+        return .Some(ParseError.syntax(.None, "Illegal 'use strict' directive in function with non-simple parameter list"))
+    }
+    let forbid_dups = cx.strict || cx.is_arrow || cx.is_method || !cx.is_simple_params
+    let seen: Vec<str> = []
+    for nm in names {
+        if check_binding_ident(cx, nm, false) is .Some(e) { return .Some(e) }
+        if forbid_dups {
+            if seen.contains(nm) { return .Some(ParseError.syntax(.None, "Duplicate parameter name `$nm`")) }
+            seen.push(nm.clone())
+        }
+    }
+    .None
+}
+
+priv fn check_nullish_mix(tok: Token, mix: NullishMixCx) -> Option<ParseError> {
+    let mixed = match tok {
+        .QuestionQuestion => mix.saw_logic,
+        .AndAnd | .OrOr => mix.saw_nullish,
+        _ => false,
+    }
+    if mixed { .Some(ParseError.syntax(.None, "Cannot mix '??' with '&&' or '||'")) } else { .None }
+}
+
+priv fn check_octal_strict(cx: LangCx, has_legacy_octal: bool, kind: OctalKind) -> Option<ParseError> {
+    if !cx.strict || !has_legacy_octal { return .None }
+    let msg = match kind {
+        .Number => "Octal literals are not allowed in strict mode",
+        .Str => "Octal escape sequences are not allowed in strict mode",
+        .Key => "Octal literals or escapes are not allowed in strict mode",
+    }
+    .Some(ParseError.syntax(.None, msg))
+}
+
+priv fn check_delete_strict(cx: LangCx, name: view str) -> Option<ParseError> {
+    if name.starts_with("#") { return .Some(ParseError.syntax(.None, "Private fields can not be deleted")) }
+    if cx.strict && name != "this" {
+        return .Some(ParseError.syntax(.None, "Delete of an unqualified identifier in strict mode"))
+    }
+    .None
+}
+
+// --- Token lookahead helpers ---
+
+priv fn tok_kw_at(tokens: [Tok], idx: u64, end_pos: u64, kw: view str) -> bool {
+    idx < end_pos && idx < tokens.len() && !tokens[idx].had_escape && tokens[idx].kind is .Ident(s) && s == kw
+}
+
+priv fn tok_is_at(tokens: [Tok], idx: u64, end_pos: u64, wanted: Token) -> bool {
+    idx < end_pos && idx < tokens.len() && tokens[idx].kind == wanted
+}
+
+priv fn tok_line_at(tokens: [Tok], idx: u64, end_pos: u64) -> u32 {
+    if idx < end_pos && idx < tokens.len() { tokens[idx].line } else { 0u32 }
+}
+
+priv fn tok_end_line_val(t: Tok) -> u32 { if t.end_line != 0u32 { t.end_line } else { t.line } }
+
+priv fn is_let_decl_start(tokens: [Tok], pos: u64, end_pos: u64) -> bool {
+    if !tok_kw_at(tokens, pos, end_pos, "let") || pos + 1u64 >= end_pos { return false }
+    match tokens[pos + 1u64].kind {
+        .LBrace | .LBracket => true,
+        .Ident(nm) => !is_reserved_word(nm) || tokens[pos + 1u64].had_escape,
+        _ => false,
+    }
+}
+
+priv fn is_let_decl_start_in_single_stmt(tokens: [Tok], pos: u64, end_pos: u64, strict: bool) -> bool {
+    if !tok_kw_at(tokens, pos, end_pos, "let") || pos + 1u64 >= end_pos { return false }
+    let same_line = strict || tokens[pos + 1u64].line == tokens[pos].line
+    match tokens[pos + 1u64].kind {
+        .LBracket => true,
+        .LBrace => same_line,
+        .Ident(nm) => same_line && (!is_reserved_word(nm) || tokens[pos + 1u64].had_escape),
+        _ => false,
+    }
+}
+
+priv fn is_using_decl_start(tokens: [Tok], pos: u64, end_pos: u64) -> bool {
+    if !tok_kw_at(tokens, pos, end_pos, "using") || pos + 1u64 >= end_pos { return false }
+    if tokens[pos].line != tokens[pos + 1u64].line { return false }
+    let .Ident(nm) = tokens[pos + 1u64].kind else { return false }
+    let had1 = tokens[pos + 1u64].had_escape
+    if is_reserved_word(nm) && !had1 { return false }
+    if nm == "of" && !had1 {
+        if pos + 2u64 >= end_pos { return false }
+        let t2 = tokens[pos + 2u64].kind.clone()
+        if t2 != .Assign && t2 != .Ident("of") { return false }
+    }
+    true
+}
+
+priv fn is_await_using_decl_start(tokens: [Tok], pos: u64, end_pos: u64) -> bool {
+    if !tok_kw_at(tokens, pos, end_pos, "await") || pos + 2u64 >= end_pos { return false }
+    if tokens[pos].line != tokens[pos + 1u64].line { return false }
+    if !tok_kw_at(tokens, pos + 1u64, end_pos, "using") { return false }
+    if tokens[pos + 1u64].line != tokens[pos + 2u64].line { return false }
+    match tokens[pos + 2u64].kind {
+        .Ident(nm) => !is_reserved_word(nm) || tokens[pos + 2u64].had_escape,
+        _ => false,
+    }
+}
+
+priv fn is_using_or_await_using_start(tokens: [Tok], pos: u64, end_pos: u64) -> bool {
+    is_using_decl_start(tokens, pos, end_pos) || is_await_using_decl_start(tokens, pos, end_pos)
+}
+
+priv fn scan_paren_arrow(tokens: [Tok], start: u64, end_pos: u64) -> Option<ParenArrowScan> {
+    if start >= end_pos || start >= tokens.len() || tokens[start].kind != .LParen { return .None }
+    let depth: u32 = 1u32
+    let i = start + 1u64
+    let is_simple = true
+    let rp_idx = 0u64
+    let found = false
+    while i < end_pos && i < tokens.len() && depth > 0u32 {
+        match tokens[i].kind {
+            .LParen => { depth += 1u32; is_simple = false }
+            .LBracket | .LBrace => { depth += 1u32; is_simple = false }
+            .RParen => {
+                depth -= 1u32
+                if depth == 0u32 { rp_idx = i; found = true; break }
+            }
+            .RBracket | .RBrace => {
+                depth -= 1u32
+                if depth == 0u32 { return .None }
+            }
+            .Ident(_) => if tokens[i].had_escape { is_simple = false }
+            .Comma | .DotDotDot => {}
+            _ => is_simple = false,
+        }
+        i += 1u64
+    }
+    if !found || rp_idx + 1u64 >= end_pos || rp_idx + 1u64 >= tokens.len() { return .None }
+    let rp_line = tok_end_line_val(tokens[rp_idx])
+    if tokens[rp_idx + 1u64].kind == .Arrow && tokens[rp_idx + 1u64].line == rp_line {
+        .Some(ParenArrowScan { rparen_idx: rp_idx, is_simple })
+    } else { .None }
+}
+
+priv fn is_arrow_disallowed_ident(cx: LangCx, s: view str) -> bool {
+    match s {
+        "true" | "false" | "null" | "undefined" | "function" | "typeof" | "new" | "class" | "return" | "throw" | "void" | "delete" => true
+        "await" => cx.in_async || cx.in_static_block
+        "yield" => cx.in_generator || cx.strict
+        _ => false,
+    }
+}
+
+priv fn check_single_stmt_decl(tokens: [Tok], pos: u64, end_pos: u64, cx: LangCx, allow_sloppy_fn: bool, ctx: view str) -> Option<ParseError> {
+    if tok_kw_at(tokens, pos, end_pos, "const") || tok_kw_at(tokens, pos, end_pos, "class")
+        || is_let_decl_start_in_single_stmt(tokens, pos, end_pos, cx.strict)
+        || is_using_decl_start(tokens, pos, end_pos) || is_await_using_decl_start(tokens, pos, end_pos) {
+        return .Some(ParseError.syntax(.None, "Lexical declaration cannot appear in $ctx"))
+    }
+    if tok_kw_at(tokens, pos, end_pos, "async") && tok_kw_at(tokens, pos + 1u64, end_pos, "function")
+        && tok_line_at(tokens, pos, end_pos) == tok_line_at(tokens, pos + 1u64, end_pos) {
+        return .Some(ParseError.syntax(.None, "Async function declaration cannot appear in $ctx"))
+    }
+    if tok_kw_at(tokens, pos, end_pos, "function") {
+        if tok_is_at(tokens, pos + 1u64, end_pos, .Star) {
+            return .Some(ParseError.syntax(.None, "Generator declaration cannot appear in $ctx"))
+        }
+        if !allow_sloppy_fn || cx.strict {
+            return .Some(ParseError.syntax(.None, "Function declaration cannot appear in $ctx"))
+        }
+    }
+    .None
+}
+
+priv fn assign_op_of(tok: Token) -> Option<AssignOp> {
+    match tok {
+        .Assign => .Some(.Set), .PlusEq => .Some(.Add), .MinusEq => .Some(.Sub), .StarEq => .Some(.Mul), .SlashEq => .Some(.Div),
+        .PercentEq => .Some(.Rem), .StarStarEq => .Some(.Pow), .AmpEq => .Some(.BitAnd), .PipeEq => .Some(.BitOr), .CaretEq => .Some(.BitXor),
+        .LtLtEq => .Some(.Shl), .GtGtEq => .Some(.Shr), .GtGtGtEq => .Some(.Ushr), .AndAndEq => .Some(.And), .OrOrEq => .Some(.Or), .QuestionQuestionEq => .Some(.Nullish),
+        _ => .None,
+    }
+}
+
+priv fn check_bin_prec(tok: Token, bcx: BinPrecCx) -> u8 {
+    match tok {
+        .Pipe => 4u8, .Caret => 5u8, .Amp => 6u8,
+        .EqEq | .BangEq | .EqEqEq | .BangEqEq => 7u8,
+        .Lt | .Le | .Gt | .Ge => 8u8,
+        .Ident(kw) => if !bcx.had_escape && (kw == "instanceof" || (!bcx.no_in && kw == "in")) { 8u8 } else { 0u8 },
+        .LtLt | .GtGt | .GtGtGt => 9u8,
+        .Plus | .Minus => 10u8,
+        .Star | .Slash | .Percent => 11u8,
+        _ => 0u8,
+    }
+}
+
+priv fn is_unary_start_tok(tok: Token, had_escape: bool, cx: LangCx) -> bool {
+    match tok {
+        .Minus | .Plus | .Bang | .Tilde => true,
+        .Ident(kw) => !had_escape && (kw == "typeof" || kw == "void" || kw == "delete" || (cx.in_async && kw == "await")),
+        _ => false,
+    }
+}
+
+priv fn is_yield_terminator_tok(tok: Token) -> bool {
+    match tok { .Semi | .RBrace | .RParen | .RBracket | .Comma | .Colon | .Eof | .TplMid { .. } | .TplTail { .. } => true, _ => false }
+}

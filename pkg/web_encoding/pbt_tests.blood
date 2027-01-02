@@ -1,0 +1,627 @@
+namespace web_encoding
+
+// ---------------------------------------------------------------------------
+// Helpers for streaming outcome comparison
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct Outcome {
+    ok: bool
+    err: str
+    text: str
+    pending: Vec<u8>
+    bom: bool
+    cursor: Iso2022JpCursor
+}
+
+priv fn decode_error_text(e: DecodeError) -> str {
+    match e {
+        .Fatal(msg) => msg.clone()
+    }
+}
+
+priv fn error_outcome(e: DecodeError) -> Outcome {
+    Outcome {
+        ok: false, err: decode_error_text(e), text: "", pending: [], bom: false,
+        cursor: Iso2022JpCursor.initial(),
+    }
+}
+
+priv fn outcomes_match(a: Outcome, b: Outcome) -> bool {
+    if !a.ok || !b.ok { return !a.ok && !b.ok && a.err == b.err }
+    a.text == b.text && a.pending == b.pending && a.bom == b.bom && a.cursor == b.cursor
+}
+
+priv fn run_oneshot(enc: str, bytes: Vec<u8>, fatal: bool, ignore_bom: bool, stream: bool) -> Outcome {
+    let pending: Vec<u8> = []
+    let opts = StreamOptions { fatal, stream, ignore_bom, bom_seen: false }
+    if enc == "iso-2022-jp" {
+        let cursor = Iso2022JpCursor.initial()
+        let text = try { decode_iso_2022_jp_stream(mut cursor, bytes, opts)? } catch { e => return error_outcome(e) }
+        return Outcome { ok: true, err: "", text, pending: [], bom: false, cursor }
+    }
+    let pair = try { decode_stream(enc, bytes, opts, mut pending)? } catch { e => return error_outcome(e) }
+    let (text, bom) = pair
+    Outcome { ok: true, err: "", text, pending, bom, cursor: Iso2022JpCursor.initial() }
+}
+
+priv fn split_chunks(bytes: Vec<u8>, sizes: Vec<u64>) -> Vec<Vec<u8>> {
+    let chunks: Vec<Vec<u8>> = []
+    let pos: u64 = 0u64
+    let n = bytes.len()
+    for sz in sizes {
+        if pos >= n { break }
+        let take = if sz > n - pos { n - pos } else { sz }
+        let c: Vec<u8> = Vec.with_capacity(take)
+        for k in 0..take { c.push(bytes[pos + k]) }
+        chunks.push(move c)
+        pos += take
+    }
+    if pos < n {
+        let c: Vec<u8> = Vec.with_capacity(n - pos)
+        for k in pos..n { c.push(bytes[k]) }
+        chunks.push(move c)
+    }
+    chunks
+}
+
+priv fn run_chunks(
+    enc: str, bytes: Vec<u8>, sizes: Vec<u64>, fatal: bool, ignore_bom: bool, final_flush: bool,
+) -> Outcome {
+    let chunks = split_chunks(bytes, sizes)
+    if enc == "iso-2022-jp" {
+        let cursor = Iso2022JpCursor.initial()
+        let text = ""
+        for chunk in chunks {
+            let opts = StreamOptions { fatal, stream: true, ignore_bom, bom_seen: false }
+            let t = try { decode_iso_2022_jp_stream(mut cursor, chunk, opts)? } catch { e => return error_outcome(e) }
+            text.push(t)
+        }
+        if final_flush {
+            let opts = StreamOptions { fatal, stream: false, ignore_bom, bom_seen: false }
+            let t = try { decode_iso_2022_jp_stream(mut cursor, [], opts)? } catch { e => return error_outcome(e) }
+            text.push(t)
+        }
+        return Outcome { ok: true, err: "", text, pending: [], bom: false, cursor }
+    }
+    let pending: Vec<u8> = []
+    let text = ""
+    let bom_seen = false
+    for chunk in chunks {
+        let input: Vec<u8> = Vec.with_capacity(pending.len() + chunk.len())
+        input.push_bytes(pending.view_of())
+        input.push_bytes(chunk.view_of())
+        pending.clear()
+        let opts = StreamOptions { fatal, stream: true, ignore_bom, bom_seen }
+        let pair = try { decode_stream(enc, input, opts, mut pending)? } catch { e => return error_outcome(e) }
+        let (t, nb) = pair
+        text.push(t)
+        bom_seen = nb
+    }
+    if final_flush {
+        let input: Vec<u8> = Vec.with_capacity(pending.len())
+        input.push_bytes(pending.view_of())
+        pending.clear()
+        let opts = StreamOptions { fatal, stream: false, ignore_bom, bom_seen }
+        let pair = try { decode_stream(enc, input, opts, mut pending)? } catch { e => return error_outcome(e) }
+        let (t, nb) = pair
+        text.push(t)
+        bom_seen = nb
+    }
+    Outcome { ok: true, err: "", text, pending, bom: bom_seen, cursor: Iso2022JpCursor.initial() }
+}
+
+// ---------------------------------------------------------------------------
+// Input generators
+// ---------------------------------------------------------------------------
+
+priv fn encoding_choice(k: u64) -> str {
+    match k % 10u64 {
+        0u64 => "utf-8"
+        1u64 => "utf-16le"
+        2u64 => "utf-16be"
+        3u64 => "windows-1252"
+        4u64 => "x-user-defined"
+        5u64 => "big5"
+        6u64 => "shift_jis"
+        7u64 => "iso-2022-jp"
+        8u64 => "gb18030"
+        _ => "gbk"
+    }
+}
+
+priv fn gen_encoding_input(mut t: std.Tape, enc: str) -> Vec<u8> {
+    if t.pick(3u64) == 0u64 { return t.bytes(128u64) }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    if t.bool() { out.push_str("prefix-") }
+    if enc == "utf-8" {
+        if t.bool() { out.push_bytes([0xEFu8, 0xBBu8, 0xBFu8]) }
+        out.push_str("héllo-😀-")
+    } else if enc == "utf-16le" {
+        if t.bool() { out.push_bytes([0xFFu8, 0xFEu8]) }
+        out.push_u16_le(0x0041u16)
+        out.push_u16_le(0x20ACu16)
+        out.push_u16_le(0xD83Du16)
+        out.push_u16_le(0xDE00u16)
+    } else if enc == "utf-16be" {
+        if t.bool() { out.push_bytes([0xFEu8, 0xFFu8]) }
+        out.push_u16_be(0x0042u16)
+        out.push_u16_be(0x20ACu16)
+        out.push_u16_be(0xD83Du16)
+        out.push_u16_be(0xDE00u16)
+    } else if enc == "windows-1252" || enc == "x-user-defined" {
+        out.push_bytes([0x41u8, 0x80u8, 0x93u8, 0xE9u8, 0x9Fu8, 0x7Fu8])
+    } else if enc == "big5" {
+        out.push_bytes([0x41u8, 0xA1u8, 0x40u8, 0x81u8, 0x41u8, 0xFEu8, 0xA1u8])
+    } else if enc == "shift_jis" {
+        out.push_bytes([0x41u8, 0xA1u8, 0x82u8, 0xA0u8, 0x90u8, 0x85u8, 0x82u8])
+    } else if enc == "iso-2022-jp" {
+        out.push_bytes([0x41u8, 0x1Bu8, 0x28u8, 0x4Au8, 0x5Cu8, 0x7Eu8, 0x1Bu8, 0x24u8, 0x42u8, 0x24u8, 0x33u8, 0x1Bu8, 0x28u8, 0x42u8, 0x42u8])
+    } else {
+        out.push_bytes([0x80u8, 0x81u8, 0x40u8, 0x81u8, 0x30u8, 0x81u8, 0x30u8, 0x82u8, 0x31u8, 0x83u8])
+    }
+    if t.bool() {
+        let extra = t.uint_span(0u64, 5u64)
+        for _ in 0..extra { out.push_byte(t.uint_span(0u64, 255u64).to_u8()) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn gen_chunk_sizes(mut t: std.Tape, n: u64) -> Vec<u64> {
+    let count = t.uint_span(1u64, 7u64)
+    let sizes: Vec<u64> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let hi = if n > 4u64 { n } else { 4u64 }
+        let sz = if t.pick(3u64) == 0u64 { t.uint_span(0u64, 3u64) } else { t.uint_span(0u64, hi) }
+        sizes.push(sz)
+    }
+    sizes
+}
+
+priv fn pending_carry_probe(mut t: std.Tape, drop_pending: bool) -> bool {
+    let bytes = std.bytes.of_str("aé😀z")
+    let cut = t.uint_span(1u64, bytes.len() - 1u64)
+    let first: Vec<u8> = Vec.with_capacity(cut)
+    for i in 0..cut { first.push(bytes[i]) }
+    let second: Vec<u8> = Vec.with_capacity(bytes.len() - cut)
+    for i in cut..bytes.len() { second.push(bytes[i]) }
+    let pending: Vec<u8> = []
+    let opts1 = StreamOptions { fatal: false, stream: true, ignore_bom: false, bom_seen: false }
+    let (text1, bom1) = try { decode_stream("utf-8", first, opts1, mut pending)? } catch { e => { let _ = std.text.show(e); return false } }
+    let next: Vec<u8> = Vec.with_capacity(pending.len() + second.len())
+    if !drop_pending { next.push_bytes(pending.view_of()) }
+    next.push_bytes(second.view_of())
+    let pending2: Vec<u8> = []
+    let opts2 = StreamOptions { fatal: false, stream: false, ignore_bom: false, bom_seen: bom1 }
+    let (text2, _) = try { decode_stream("utf-8", next, opts2, mut pending2)? } catch { e => { let _ = std.text.show(e); return false } }
+    let out = text1
+    out.push(text2)
+    out == "aé😀z"
+}
+
+@tag("pbt")
+test "seeded property: streaming decoders chunk-split parity and fatal error parity" (seed: u64) {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "stream_ok")
+    rt.expect(.Sometimes, "stream_fatal")
+    rt.expect(.Sometimes, "pending_bytes")
+    rt.expect(.Sometimes, "iso2022_cursor_noninitial")
+    rt.expect(.Sometimes, "chunked_final")
+
+    let ok_basic = run_oneshot("utf-8", std.bytes.of_str("hello"), false, false, true)
+    assert ok_basic.ok && ok_basic.text == "hello"
+    rt.sometimes("stream_ok", true)
+    let bad_basic = run_oneshot("utf-8", [0xFFu8], true, false, true)
+    assert !bad_basic.ok && !bad_basic.err.is_empty()
+    rt.sometimes("stream_fatal", true)
+    let pend_basic = run_oneshot("utf-8", [0xC3u8], false, false, true)
+    assert pend_basic.ok && pend_basic.pending == [0xC3u8]
+    rt.sometimes("pending_bytes", true)
+    let iso_basic = run_oneshot("iso-2022-jp", [0x1Bu8, 0x24u8], false, false, true)
+    assert iso_basic.ok && iso_basic.cursor != Iso2022JpCursor.initial()
+    rt.sometimes("iso2022_cursor_noninitial", true)
+    let fin_basic = run_chunks("utf-8", std.bytes.of_str("hi"), [1u64, 1u64], false, false, true)
+    assert fin_basic.ok && fin_basic.text == "hi" && fin_basic.pending.is_empty()
+    rt.sometimes("chunked_final", true)
+
+    verify.property(verify.TrialOptions { name: "web_encoding_chunk_parity", seed, trials: 160u64, shrink_replays: 256u64 }, { mut t =>
+        let enc = encoding_choice(t.uint_span(0u64, 9u64))
+        let bytes = gen_encoding_input(mut t, enc)
+        let sizes = gen_chunk_sizes(mut t, bytes.len())
+        let fatal = t.bool()
+        let ignore_bom = t.bool()
+
+        let one_s = run_oneshot(enc, bytes, fatal, ignore_bom, true)
+        let split_s = run_chunks(enc, bytes, sizes, fatal, ignore_bom, false)
+        if !outcomes_match(one_s, split_s) { return false }
+        if one_s.ok { rt.sometimes("stream_ok", true) } else { rt.sometimes("stream_fatal", true) }
+        if one_s.pending.len() > 0u64 { rt.sometimes("pending_bytes", true) }
+        if enc == "iso-2022-jp" && one_s.cursor != Iso2022JpCursor.initial() {
+            rt.sometimes("iso2022_cursor_noninitial", true)
+        }
+
+        let one_f = run_oneshot(enc, bytes, fatal, ignore_bom, false)
+        let split_f = run_chunks(enc, bytes, sizes, fatal, ignore_bom, true)
+        if !outcomes_match(one_f, split_f) { return false }
+        if split_f.ok && split_f.pending.is_empty() { rt.sometimes("chunked_final", true) }
+        true
+    })
+    rt.assert_all()
+
+    verify.check(name: "web_encoding_pending_control", seed: 1u64, trials: 16u64) { mut t =>
+        pending_carry_probe(mut t, false)
+    }.assert_ok()
+    let mutant_proof = verify.check(name: "web_encoding_pending_mutant", seed: 1u64, trials: 16u64, shrink_replays: 32u64) { mut t =>
+        pending_carry_probe(mut t, true)
+    }
+    verify.assert_all_break([verify.breaks("skip_pending_bytes", mutant_proof, .{})])
+}
+
+// ---------------------------------------------------------------------------
+// Arbitrary bytes across every supported encoding label
+// ---------------------------------------------------------------------------
+
+priv fn all_encodings() -> Vec<str> {
+    let xs: Vec<str> = [
+        "utf-8", "ibm866", "iso-8859-2", "iso-8859-3", "iso-8859-4", "iso-8859-5",
+        "iso-8859-6", "iso-8859-7", "iso-8859-8", "iso-8859-8-i", "iso-8859-10",
+        "iso-8859-13", "iso-8859-14", "iso-8859-15", "iso-8859-16", "koi8-r", "koi8-u",
+        "macintosh", "windows-874", "windows-1250", "windows-1251", "windows-1252",
+        "windows-1253", "windows-1254", "windows-1255", "windows-1256", "windows-1257",
+        "windows-1258", "x-mac-cyrillic", "gbk", "gb18030", "big5", "euc-jp",
+        "iso-2022-jp", "shift_jis", "euc-kr", "utf-16be", "utf-16le", "x-user-defined",
+        "replacement",
+    ]
+    xs
+}
+
+@tag("pbt")
+test "seeded property: arbitrary bytes across all encoding labels never trap" (seed: u64) {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "ok_utf8")
+    rt.expect(.Sometimes, "fatal_structured")
+    rt.expect(.Sometimes, "replacement")
+    rt.expect(.Sometimes, "resolved_all")
+
+    let labels = all_encodings()
+    for id in labels.clone() {
+        if id == "replacement" {
+            assert resolve_whatwg_encoding_label_all("hz-gb-2312") == .Some("replacement")
+        } else {
+            assert resolve_whatwg_encoding_label_all(id) == .Some(id.clone())
+        }
+    }
+    rt.sometimes("resolved_all", true)
+
+    let basic_pend: Vec<u8> = []
+    let basic = try { decode_stream("utf-8", std.bytes.of_str("abc"), StreamOptions.default(), mut basic_pend)? } catch { e => { let _ = std.text.show(e); ("", false) } }
+    assert basic.0 == "abc" && std.bytes.is_valid_utf8(basic.0)
+    rt.sometimes("ok_utf8", true)
+    let fatal_bad = run_oneshot("utf-8", [0xFFu8], true, false, false)
+    assert !fatal_bad.ok && !fatal_bad.err.is_empty()
+    rt.sometimes("fatal_structured", true)
+    let rep_pend: Vec<u8> = []
+    let rep = try { decode_stream("replacement", std.bytes.of_str("x"), StreamOptions.default(), mut rep_pend)? } catch { e => { let _ = std.text.show(e); ("", false) } }
+    assert rep.0 == "�" && std.bytes.is_valid_utf8(rep.0)
+    rt.sometimes("replacement", true)
+
+    verify.property(verify.TrialOptions { name: "web_encoding_all_labels_bytes", seed, trials: 180u64, shrink_replays: 256u64 }, { mut t =>
+        let id = labels[t.uint_span(0u64, labels.len() - 1u64)].clone()
+        let bytes = t.bytes(256u64)
+        let pending: Vec<u8> = []
+        let pair = try {
+            decode_stream(id, bytes, StreamOptions.default(), mut pending)?
+        } catch { e => { let _ = decode_error_text(e); return false } }
+        let (txt, _bom) = pair
+        if !std.bytes.is_valid_utf8(txt) || !pending.is_empty() { return false }
+        rt.sometimes("ok_utf8", true)
+        if id == "replacement" && !bytes.is_empty() {
+            if txt != "�" { return false }
+            rt.sometimes("replacement", true)
+        }
+
+        let p2: Vec<u8> = []
+        let fatal_opts = StreamOptions { fatal: true, stream: false, ignore_bom: false, bom_seen: false }
+        match try decode_stream(id, bytes, fatal_opts, mut p2) {
+            .Ok(pair2) => {
+                let (txt2, _) = pair2
+                std.bytes.is_valid_utf8(txt2) && p2.is_empty()
+            }
+            .Err(e) => {
+                let msg = decode_error_text(e)
+                if msg.is_empty() { return false }
+                rt.sometimes("fatal_structured", true)
+                true
+            }
+        }
+    })
+    rt.assert_all()
+}
+
+// ---------------------------------------------------------------------------
+// URL query encoders over supported code points
+// ---------------------------------------------------------------------------
+
+priv fn hex_val(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') }
+    else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10u8) }
+    else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10u8) }
+    else { .None }
+}
+
+/// Invert the encoder's byte-wise percent output: a triplet is consumed only when it is exactly
+/// the canonical output for that byte; otherwise the character is a raw encoded byte.
+priv fn decode_encoder_output(s: str, special: bool) -> Option<Vec<u8>> {
+    let bs: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(bs.len())
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let consumed = false
+        if bs[i] == '%' && i + 2u64 < bs.len() {
+            let hi_opt = hex_val(bs[i + 1u64])
+            let lo_opt = hex_val(bs[i + 2u64])
+            if hi_opt is .Some(hi) {
+                if lo_opt is .Some(lo) {
+                    let b = (hi * 16u8) | lo
+                    let canon = url_query_percent_encode_byte(b, special)
+                    if canon.len() == 3u64 && canon.byte(0) == bs[i]
+                        && canon.byte(1) == bs[i + 1u64] && canon.byte(2) == bs[i + 2u64]
+                    {
+                        out.push(b)
+                        i += 3u64
+                        consumed = true
+                    }
+                }
+            }
+        }
+        if !consumed {
+            if bs[i] >= 0x80u8 { return .None }
+            out.push(bs[i])
+            i += 1u64
+        }
+    }
+    .Some(out)
+}
+
+priv fn ascii_only(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs { if b >= 0x80u8 { return false } }
+    true
+}
+
+priv fn cps_to_str(cps: Vec<u32>) -> str {
+    let out = ""
+    for cp in cps { out.push(std.text.from_scalar(cp)) }
+    out
+}
+
+priv fn gb18030_cps() -> Vec<u32> {
+    let xs: Vec<u32> = [
+        0x4E02u32, 0x4E8Au32, 0x4FA2u32, 0xE4C6u32, 0xFF5Eu32, 0x2026u32, 0x20ACu32,
+        0x3000u32, 0xFE10u32, 0x1E3Fu32, 0x303Eu32, 0x2FF0u32, 0xFA0Cu32, 0x2E81u32,
+        0x0080u32, 0x00A5u32, 0x00A9u32, 0x0102u32, 0x0145u32, 0x2011u32, 0x20ADu32,
+        0x10000u32,
+    ]
+    xs
+}
+
+priv fn big5_pair(cp: u32) -> Option<(u8, u8)> {
+    if cp == 0x3000u32 { .Some((0xA1u8, 0x40u8)) }
+    else if cp == 0x20ACu32 { .Some((0xA3u8, 0xE1u8)) }
+    else if cp == 0x4E00u32 { .Some((0xA4u8, 0x40u8)) }
+    else if cp == 0x27607u32 { .Some((0xC8u8, 0xA4u8)) }
+    else if cp == 0xFFE2u32 { .Some((0xC8u8, 0xCDu8)) }
+    else if cp == 0x203B5u32 { .Some((0xFDu8, 0x6Au8)) }
+    else if cp == 0x2550u32 { .Some((0xF9u8, 0xF9u8)) }
+    else if cp == 0x79D4u32 { .Some((0xFEu8, 0xFEu8)) }
+    else { .None }
+}
+
+priv fn iso2022_cps() -> Vec<u32> {
+    let xs: Vec<u32> = [0x41u32, 0x5Cu32, 0x7Eu32, 0x20u32, 0x22u32, 0x27u32, 0x25u32, 0x00A5u32, 0x203Eu32, 0x4F69u32]
+    xs
+}
+
+@tag("pbt")
+test "seeded property: URL query encoders over supported code points" (seed: u64) {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "gb18030")
+    rt.expect(.Sometimes, "gbk")
+    rt.expect(.Sometimes, "big5")
+    rt.expect(.Sometimes, "iso2022")
+    rt.expect(.Sometimes, "numeric_ref")
+    rt.expect(.Sometimes, "codepoints_none")
+
+    assert url_encode_query_gb18030([0x4E02u32], true) == "%81@"
+    assert url_encode_query_gbk([0x0080u32], true) == "%26%23128%3B"
+    assert url_encode_query_big5([0x4E00u32], true) == "%A4@"
+    assert url_encode_query_iso2022([0x00A5u32, 0x41u32], true) == "%1B(J\\A%1B(B"
+    assert url_encode_query_codepoints([0x41u32], "utf-8", true) == .None
+    rt.sometimes("gb18030", true)
+    rt.sometimes("gbk", true)
+    rt.sometimes("big5", true)
+    rt.sometimes("iso2022", true)
+    rt.sometimes("numeric_ref", true)
+    rt.sometimes("codepoints_none", true)
+
+    let gb_cps = gb18030_cps()
+    let iso_cps = iso2022_cps()
+    let big5_cps: Vec<u32> = [0x3000u32, 0x20ACu32, 0x4E00u32, 0x27607u32, 0xFFE2u32, 0x203B5u32, 0x2550u32, 0x79D4u32]
+
+    verify.property(verify.TrialOptions { name: "web_encoding_query_encoders", seed, trials: 180u64, shrink_replays: 256u64 }, { mut t =>
+        let enc = t.pick(4u64)
+        let special = t.bool()
+        if enc == 0u64 {
+            rt.sometimes("gb18030", true)
+            let cp = gb_cps[t.uint_span(0u64, gb_cps.len() - 1u64)]
+            if t.pick(12u64) == 0u64 {
+                let sentinel = 0xE5E5u32
+                let out = url_encode_query_gb18030([sentinel], special)
+                if out != "%26%23${sentinel}%3B" { return false }
+                rt.sometimes("numeric_ref", true)
+                return true
+            }
+            let cps: Vec<u32> = [cp]
+            let out = url_encode_query_gb18030(cps, special)
+            if url_encode_query_codepoints(cps, "gb18030", special) != .Some(out.clone()) { return false }
+            if !ascii_only(out) { return false }
+            let .Some(bs) = decode_encoder_output(out.clone(), special) else { return false }
+            let pend: Vec<u8> = []
+            let decoded = try { decode_gb18030_stream(bs, StreamOptions.default(), mut pend)? } catch { e => { let _ = decode_error_text(e); return false } }
+            decoded == std.text.from_scalar(cp)
+        } else if enc == 1u64 {
+            rt.sometimes("gbk", true)
+            let cp = gb_cps[t.uint_span(0u64, gb_cps.len() - 1u64)]
+            // For gbk, range-only cps become numeric character references; 2-byte table cps round-trip.
+            let in_two_byte = cp != 0x0080u32 && cp != 0x00A5u32 && cp != 0x00A9u32
+                && cp != 0x0102u32 && cp != 0x0145u32 && cp != 0x2011u32 && cp != 0x20ADu32
+                && cp != 0x10000u32
+            let cps: Vec<u32> = [cp]
+            let out = url_encode_query_gbk(cps, special)
+            if url_encode_query_codepoints(cps, "gbk", special) != .Some(out.clone()) { return false }
+            if !ascii_only(out) { return false }
+            if !in_two_byte {
+                if out != "%26%23${cp}%3B" { return false }
+                rt.sometimes("numeric_ref", true)
+                return true
+            }
+            let .Some(bs) = decode_encoder_output(out, special) else { return false }
+            let pend: Vec<u8> = []
+            let decoded = try { decode_gb18030_stream(bs, StreamOptions.default(), mut pend)? } catch { e => { let _ = decode_error_text(e); return false } }
+            decoded == std.text.from_scalar(cp)
+        } else if enc == 2u64 {
+            rt.sometimes("big5", true)
+            let cp = big5_cps[t.uint_span(0u64, big5_cps.len() - 1u64)]
+            let cps: Vec<u32> = [cp]
+            let out = url_encode_query_big5(cps, special)
+            if url_encode_query_codepoints(cps, "big5", special) != .Some(out.clone()) { return false }
+            if !ascii_only(out) { return false }
+            let .Some(bs) = decode_encoder_output(out.clone(), special) else { return false }
+            let .Some((b0, b1)) = big5_pair(cp) else { return false }
+            if bs != [b0, b1] { return false }
+            if t.pick(6u64) == 0u64 {
+                let bad = 0x1234u32
+                let ref = url_encode_query_big5([bad], special)
+                if ref != "%26%23${bad}%3B" { return false }
+                rt.sometimes("numeric_ref", true)
+            }
+            true
+        } else {
+            rt.sometimes("iso2022", true)
+            let n = t.uint_span(1u64, 4u64)
+            let cps: Vec<u32> = Vec.with_capacity(n)
+            for _ in 0..n { cps.push(iso_cps[t.uint_span(0u64, iso_cps.len() - 1u64)]) }
+            let out = url_encode_query_iso2022(cps, special)
+            if url_encode_query_codepoints(cps, "iso-2022-jp", special) != .Some(out.clone()) { return false }
+            if !ascii_only(out) { return false }
+            let .Some(bs) = decode_encoder_output(out, special) else { return false }
+            let cursor = Iso2022JpCursor.initial()
+            let decoded = try { decode_iso_2022_jp_stream(mut cursor, bs, StreamOptions.default())? } catch { e => { let _ = decode_error_text(e); return false } }
+            if decoded != cps_to_str(cps) { return false }
+            if t.pick(8u64) == 0u64 {
+                let forbid = [0x0Eu32, 0x0Fu32, 0x1Bu32][t.uint_span(0u64, 2u64)]
+                let ref = url_encode_query_iso2022([forbid], special)
+                if ref != "%26%2365533%3B" { return false }
+                rt.sometimes("numeric_ref", true)
+            }
+            true
+        }
+    })
+    rt.assert_all()
+}
+
+// ---------------------------------------------------------------------------
+// Typed DecoderState differential & Big5 pair regression
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct StreamCase {
+    enc: str
+    bytes: Vec<u8>
+    sizes: Vec<u64>
+    fatal: bool
+    ignore_bom: bool
+}
+
+priv fn run_decoder_case(c: StreamCase) -> Outcome {
+    let id = match EncodingId.parse_internal(c.enc) {
+        .Some(v) => v
+        .None => return Outcome { ok: false, err: "unknown encoding", text: "", pending: [], bom: false, cursor: Iso2022JpCursor.initial() }
+    }
+    let chunks = split_chunks(c.bytes, c.sizes)
+    let state = DecoderState.new(id, DecoderOptions { fatal: c.fatal, ignore_bom: c.ignore_bom })
+    let text = ""
+    for chunk in chunks {
+        let t = try { state.decode(chunk, true)? } catch { e => return error_outcome(e) }
+        text.push(t)
+    }
+    let bom = state.state.bom_seen
+    let tail = try { state.finish()? } catch { e => return error_outcome(e) }
+    text.push(tail)
+    Outcome { ok: true, err: "", text, pending: state.state.pending.clone(), bom: bom, cursor: state.state.iso }
+}
+
+priv fn run_oneshot_final(c: StreamCase) -> Outcome {
+    run_oneshot(c.enc, c.bytes, c.fatal, c.ignore_bom, false)
+}
+
+@tag("pbt")
+test "seeded compare: typed DecoderState chunking matches one-shot streaming" (seed: u64) {
+    verify.compare<StreamCase, Outcome>(
+        verify.TrialOptions { name: "web_encoding_decoder_state_compare", seed, trials: 100u64, shrink_replays: 256u64 },
+        { mut t: std.Tape =>
+            let enc = encoding_choice(t.uint_span(0u64, 9u64))
+            let bytes = gen_encoding_input(mut t, enc)
+            let sizes = gen_chunk_sizes(mut t, bytes.len())
+            let fatal = t.bool()
+            let ignore_bom = t.bool()
+            StreamCase { enc: enc, bytes: bytes, sizes: sizes, fatal: fatal, ignore_bom: ignore_bom }
+        },
+        { c: StreamCase => run_decoder_case(c) },
+        { c: StreamCase => run_oneshot_final(c) },
+    )
+}
+
+@tag("pbt")
+test "seeded property: typed DecoderState Big5 byte pairs match direct decoder" (seed: u64) {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "big5_pair")
+    rt.expect(.Sometimes, "big5_special")
+    rt.expect(.Sometimes, "big5_invalid")
+    let p0: Vec<u8> = []
+    let valid_pair = try { decode_big5_stream([0xA1u8, 0x40u8], StreamOptions.default(), mut p0)? } catch { e => { let _ = decode_error_text(e); "" } }
+    assert valid_pair == "　"
+    rt.sometimes("big5_pair", true)
+    let p1: Vec<u8> = []
+    let special = try { decode_big5_stream([0x88u8, 0x62u8, 0x88u8, 0x64u8, 0x88u8, 0xA3u8, 0x88u8, 0xA5u8], StreamOptions.default(), mut p1)? } catch { e => { let _ = decode_error_text(e); "" } }
+    assert special == "\u{00CA}\u{0304}\u{00CA}\u{030C}\u{00EA}\u{0304}\u{00EA}\u{030C}"
+    rt.sometimes("big5_special", true)
+    let p2: Vec<u8> = []
+    let invalid = try { decode_big5_stream([0x81u8, 0x41u8], StreamOptions.default(), mut p2)? } catch { e => { let _ = decode_error_text(e); "" } }
+    assert invalid == "\u{FFFD}A"
+    rt.sometimes("big5_invalid", true)
+
+    verify.property(verify.TrialOptions { name: "web_encoding_decoder_big5_pairs", seed, trials: 120u64, shrink_replays: 128u64 }, { mut t =>
+        let b0 = t.uint_span(0x81u64, 0xFEu64).to_u8()
+        let b1 = if t.bool() { t.uint_span(0x40u64, 0x7Eu64).to_u8() } else { t.uint_span(0xA1u64, 0xFEu64).to_u8() }
+        let direct_p: Vec<u8> = []
+        let direct = match try decode_big5_stream([b0, b1], StreamOptions.default(), mut direct_p) {
+            .Ok(s) => s
+            .Err(_) => return false
+        }
+        let st = DecoderState.new(.Big5, DecoderOptions.default())
+        let first = match try st.decode([b0], true) {
+            .Ok(s) => s
+            .Err(_) => return false
+        }
+        if !first.is_empty() || st.state.pending != [b0] { return false }
+        let second = match try st.decode([b1], false) {
+            .Ok(s) => s
+            .Err(_) => return false
+        }
+        let combined = first
+        combined.push(second)
+        combined == direct && direct_p.is_empty() && st.state.pending.is_empty()
+    })
+    rt.assert_all()
+}

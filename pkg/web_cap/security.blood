@@ -1,0 +1,458 @@
+namespace web_cap
+
+priv fn sec_trim_ows(s: str) -> str {
+    std.text.trim_bytes(s, |b: u8| -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' })
+}
+
+priv fn sec_parse_u64_token(s: str) -> Option<u64> {
+    let t = sec_trim_ows(s)
+    if t.is_empty() || t.starts_with("+") { return .None }
+    try { .Some(std.text.parse_u64(t)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn sec_header_name(name: str) -> Option<HeaderName> {
+    (try HeaderName.parse(sec_trim_ows(name))).ok()
+}
+
+priv fn sec_header_get(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    let .Some(want) = sec_header_name(name) else { return .None }
+    for h in headers {
+        let .Some(hn) = (try HeaderName.parse(h.0)).ok() else { continue }
+        if hn == want {
+            let .Some(hv) = (try HeaderValue.parse(h.1)).ok() else { continue }
+            return .Some(hv.as_str())
+        }
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub enum CorsResult { Allowed, Denied(str) }
+pub fn CorsResult.is_allowed(r: CorsResult) -> bool { r is .Allowed }
+
+pub fn is_cors_safelisted_method(method: str) -> bool {
+    eq_ignore_ascii_case(method, "GET") || eq_ignore_ascii_case(method, "HEAD") || eq_ignore_ascii_case(method, "POST")
+}
+
+priv fn is_cors_unsafe_request_header_byte(b: u8) -> bool {
+    (b < 0x20u8 && b != 0x09u8) || b == 0x7Fu8 || b == '"' || b == '(' || b == ')' || b == ':'
+        || b == '<' || b == '>' || b == '?' || b == '@' || b == '[' || b == '\\' || b == ']' || b == '{' || b == '}'
+}
+
+priv fn has_cors_unsafe_byte(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0..bs.len() { if is_cors_unsafe_request_header_byte(bs[i]) { return true } }
+    false
+}
+
+priv fn is_cors_lang_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+        || b == ' ' || b == '*' || b == ',' || b == '-' || b == '.' || b == ';' || b == '='
+}
+
+priv fn is_simple_range_header(val: str) -> bool {
+    let t = sec_trim_ows(val)
+    if !t.starts_with("bytes=") { return false }
+    let rest = slice_str_owned(t, 6u64, t.len())
+    let bs: [u8] = rest
+    let n = bs.len()
+    let dash: Option<u64> = .None
+    for i in 0..n {
+        let b = bs[i]
+        if b == '-' { if dash.is_some() { return false }; dash = .Some(i) }
+        else if b < '0' || b > '9' { return false }
+    }
+    let .Some(dp) = dash else { return false }
+    if dp == 0u64 { return false }
+    if dp + 1u64 < n {
+        let s_val = sec_parse_u64_token(slice_str_owned(rest, 0u64, dp)) ?? return false
+        let e_val = sec_parse_u64_token(slice_str_owned(rest, dp + 1u64, n)) ?? return false
+        return s_val <= e_val
+    }
+    true
+}
+
+pub fn is_cors_safelisted_request_header(name: str, value: str) -> bool {
+    let .Some(hn) = sec_header_name(name) else { return false }
+    let .Some(hv) = (try HeaderValue.parse(value)).ok() else { return false }
+    let norm = hv.as_str()
+    if norm.len() > 128u64 { return false }
+    let lo = hn.as_str()
+    if lo == "accept" { return !has_cors_unsafe_byte(norm) }
+    if lo == "accept-language" || lo == "content-language" {
+        let bs: [u8] = norm
+        for i in 0..bs.len() { if !is_cors_lang_byte(bs[i]) { return false } }
+        return true
+    }
+    if lo == "content-type" {
+        if has_cors_unsafe_byte(norm) { return false }
+        let .Some(mt) = (try MimeType.parse(norm)).ok() else { return false }
+        let essence = mt.essence()
+        return essence == "application/x-www-form-urlencoded" || essence == "multipart/form-data" || essence == "text/plain"
+    }
+    lo == "range" && is_simple_range_header(norm)
+}
+
+priv fn origins_equal(a: str, b: str) -> bool {
+    match ((try Origin.parse(a)).ok(), (try Origin.parse(b)).ok()) {
+        (.Some(x), .Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+pub fn needs_cors_preflight(method: str, request_headers: Vec<(str, str)>, request_origin: str, target_url: Url) -> bool {
+    let target_origin = match (try Origin.from_url(target_url)).ok() {
+        .Some(o) => o.as_str(),
+        .None => target_url.origin(),
+    }
+    if request_origin != "null" && !request_origin.is_empty() && origins_equal(request_origin, target_origin) { return false }
+    if !is_cors_safelisted_method(method) { return true }
+    for h in request_headers { if !is_cors_safelisted_request_header(h.0, h.1) { return true } }
+    false
+}
+
+priv fn collect_header_values(headers: Vec<(str, str)>, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(want) = sec_header_name(name) else { return out }
+    for h in headers {
+        let .Some(hn) = (try HeaderName.parse(h.0)).ok() else { continue }
+        if hn == want {
+            let .Some(hv) = (try HeaderValue.parse(h.1)).ok() else { continue }
+            out.push(hv.as_str())
+        }
+    }
+    out
+}
+
+pub fn check_cors_response(request_origin: str, with_credentials: bool, response_headers: Vec<(str, str)>) -> CorsResult {
+    let acao_vals = collect_header_values(response_headers, "access-control-allow-origin")
+    if acao_vals.is_empty() { return .Denied("missing Access-Control-Allow-Origin header") }
+    if acao_vals.len() > 1u64 { return .Denied("multiple Access-Control-Allow-Origin headers are not allowed") }
+    let acao = acao_vals[0u64]
+    if acao.is_empty() { return .Denied("empty Access-Control-Allow-Origin header") }
+    if with_credentials {
+        if acao == "*" { return .Denied("Access-Control-Allow-Origin '*' is forbidden when credentials are included") }
+        if !origins_equal(acao, request_origin) { return .Denied("Access-Control-Allow-Origin '$acao' does not match request origin '$request_origin'") }
+        if (sec_header_get(response_headers, "access-control-allow-credentials") ?? "") != "true" {
+            return .Denied("Access-Control-Allow-Credentials must be 'true' when credentials are included")
+        }
+        return .Allowed
+    }
+    if acao == "*" || origins_equal(acao, request_origin) { return .Allowed }
+    .Denied("Access-Control-Allow-Origin '$acao' does not match request origin '$request_origin'")
+}
+
+priv fn parse_csv_tokens(headers: Vec<(str, str)>, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw_val in collect_header_values(headers, name) {
+        for raw in raw_val.split(",") {
+            let t = sec_trim_ows(raw)
+            if !t.is_empty() { out.push(move t) }
+        }
+    }
+    out
+}
+
+pub fn check_cors_preflight_response(
+    request_origin: str, request_method: str, request_header_names: Vec<str>,
+    with_credentials: bool, status: u16, response_headers: Vec<(str, str)>,
+) -> CorsResult {
+    if status < 200u16 || status > 299u16 { return .Denied("CORS preflight response returned non-ok status $status") }
+    let base = check_cors_response(request_origin, with_credentials, response_headers)
+    if !base.is_allowed() { return base }
+    let allow_methods = parse_csv_tokens(response_headers, "access-control-allow-methods")
+    if !is_cors_safelisted_method(request_method) {
+        let ok = for m in allow_methods { if (!with_credentials && m == "*") || eq_ignore_ascii_case(m, request_method) { break true } } else { false }
+        if !ok { return .Denied("method '$request_method' not allowed by Access-Control-Allow-Methods") }
+    }
+    let allow_headers = parse_csv_tokens(response_headers, "access-control-allow-headers")
+    let has_wild = for h in allow_headers { if h == "*" { break true } } else { false }
+    let allow_names: Vec<HeaderName> = []
+    for ah in allow_headers {
+        if (try HeaderName.parse(ah)).ok() is .Some(an) { allow_names.push(an) }
+    }
+    for raw_h in request_header_names {
+        let trimmed_h = sec_trim_ows(raw_h)
+        if trimmed_h.is_empty() { continue }
+        let .Some(req_name) = (try HeaderName.parse(trimmed_h)).ok() else {
+            return .Denied("request header '$trimmed_h' not allowed by Access-Control-Allow-Headers")
+        }
+        let req_h = req_name.as_str()
+        let matched = for an in allow_names { if an == req_name { break true } } else { false }
+        if !matched && !(!with_credentials && has_wild && req_h != "authorization") {
+            return .Denied("request header '$req_h' not allowed by Access-Control-Allow-Headers")
+        }
+    }
+    .Allowed
+}
+
+pub fn cors_preflight_max_age(response_headers: Vec<(str, str)>) -> Option<u64> {
+    sec_parse_u64_token(sec_header_get(response_headers, "access-control-max-age") ?? return .None)
+}
+
+@derive(Eq, Show)
+pub enum CspSource {
+    None
+    SelfOrigin
+    UnsafeInline
+    UnsafeEval
+    StrictDynamic
+    Nonce(str)
+    Hash { algo: str, digest: str }
+    Scheme(str)
+    Host { scheme: Option<str>, host: str, port: Option<str>, path: Option<str> }
+}
+
+priv fn csp_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([0x76u8, 0x69u8, 0x78u8, 0x65u8, 0x6Eu8, 0x2Du8, 0x63u8, 0x73u8, 0x70u8, 0x2Du8, 0x73u8, 0x69u8, 0x70u8, 0x30u8, 0x31u8, 0x21u8])
+}
+
+pub struct CspPolicy {
+    pub directives: std.SecureMap<str, Vec<CspSource>> = std.SecureMap.with_key(csp_sip_key())
+    pub upgrade_insecure_requests: bool = false
+    pub report_uri: Vec<str> = []
+}
+
+@derive(Eq, Show)
+priv struct CspSchemeName { value: str }
+
+priv fn parse_csp_scheme_name(s: str) -> Option<CspSchemeName> {
+    let bs: [u8] = s
+    if bs.is_empty() || !is_ascii_alpha(bs[0u64]) { return .None }
+    for i in 1..bs.len() { if !is_scheme_char(bs[i]) { return .None } }
+    .Some(CspSchemeName { value: s.clone() })
+}
+
+priv fn parse_csp_quoted_source(token: str, lo: str) -> Option<CspSource> {
+    if lo == "'none'" { return .Some(.None) }
+    if lo == "'self'" { return .Some(.SelfOrigin) }
+    if lo == "'unsafe-inline'" { return .Some(.UnsafeInline) }
+    if lo == "'unsafe-eval'" { return .Some(.UnsafeEval) }
+    if lo == "'strict-dynamic'" { return .Some(.StrictDynamic) }
+    if token.len() <= 8u64 || !token.starts_with("'") || !token.ends_with("'") { return .None }
+    let inner = slice_str_owned(token, 1u64, token.len() - 1u64)
+    let inner_lo = to_ascii_lower(inner)
+    if inner_lo.starts_with("nonce-") {
+        let val = slice_str_owned(inner, 6u64, inner.len())
+        return if !val.is_empty() { .Some(.Nonce(move val)) } else { .None }
+    }
+    let algo = if inner_lo.starts_with("sha256-") { "sha256" }
+        else if inner_lo.starts_with("sha384-") { "sha384" }
+        else if inner_lo.starts_with("sha512-") { "sha512" }
+        else { return .None }
+    let dig = slice_str_owned(inner, 7u64, inner.len())
+    if !dig.is_empty() { .Some(.Hash { algo, digest: move dig }) } else { .None }
+}
+
+priv fn split_csp_host_and_port(host_port_part: str) -> (str, Option<str>) {
+    let hpb: [u8] = host_port_part; let hp_len = hpb.len()
+    if hp_len > 0u64 && hpb[0u64] == '[' {
+        let close = std.bytes.find_byte(hpb, 0u64, hp_len, ']')
+        if close + 1u64 < hp_len && hpb[close + 1u64] == ':' {
+            return (to_ascii_lower(slice_str_owned(host_port_part, 0u64, close + 1u64)), .Some(slice_str_owned(host_port_part, close + 2u64, hp_len)))
+        }
+        return (to_ascii_lower(host_port_part), .None)
+    }
+    let colon = std.bytes.find_byte(hpb, 0u64, hp_len, ':')
+    if colon < hp_len {
+        return (to_ascii_lower(slice_str_owned(host_port_part, 0u64, colon)), .Some(slice_str_owned(host_port_part, colon + 1u64, hp_len)))
+    }
+    (to_ascii_lower(host_port_part), .None)
+}
+
+priv fn parse_csp_source(token: str) -> Option<CspSource> {
+    if token.is_empty() { return .None }
+    let lo = to_ascii_lower(token)
+    if token.starts_with("'") { return parse_csp_quoted_source(token, lo) }
+    if token == "*" { return .Some(.Host { scheme: .None, host: "*", port: .None, path: .None }) }
+    if token.ends_with(":") {
+        let scheme_part = slice_str_owned(lo, 0u64, lo.len() - 1u64)
+        let .Some(parsed_scheme) = parse_csp_scheme_name(scheme_part) else { return .None }
+        return .Some(.Scheme(parsed_scheme.value.clone()))
+    }
+    let scheme_opt: Option<str> = .None
+    let rest = token.clone()
+    if (try rest.find("://")).ok() is .Some(sep) {
+        let sc = to_ascii_lower(slice_str_owned(rest, 0u64, sep))
+        let .Some(parsed_scheme) = parse_csp_scheme_name(sc) else { return .None }
+        scheme_opt = .Some(parsed_scheme.value.clone())
+        rest = slice_str_owned(rest, sep + 3u64, rest.len())
+    }
+    let path_opt: Option<str> = .None
+    let rb: [u8] = rest
+    let slash = std.bytes.find_byte(rb, 0u64, rb.len(), '/')
+    let host_port_part = if slash < rb.len() { path_opt = .Some(slice_str_owned(rest, slash, rb.len())); slice_str_owned(rest, 0u64, slash) } else { rest }
+    let (host_part, port_opt) = split_csp_host_and_port(host_port_part)
+    if host_part.is_empty() { return .None }
+    .Some(.Host { scheme: move scheme_opt, host: move host_part, port: move port_opt, path: move path_opt })
+}
+
+pub fn CspPolicy.parse(header: str) -> CspPolicy {
+    let policy = CspPolicy {}
+    for raw_dir in header.split(";") {
+        let tokens = std.text.split_whitespace(raw_dir)
+        if tokens.is_empty() { continue }
+        let dir_name = to_ascii_lower(tokens[0u64])
+        if dir_name == "upgrade-insecure-requests" { policy.upgrade_insecure_requests = true; continue }
+        if dir_name == "report-uri" {
+            if policy.report_uri.is_empty() { for i in 1..tokens.len() { policy.report_uri.push(tokens[i].clone()) } }
+            continue
+        }
+        if policy.directives.contains(dir_name) { continue }
+        let sources: Vec<CspSource> = []
+        for i in 1..tokens.len() { if parse_csp_source(tokens[i]) is .Some(src) { sources.push(move src) } }
+        policy.directives.insert(move dir_name, move sources)
+    }
+    policy
+}
+
+pub fn CspPolicy.parse_multiple(headers: Vec<str>) -> Vec<CspPolicy> {
+    let out: Vec<CspPolicy> = []
+    for h in headers {
+        for sub in h.split(",") {
+            let trimmed = sec_trim_ows(sub)
+            if !trimmed.is_empty() { out.push(CspPolicy.parse(trimmed)) }
+        }
+    }
+    out
+}
+
+pub fn CspPolicy.has_directive(policy: CspPolicy, directive: str) -> bool {
+    policy.directives.contains(to_ascii_lower(directive))
+}
+
+priv fn CspPolicy.first_directive(policy: CspPolicy, chain: [str]) -> Option<Vec<CspSource>> {
+    for name in chain { if policy.directives.get_cloned(name) is .Some(list) { return .Some(move list) } }
+    .None
+}
+
+priv fn CspPolicy.effective_sources(policy: CspPolicy, directive: str) -> Option<Vec<CspSource>> {
+    let d = to_ascii_lower(directive)
+    if policy.directives.get_cloned(d) is .Some(list) { return .Some(move list) }
+    if d == "script-src-elem" || d == "script-src-attr" { return policy.first_directive(["script-src", "default-src"]) }
+    if d == "style-src-elem" || d == "style-src-attr" { return policy.first_directive(["style-src", "default-src"]) }
+    if d == "worker-src" { return policy.first_directive(["child-src", "script-src", "default-src"]) }
+    if d == "frame-src" { return policy.first_directive(["child-src", "default-src"]) }
+    if d == "img-src" || d == "connect-src" || d == "font-src" || d == "media-src" || d == "object-src"
+        || d == "manifest-src" || d == "child-src" || d == "script-src" || d == "style-src"
+    {
+        return policy.directives.get_cloned("default-src")
+    }
+    .None
+}
+
+priv fn csp_scheme_matches(expr_scheme: str, url_scheme: str) -> bool {
+    expr_scheme == url_scheme
+        || (expr_scheme == "http" && (url_scheme == "https" || url_scheme == "wss"))
+        || ((expr_scheme == "https" || expr_scheme == "ws") && url_scheme == "wss")
+}
+
+priv fn csp_host_matches(expr_host: str, url_host: str) -> bool {
+    if expr_host == "*" { return true }
+    if expr_host.starts_with("*.") {
+        let suffix = slice_str_owned(expr_host, 1u64, expr_host.len())
+        return url_host.len() > suffix.len() && url_host.ends_with(suffix)
+    }
+    eq_ignore_ascii_case(expr_host, url_host)
+}
+
+priv fn csp_port_matches(expr_port: Option<str>, url: Url) -> bool {
+    match expr_port {
+        .Some(ep) => if ep == "*" { true } else {
+            let want = sec_parse_u64_token(ep) ?? return false
+            url.port_or_default() is .Some(up) && up.to_u64() == want
+        }
+        .None => url.port.is_none()
+    }
+}
+
+priv fn csp_path_matches(expr_path: Option<str>, url_path: str) -> bool {
+    let .Some(ep) = expr_path else { return true }
+    if ep.is_empty() { return true }
+    let decoded = percent_decode(url_path)
+    if ep.ends_with("/") { decoded.starts_with(ep) } else { decoded == ep }
+}
+
+priv fn csp_is_network_scheme(scheme: str) -> bool {
+    scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss" || scheme == "ftp"
+}
+
+priv fn csp_matches_self(url: Url, origin_url: Option<Url>) -> bool {
+    let .Some(orig) = origin_url else { return false }
+    if !eq_ignore_ascii_case(url.host, orig.host) { return false }
+    if url.port_or_default() != orig.port_or_default() {
+        let upgraded = url.port.is_none() && orig.port.is_none()
+            && ((orig.scheme == "http" && (url.scheme == "https" || url.scheme == "wss")) || (orig.scheme == "ws" && url.scheme == "wss"))
+        if !upgraded { return false }
+    }
+    csp_scheme_matches(orig.scheme, url.scheme)
+}
+
+priv fn csp_host_source_matches(scheme: Option<str>, host: str, port: Option<str>, path: Option<str>, res_url: Url, origin_url: Option<Url>) -> bool {
+    if scheme.is_none() && host == "*" && port.is_none() && path.is_none() {
+        return csp_is_network_scheme(res_url.scheme) || (origin_url is .Some(orig) && orig.scheme == res_url.scheme)
+    }
+    let scheme_ok = match scheme {
+        .Some(es) => csp_scheme_matches(es, res_url.scheme)
+        .None => match origin_url { .Some(orig) => csp_scheme_matches(orig.scheme, res_url.scheme), .None => csp_is_network_scheme(res_url.scheme) }
+    }
+    scheme_ok && csp_host_matches(host, res_url.host) && csp_port_matches(port, res_url) && csp_path_matches(path, res_url.path)
+}
+
+priv fn csp_source_allows_url(src: CspSource, res_url: Url, origin_url: Option<Url>) -> bool {
+    match src {
+        .SelfOrigin => csp_matches_self(res_url, origin_url)
+        .Scheme(sc) => csp_scheme_matches(sc, res_url.scheme)
+        .Host { scheme, host, port, path } => csp_host_source_matches(scheme, host, port, path, res_url, origin_url)
+        _ => false
+    }
+}
+
+pub fn CspPolicy.allows(policy: CspPolicy, directive: str, resource_url: str, document_origin: str, nonce: Option<str>) -> bool {
+    let .Some(sources) = policy.effective_sources(directive) else { return true }
+    if sources.is_empty() { return false }
+    if nonce is .Some(n_val) && !n_val.is_empty() {
+        for s in sources { if s is .Nonce(expected) && expected == n_val { return true } }
+    }
+    let origin_url = (try Url.parse(document_origin)).ok()
+    let parsed_res: Option<Url> = match (try Url.parse(resource_url)).ok() {
+        .Some(u) => .Some(move u)
+        .None => match origin_url { .Some(orig) => (try orig.resolve(resource_url)).ok(), .None => .None }
+    }
+    let .Some(res_url) = parsed_res else { return false }
+    for s in sources { if csp_source_allows_url(s, res_url, origin_url) { return true } }
+    false
+}
+
+pub fn CspPolicy.allows_inline(policy: CspPolicy, directive: str, nonce: Option<str>, hash: Option<str>) -> bool {
+    let .Some(sources) = policy.effective_sources(directive) else { return true }
+    if sources.is_empty() { return false }
+    let has_unsafe_inline = false; let has_strict = false
+    for s in sources {
+        match s {
+            .Nonce(expected) => {
+                has_strict = true
+                if nonce is .Some(n_val) && !n_val.is_empty() && n_val == expected { return true }
+            }
+            .Hash { algo, digest } => {
+                has_strict = true
+                if hash is .Some(h_val) && h_val == "$algo-$digest" { return true }
+            }
+            .StrictDynamic => { has_strict = true }
+            .UnsafeInline => { has_unsafe_inline = true }
+            _ => {}
+        }
+    }
+    has_unsafe_inline && !has_strict
+}
+
+pub fn CspPolicy.allows_eval(policy: CspPolicy) -> bool {
+    let .Some(sources) = policy.effective_sources("script-src") else { return true }
+    for s in sources { if s is .UnsafeEval { return true } }
+    false
+}
+
+pub fn CspPolicy.allows_all(policies: Vec<CspPolicy>, directive: str, resource_url: str, document_origin: str, nonce: Option<str>) -> bool {
+    for p in policies { if !p.allows(directive, resource_url, document_origin, nonce) { return false } }
+    true
+}

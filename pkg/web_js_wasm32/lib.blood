@@ -1,0 +1,125 @@
+namespace web_js_wasm32
+
+pub const STATUS_OK: i32 = 0i32
+pub const STATUS_INVALID_HANDLE: i32 = -1i32
+pub const STATUS_INVALID_ARG: i32 = -2i32
+pub const STATUS_INVALID_UTF8: i32 = 1i32
+pub const STATUS_EVAL_ERROR: i32 = 2i32
+pub const STATUS_AOT_ERROR: i32 = 3i32
+
+pub const SLICE_ERR_UTF8: i32 = -1i32
+pub const SLICE_ERR_EVAL: i32 = -2i32
+pub const SLICE_ERR_AOT: i32 = -3i32
+pub const SLICE_ERR_BUFFER_TOO_SMALL: i32 = -4i32
+
+priv struct WasmSession { input: std.bytes.Bytes, output: std.bytes.Bytes }
+
+priv fn format_js_error(err: web_js.Error) -> str {
+    match err { .Syntax(m) => "SyntaxError: $m", .Parse(pe) => pe.format(), .Runtime(m) => "RuntimeError: $m", .FuelExhausted => "FuelExhausted" }
+}
+
+priv fn eval_js_source(source: str) -> Result<str, str> {
+    match try web_js.eval_str(source) { .Ok(out) => .Ok(out), .Err(err) => .Err(format_js_error(err)) }
+}
+
+priv fn find_aot_target_chunk(vm: web_js.Vm, val: web_js.Value) -> Option<(u64, web_js.EnvId)> {
+    if vm.resolve_fn_chunk(val) is .Some((cid, env)) { return .Some((cid.to_u64(), env)) }
+    let found: Option<u64> = .None
+    for ci in 0u64..vm.chunks.len() {
+        if !vm.chunks[ci].is_toplevel && !vm.chunks[ci].name.is_empty() { found = .Some(ci) }
+    }
+    match found { .Some(ci) => .Some((ci, vm.global_env_id())), .None => .None }
+}
+
+priv fn aot_emit_live_js_fn(source: str) -> Result<str, str> {
+    let vm = web_js.Vm.new()
+    let val = match try vm.eval_standalone(source) { .Ok(v) => v, .Err(e) => return .Err(format_js_error(e)) }
+    let .Some((cid_u, env)) = find_aot_target_chunk(vm, val) else { return .Err("AOT input must be a kernel name or define/evaluate to a JS function") }
+    if !web_js.ensure_reg_chunk(mut vm, cid_u) { return .Err("failed to compile JS function to RegChunk") }
+    let samples = Vec.filled(vm.chunks[cid_u].params.len(), web_js.NanVal.from_smi(12i32))
+    let .Some(plan) = js_aot_core.lower_live_reg_fn(vm, cid_u, env, samples) else { return .Err("JS function is not eligible for Tier-2 AOT lowering") }
+    match try js_aot_core.emit_aot_module(plan.spec, "wasm32_aot") { .Ok(em) => .Ok(em.blood_source), .Err(e) => .Err("AOT verify error: ${std.text.show(e)}") }
+}
+
+priv fn aot_emit_source(source: str) -> Result<str, str> {
+    let trimmed = source.trim()
+    if trimmed.is_empty() { return .Err("empty AOT input") }
+    match try js_aot_core.lower_js_kernel_by_name(trimmed) {
+        .Ok(mspec) => match try js_aot_core.emit_module_aot(mspec, "wasm32_aot") { .Ok(em) => .Ok(em.blood_source), .Err(e) => .Err("AOT verify error: ${std.text.show(e)}") },
+        .Err(.UnknownKernel { .. }) => aot_emit_live_js_fn(trimmed),
+        .Err(e) => .Err("AOT lower error: ${std.text.show(e)}"),
+    }
+}
+
+priv fn set_session_output(mut sess: WasmSession, text: str) { sess.output.clear(); sess.output.push_str(text) }
+
+priv fn write_slice_bytes(text: str, mut out: [u8]) -> i32 {
+    let raw: [u8] = text
+    if raw.len > out.len || raw.len > std.i32.MAX.to_u64() { return SLICE_ERR_BUFFER_TOO_SMALL }
+    for i in 0..raw.len { out[i] = raw[i] }
+    raw.len.to_i32()
+}
+
+priv fn run_session_op(handle: u64, is_aot: bool) -> i32 {
+    std.hot.try_with_box_mut<WasmSession, i32>(handle, { mut sess =>
+        let .Ok(src) = try std.text.from_utf8_slice(sess.input.view_of()) else {
+            set_session_output(mut sess, "invalid UTF-8 input"); return STATUS_INVALID_UTF8
+        }
+        match if is_aot { aot_emit_source(src) } else { eval_js_source(src) } {
+            .Ok(out) => { set_session_output(mut sess, out); STATUS_OK },
+            .Err(msg) => { set_session_output(mut sess, msg); if is_aot { STATUS_AOT_ERROR } else { STATUS_EVAL_ERROR } },
+        }
+    }) ?? STATUS_INVALID_HANDLE
+}
+
+priv fn run_slice_op(src: [u8], mut out: [u8], is_aot: bool) -> i32 {
+    let .Ok(source) = try std.text.from_utf8_slice(src) else { return SLICE_ERR_UTF8 }
+    match if is_aot { aot_emit_source(source) } else { eval_js_source(source) } {
+        .Ok(text) => write_slice_bytes(text, mut out),
+        .Err(_) => if is_aot { SLICE_ERR_AOT } else { SLICE_ERR_EVAL },
+    }
+}
+
+pub fn session_new() -> u64 {
+    match std.hot.try_box_new(WasmSession { input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new() }) { .Ok(h) => h, .Err(_) => 0u64 }
+}
+pub fn session_drop(handle: u64) -> i32 { if std.hot.try_box_drop<WasmSession>(handle) { 1i32 } else { 0i32 } }
+pub fn input_reset(handle: u64) -> i32 {
+    std.hot.try_with_box_mut<WasmSession, i32>(handle, { mut s => s.input.clear(); s.output.clear(); STATUS_OK }) ?? STATUS_INVALID_HANDLE
+}
+pub fn input_push(handle: u64, byte: i32) -> i32 {
+    if byte < 0i32 || byte > 255i32 { return STATUS_INVALID_ARG }
+    std.hot.try_with_box_mut<WasmSession, i32>(handle, { mut s =>
+        if s.input.len() >= std.i32.MAX.to_u64() { return STATUS_INVALID_ARG }
+        s.input.push_byte(byte.to_u8()); s.input.len().to_i32()
+    }) ?? STATUS_INVALID_HANDLE
+}
+pub fn eval_input(handle: u64) -> i32 { run_session_op(handle, false) }
+pub fn aot_check_input(handle: u64) -> i32 { run_session_op(handle, true) }
+pub fn output_len(handle: u64) -> i32 {
+    std.hot.try_with_box<WasmSession, i32>(handle, { s => if s.output.len() > std.i32.MAX.to_u64() { STATUS_INVALID_ARG } else { s.output.len().to_i32() } }) ?? STATUS_INVALID_HANDLE
+}
+pub fn output_byte(handle: u64, idx: i32) -> i32 {
+    if idx < 0i32 { return STATUS_INVALID_HANDLE }
+    let u = idx.to_u64()
+    std.hot.try_with_box<WasmSession, i32>(handle, { s => let bs = s.output.view_of(); if u >= bs.len { STATUS_INVALID_HANDLE } else { bs[u].to_i32() } }) ?? STATUS_INVALID_HANDLE
+}
+pub fn eval_add_check(a: i32, b: i32) -> i32 {
+    let .Ok(res) = eval_js_source("($a) + ($b)") else { return std.i32.MIN }
+    let p: Option<i64> = try std.num.parse_i64(res)
+    match p { .Some(v) => v.to_i32(), .None => std.i32.MIN }
+}
+pub fn eval_slice(src: [u8], mut out: [u8]) -> i32 { run_slice_op(src, mut out, false) }
+pub fn aot_emit_slice(src: [u8], mut out: [u8]) -> i32 { run_slice_op(src, mut out, true) }
+
+@export("js_session_new") pub fn js_session_new() -> u64 { session_new() }
+@export("js_session_drop") pub fn js_session_drop(handle: u64) -> i32 { session_drop(handle) }
+@export("js_input_reset") pub fn js_input_reset(handle: u64) -> i32 { input_reset(handle) }
+@export("js_input_push") pub fn js_input_push(handle: u64, byte: i32) -> i32 { input_push(handle, byte) }
+@export("js_eval_input") pub fn js_eval_input(handle: u64) -> i32 { eval_input(handle) }
+@export("js_aot_check_input") pub fn js_aot_check_input(handle: u64) -> i32 { aot_check_input(handle) }
+@export("js_output_len") pub fn js_output_len(handle: u64) -> i32 { output_len(handle) }
+@export("js_output_byte") pub fn js_output_byte(handle: u64, idx: i32) -> i32 { output_byte(handle, idx) }
+@export("js_eval_add_check") pub fn js_eval_add_check(a: i32, b: i32) -> i32 { eval_add_check(a, b) }
+@export("js_eval_slice") pub fn js_eval_slice(src: [u8], mut out: [u8]) -> i32 { eval_slice(src, mut out) }
+@export("js_aot_emit_slice") pub fn js_aot_emit_slice(src: [u8], mut out: [u8]) -> i32 { aot_emit_slice(src, mut out) }

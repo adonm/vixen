@@ -1,0 +1,1623 @@
+namespace wpt_runner
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("wpt_runner: stdout write error")
+    }
+}
+
+priv fn virtual_base64_json() -> str {
+    r#"[["",[]],["abcd",[105,183,29]],[" abcd",[105,183,29]],["abcd ",[105,183,29]],[" abcd===",null],["abcd=== ",null],["abcd ===",null],["a",null],["ab",[105]],["abc",[105,183]],["abcde",null],["𐀀",null],["=",null],["==",null],["===",null],["====",null],["=====",null],["a=",null],["a==",null],["a===",null],["a====",null],["a=====",null],["ab=",null],["ab==",[105]],["ab===",null],["ab====",null],["ab=====",null],["abc=",[105,183]],["abc==",null],["abc===",null],["abc====",null],["abc=====",null],["abcd=",null],["abcd==",null],["abcd===",null],["abcd====",null],["abcd=====",null],["abcde=",null],["abcde==",null],["abcde===",null],["abcde====",null],["abcde=====",null],["=a",null],["=a=",null],["a=b",null],["a=b=",null],["ab=c",null],["ab=c=",null],["abc=d",null],["abc=d=",null],["ab\u000bcd",null],["ab　cd",null],["ab、cd",null],["ab\tcd",[105,183,29]],["ab\ncd",[105,183,29]],["ab\fcd",[105,183,29]],["ab\rcd",[105,183,29]],["ab cd",[105,183,29]],["ab cd",null],["ab\t\n\f\r cd",[105,183,29]],[" \t\n\f\r ab\t\n\f\r cd\t\n\f\r ",[105,183,29]],["ab\t\n\f\r =\t\n\f\r =\t\n\f\r ",[105]],["A",null],["/A",[252]],["//A",[255,240]],["///A",[255,255,192]],["////A",null],["/",null],["A/",[3]],["AA/",[0,15]],["AAAA/",null],["AAA/",[0,0,63]],["\u0000nonsense",null],["abcd\u0000nonsense",null],["YQ",[97]],["YR",[97]],["~~",null],["..",null],["--",null],["__",null]]"#
+}
+
+priv fn usage_text() -> str {
+    "wpt_runner CLI:\n  --dump [text|json] [--wpt-root <dir>] [--doc-url <url>] [--http-base <url>] <file>\n  --paint [--light] <file>\n  --reftest [--wpt-root <dir>] [--max-diff <n>] [--max-pixels <n>] <test> <ref> [match|mismatch]\n  --crashtest [--wpt-root <dir>] <file>\n  --stage <parse|style|layout|paint> <file>\n  --js-file <file...> [--js-prelude <path>] [--max-instructions <n>]"
+}
+
+priv fn strip_file_scheme(raw: str) -> str {
+    std.text.strip_prefix(raw, "file://") ?? raw.clone()
+}
+
+priv fn target_url(raw: str) -> web_cap.Url {
+    let s = if raw.starts_with("file://") || raw.starts_with("http://") || raw.starts_with("https://") || raw.starts_with("data:") || raw.starts_with("about:") { raw.clone() } else { "file://$raw" }
+    (try web_cap.Url.parse(s)).ok() ?? web_cap.Url {
+        scheme: "file"
+        host: ""
+        port: .None
+        path: "/index.html"
+        query: .None
+        fragment: .None
+    }
+}
+
+priv fn append_js_telemetry_fields(
+    base_json: str,
+    js_instructions: u64,
+    js_logs: Vec<str>,
+    js_errors: Vec<str>,
+) -> str {
+    let s = base_json.trim()
+    let n = s.len()
+    if n == 0 || s.byte(n - 1) != '}' { return base_json.clone() }
+    let head = std.text.trim_end(s[0..(n - 1)])
+    let sep = if head == "{" { "\n" } else { ",\n" }
+    let logs_json = std.json.encode(js_logs)
+    let errs_json = std.json.encode(js_errors)
+    "${head}${sep}  \"js_instructions\": ${js_instructions},\n  \"js_logs\": ${logs_json},\n  \"js_errors\": ${errs_json}\n}"
+}
+
+priv fn strip_leading_slashes(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == '/' {
+        i += 1
+    }
+    if i == 0 { return s.clone() }
+    let v: view str = s[i..s.len()]
+    v.to_owned()
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let res: Result<str, str> = try { .Ok(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .Err("io")
+        std.Malformed { .. } => .Err("utf8")
+    }
+    res.ok()
+}
+
+priv fn resolve_sibling_wpt_path(wpt_root: str, rel: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    if wpt_root.is_empty() || rel.is_empty() || rel.starts_with("..") || rel.contains("/../") {
+        return .None
+    }
+    let parent = std.path.parent(wpt_root) ?? return .None
+    for sib in ["wpt_round2", "wpt_ext", "wpt_css", "wpt_dom"] {
+        let sib_root = std.path.normalize(std.path.join(parent, sib))
+        let cand = std.path.normalize(std.path.join(sib_root, rel))
+        if cand.starts_with("$sib_root/") {
+            if read_text_opt(cand) is .Some(txt) {
+                return .Some((cand, move txt))
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_local_url_path(url: web_cap.Url, wpt_root: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    if url.scheme != "file" { return .None }
+    if !wpt_root.is_empty() && url.path.starts_with("/") && !url.path.starts_with(wpt_root) {
+        let rel = strip_leading_slashes(url.path)
+        let cand = std.path.normalize(std.path.join(wpt_root, rel))
+        if read_text_opt(cand) is .Some(txt) {
+            return .Some((cand, move txt))
+        }
+        if resolve_sibling_wpt_path(wpt_root, rel) is .Some(hit) {
+            return .Some(move hit)
+        }
+    }
+    if read_text_opt(url.path) is .Some(txt) {
+        return .Some((url.path.clone(), move txt))
+    }
+    if !wpt_root.is_empty() && url.path.starts_with("$wpt_root/") {
+        let v: view str = url.path[(wpt_root.len() + 1u64)..url.path.len()]
+        if resolve_sibling_wpt_path(wpt_root, v.to_owned()) is .Some(hit) {
+            return .Some(move hit)
+        }
+    }
+    .None
+}
+
+priv fn read_local_url_with_root(url: web_cap.Url, wpt_root: str) -> Option<str> needs { std.sys.Fs } {
+    match resolve_local_url_path(url, wpt_root) {
+        .Some((_, txt)) => .Some(move txt)
+        .None => .None
+    }
+}
+
+priv fn parse_sidecar_headers(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line_raw in raw.lines() {
+        let line = line_raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let .Some(colon) = (try line.find(":")).ok() else { continue }
+        let k_v: view str = line[0..colon]
+        let v_v: view str = line[(colon + 1u64)..line.len()]
+        let name = k_v.to_owned().trim()
+        let val = v_v.to_owned().trim()
+        if !name.is_empty() {
+            out.push((name, val))
+        }
+    }
+    out
+}
+
+priv fn load_local_sidecar_headers(disk_path: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let parent = std.path.parent(disk_path) ?? ""
+    if !parent.is_empty() {
+        let dir_hdr = std.path.join(parent, "__dir__.headers")
+        if read_text_opt(dir_hdr) is .Some(raw) {
+            for h in parse_sidecar_headers(raw) { out.push(h.clone()) }
+        }
+    }
+    if read_text_opt("$disk_path.headers") is .Some(raw) {
+        for h in parse_sidecar_headers(raw) { out.push(h.clone()) }
+    }
+    out
+}
+
+priv fn load_local_stylesheets(base_url: web_cap.Url, wpt_root: str, dom: web_html.Arena) -> Vec<str> needs { std.sys.Fs } {
+    let hrefs = dom.stylesheet_links()
+    let sheets: Vec<str> = []
+    for h in hrefs {
+        if (try base_url.resolve(h)).ok() is .Some(css_url) {
+            if read_local_url_with_root(css_url, wpt_root) is .Some(body) {
+                if !body.is_empty() {
+                    sheets.push(move body)
+                }
+            }
+        }
+    }
+    sheets
+}
+
+priv fn wpt_decode_query_component(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, s)
+    out
+}
+
+priv fn wpt_query_pairs(query_opt: Option<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(q) = query_opt else { return out }
+    for part in q.split("&") {
+        if part.is_empty() { continue }
+        match (try part.find("=")).ok() {
+            .Some(eq) => {
+                let kv: view str = part[0..eq]
+                let vv: view str = part[(eq + 1u64)..part.len()]
+                out.push((wpt_decode_query_component(kv.to_owned()), wpt_decode_query_component(vv.to_owned())))
+            }
+            .None => out.push((wpt_decode_query_component(part), ""))
+        }
+    }
+    out
+}
+
+priv fn wpt_query_first(pairs: Vec<(str, str)>, key: str) -> Option<str> {
+    for (k, v) in pairs {
+        if k == key { return .Some(v.clone()) }
+    }
+    .None
+}
+
+priv fn wpt_query_has(pairs: Vec<(str, str)>, key: str) -> bool {
+    for (k, _) in pairs {
+        if k == key { return true }
+    }
+    false
+}
+
+priv fn wpt_decode_hex_bytes(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < hex.len() {
+        if std.enc.hex_nibble(hex.byte(i)) is .Some(hi) && std.enc.hex_nibble(hex.byte(i + 1)) is .Some(lo) {
+            out.push(hi * 16u8 + lo)
+        }
+        i += 2
+    }
+    out
+}
+
+priv fn wpt_parse_u16_str(s: str, default_v: u16) -> u16 {
+    if s.starts_with("+") { return default_v }
+    let n = (try std.text.parse_u64(s)).ok() ?? return default_v
+    if n > 999u64 { default_v } else { n.to_u16() }
+}
+
+priv fn wpt_extract_sse_meta(body: str) -> (u32, str) {
+    let attempt: u32 = 0
+    let last_id = ""
+    for line in body.lines() {
+        if line.starts_with("sse:attempt=") {
+            let v: view str = line[12..line.len()]
+            attempt = wpt_parse_u16_str(v.to_owned(), 0u16).to_u32()
+        } else if line.starts_with("Last-Event-ID:") {
+            let v: view str = line[14..line.len()]
+            last_id = v.to_owned()
+        }
+    }
+    (attempt, last_id)
+}
+
+priv fn wpt_reply(status: u16, status_text: str, url: str, headers: Vec<(str, str)>, body: str) -> web_runtime.FetchReply {
+    web_runtime.FetchReply { status, status_text: status_text.clone(), url: url.clone(), headers: headers.clone(), body: body.clone() }
+}
+
+priv fn wpt_ok(url: web_cap.Url, ctype: str, body: str) -> web_runtime.FetchReply {
+    wpt_reply(200u16, "OK", url.to_string(), [("Content-Type", ctype.clone())], body)
+}
+
+priv fn wpt_sse_ok(url: web_cap.Url, body: str) -> web_runtime.FetchReply {
+    wpt_ok(url, "text/event-stream", body)
+}
+
+priv fn wpt_handle_sse_cors_cookie(
+    resolved: web_cap.Url,
+    qpairs: Vec<(str, str)>,
+    body: str,
+) -> web_runtime.FetchReply {
+    let (_, last_id) = wpt_extract_sse_meta(body)
+    let ck = if body.contains("withCredentials:true") { "COOKIE" } else { "NO_COOKIE" }
+    let origin_hdr = wpt_query_first(qpairs, "origin") ?? "*"
+    let cred_hdr = wpt_query_first(qpairs, "credentials") ?? "true"
+    let hdrs: Vec<(str, str)> = []
+    if origin_hdr != "none" { hdrs.push(("Access-Control-Allow-Origin", origin_hdr)) }
+    if cred_hdr != "none" { hdrs.push(("Access-Control-Allow-Credentials", cred_hdr)) }
+    let (ctype, out_body) = if last_id.is_empty() {
+        ("text/event-stream", "id: 1\nretry: 200\ndata: first NO_COOKIE\n\n")
+    } else if last_id == "1" {
+        ("text/event-stream", "id: 2\ndata: second $ck\n\n")
+    } else {
+        ("stop", "data: $last_id$ck\n\n")
+    }
+    hdrs.push(("Content-Type", ctype))
+    wpt_reply(200u16, "OK", resolved.to_string(), hdrs, out_body)
+}
+
+priv fn wpt_handle_sse_py_extra(
+    path_low: str,
+    resolved: web_cap.Url,
+    qpairs: Vec<(str, str)>,
+    body: str,
+) -> Option<web_runtime.FetchReply> {
+    if path_low.ends_with("/eventsource/resources/status-reconnect.py") {
+        let (attempt, _) = wpt_extract_sse_meta(body)
+        let sc = wpt_parse_u16_str(wpt_query_first(qpairs, "status") ?? "204", 204u16)
+        let (st, b) = if attempt >= 1u32 {
+            (200u16, "data: data\n\n")
+        } else {
+            let extra = if wpt_query_has(qpairs, "ok_first") { "data: ok\n\n" } else { "" }
+            (sc, "retry: 2\n$extra")
+        }
+        return .Some(wpt_reply(st, "OK", resolved.to_string(), [("Content-Type", "text/event-stream")], b))
+    }
+    if path_low.ends_with("/xhr/resources/content-in-chunks.py") {
+        let ctype = wpt_query_first(qpairs, "type") ?? "text/plain"
+        let all_bytes: Vec<u8> = []
+        for (k, v) in qpairs {
+            if k == "chunk" {
+                for b in wpt_decode_hex_bytes(v) { all_bytes.push(b) }
+            }
+        }
+        return .Some(wpt_ok(resolved, ctype, (try std.text.from_utf8(all_bytes)).ok() ?? ""))
+    }
+    if path_low.ends_with("/eventsource/resources/status-error.py") {
+        let sc = wpt_parse_u16_str(wpt_query_first(qpairs, "status") ?? "404", 404u16)
+        return .Some(wpt_reply(sc, "Error", resolved.to_string(), [("Content-Type", "text/event-stream")], "data: data\n\n"))
+    }
+    if path_low.ends_with("/eventsource/resources/cache-control.event_stream") {
+        return .Some(wpt_sse_ok(resolved, "data: no-cache\n\n"))
+    }
+    if path_low.ends_with("/eventsource/resources/cors.py") {
+        let run = wpt_query_first(qpairs, "run") ?? "message"
+        let b = if run == "message" { "data: data\n\n" } else if run == "cache-control" { "data: no-cache\n\n" } else { "data: ok\n\n" }
+        return .Some(wpt_reply(200u16, "OK", resolved.to_string(), [("Content-Type", "text/event-stream"), ("Access-Control-Allow-Origin", "*")], b))
+    }
+    if path_low.ends_with("/eventsource/resources/accept.event_stream") {
+        let acc = if body.starts_with("sse:") { "text/event-stream" } else { "*/*" }
+        return .Some(wpt_sse_ok(resolved, "data: $acc\n\n"))
+    }
+    if path_low.ends_with("/eventsource/resources/cors-cookie.py") {
+        return .Some(wpt_handle_sse_cors_cookie(resolved, qpairs, body))
+    }
+    .None
+}
+
+priv fn wpt_handle_sse_py(
+    path_low: str,
+    resolved: web_cap.Url,
+    body: str,
+) -> Option<web_runtime.FetchReply> {
+    let qpairs = wpt_query_pairs(resolved.query)
+    if path_low.ends_with("/eventsource/resources/message.py") {
+        let mime = wpt_query_first(qpairs, "mime") ?? "text/event-stream"
+        let msg = wpt_query_first(qpairs, "message") ?? "data: data"
+        let nl = if wpt_query_first(qpairs, "newline") == .Some("none") { "" } else { "\n\n" }
+        return .Some(wpt_ok(resolved, mime, "$msg$nl\n"))
+    }
+    if path_low.ends_with("/eventsource/resources/last-event-id2.py") {
+        let b = match wpt_query_first(qpairs, "type") ?? "1" {
+            "1" => "id: 1\ndata: 1\n\ndata: 2\n\nid: 2\ndata:3\n\ndata:4\n\n"
+            "2" => "id: 1\ndata: 1\n\nid:\ndata:2\n\ndata:3\n\n"
+            "3" => "id: 1\ndata: 1\n\nid\ndata:2\n\ndata:3\n\n"
+            _ => "data: invalid_test\n\n"
+        }
+        return .Some(wpt_sse_ok(resolved, b))
+    }
+    if path_low.ends_with("/eventsource/resources/last-event-id.py") {
+        let (_, last_id) = wpt_extract_sse_meta(body)
+        let out_b = if wpt_query_has(qpairs, "reset") && !last_id.is_empty() {
+            "id:\ndata: $last_id\n\n"
+        } else if !last_id.is_empty() {
+            "data: $last_id\n\n"
+        } else {
+            let idv = wpt_query_first(qpairs, "idvalue") ?? "\u{2026}"
+            "id: $idv\nretry: 200\ndata: hello\n\n"
+        }
+        return .Some(wpt_sse_ok(resolved, out_b))
+    }
+    wpt_handle_sse_py_extra(path_low, resolved, qpairs, body)
+}
+
+priv fn wpt_handle_fetch_py(
+    path_low: str,
+    resolved: web_cap.Url,
+    norm_method: str,
+    body: str,
+) -> Option<web_runtime.FetchReply> {
+    let qpairs = wpt_query_pairs(resolved.query)
+    if path_low.ends_with("/fetch/api/resources/status.py") {
+        let code = wpt_parse_u16_str(wpt_query_first(qpairs, "code") ?? "200", 200u16)
+        let st_txt = wpt_query_first(qpairs, "text") ?? "OK"
+        let ctype = wpt_query_first(qpairs, "type") ?? "text/plain"
+        let content = wpt_query_first(qpairs, "content") ?? ""
+        let is_null_body = code == 204u16 || code == 205u16 || code == 304u16 || norm_method == "head"
+        return .Some(wpt_reply(code, st_txt, resolved.to_string(), [("Content-Type", ctype)], if is_null_body { "" } else { content }))
+    }
+    if path_low.ends_with("/fetch/api/resources/echo-content.py") || path_low.ends_with("/fetch/api/resources/echo-content.h2.py") {
+        return .Some(wpt_ok(resolved, "text/plain", if norm_method == "head" { "" } else { body.clone() }))
+    }
+    if path_low.ends_with("/fetch/api/resources/inspect-headers.py") {
+        let req_hdrs: Map<str, str> = Map.new()
+        req_hdrs.insert("accept", "*/*")
+        if (try std.json.Value.parse(body)).ok() is .Some(env_v)
+            && env_v.get_view("protocol") is .Some(proto_v)
+            && (proto_v.as_str() ?? "") == "vixen.request-headers/1"
+            && env_v.get_view("headers") is .Some(headers_v)
+            && headers_v.kind() == .Array {
+            for i in 0..headers_v.len() {
+                let .Some(pair_v) = headers_v.at_view(i) else { continue }
+                if pair_v.kind() != .Array || pair_v.len() < 2 { continue }
+                let .Some(name_v) = pair_v.at_view(0) else { continue }
+                let .Some(val_v) = pair_v.at_view(1) else { continue }
+                if name_v.as_str() is .Some(nm) && val_v.as_str() is .Some(vv) {
+                    req_hdrs.insert(std.text.ascii_lower_str(nm.trim()), vv.trim())
+                }
+            }
+        }
+        let resp_hdrs: Vec<(str, str)> = [("Content-Type", "text/plain")]
+        let filter_names = wpt_query_first(qpairs, "headers") ?? ""
+        for raw_nm in filter_names.split("|") {
+            let low_nm = std.text.ascii_lower_str(raw_nm.trim())
+            if !low_nm.is_empty() && req_hdrs.lookup(low_nm) is .Some(v) {
+                resp_hdrs.push(("x-request-$low_nm", v))
+            }
+        }
+        return .Some(wpt_reply(200u16, "OK", resolved.to_string(), resp_hdrs, ""))
+    }
+    .None
+}
+
+priv fn wpt_try_handle_redirect(
+    path_low: str,
+    resolved: web_cap.Url,
+    base_url: web_cap.Url,
+    wpt_root: str,
+    norm_method: str,
+    body: str,
+) -> Option<web_runtime.FetchReply> needs { std.sys.Fs } {
+    if !path_low.ends_with("/common/redirect.py") && !path_low.ends_with("/fetch/api/resources/redirect.py") {
+        return .None
+    }
+    let qpairs = wpt_query_pairs(resolved.query)
+    let .Some(loc) = wpt_query_first(qpairs, "location") else { return .None }
+    let sc = wpt_parse_u16_str(wpt_query_first(qpairs, "status") ?? "302", 302u16)
+    if sc != 301u16 && sc != 302u16 && sc != 303u16 && sc != 307u16 && sc != 308u16 {
+        return .Some(web_runtime.FetchReply {
+            status: sc, status_text: "Redirect", url: resolved.to_string(),
+            headers: [("Location", loc)], body: "",
+        })
+    }
+    let loc_trimmed = loc.trim()
+    let target_url = if loc_trimmed.starts_with("/") && !wpt_root.is_empty() {
+        "file://${std.path.normalize(std.path.join(wpt_root, strip_leading_slashes(loc_trimmed)))}"
+    } else if loc_trimmed.starts_with("http://") || loc_trimmed.starts_with("https://") {
+        let scheme_end = if loc_trimmed.starts_with("https://") { 8u64 } else { 7u64 }
+        let rest: view str = loc_trimmed[scheme_end..loc_trimmed.len()]
+        let (orig_str, pq_str) = match (try rest.find("/")).ok() {
+            .Some(si) => {
+                let ov: view str = loc_trimmed[0..(scheme_end + si)]
+                let pv: view str = rest[si..rest.len()]
+                (ov.to_owned(), pv.to_owned())
+            }
+            .None => (loc_trimmed.clone(), "/")
+        }
+        let (raw_path, q_suf) = match (try pq_str.find("?")).ok() {
+            .Some(qi) => {
+                let pv: view str = pq_str[0..qi]
+                let qv: view str = pq_str[qi..pq_str.len()]
+                (pv.to_owned(), qv.to_owned())
+            }
+            .None => (pq_str.clone(), "")
+        }
+        let mapped = "file://${std.path.normalize(std.path.join(wpt_root, strip_leading_slashes(raw_path)))}$q_suf"
+        if (try web_cap.Url.parse(mapped)).ok() is .Some(mu) {
+            if wpt_handle_sse_py(std.text.ascii_lower_str(mu.path), mu, body) is .Some(mut_rep) {
+                let out_h = mut_rep.headers.clone()
+                out_h.push(("X-Vixen-Final-Origin", orig_str))
+                return .Some(web_runtime.FetchReply {
+                    status: mut_rep.status, status_text: mut_rep.status_text,
+                    url: loc_trimmed.clone(), headers: move out_h, body: mut_rep.body,
+                })
+            }
+        }
+        return .None
+    } else {
+        match (try base_url.resolve(loc_trimmed)).ok() {
+            .Some(u) => u.to_string()
+            .None => return .None
+        }
+    }
+    let .Some(tu) = (try web_cap.Url.parse(target_url)).ok() else { return .None }
+    let tlow = std.text.ascii_lower_str(tu.path)
+    if wpt_handle_sse_py(tlow, tu, body) is .Some(r) { return .Some(move r) }
+    if wpt_handle_fetch_py(tlow, tu, norm_method, body) is .Some(r) { return .Some(move r) }
+    if resolve_local_url_path(tu, wpt_root) is .Some((dp, txt)) {
+        return .Some(web_runtime.FetchReply {
+            status: 200u16, status_text: "OK", url: tu.to_string(),
+            headers: load_local_sidecar_headers(dp),
+            body: if norm_method == "head" { "" } else { move txt },
+        })
+    }
+    .None
+}
+
+priv struct WptRText { pub value: str }
+
+priv fn wr(raw: str) -> WptRText { WptRText { value: raw.clone() } }
+
+priv struct WptHttpReq { pub url: str, pub method: str, pub body: str }
+
+priv struct WptReplyCtx { pub raw: str, pub url: str, pub method: str }
+
+priv fn wpt_resolve_http_addr(host: WptRText, port: u16) -> Result<std.sys.SocketAddr, str> needs { std.sys.Dns } {
+    let h = host.value.clone().trim()
+    if h.is_empty() || h == "localhost" { return .Ok(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }) }
+    if (try std.sys.Ipv4Addr.parse(h.clone())).ok() is .Some(ip) { return .Ok(std.sys.SocketAddr.V4 { ip, port }) }
+    let ip_opt: Option<str> = match (try std.sys.Dns.resolve(h.clone())).ok() {
+        .Some(ips) => if ips.is_empty() { .None } else { .Some(ips[0].clone()) }
+        .None => .None
+    }
+    if ip_opt is .Some(ip_s) {
+        if (try std.sys.Ipv4Addr.parse(ip_s.clone())).ok() is .Some(ip) { return .Ok(std.sys.SocketAddr.V4 { ip, port }) }
+    }
+    .Err("http fetch: cannot resolve host '${host.value}'")
+}
+
+priv fn wpt_hex_size(raw_hex: str) -> Option<u64> {
+    let t = raw_hex.trim()
+    let end = match (try t.find(";")).ok() { .Some(semi) => semi, .None => t.len() }
+    let digits = t[0..end].clone()
+    if digits.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        let v: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+            else if b >= 'a' && b <= 'f' { (b - 'a' + 10u8).to_u64() }
+            else if b >= 'A' && b <= 'F' { (b - 'A' + 10u8).to_u64() }
+            else { return .None }
+        acc = acc * 16u64 + v
+    }
+    .Some(acc)
+}
+
+priv fn wpt_decode_chunked(body: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    let pos: u64 = 0u64
+    while pos < body.len() {
+        let .Some(crlf) = (try body.find_from("\r\n", pos)).ok() else { break }
+        let size_opt = wpt_hex_size(body[pos..crlf].clone())
+        let .Some(size) = size_opt else { break }
+        let start = crlf + 2u64
+        if size == 0u64 { break }
+        let end = start + size
+        if end > body.len() { break }
+        out.push_str(body[start..end].clone())
+        pos = end + 2u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn wpt_parse_http_response(ctx: WptReplyCtx) -> Result<web_runtime.FetchReply, str> {
+    let raw = ctx.raw.clone()
+    let .Some(he) = (try raw.find("\r\n\r\n")).ok() else { return .Err("http fetch: malformed response (missing headers)") }
+    let head = raw[0..he].clone()
+    let body_raw = raw[(he + 4u64)..raw.len()].clone()
+    let lines = head.split("\r\n")
+    if lines.is_empty() { return .Err("http fetch: empty response") }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2u64 { return .Err("http fetch: invalid status line") }
+    let status = (try std.text.parse_u64(parts[1].clone())).ok() ?? return .Err("http fetch: invalid status code")
+    let status_text = if parts.len() >= 3u64 { parts[2].clone() } else { "" }
+    let headers: Vec<(str, str)> = []
+    for li in 1..lines.len() {
+        let line = lines[li]
+        if line.is_empty() { continue }
+        let .Some(colon) = (try line.find(":")).ok() else { continue }
+        headers.push((line[0..colon].clone().trim(), line[(colon + 1u64)..line.len()].clone().trim()))
+    }
+    let is_chunked = for pair in headers { if std.text.ascii_lower_str(pair.0.clone()) == "transfer-encoding" && std.text.ascii_lower_str(pair.1.clone()).contains("chunked") { break true } } else { false }
+    let decoded = if is_chunked { wpt_decode_chunked(body_raw) } else { body_raw }
+    let body = if std.text.ascii_lower_str(ctx.method.clone()) == "head" { "" } else { decoded }
+    .Ok(web_runtime.FetchReply { status: status.to_u16(), status_text, url: ctx.url.clone(), headers, body })
+}
+
+priv fn wpt_http_exchange(req: WptHttpReq) -> Result<web_runtime.FetchReply, str> needs { std.sys.Net, std.sys.Dns } {
+    let parsed = (try web_cap.Url.parse(req.url.clone())).ok() ?? return .Err("http fetch: invalid URL '${req.url}'")
+    if parsed.scheme != "http" { return .Err("http fetch: unsupported scheme '${parsed.scheme}'") }
+    let port = parsed.port_or_default() ?? 80u16
+    let addr = wpt_resolve_http_addr(wr(parsed.host.clone()), port)?
+    let fd = match (try std.sys.Net.connect(addr, .None)).ok() {
+        .Some(f) => move f
+        .None => return .Err("http fetch: failed to connect to ${req.url}")
+    }
+    let method_up = if req.method.is_empty() { "GET" } else { req.method.clone().trim() }
+    let path_only = if parsed.path.is_empty() { "/" } else { parsed.path.clone() }
+    let target = match parsed.query { .Some(q) => "${path_only}?${q}", .None => path_only }
+    let host_hdr = if port == 80u16 { parsed.host.clone() } else { "${parsed.host}:${port}" }
+    let wire = if req.body.is_empty() { "${method_up} ${target} HTTP/1.1\r\nHost: ${host_hdr}\r\nConnection: close\r\nAccept: */*\r\n\r\n" }
+        else { "${method_up} ${target} HTTP/1.1\r\nHost: ${host_hdr}\r\nConnection: close\r\nAccept: */*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${req.body.len()}\r\n\r\n${req.body}" }
+    let _ = (try std.sys.Net.send(fd, std.bytes.of_str(wire).view_of())).ok()
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let keep = true
+    while keep {
+        match try std.sys.Net.recv_upto(fd, mut rx, 65536u64) {
+            .Ok(0u64) => break
+            .Ok(_) => {}
+            .Err(_) => break
+        }
+        let cur_text = rx.to_str() ?? ""
+        let is_done = if (try cur_text.find("\r\n\r\n")).ok() is .Some(he) {
+            let hdr = cur_text[0..he].clone()
+            let cl_opt: Option<u64> = for line in hdr.split("\r\n") {
+                if std.text.ascii_lower_str(line.clone()).starts_with("content-length:") {
+                    let val = line[15..line.len()].clone().trim()
+                    break (try std.text.parse_u64(val)).ok()
+                }
+            } else { .None }
+            if cl_opt is .Some(cl) { rx.len() >= he + 4u64 + cl } else { false }
+        } else { false }
+        if is_done { break }
+    }
+    std.sys.Net.close_quiet(move fd)
+    let raw_text = rx.to_str() ?? ""
+    wpt_parse_http_response(WptReplyCtx { raw: raw_text, url: req.url.clone(), method: req.method.clone() })
+}
+
+priv layer HttpFetch(base_url: web_cap.Url): web_runtime.Fetch needs { std.sys.Net, std.sys.Dns } {
+    fn fetch(url: str, method: str, body: str) -> web_runtime.FetchReply fails { web_js.Error } {
+        let resolved = try { base_url.resolve(url.trim())? } catch {
+            e => fail web_js.Error.Runtime("fetch invalid URL `$url`: ${e.message()}")
+        }
+        if resolved.scheme != "http" && resolved.scheme != "https" {
+            fail web_js.Error.Runtime("http fetch: unsupported URL `$url`")
+        }
+        let cur_url = resolved.to_string()
+        let cur_method = if method.is_empty() { "GET" } else { method.clone() }
+        let rep = match wpt_http_exchange(WptHttpReq { url: cur_url.clone(), method: cur_method.clone(), body: body.clone() }) {
+            .Ok(r) => r
+            .Err(msg) => fail web_js.Error.Runtime(msg)
+        }
+        if (rep.status >= 300u16 && rep.status < 400u16) {
+            for pair in rep.headers {
+                if std.text.ascii_lower_str(pair.0) == "location" {
+                    let next = match (try { resolved.resolve(pair.1.clone())? }).ok() { .Some(u) => u.to_string(), .None => pair.1.clone() }
+                    let rep2 = match wpt_http_exchange(WptHttpReq { url: next, method: cur_method, body: "" }) {
+                        .Ok(r2) => r2
+                        .Err(msg2) => fail web_js.Error.Runtime(msg2)
+                    }
+                    return rep2
+                }
+            }
+        }
+        rep
+    }
+}
+
+priv layer LocalFileFetch(base_url: web_cap.Url, wpt_root: str): web_runtime.Fetch needs { std.sys.Fs } {
+    fn fetch(url: str, method: str, body: str) -> web_runtime.FetchReply fails { web_js.Error } {
+        let norm_method = std.text.ascii_lower_str(method.trim())
+        let target = url.trim()
+        let resolved = try { base_url.resolve(target)? } catch {
+            e => fail web_js.Error.Runtime("fetch invalid URL `$url`: ${e.message()}")
+        }
+        if resolved.scheme != "file" {
+            fail web_js.Error.Runtime("fetch offline: non-file URL `$url`")
+        }
+        let path_low = std.text.ascii_lower_str(resolved.path)
+        if wpt_try_handle_redirect(path_low, resolved, base_url, wpt_root, norm_method, body) is .Some(rep) {
+            return rep
+        }
+        if wpt_handle_sse_py(path_low, resolved, body) is .Some(rep) {
+            return rep
+        }
+        if wpt_handle_fetch_py(path_low, resolved, norm_method, body) is .Some(rep) {
+            return rep
+        }
+        if path_low.ends_with("/encoding.py") || path_low == "encoding.py" {
+            let label = wpt_query_first(wpt_query_pairs(resolved.query), "label") ?? ""
+            if !label.is_empty() {
+                let safe = label.replace("\"", "").replace("<", "").replace(">", "")
+                return wpt_ok(resolved, "text/html; charset=utf-8", "<!doctype html><meta charset=\"$safe\">")
+            }
+        }
+        if path_low.ends_with("/multi-globals/current/current.html") || path_low == "current/current.html" {
+            return wpt_ok(resolved, "text/html", "<!DOCTYPE html>\n<title>Current page used as a test helper</title>\n<base href=\"success/\">\n")
+        }
+        if path_low.ends_with("/multi-globals/relevant/relevant.html") || path_low == "relevant/relevant.html" {
+            return wpt_ok(resolved, "text/html", "<!DOCTYPE html>\n<title>Relevant page used as a test helper</title>\n")
+        }
+        let resolved_opt = resolve_local_url_path(resolved, wpt_root)
+        if resolved_opt.is_none() && path_low.ends_with("/fetch/data-urls/resources/base64.json") {
+            return wpt_ok(resolved, "application/json", virtual_base64_json())
+        }
+        let .Some((disk_path, txt)) = move resolved_opt else {
+            fail web_js.Error.Runtime("fetch: cannot read `${resolved.path}`")
+        }
+        wpt_reply(200u16, "OK", resolved.to_string(), load_local_sidecar_headers(disk_path), if norm_method == "head" { "" } else { txt })
+    }
+}
+
+priv fn extract_harness_script(markup: str, id_attr: str) -> (str, Option<str>) {
+    let open_tag = "<script id=\"$id_attr\">"
+    let close_tag = "</script>"
+    let .Some(s) = (try markup.find(open_tag)).ok() else {
+        return (markup.clone(), .None)
+    }
+    let body_start = s + open_tag.len()
+    let .Some(e) = (try markup.find_from(close_tag, body_start)).ok() else {
+        return (markup.clone(), .None)
+    }
+    let body_v: view str = markup[body_start..e]
+    let after_start = e + close_tag.len()
+    let before_v: view str = markup[0..s]
+    let after_v: view str = markup[after_start..markup.len()]
+    let out = std.bytes.Bytes.with_capacity(markup.len())
+    out.push_str(before_v.to_owned())
+    out.push_str(after_v.to_owned())
+    (out.to_str() ?? markup.clone(), .Some(body_v.to_owned()))
+}
+
+priv fn eval_script_text_recording(
+    mut vm: web_runtime.WebRuntime,
+    mut dom: web_html.Arena,
+    code: str,
+    mut js_errors: Vec<str>,
+) needs { web_runtime.Fetch } {
+    if code.trim().is_empty() { return }
+    let _ = try { vm.eval_with_fetch(code, mut dom)? } catch {
+        e => { js_errors.push(e.message()); web_js.Value.Undefined }
+    }
+}
+
+priv fn wpt_load_script_code(resolved: web_cap.Url, wpt_root: WptRText) -> Option<str> needs { std.sys.Fs, web_runtime.Fetch } {
+    if resolved.scheme == "http" || resolved.scheme == "https" {
+        match (try web_runtime.Fetch.fetch(resolved.to_string(), "GET", "")).ok() {
+            .Some(rep) if rep.status >= 200u16 && rep.status < 400u16 => return .Some(rep.body)
+            _ => return .None
+        }
+    }
+    read_local_url_with_root(resolved, wpt_root.value.clone())
+}
+
+priv fn run_planned_scripts(
+    mut vm: web_runtime.WebRuntime,
+    mut dom: web_html.Arena,
+    url: web_cap.Url,
+    wpt_root: str,
+    mut js_errors: Vec<str>,
+) needs { std.sys.Fs, web_runtime.Fetch } {
+    let mod_idx: u64 = 0
+    for item in tab_plan.plan_document_scripts(dom) {
+        if vm.is_script_already_started(item.node_id) { continue }
+        if !item.is_module && item.phase is .Immediate { continue }
+        let code_opt: Option<str> = match item.src {
+            .Some(raw_src) => match (try url.resolve(raw_src)).ok() {
+                .Some(resolved) => wpt_load_script_code(resolved, wr(wpt_root))
+                .None => .None
+            }
+            .None => .Some(item.inline_code.clone())
+        }
+        let .Some(code) = move code_opt else { continue }
+        if code.trim().is_empty() { continue }
+        if item.is_module {
+            vm.set_current_script(.None)
+            let spec = "<inline-module-$mod_idx>"
+            mod_idx += 1
+            let _ = try {
+                let _ = vm.eval_module(spec, code, mut dom)?
+                ()
+            } catch {
+                e => { js_errors.push(e.message()); () }
+            }
+        } else {
+            vm.set_current_script(.Some(item.node_id))
+            eval_script_text_recording(mut vm, mut dom, code, mut js_errors)
+            vm.set_current_script(.None)
+        }
+    }
+}
+
+priv fn maybe_collect_garbage(mut vm: web_runtime.WebRuntime) -> bool {
+    let req = vm.get_global("__wpt_gc_requests")
+    if req is .Number(n) && n > 0.0 {
+        vm.set_global_f64("__wpt_gc_requests", 0.0)
+        let _ = vm.collect_garbage()
+        return true
+    }
+    false
+}
+
+priv fn pump_post_load_timers(
+    mut vm: web_runtime.WebRuntime,
+    mut dom: web_html.Arena,
+    mut js_errors: Vec<str>,
+) needs { web_runtime.Fetch } {
+    if !vm.web.load_dispatched { return }
+    for step in 0u32..96u32 {
+        let has_frame = vm.has_pending_post_load_frame()
+        if !has_frame && (step >= 32u32 || !vm.has_pending_work()) { break }
+        let target_ms = if has_frame {
+            vm.next_post_load_tick_ms()
+        } else {
+            let delay = vm.next_timer_delay_ms()
+            vm.vm.now_ms + std.num.max(delay, 1u64)
+        }
+        let tick = vm.tick_with_fetch(mut dom, target_ms)
+        let _ = maybe_collect_garbage(mut vm)
+        for te in tick.errors { js_errors.push(te.clone()) }
+        if !vm.has_pending_post_load_frame() && !vm.has_pending_raf() && tick.fired_timers == 0 {
+            break
+        }
+    }
+}
+
+priv fn boot_wpt_runtime(max_instructions: u64) -> web_runtime.WebRuntime {
+    let snap = match web_runtime.build_web_startup_snapshot() {
+        .Ok(bytes) => move bytes
+        .Err(_) => []
+    }
+    let vm = web_runtime.WebRuntime.from_cached_snapshot(snap.view_of(), .None)
+    vm.vm.max_instructions = max_instructions
+    vm
+}
+
+priv struct RunDocResult {
+    dom: web_html.Arena
+    js_insns: u64
+    js_logs: Vec<str>
+    js_errors: Vec<str>
+    canvas_cmds: Map<u32, Vec<web_runtime.CanvasCmd>>
+}
+
+priv fn browser_lifecycle_js() -> str {
+    "try { document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true })); } catch (e) {} try { window.dispatchEvent(new Event('load')); } catch (e) {}"
+}
+
+priv struct WptParseCtx {
+    pub clean_markup: str
+    pub fixtures_js: Option<str>
+    pub lifecycle_js: Option<str>
+    pub epilogue_js: Option<str>
+    pub url: web_cap.Url
+    pub wpt_root: str
+    pub run_browser_lifecycle: bool
+}
+
+priv struct WptDocArgs {
+    pub markup: str
+    pub charset: str
+    pub url: web_cap.Url
+    pub wpt_root: str
+    pub run_browser_lifecycle: bool
+}
+
+priv fn run_parsed_document(mut vm: web_runtime.WebRuntime, mut dom: web_html.Arena, ctx: WptParseCtx, mut js_errors: Vec<str>) needs { std.sys.Fs, web_runtime.Fetch } {
+    if ctx.fixtures_js is .Some(fcode) {
+        eval_script_text_recording(mut vm, mut dom, fcode, mut js_errors)
+    }
+    for pe in vm.parse_document_with_fetch(ctx.clean_markup, mut dom) {
+        js_errors.push(pe.clone())
+    }
+    run_planned_scripts(mut vm, mut dom, ctx.url, ctx.wpt_root, mut js_errors)
+    for de in vm.drain_event_loop_with_fetch(mut dom) {
+        js_errors.push(de.clone())
+    }
+    let _ = maybe_collect_garbage(mut vm)
+    if ctx.lifecycle_js is .Some(lcode) {
+        eval_script_text_recording(mut vm, mut dom, lcode, mut js_errors)
+        pump_post_load_timers(mut vm, mut dom, mut js_errors)
+    } else if ctx.run_browser_lifecycle {
+        eval_script_text_recording(mut vm, mut dom, browser_lifecycle_js(), mut js_errors)
+        pump_post_load_timers(mut vm, mut dom, mut js_errors)
+    }
+    if ctx.epilogue_js is .Some(ecode) {
+        eval_script_text_recording(mut vm, mut dom, ecode, mut js_errors)
+    }
+}
+
+priv fn build_doc_parse_parts(markup_arg: WptRText, charset_arg: WptRText, url: web_cap.Url) -> (web_runtime.WebRuntime, web_html.Arena, WptParseCtx) {
+    let markup = markup_arg.value.clone()
+    let charset = charset_arg.value.clone()
+    let (m1, fixtures_js) = extract_harness_script(markup, "__wpt_fixtures__")
+    let (m2, lifecycle_js) = extract_harness_script(m1, "__wpt_lifecycle__")
+    let (clean_markup, epilogue_js) = extract_harness_script(m2, "__wpt_epilogue__")
+    let dom = web_html.Arena.new()
+    let vm = boot_wpt_runtime(500_000_000u64)
+    if !charset.is_empty() { vm.set_document_charset(charset) }
+    vm.web.viewport_width = 800.0
+    vm.web.viewport_height = 600.0
+    vm.set_user_agent("Vixen/0.9 (Blood)")
+    vm.set_location(url.to_string())
+    (vm, dom, WptParseCtx { clean_markup, fixtures_js, lifecycle_js, epilogue_js, url: url.clone(), wpt_root: "", run_browser_lifecycle: false })
+}
+
+priv fn run_doc_common(args: WptDocArgs) -> RunDocResult needs { std.sys.Fs, web_runtime.Fetch } {
+    if !tab_plan.markup_may_have_scripts_or_dsd(args.markup) {
+        return RunDocResult {
+            dom: web_html.parse_html(args.markup)
+            js_insns: 0
+            js_logs: []
+            js_errors: []
+            canvas_cmds: Map.new()
+        }
+    }
+    let (vm, dom, ctx0) = build_doc_parse_parts(wr(args.markup.clone()), wr(args.charset.clone()), args.url.clone())
+    let ctx = WptParseCtx {
+        clean_markup: ctx0.clean_markup, fixtures_js: ctx0.fixtures_js, lifecycle_js: ctx0.lifecycle_js,
+        epilogue_js: ctx0.epilogue_js, url: args.url.clone(), wpt_root: args.wpt_root.clone(), run_browser_lifecycle: args.run_browser_lifecycle,
+    }
+    let js_errors: Vec<str> = []
+    run_parsed_document(mut vm, mut dom, ctx, mut js_errors)
+    RunDocResult {
+        dom: move dom
+        js_insns: vm.vm.instructions
+        js_logs: vm.vm.console_logs.clone()
+        js_errors
+        canvas_cmds: vm.web.canvas_cmds.clone()
+    }
+}
+
+priv fn parse_and_run_document_opts(
+    markup: str,
+    charset: str,
+    url: web_cap.Url,
+    wpt_root: str,
+    run_browser_lifecycle: bool,
+) -> RunDocResult needs { std.sys.Fs } {
+    if !tab_plan.markup_may_have_scripts_or_dsd(markup) {
+        return RunDocResult { dom: web_html.parse_html(markup), js_insns: 0, js_logs: [], js_errors: [], canvas_cmds: Map.new() }
+    }
+    let args = WptDocArgs { markup: markup.clone(), charset: charset.clone(), url: url.clone(), wpt_root: wpt_root.clone(), run_browser_lifecycle }
+    provide { LocalFileFetch(url, wpt_root) } { run_doc_common(args) }
+}
+
+priv fn parse_and_run_document_http(args: WptDocArgs) -> RunDocResult needs { std.sys.Fs, std.sys.Net, std.sys.Dns } {
+    if !tab_plan.markup_may_have_scripts_or_dsd(args.markup) {
+        return RunDocResult { dom: web_html.parse_html(args.markup), js_insns: 0, js_logs: [], js_errors: [], canvas_cmds: Map.new() }
+    }
+    let url = args.url.clone()
+    provide { HttpFetch(url) } { run_doc_common(args) }
+}
+
+priv fn parse_and_run_document(
+    markup: str,
+    charset: str,
+    url: web_cap.Url,
+    wpt_root: str,
+) -> (web_html.Arena, u64, Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let res = parse_and_run_document_opts(markup, charset, url, wpt_root, false)
+    (move res.dom, res.js_insns, res.js_logs, res.js_errors)
+}
+
+priv struct DumpCliOpts {
+    fmt: str
+    target: str
+    wpt_root: str
+    doc_url: str
+    http_base: str = ""
+}
+
+priv fn read_target_text(target: str) -> Result<str, str> needs { std.sys.Fs } {
+    let path = strip_file_scheme(target)
+    try { .Ok(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .Err("wpt_runner: cannot read `$path`")
+        std.Malformed { .. } => .Err("wpt_runner: invalid UTF-8 in `$path`")
+    }
+}
+
+priv fn read_target_bytes(target: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let path = strip_file_scheme(target)
+    try { .Ok(std.sys.Fs.read(path)?) } catch {
+        std.sys.IoError { .. } => .Err("wpt_runner: cannot read `$path`")
+    }
+}
+
+priv fn layout_styled_doc(
+    dom: web_html.Arena,
+    sheets: Vec<str>,
+    url: web_cap.Url,
+    palette: css.Palette,
+    media: css.MediaContext,
+) -> (css.Tree, layout.DisplayDoc) {
+    let styles = css.resolve_styles_with_context(dom, sheets, palette, media)
+    let doc = layout.build_display_doc_with_metrics(dom, styles, url.to_std_url(), media.viewport_width, layout.FontMetricsSpec {})
+    (styles, doc)
+}
+
+priv struct WptDumpOut {
+    pub fmt: str, pub dom: web_html.Arena, pub js_insns: u64, pub js_logs: Vec<str>, pub js_errors: Vec<str>
+    pub url: web_cap.Url, pub wpt_root: str
+}
+
+priv fn wpt_emit_dump(out: WptDumpOut) needs { std.sys.Fs, std.sys.Stdio } {
+    let sheets = load_local_stylesheets(out.url, out.wpt_root, out.dom)
+    let (_, doc) = layout_styled_doc(out.dom, sheets, out.url, css.Palette.dark(), css.MediaContext { viewport_width: 800.0, viewport_height: 600.0, dark_mode: true })
+    if out.fmt == "json" {
+        let json = append_js_telemetry_fields(doc.dump_json(), out.js_insns, out.js_logs, out.js_errors)
+        write_stdout("$json\n")
+    } else {
+        write_stdout(doc.dump_text())
+    }
+}
+
+priv fn wpt_doc_target(opts: DumpCliOpts) -> str {
+    if !opts.doc_url.is_empty() { return opts.doc_url.clone() }
+    if !opts.http_base.is_empty() {
+        let base = opts.http_base.trim()
+        let trimmed = if base.ends_with("/") { base[0..(base.len() - 1u64)].clone() } else { base.clone() }
+        return "${trimmed}/${std.path.file_name(opts.target) ?? "index.html"}"
+    }
+    opts.target.clone()
+}
+
+priv fn run_dump_cli(opts: DumpCliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes = match read_target_bytes(opts.target) {
+        .Ok(b) => b
+        .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 }
+    }
+    let (markup, charset) = web_runtime.decode_html_document_bytes(bytes)
+    let url = target_url(wpt_doc_target(opts))
+    let (dom, js_insns, js_logs, js_errors) = parse_and_run_document(markup, charset, url, opts.wpt_root)
+    wpt_emit_dump(WptDumpOut { fmt: opts.fmt.clone(), dom: move dom, js_insns, js_logs, js_errors, url: url.clone(), wpt_root: opts.wpt_root.clone() })
+    0u8
+}
+
+priv fn run_dump_cli_http(opts: DumpCliOpts) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    let bytes = match read_target_bytes(opts.target) {
+        .Ok(b) => b
+        .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 }
+    }
+    let (markup, charset) = web_runtime.decode_html_document_bytes(bytes)
+    let url = target_url(wpt_doc_target(opts))
+    let res = parse_and_run_document_http(WptDocArgs { markup: markup.clone(), charset: charset.clone(), url: url.clone(), wpt_root: opts.wpt_root.clone(), run_browser_lifecycle: false })
+    wpt_emit_dump(WptDumpOut { fmt: opts.fmt.clone(), dom: move res.dom, js_insns: res.js_insns, js_logs: res.js_logs, js_errors: res.js_errors, url: url.clone(), wpt_root: opts.wpt_root.clone() })
+    0u8
+}
+
+priv fn run_paint_cli(target: str, light_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let markup = match read_target_text(target) {
+        .Ok(s) => s
+        .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 }
+    }
+    let url = target_url(target)
+    let (dom, _, _, _) = parse_and_run_document(markup, "UTF-8", url, "")
+    let sheets = load_local_stylesheets(url, "", dom)
+    let palette = if light_mode { css.Palette { bg: css.Rgba.rgb(255, 255, 255), text: css.Rgba.rgb(0, 0, 0), ..css.Palette.light() } } else { css.Palette.dark() }
+    let (_, doc) = layout_styled_doc(dom, sheets, url, palette, css.MediaContext { viewport_width: 900.0, dark_mode: !light_mode })
+    write_stdout("${paint.build_display_list(doc, palette).to_json()}\n")
+    0u8
+}
+
+priv fn run_js_files_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let preludes: Vec<str> = []
+    let files: Vec<str> = []
+    let max_insns: u64 = 500_000_000
+    let i: u64 = 0
+    let in_js_file = false
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--js-prelude" {
+            if i + 1 >= args.len() { return 2u8 }
+            preludes.push(args[i + 1].clone())
+            i += 2
+            in_js_file = false
+        } else if arg == "--max-instructions" {
+            if i + 1 >= args.len() { return 2u8 }
+            if (try std.text.parse_u64(args[i + 1])).ok() is .Some(n) {
+                if n > 0 {
+                    max_insns = n
+                }
+            }
+            i += 2
+            in_js_file = false
+        } else if arg == "--js-file" {
+            in_js_file = true
+            i += 1
+        } else if in_js_file {
+            files.push(arg.clone())
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    let ordered: Vec<str> = []
+    for p in preludes { ordered.push(p.clone()) }
+    for f in files { ordered.push(f.clone()) }
+    let vm = boot_wpt_runtime(max_insns)
+    vm.vm.has_lazy_globals = false
+    vm.set_user_agent("Vixen/0.9 (Blood)")
+    let _ = try { vm.eval_standalone("if (typeof print === 'undefined') { globalThis.print = function(m) { if (typeof console !== 'undefined') console.log(String(m)); }; } if (typeof assertToStringOrNativeFunction === 'undefined') { globalThis.assertToStringOrNativeFunction = function(fn, expected) { var actual = String(fn); if (actual !== expected) { throw new Error('Assertion failed: got ' + JSON.stringify(actual) + ' expected ' + JSON.stringify(expected)); } }; }")? } catch {
+        e => { std.sys.Stdio.eprintln("wpt_runner: prelude failed: ${e.message()}"); web_js.Value.Undefined }
+    }
+    let last_val: web_js.Value = .Undefined
+    for path in ordered {
+        let src_res: Result<str, str> = try { .Ok(std.sys.Fs.read_text(path)?) } catch {
+            std.sys.IoError { .. } => .Err("cannot read $path")
+            std.Malformed { .. } => .Err("invalid UTF-8 in $path")
+        }
+        let src = match move src_res {
+            .Ok(t) => t
+            .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 }
+        }
+        let eval_res = try vm.eval_standalone_named(src, path)
+        match move eval_res {
+            .Ok(val) => last_val = val
+            .Err(e) => { std.sys.Stdio.eprintln("$path: ${e.message()}"); return 1u8 }
+        }
+    }
+    for log in vm.vm.console_logs {
+        write_stdout("[console] $log\n")
+    }
+    let out = last_val.to_display(vm.vm.heap)
+    write_stdout("$out\n")
+    0u8
+}
+
+priv fn run_stage_on_markup(stage: str, markup: str, url: web_cap.Url) -> Result<str, str> {
+    let dom = web_html.parse_html(markup)
+    let nodes = dom.nodes.len()
+    if stage == "parse" {
+        return .Ok("{\"stage\":\"parse\",\"nodes\":$nodes}")
+    }
+    let palette = css.Palette.light()
+    let media = css.MediaContext { viewport_width: 900.0, viewport_height: 600.0, dark_mode: false }
+    let styles = css.resolve_styles_with_context(dom, [], palette, media)
+    if stage == "style" {
+        return .Ok("{\"stage\":\"style\",\"nodes\":$nodes,\"styled\":${styles.len()}}")
+    }
+    let doc = layout.build_display_doc_with_metrics(
+        dom,
+        styles,
+        url.to_std_url(),
+        900.0,
+        layout.FontMetricsSpec {},
+    )
+    if stage == "layout" {
+        return .Ok("{\"stage\":\"layout\",\"nodes\":$nodes,\"blocks\":${doc.blocks.len()}}")
+    }
+    if stage == "paint" {
+        let dl = paint.build_display_list(doc, palette)
+        return .Ok("{\"stage\":\"paint\",\"nodes\":$nodes,\"ops\":${dl.ops.len()}}")
+    }
+    .Err("wpt_runner: unknown stage `$stage` (expected parse, style, layout, or paint)")
+}
+
+priv fn run_stage_cli(stage: str, target: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let markup = match read_target_text(target) {
+        .Ok(s) => s
+        .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 }
+    }
+    match run_stage_on_markup(stage, markup, target_url(target)) {
+        .Ok(json) => { write_stdout("$json\n"); 0u8 }
+        .Err(e) => { std.sys.Stdio.eprintln(e); 2u8 }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct ReftestCompare {
+    matched: bool
+    diff_pixels: u64
+    max_delta: u64
+    width: u32
+    height: u32
+}
+
+priv fn channel_abs_diff(a: u8, b: u8) -> u64 {
+    if a >= b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+priv fn compare_raster_buffers(
+    a: paint.RasterBuffer,
+    b: paint.RasterBuffer,
+    max_diff: u64,
+    max_pixels: u64,
+) -> ReftestCompare {
+    let aw = a.width(); let ah = a.height(); let bwidth = b.width(); let bheight = b.height()
+    let a_rgba = a.rgba(); let b_rgba = b.rgba()
+    if aw != bwidth || ah != bheight || a_rgba.len() != b_rgba.len() {
+        let total = std.num.max(aw.to_u64() * ah.to_u64(), bwidth.to_u64() * bheight.to_u64())
+        return ReftestCompare {
+            matched: false
+            diff_pixels: total
+            max_delta: 255u64
+            width: aw
+            height: ah
+        }
+    }
+    let ab = a_rgba.view_of()
+    let bb = b_rgba.view_of()
+    let n = ab.len
+    let diff_pixels: u64 = 0
+    let max_delta: u64 = 0
+    let i: u64 = 0
+    while i + 3u64 < n {
+        let dr = channel_abs_diff(ab[i], bb[i])
+        let dg = channel_abs_diff(ab[i + 1u64], bb[i + 1u64])
+        let db = channel_abs_diff(ab[i + 2u64], bb[i + 2u64])
+        let da = channel_abs_diff(ab[i + 3u64], bb[i + 3u64])
+        let px_max = std.num.max(std.num.max(dr, dg), std.num.max(db, da))
+        if px_max > 0u64 {
+            diff_pixels += 1u64
+            if px_max > max_delta { max_delta = px_max }
+        }
+        i += 4u64
+    }
+    let matched = diff_pixels <= max_pixels && max_delta <= max_diff
+    ReftestCompare { matched, diff_pixels, max_delta, width: aw, height: ah }
+}
+
+priv fn preprocess_xhtml_cdata(path: str, markup: str) -> str {
+    let low = std.text.ascii_lower_str(path)
+    if (low.ends_with(".xht") || low.ends_with(".xhtml")) && markup.contains("<![CDATA[") {
+        return markup.replace("<![CDATA[", "").replace("]]>", "")
+    }
+    markup.clone()
+}
+
+priv fn stg_find_root_scroll_y(dom: web_html.Arena) -> f32 {
+    let root_sy: f32 = 0.0
+    for rk in dom.scroll_states.keys_view() {
+        let is_root = rk.to_u64() < dom.nodes.len() && match dom.nodes[rk.to_u64()].kind {
+            .Document => true
+            .Element(el) => el.tag == "html" || el.tag == "body"
+            _ => false
+        }
+        if is_root && dom.scroll_states.lookup(rk) is .Some((_, sy, _, _)) && sy > 0.0 {
+            root_sy = sy.to_f32()
+        }
+    }
+    root_sy
+}
+
+priv fn stg_is_descendant_of(dom: web_html.Arena, nid: web_html.NodeId, ancestor: web_html.NodeId) -> bool {
+    let anc = dom.nodes[nid.index()].parent
+    let ag: u32 = 0
+    while anc is .Some(an) && ag < 32 {
+        if an == ancestor { return true }
+        anc = dom.nodes[an.index()].parent
+        ag += 1
+    }
+    false
+}
+
+priv fn stg_scroll_container_content_h(
+    dom: web_html.Arena,
+    doc: layout.DisplayDoc,
+    pn: web_html.NodeId,
+    sc_origin_y: f32,
+    sc_client_h: f32,
+) -> f32 {
+    let max_b = sc_origin_y + sc_client_h
+    for blk in doc.blocks {
+        if blk.dom_id.raw == 0u32 || blk.dom_id == pn { continue }
+        if stg_is_descendant_of(dom, blk.dom_id, pn) {
+            let b = blk.rect.y + blk.rect.height + blk.style.margin.bottom
+            if b > max_b { max_b = b }
+        }
+    }
+    max_b - sc_origin_y
+}
+
+priv fn stg_target_is_past_threshold(
+    dom: web_html.Arena,
+    styles: css.Tree,
+    doc: layout.DisplayDoc,
+    rect_by_dom: Map<u32, layout.Rect>,
+    tnid: web_html.NodeId,
+    tr: layout.Rect,
+    root_sy: f32,
+    viewport_h: f32,
+) -> bool {
+    let sc_top = root_sy
+    let sc_client_h = viewport_h
+    let sc_origin_y: f32 = 0.0
+    let sc_content_h = doc.content_height
+    let pcur = dom.nodes[tnid.index()].parent
+    let g: u32 = 0
+    while pcur is .Some(pn) && g < 64 {
+        let pi = pn.index()
+        if pi < styles.styles.len() && styles.styles[pi].overflow_y_scroll_container {
+            if rect_by_dom.lookup(pn.raw) is .Some(sr) {
+                sc_origin_y = sr.y
+                sc_client_h = sr.height
+            }
+            sc_top = match dom.scroll_states.lookup(pn.raw) {
+                .Some((_, sy, _, _)) => sy.to_f32()
+                .None => 0.0
+            }
+            sc_content_h = stg_scroll_container_content_h(dom, doc, pn, sc_origin_y, sc_client_h)
+            break
+        }
+        pcur = dom.nodes[pi].parent
+        g += 1
+    }
+    let max_sc = if sc_content_h > sc_client_h { sc_content_h - sc_client_h } else { 0.0 }
+    let eff_top = if sc_top > max_sc { max_sc } else if sc_top < 0.0 { 0.0 } else { sc_top }
+    let ratio = if max_sc > 0.5 { eff_top / max_sc } else { 0.0 }
+    let threshold = eff_top + sc_client_h * ratio
+    let target_off = tr.y - sc_origin_y
+    target_off <= threshold + 1.0
+}
+
+priv fn stg_find_group_active_link(
+    dom: web_html.Arena,
+    styles: css.Tree,
+    doc: layout.DisplayDoc,
+    rect_by_dom: Map<u32, layout.Rect>,
+    id_to_dom: Map<str, web_html.NodeId>,
+    g_nid: web_html.NodeId,
+    root_sy: f32,
+    viewport_h: f32,
+) -> Option<web_html.NodeId> {
+    let best_link: Option<web_html.NodeId> = .None
+    let first_link: Option<web_html.NodeId> = .None
+    let stack: Vec<web_html.NodeId> = [g_nid]
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let nid = stack[last]
+        stack.truncate(last)
+        if nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el) && el.tag == "a" {
+            if el.attr("href") is .Some(href) && href.starts_with("#") && href.len() > 1 {
+                let frag = { let v: view str = href[1..href.len()]; v.to_owned() }
+                if id_to_dom.lookup(frag) is .Some(tnid) {
+                    if first_link.is_none() { first_link = .Some(nid) }
+                    if rect_by_dom.lookup(tnid.raw) is .Some(tr)
+                        && stg_target_is_past_threshold(dom, styles, doc, rect_by_dom, tnid, tr, root_sy, viewport_h)
+                    {
+                        best_link = .Some(nid)
+                    }
+                }
+            }
+        }
+        let kcur = dom.nodes[nid.index()].last_child
+        while kcur is .Some(kid) {
+            stack.push(kid)
+            kcur = dom.nodes[kid.index()].prev_sibling
+        }
+    }
+    match best_link { .Some(b) => .Some(b), .None => first_link }
+}
+
+priv fn update_scroll_target_group_current(
+    mut dom: web_html.Arena,
+    styles: css.Tree,
+    doc: layout.DisplayDoc,
+    viewport_h: f32,
+) -> bool {
+    let has_stg = for i in 0..styles.styles.len() {
+        if styles.styles[i].scroll_target_group { break true }
+    } else {
+        false
+    }
+    if !has_stg { return false }
+    let rect_by_dom: Map<u32, layout.Rect> = Map.new()
+    for blk in doc.blocks {
+        if blk.dom_id.raw != 0u32 && !rect_by_dom.contains(blk.dom_id.raw) {
+            rect_by_dom.insert(blk.dom_id.raw, blk.rect)
+        }
+    }
+    let id_to_dom: Map<str, web_html.NodeId> = Map.new()
+    for ni in 0..dom.nodes.len() {
+        if dom.nodes[ni].kind is .Element(el) {
+            if el.attr("id") is .Some(idv) && !idv.is_empty() && !id_to_dom.contains(idv) {
+                id_to_dom.insert(idv.clone(), web_html.NodeId { raw: ni.to_u32() })
+            }
+        }
+    }
+    let root_sy = stg_find_root_scroll_y(dom)
+    let changed = false
+    for gi in 0..styles.styles.len() {
+        if !styles.styles[gi].scroll_target_group || gi >= dom.nodes.len() { continue }
+        let g_nid = web_html.NodeId { raw: gi.to_u32() }
+        if stg_find_group_active_link(dom, styles, doc, rect_by_dom, id_to_dom, g_nid, root_sy, viewport_h) is .Some(cn) {
+            if !dom.target_current_nodes.contains(cn.raw) {
+                dom.target_current_nodes.insert(cn.raw)
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+priv fn render_document_to_rgba(
+    target: str,
+    wpt_root: str,
+) -> Result<paint.RasterBuffer, str> needs { std.sys.Fs } {
+    let bytes = read_target_bytes(target)?
+    let (raw_markup, charset) = web_runtime.decode_html_document_bytes(bytes)
+    let markup = preprocess_xhtml_cdata(strip_file_scheme(target), raw_markup)
+    let url = target_url(target)
+    let res = parse_and_run_document_opts(markup, charset, url, wpt_root, true)
+    let sheets = load_local_stylesheets(url, wpt_root, res.dom)
+    let palette = css.Palette { bg: css.Rgba.rgb(255, 255, 255), text: css.Rgba.rgb(0, 0, 0), ..css.Palette.light() }
+    let media = css.MediaContext { viewport_width: 800.0, viewport_height: 600.0, dark_mode: false }
+    let (styles, doc) = layout_styled_doc(res.dom, sheets, url, palette, media)
+    if update_scroll_target_group_current(mut res.dom, styles, doc, 600.0) {
+        let (s2, d2) = layout_styled_doc(res.dom, sheets, url, palette, media)
+        styles = s2
+        doc = d2
+    }
+    if !res.dom.scroll_states.is_empty() { layout.apply_dom_scroll_offsets_for_paint(mut doc, res.dom) }
+    let canvas_cmds = tab_plan.convert_canvas_cmds(res.canvas_cmds, palette)
+    let dl = paint.build_display_list_rich(res.dom, styles, doc, palette, canvas_cmds, false)
+    .Ok(paint.rasterize_display_list(dl, 800u32, 600u32))
+}
+
+priv struct ReftestCliOpts {
+    wpt_root: str
+    max_diff: u64
+    max_pixels: u64
+    test_target: str
+    ref_target: str
+    kind: str
+}
+
+priv fn parse_reftest_args(args: Vec<str>) -> Result<ReftestCliOpts, str> {
+    let wpt_root = ""
+    let max_diff: u64 = 0
+    let max_pixels: u64 = 0
+    let pos: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--wpt-root" {
+            if i + 1 >= args.len() { return .Err("missing value for --wpt-root") }
+            wpt_root = args[i + 1].clone()
+            i += 2
+        } else if a == "--max-diff" {
+            if i + 1 >= args.len() { return .Err("missing value for --max-diff") }
+            max_diff = (try std.text.parse_u64(args[i + 1])).ok() ?? return .Err("invalid --max-diff")
+            i += 2
+        } else if a == "--max-pixels" {
+            if i + 1 >= args.len() { return .Err("missing value for --max-pixels") }
+            max_pixels = (try std.text.parse_u64(args[i + 1])).ok() ?? return .Err("invalid --max-pixels")
+            i += 2
+        } else {
+            pos.push(a.clone())
+            i += 1
+        }
+    }
+    if pos.len() < 2u64 { return .Err("expected <test_html> <ref_html> [match|mismatch]") }
+    let kind = if pos.len() >= 3u64 { std.text.ascii_lower_str(pos[2]) } else { "match" }
+    if kind != "match" && kind != "mismatch" {
+        return .Err("reftest kind must be match or mismatch, got `$kind`")
+    }
+    .Ok(ReftestCliOpts {
+        wpt_root
+        max_diff
+        max_pixels
+        test_target: pos[0].clone()
+        ref_target: pos[1].clone()
+        kind
+    })
+}
+
+priv fn run_reftest_cli(opts: ReftestCliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let test_fb = match render_document_to_rgba(opts.test_target, opts.wpt_root) {
+        .Ok(fb) => fb
+        .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 }
+    }
+    let ref_fb = match render_document_to_rgba(opts.ref_target, opts.wpt_root) {
+        .Ok(fb) => fb
+        .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 }
+    }
+    let cmp = compare_raster_buffers(test_fb, ref_fb, opts.max_diff, opts.max_pixels)
+    let is_mismatch = opts.kind == "mismatch"
+    let pass = if is_mismatch { !cmp.matched } else { cmp.matched }
+    let msg = if pass {
+        ""
+    } else if is_mismatch {
+        "reftest mismatch failed: images matched (${cmp.diff_pixels} diff pixels, max delta ${cmp.max_delta})"
+    } else {
+        "reftest match failed: ${cmp.diff_pixels} differing pixels (max channel delta ${cmp.max_delta}, allowed diff<=${opts.max_diff}, pixels<=${opts.max_pixels})"
+    }
+    let pass_s = if pass { "true" } else { "false" }
+    let msg_json = std.json.encode(msg)
+    write_stdout("{\"pass\":${pass_s},\"kind\":\"${opts.kind}\",\"diff_pixels\":${cmp.diff_pixels},\"max_delta\":${cmp.max_delta},\"width\":${cmp.width},\"height\":${cmp.height},\"message\":${msg_json}}\n")
+    0u8
+}
+
+priv fn run_reftest_args_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match parse_reftest_args(args) {
+        .Ok(opts) => run_reftest_cli(opts)
+        .Err(e) => { std.sys.Stdio.eprintln("wpt_runner --reftest: $e"); 2u8 }
+    }
+}
+
+priv fn run_crashtest_args_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let wpt_root = ""
+    let target = ""
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--wpt-root" {
+            if i + 1 >= args.len() { return 2u8 }
+            wpt_root = args[i + 1].clone()
+            i += 2
+        } else {
+            target = args[i].clone()
+            i += 1
+        }
+    }
+    if target.is_empty() { return 2u8 }
+    match render_document_to_rgba(target, wpt_root) {
+        .Ok(fb) => {
+            write_stdout("{\"pass\":true,\"width\":${fb.width()},\"height\":${fb.height()},\"message\":\"\"}\n")
+            0u8
+        }
+        .Err(e) => { std.sys.Stdio.eprintln(e); 1u8 }
+    }
+}
+
+priv fn run_paint_args_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let light = false
+    let target = ""
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--light" { light = true } else { target = args[i].clone() }
+        i += 1
+    }
+    if target.is_empty() { return 2u8 }
+    run_paint_cli(target, light)
+}
+
+priv fn run_dump_args_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    let fmt = "text"
+    let fmt_set = false
+    let wpt_root = ""
+    let doc_url = ""
+    let http_base = ""
+    let target = ""
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--wpt-root" {
+            if i + 1 >= args.len() { return 2u8 }
+            wpt_root = args[i + 1].clone()
+            i += 2
+        } else if a == "--http-base" {
+            if i + 1 >= args.len() { return 2u8 }
+            http_base = args[i + 1].clone()
+            i += 2
+        } else if a == "--doc-url" {
+            if i + 1 >= args.len() { return 2u8 }
+            doc_url = args[i + 1].clone()
+            i += 2
+        } else if !fmt_set && target.is_empty() && (a == "text" || a == "json") {
+            fmt = a.clone()
+            fmt_set = true
+            i += 1
+        } else {
+            target = a.clone()
+            i += 1
+        }
+    }
+    if target.is_empty() { return 2u8 }
+    let opts = DumpCliOpts { fmt, target, wpt_root, doc_url, http_base }
+    if opts.doc_url.starts_with("http://") || opts.doc_url.starts_with("https://") || !opts.http_base.is_empty() {
+        return run_dump_cli_http(opts)
+    }
+    run_dump_cli(opts)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Dns.Live } {
+        let args = std.os.args()
+        if args.is_empty() {
+            write_stdout("${usage_text()}\n")
+            return 0u8
+        }
+        let cmd = args[0]
+        if cmd == "--help" || cmd == "-h" {
+            write_stdout("${usage_text()}\n")
+            return 0u8
+        }
+        if cmd == "--js-file" || cmd == "--js-prelude" || cmd == "--max-instructions" {
+            return run_js_files_cli(args)
+        }
+        if cmd == "--paint" {
+            return run_paint_args_cli(args)
+        }
+        if cmd == "--reftest" {
+            return run_reftest_args_cli(args)
+        }
+        if cmd == "--crashtest" {
+            return run_crashtest_args_cli(args)
+        }
+        if cmd == "--stage" {
+            if args.len() < 3u64 { return 2u8 }
+            return run_stage_cli(args[1], args[2])
+        }
+        if cmd == "--dump" {
+            return run_dump_args_cli(args)
+        }
+        1u8
+    }
+}
+
+test "wpt_runner: parse_sidecar_headers parses duplicates and ignores comments" {
+    let raw = "# WPT sidecar\n\nContent-Language: ko\nContent-Language: zh\nAccess-Control-Allow-Origin: *\n"
+    let hdrs = parse_sidecar_headers(raw)
+    assert(hdrs.len() == 3u64)
+    assert(hdrs[0].0 == "Content-Language" && hdrs[0].1 == "ko")
+    assert(hdrs[1].0 == "Content-Language" && hdrs[1].1 == "zh")
+    assert(hdrs[2].0 == "Access-Control-Allow-Origin" && hdrs[2].1 == "*")
+}
+
+test "wpt_runner: maybe_collect_garbage runs GC when __wpt_gc_requests is positive" {
+    let rt = web_runtime.WebRuntime.new()
+    assert(!maybe_collect_garbage(mut rt))
+    rt.set_global_f64("__wpt_gc_requests", 1.0)
+    assert(maybe_collect_garbage(mut rt))
+    assert(!maybe_collect_garbage(mut rt))
+}
+
+test "wpt_runner: run_stage_on_markup exercises parse, style, layout, and paint stages" {
+    let html = "<!doctype html><html><head><style>.box{width:100px;height:20px;background:#369;}</style></head><body><div class=\"box\">hello</div></body></html>"
+    let url = target_url("/tmp/stage_test.html")
+    let p = run_stage_on_markup("parse", html, url)
+    assert(p.is_ok())
+    assert((p.ok() ?? "").contains("\"stage\":\"parse\""))
+    let s = run_stage_on_markup("style", html, url)
+    assert(s.is_ok())
+    assert((s.ok() ?? "").contains("\"stage\":\"style\""))
+    let l = run_stage_on_markup("layout", html, url)
+    assert(l.is_ok())
+    assert((l.ok() ?? "").contains("\"stage\":\"layout\""))
+    let pt = run_stage_on_markup("paint", html, url)
+    assert(pt.is_ok())
+    assert((pt.ok() ?? "").contains("\"stage\":\"paint\""))
+    assert(run_stage_on_markup("invalid", html, url).is_err())
+    assert(usage_text().contains("--stage <parse|style|layout|paint>"))
+}
+
+test "wpt_runner: resolve_local_url_path and load_local_sidecar_headers via MemFs" {
+    provide { std.sys.MemFs() } {
+        assert((try std.sys.Fs.make_dir_all("/wpt/sub")).is_ok())
+        assert((try std.sys.write_text("/wpt/sub/__dir__.headers", "X-Dir: yes\n")).is_ok())
+        assert((try std.sys.write_text("/wpt/sub/doc.txt", "hello")).is_ok())
+        assert((try std.sys.write_text("/wpt/sub/doc.txt.headers", "Content-Type: text/plain\n")).is_ok())
+
+        let url = target_url("/sub/doc.txt")
+        let resolved = resolve_local_url_path(url, "/wpt")
+        let .Some((disk_path, body)) = resolved else { assert(false); return }
+        assert(disk_path == "/wpt/sub/doc.txt" && body == "hello")
+        assert(read_local_url_with_root(url, "/wpt") == .Some("hello"))
+        assert(read_text_opt("/wpt/sub/missing.txt").is_none())
+
+        let hdrs = load_local_sidecar_headers(disk_path)
+        assert(hdrs.len() == 2u64)
+        assert(hdrs[0].0 == "X-Dir" && hdrs[0].1 == "yes")
+        assert(hdrs[1].0 == "Content-Type" && hdrs[1].1 == "text/plain")
+    }
+}

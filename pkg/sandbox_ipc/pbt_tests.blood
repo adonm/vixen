@@ -1,0 +1,945 @@
+namespace sandbox_ipc
+
+priv fn pbt_gen_origin(mut t: std.Tape) -> str {
+    let alpha = b"abcdefghijklmnopqrstuvwxyz0123456789"
+    let len = t.uint_span(2, 10)
+    let host_b = std.bytes.Bytes.with_capacity(len)
+    host_b.push_byte(alpha[t.pick(26)])
+    for _ in 1..len { host_b.push_byte(alpha[t.pick(36)]) }
+    let host = host_b.to_str() ?? "a"
+    let scheme = if t.bool() { "https" } else { "http" }
+    let tld = if t.bool() { "example" } else { "test" }
+    if t.pick(3) == 0 { "$scheme://$host.$tld:${t.uint_span(1024, 65000)}" } else { "$scheme://$host.$tld" }
+}
+
+priv fn pbt_gen_payload(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let len = t.uint_span(0, max_len)
+    let out = Vec.with_capacity<u8>(len)
+    for _ in 0..len { out.push(t.pick(256).to_u8()) }
+    out
+}
+
+priv fn pbt_clone_frame(f: RingFrame) -> RingFrame {
+    RingFrame { msg_kind: f.msg_kind, seq: f.seq, payload: std.slice.to_vec(f.payload.view_of()) }
+}
+
+priv fn pbt_ring_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> bool {
+    let caps: [u64; 4] = [64, 128, 256, 512]
+    let cap = caps[t.pick(4)]
+    let mode = if t.pick(4) == 0 { ChecksumMode.Fnv1a64 } else { ChecksumMode.Crc32c }
+    let _ = rt.sometimes("ring_crc32c", match mode { .Crc32c => true, .Fnv1a64 => false })
+    let _ = rt.sometimes("ring_fnv1a64", match mode { .Crc32c => false, .Fnv1a64 => true })
+    t.show("cap", cap)
+
+    let ring = match try IpcRingBuffer.with_exact_capacity(cap, mode) {
+        .Ok(r) => r
+        .Err(_) => return false
+    }
+    let model: Vec<RingFrame> = []
+    let mhead: u64 = 0
+    let used: u64 = 0
+    let pushed: u64 = 0
+    let popped: u64 = 0
+    let next_seq: u64 = t.pick(300)
+    let scratch = std.bytes.Bytes.with_capacity(128)
+
+    for _ in 0..t.uint_span(12, 40) {
+        let op = t.pick(6)
+        if op <= 1 {
+            let payload = pbt_gen_payload(mut t, std.num.min(cap / 2, 160))
+            let kind = t.pick(256).to_u8()
+            let seq = next_seq; next_seq += 1
+            let wn = ring_frame_wire_size(seq, payload.len(), mode)
+            let res = try ring.push_frame(kind, seq, payload.view_of())
+            if wn > cap {
+                if !(res is .Err(.FrameTooLarge(_))) { return false }
+            } else if wn > cap - used {
+                if !(res is .Err(.WouldBlock)) { return false }
+                let _ = rt.sometimes("ring_would_block", true)
+            } else {
+                if !res.is_ok() { return false }
+                model.push(RingFrame { msg_kind: kind, seq, payload: move payload }); used += wn; pushed += 1
+                let _ = rt.sometimes("ring_push_ok", true)
+            }
+        } else if op == 2 {
+            let batch: Vec<RingFrame> = []
+            for _ in 0..t.uint_span(1, 5) {
+                batch.push(RingFrame { msg_kind: t.pick(256).to_u8(), seq: next_seq, payload: pbt_gen_payload(mut t, std.num.min(cap / 3, 64)) })
+                next_seq += 1
+            }
+            let res = try ring.push_batch(batch.view_of())
+            let fit: u64 = 0
+            for f in batch {
+                let wn = ring_frame_wire_size(f.seq, f.payload.len(), mode)
+                if wn <= cap - used { used += wn; pushed += 1; model.push(pbt_clone_frame(f)); fit += 1 } else { break }
+            }
+            if fit == 0 {
+                if !(res is .Err(.WouldBlock)) { return false }
+            } else {
+                match res {
+                    .Ok(n) => if n != fit { return false }
+                    .Err(_) => return false
+                }
+                let _ = rt.sometimes("ring_batch_push", true)
+            }
+        } else if op == 3 {
+            let batch: Vec<RingFrame> = []
+            let needed: u64 = 0
+            for _ in 0..t.uint_span(1, 4) {
+                let p = pbt_gen_payload(mut t, std.num.min(cap / 3, 48))
+                let seq = next_seq; next_seq += 1
+                needed += ring_frame_wire_size(seq, p.len(), mode)
+                batch.push(RingFrame { msg_kind: t.pick(256).to_u8(), seq, payload: move p })
+            }
+            match try ring.push_batch_atomic(batch.view_of()) {
+                .Ok(_) => {
+                    if needed > cap || needed > cap - used { return false }
+                    for f in batch { model.push(pbt_clone_frame(f)) }
+                    used += needed; pushed += batch.len()
+                    let _ = rt.sometimes("ring_atomic_push", true)
+                }
+                .Err(.FrameTooLarge(_)) => {
+                    if needed <= cap { return false }
+                    let _ = rt.sometimes("ring_atomic_too_large", true)
+                }
+                .Err(.WouldBlock) => {
+                    if needed > cap || needed <= cap - used { return false }
+                    let _ = rt.sometimes("ring_would_block", true)
+                }
+                .Err(_) => return false
+            }
+        } else if op == 4 {
+            if t.bool() {
+                let got = match try ring.pop_frame() {
+                    .Ok(x) => x
+                    .Err(_) => return false
+                }
+                if mhead == model.len() { if got.is_some() { return false } }
+                else {
+                    let .Some(actual) = got else { return false }
+                    let exp = model[mhead]
+                    if actual != exp { return false }
+                    used -= ring_frame_wire_size(exp.seq, exp.payload.len(), mode); mhead += 1; popped += 1
+                    let _ = rt.sometimes("ring_pop_ok", true)
+                }
+            } else {
+                scratch.clear()
+                let got = match try ring.pop_frame_into(mut scratch) {
+                    .Ok(x) => x
+                    .Err(_) => return false
+                }
+                if mhead == model.len() { if got.is_some() { return false } }
+                else {
+                    let .Some(meta) = got else { return false }
+                    let exp = model[mhead]
+                    if !(meta.msg_kind == exp.msg_kind && meta.seq == exp.seq && meta.payload_len == exp.payload.len() && meta.checksum_mode == mode) { return false }
+                    if !(scratch.view_of() == exp.payload.view_of()) { return false }
+                    used -= ring_frame_wire_size(exp.seq, exp.payload.len(), mode); mhead += 1; popped += 1
+                    let _ = rt.sometimes("ring_pop_ok", true)
+                }
+            }
+        } else {
+            let want = t.uint_span(1, 5)
+            let got = match try ring.pop_batch(want) {
+                .Ok(v) => v
+                .Err(_) => return false
+            }
+            let exp_n = std.num.min(want, model.len() - mhead)
+            if got.len() != exp_n { return false }
+            for f in got {
+                let exp = model[mhead]
+                if f != exp { return false }
+                used -= ring_frame_wire_size(exp.seq, exp.payload.len(), mode); mhead += 1; popped += 1
+            }
+            if exp_n > 0 { let _ = rt.sometimes("ring_batch_pop", true) }
+        }
+        if !(ring.used_bytes() == used && ring.free_bytes() == cap - used) { return false }
+        if !(ring.is_empty() == (mhead == model.len()) && ring.frames_pushed() == pushed && ring.frames_popped() == popped) { return false }
+    }
+
+    let rem = match try ring.pop_batch(model.len() - mhead + 4) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    if !(rem.len() == model.len() - mhead && ring.is_empty()) { return false }
+    for i in 0..rem.len() { if rem[i] != model[mhead + i] { return false } }
+    let wire = match try encode_batch_wire(rem.view_of(), mode) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    let dec = match try decode_batch_wire(wire.view_of()) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    if dec != rem { return false }
+
+    let crc_ring = match try IpcRingBuffer.with_exact_capacity(128, .Crc32c) {
+        .Ok(r) => r
+        .Err(_) => return false
+    }
+    let sample = pbt_gen_payload(mut t, 48)
+    match try crc_ring.push_frame(t.pick(256).to_u8(), t.uint_span(0, 10000), sample.view_of()) {
+        .Ok(_) => ()
+        .Err(_) => return false
+    }
+    crc_ring.corrupt_byte_at(t.pick(crc_ring.used_bytes()), 1u8 << t.pick(8).to_u8())
+    if (try crc_ring.pop_frame()).is_ok() { return false }
+    let _ = rt.sometimes("ring_corrupt_rejected", true)
+    let _ = rt.always("ring_model_invariants", true)
+    true
+}
+
+priv fn pbt_cap_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> bool {
+    let key_seed = pbt_gen_payload(mut t, 32)
+    let auth = CapAuthority.from_seed(key_seed.view_of())
+    let origin = pbt_gen_origin(mut t)
+    let pid = t.uint_span(1, 999999).to_u32()
+    let perms = t.pick(8).to_u32()
+    let issued_at = t.uint_span(1000, 1_000_000)
+    let ttl = t.uint_span(10, 600_000)
+    let expires_at = issued_at + ttl
+    let now_ms = issued_at + t.uint_span(0, ttl)
+    let tok = auth.mint(origin, pid, perms, issued_at, expires_at, t.pick_any())
+    t.show("origin", origin); t.show("perms", perms)
+
+    if (try auth.verify(tok, origin, perms, now_ms)).is_err() { return false }
+    if (try auth.verify_with_pid(tok, origin, pid, perms, now_ms)).is_err() { return false }
+
+    let ring = match try IpcRingBuffer.with_exact_capacity(512, .Crc32c) {
+        .Ok(r) => r
+        .Err(_) => return false
+    }
+    let payload = pbt_gen_payload(mut t, 32)
+    match try ring.push_authorized(tok, 7u8, 42, payload.view_of()) {
+        .Ok(_) => ()
+        .Err(_) => return false
+    }
+    let .Some(af) = match try ring.pop_authorized_for_pid(auth, origin, pid, perms, now_ms) {
+        .Ok(x) => x
+        .Err(_) => return false
+    } else { return false }
+    if !(af.token == tok && af.payload == payload) { return false }
+
+    let wire_buf = std.bytes.Bytes.with_capacity(128)
+    encode_cap_token_into(tok, mut wire_buf)
+    let raw = std.bytes.Bytes.into_vec(move wire_buf)
+    let (rt_tok, end_off) = match try decode_cap_token_at(raw.view_of(), 0) {
+        .Ok(x) => x
+        .Err(_) => return false
+    }
+    if !(rt_tok == tok && end_off == raw.len()) { return false }
+
+    let flip_idx = t.pick(raw.len())
+    raw[flip_idx] = raw[flip_idx] ^ (1u8 << t.pick(8).to_u8())
+    let tampered_ok = match try decode_cap_token_at(raw.view_of(), 0) {
+        .Err(_) => false
+        .Ok((t2, _)) => (try auth.verify_with_pid(t2, origin, pid, perms, now_ms)).is_ok()
+    }
+    if tampered_ok { return false }
+    let _ = rt.always("cap_tamper_rejected", !tampered_ok)
+
+    if !((try auth.verify(tok, "${origin}/evil", perms, now_ms)) is .Err(.OriginMismatch { .. })) { return false }
+    let missing_bits = CAP_ALL & (perms ^ CAP_ALL)
+    if missing_bits != 0u32 {
+        if !((try auth.verify(tok, origin, perms | missing_bits, now_ms)) is .Err(.PermissionDenied { .. })) { return false }
+        let _ = rt.sometimes("cap_partial_perms", true)
+    }
+    if !((try auth.verify(tok, origin, perms, expires_at + 1)) is .Err(.TokenExpired { .. })) { return false }
+    if !((try auth.verify(tok, origin, perms, issued_at - 1)) is .Err(.TokenExpired { .. })) { return false }
+    if !((try auth.verify_with_pid(tok, origin, pid + 1u32, perms, now_ms)) is .Err(.PidMismatch { .. })) { return false }
+
+    let other_seed = std.slice.to_vec(key_seed.view_of())
+    other_seed.push(0xA5u8)
+    if !((try CapAuthority.from_seed(other_seed.view_of()).verify(tok, origin, perms, now_ms)) is .Err(.InvalidCapToken(_))) { return false }
+    let _ = rt.always("cap_token_invariants", true)
+    true
+}
+
+priv fn pbt_corrupt_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> bool {
+    let buf = std.bytes.Bytes.with_capacity(140)
+    match t.pick(5) {
+        0 => { buf.push_bytes(b"BIPC"); buf.push_byte(1u8); buf.push_byte(if t.bool() { 0u8 } else { 1u8 }); let _ = rt.sometimes("corrupt_batch_header", true) }
+        1 => { buf.push_byte(0xC7u8); let _ = rt.sometimes("corrupt_token_header", true) }
+        2 => { buf.push_u32_le(SHM_FRAME_MAGIC); let _ = rt.sometimes("corrupt_shm_frame_magic", true) }
+        3 => { buf.push_u32_le(SHM_RING_MAGIC); let _ = rt.sometimes("corrupt_shm_ring_magic", true) }
+        _ => { let _ = rt.sometimes("corrupt_raw", true) }
+    }
+    buf.push_bytes(t.bytes(128).view_of())
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    t.show("raw_len", raw.len())
+    let _ = try decode_batch_wire(raw.view_of())
+    let _ = try decode_cap_token_at(raw.view_of(), 0)
+    let _ = try decode_varint_u64(raw.view_of(), 0)
+    let _ = try BlobRef.decode_at(raw.view_of(), 0)
+    let _ = rt.always("corrupt_decoders_safe", true)
+    true
+}
+
+@tag("pbt")
+test "pbt sandbox_ipc SPSC ring buffer matches FIFO model enforces WouldBlock and verifies CRC32C" (seed: u64) {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Always, "ring_model_invariants")
+    rt.expect(.Sometimes, "ring_push_ok")
+    rt.expect(.Sometimes, "ring_pop_ok")
+    rt.expect(.Sometimes, "ring_would_block")
+    rt.expect(.Sometimes, "ring_batch_push")
+    rt.expect(.Sometimes, "ring_atomic_push")
+    rt.expect(.Sometimes, "ring_atomic_too_large")
+    rt.expect(.Sometimes, "ring_batch_pop")
+    rt.expect(.Sometimes, "ring_corrupt_rejected")
+    rt.expect(.Sometimes, "ring_crc32c")
+    rt.expect(.Sometimes, "ring_fnv1a64")
+    let opts: verify.TrialOptions = .{
+        name: "ipc_ring_model", seed, trials: 80u64, shrink_replays: 64u64,
+    }
+    verify.property(opts) { mut t => pbt_ring_trial(mut t, mut rt) }
+    rt.assert_all()
+}
+
+@tag("pbt")
+test "pbt sandbox_ipc OriginCapToken verifies valid tokens and rejects any tamper or policy violation" (seed: u64) {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Always, "cap_token_invariants")
+    rt.expect(.Always, "cap_tamper_rejected")
+    rt.expect(.Sometimes, "cap_partial_perms")
+    let opts: verify.TrialOptions = .{
+        name: "ipc_cap_token", seed, trials: 100u64, shrink_replays: 64u64,
+    }
+    verify.property(opts) { mut t => pbt_cap_trial(mut t, mut rt) }
+    rt.assert_all()
+}
+
+@tag("pbt")
+test "pbt sandbox_ipc corrupt arbitrary bytes never panic wire batch token varint or blob decoders" (seed: u64) {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Always, "corrupt_decoders_safe")
+    rt.expect(.Sometimes, "corrupt_batch_header")
+    rt.expect(.Sometimes, "corrupt_token_header")
+    rt.expect(.Sometimes, "corrupt_shm_frame_magic")
+    rt.expect(.Sometimes, "corrupt_shm_ring_magic")
+    rt.expect(.Sometimes, "corrupt_raw")
+    let opts: verify.TrialOptions = .{
+        name: "ipc_corrupt_decoders", seed, trials: 120u64, shrink_replays: 64u64,
+    }
+    verify.property(opts) { mut t => pbt_corrupt_trial(mut t, mut rt) }
+    rt.assert_all()
+}
+
+priv fn pbt_shm_spec_gate(mut t: std.Tape, bug: u64) -> bool {
+    let seq = t.uint_span(0u64, 1000u64)
+    let payload = t.bytes(t.uint_span(1u64, 16u64))
+    if bug == 1u64 {
+        let ring = match try ShmRing.create_loopback(256u64, 7u32) {
+            .Ok(r) => r
+            .Err(_) => return false
+        }
+        defer ring.close()
+        let out = std.bytes.Bytes.new()
+        if (try ring.try_push_frame(1u16, 0u16, seq, 1u64, payload.view_of())).is_err() { return false }
+        if (try ring.try_push_frame(1u16, 0u16, seq, 2u64, payload.view_of())).is_err() { return false }
+        let first = match try ring.try_pop_frame_into(mut out) {
+            .Ok(x) => x
+            .Err(_) => return false
+        }
+        if first is .None { return false }
+        let rejected = match try ring.try_pop_frame_into(mut out) {
+            .Err(.SequenceReplay { .. }) => true
+            _ => false
+        }
+        !rejected
+    } else if bug == 2u64 {
+        let raw = {
+            let r = match try ShmRing.create_loopback(256u64, 8u32) {
+                .Ok(v) => v
+                .Err(_) => return false
+            }
+            if (try r.try_push_frame(1u16, 0u16, seq, 1u64, payload.view_of())).is_err() {
+                r.close()
+                return false
+            }
+            r.corrupt_raw_byte(SHM_EPOCH_OFF, 0x01u8)
+            let .Some(b) = r.into_bytes() else { return false }
+            b
+        }
+        let cons = match try ShmRing.attach_in_memory(move raw, .Consumer) {
+            .Ok(v) => v
+            .Err(_) => return false
+        }
+        defer cons.close()
+        let out = std.bytes.Bytes.new()
+        let rejected = match try cons.try_pop_frame_into(mut out) {
+            .Err(.EpochMismatch { .. }) => true
+            _ => false
+        }
+        !rejected
+    } else if bug == 3u64 {
+        let ring = match try ShmRing.create_loopback(256u64, 7u32) {
+            .Ok(r) => r
+            .Err(_) => return false
+        }
+        defer ring.close()
+        if (try ring.try_push_frame(1u16, 0u16, seq, 1u64, payload.view_of())).is_err() { return false }
+        let plen = payload.len()
+        if plen == 0u64 { return false }
+        ring.corrupt_raw_byte(SHM_DATA_OFF + SHM_FRAME_HEADER_BYTES + t.pick(plen), 0x01u8)
+        let out = std.bytes.Bytes.new()
+        let rejected = match try ring.try_pop_frame_into(mut out) {
+            .Err(.ChecksumMismatch { .. }) => true
+            _ => false
+        }
+        !rejected
+    } else {
+        let auth = CapAuthority.from_seed(std.bytes.of_str("shm-gate-seed").view_of())
+        let origin = "https://gate.example:443"
+        let pid = 123u32
+        let now = 5000u64
+        let tok = auth.mint(origin, pid, CAP_STORAGE, 1000u64, 9000u64, t.uint_span(0u64, 1_000_000u64))
+        let wire = std.bytes.Bytes.with_capacity(128u64)
+        encode_cap_token_into(tok, mut wire)
+        wire.push_str("body")
+        let ring = match try ShmRing.create_loopback(512u64, 7u32) {
+            .Ok(r) => r
+            .Err(_) => return false
+        }
+        defer ring.close()
+        if (try ring.try_push_frame(7u16, SHM_FLAG_AUTH_TOKEN, seq, tok.nonce + 1u64, wire.view_of())).is_err() { return false }
+        let rejected = match try ring.pop_authorized_for_pid(auth, origin, pid, CAP_STORAGE, now) {
+            .Err(.NonceMismatch { .. }) => true
+            _ => false
+        }
+        !rejected
+    }
+}
+
+test "verify.breaks catches ShmRing sequence epoch CRC and nonce skip mutants" (seed: u64) {
+    let p_seq = verify.check(
+        .{ name: "shm_sequence_mutant", seed, trials: 4u64, shrink_replays: 8u64 },
+    ) { mut t => pbt_shm_spec_gate(mut t, 1u64) }
+    let p_epoch = verify.check(
+        .{ name: "shm_epoch_mutant", seed, trials: 4u64, shrink_replays: 8u64 },
+    ) { mut t => pbt_shm_spec_gate(mut t, 2u64) }
+    let p_crc = verify.check(
+        .{ name: "shm_crc_mutant", seed, trials: 4u64, shrink_replays: 8u64 },
+    ) { mut t => pbt_shm_spec_gate(mut t, 3u64) }
+    let p_nonce = verify.check(
+        .{ name: "shm_nonce_mutant", seed, trials: 4u64, shrink_replays: 8u64 },
+    ) { mut t => pbt_shm_spec_gate(mut t, 4u64) }
+    verify.assert_all_break([
+        verify.breaks("shm_ignore_sequence_replay", p_seq, .{}),
+        verify.breaks("shm_ignore_epoch_mismatch", p_epoch, .{}),
+        verify.breaks("shm_ignore_crc_mismatch", p_crc, .{}),
+        verify.breaks("shm_ignore_nonce_mismatch", p_nonce, .{}),
+    ])
+}
+
+priv fn pbt_varint_fast(v: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(10u64)
+    encode_varint_u64(mut out, v)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pbt_varint_oracle(v: u64) -> Vec<u8> {
+    let x = v
+    let out: Vec<u8> = []
+    loop {
+        let lo = (x & 0x7Fu64).to_u8()
+        x = x >> 7u64
+        if x == 0 { out.push(lo); break }
+        out.push(lo | 0x80u8)
+    }
+    out
+}
+
+priv fn pbt_ring_batch_fast(payloads: Vec<Vec<u8>>) -> Vec<RingFrame> {
+    let ring = IpcRingBuffer.new(128u64, .Crc32c)
+    let frames: Vec<RingFrame> = Vec.with_capacity(payloads.len())
+    for i in 0..payloads.len() {
+        let p = payloads[i].clone()
+        frames.push(RingFrame { msg_kind: (i & 255u64).to_u8(), seq: i, payload: std.slice.to_vec(p.view_of()) })
+    }
+    let pushed = match try ring.push_batch(frames.view_of()) {
+        .Ok(n) => n
+        .Err(_) => 0u64
+    }
+    match try ring.pop_batch(pushed) {
+        .Ok(v) => v
+        .Err(_) => Vec.with_capacity<RingFrame>(0u64)
+    }
+}
+
+priv fn pbt_ring_batch_oracle(payloads: Vec<Vec<u8>>, bug: u64) -> Vec<RingFrame> {
+    let cap = 128u64
+    let used = 0u64
+    let out: Vec<RingFrame> = []
+    for i in 0..payloads.len() {
+        let p = payloads[i].clone()
+        let wn = ring_frame_wire_size(i, p.len(), .Crc32c)
+        if wn > cap { break }
+        if bug != 1u64 && wn > cap - used { break }
+        used += wn
+        out.push(RingFrame { msg_kind: (i & 255u64).to_u8(), seq: i, payload: std.slice.to_vec(p.view_of()) })
+    }
+    out
+}
+
+priv fn pbt_gen_ring_payloads(mut t: std.Tape, min_len: u64, max_len: u64, min_n: u64, max_n: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for _ in 0..t.uint_span(min_n, max_n) {
+        out.push(t.bytes(t.uint_span(min_len, max_len)))
+    }
+    out
+}
+
+test "verify.compare varint encoding matches independent LEB128 oracle" (seed: u64) {
+    verify.compare<u64, Vec<u8>>(
+        .{ name: "varint_oracle", seed, trials: 128u64, shrink_replays: 64u64 },
+        |mut t: std.Tape| -> u64 { t.draw<u64>() },
+        |v: u64| -> Vec<u8> { pbt_varint_fast(v) },
+        |v: u64| -> Vec<u8> { pbt_varint_oracle(v) },
+    )
+}
+
+test "verify.compare IpcRingBuffer batch push-pop matches Vec capacity model" (seed: u64) {
+    verify.compare<Vec<Vec<u8>>, Vec<RingFrame>>(
+        .{ name: "ring_batch_model", seed, trials: 96u64, shrink_replays: 64u64 },
+        |mut t: std.Tape| -> Vec<Vec<u8>> {
+            let out: Vec<Vec<u8>> = []
+            for _ in 0..t.uint_span(1u64, 6u64) { out.push(t.bytes(t.uint_span(0u64, 48u64))) }
+            out
+        },
+        |ps: Vec<Vec<u8>>| -> Vec<RingFrame> { pbt_ring_batch_fast(ps) },
+        |ps: Vec<Vec<u8>>| -> Vec<RingFrame> { pbt_ring_batch_oracle(ps, 0u64) },
+    )
+}
+
+priv fn pbt_ring_checksum_check(mut t: std.Tape, bug: u64) -> bool {
+    let ring = match try IpcRingBuffer.with_exact_capacity(128u64, .Crc32c) {
+        .Ok(r) => r
+        .Err(_) => return false
+    }
+    let payload = pbt_gen_payload(mut t, 32u64)
+    match try ring.push_frame(t.pick(256).to_u8(), t.uint_span(0u64, 100000u64), payload.view_of()) {
+        .Ok(_) => ()
+        .Err(_) => return false
+    }
+    let used = ring.used_bytes()
+    if used == 0u64 { return false }
+    ring.corrupt_byte_at(t.pick(used), 1u8 << t.pick(8).to_u8())
+    let popped_err = match try ring.pop_frame() {
+        .Err(_) => true
+        .Ok(_) => false
+    }
+    if bug == 1u64 { !popped_err } else { popped_err }
+}
+
+priv fn pbt_varint_truncation_check(mut t: std.Tape, bug: u64) -> bool {
+    let v = t.uint_span(128u64, std.u64.MAX)
+    let enc = pbt_varint_fast(v)
+    if enc.len() <= 1u64 { return bug == 0u64 }
+    let prefix = enc.view_of()[0..(enc.len() - 1u64)]
+    let is_err = match try decode_varint_u64(prefix, 0) {
+        .Err(_) => true
+        .Ok(_) => false
+    }
+    if bug == 1u64 { !is_err } else { is_err }
+}
+
+test "verify.breaks catches ring capacity checksum and varint mutants" (seed: u64) {
+    let p_cap = verify.check(
+        .{ name: "ring_capacity_mutant", seed, trials: 4u64, shrink_replays: 8u64 },
+    ) { mut t =>
+        let payloads = pbt_gen_ring_payloads(mut t, 28u64, 48u64, 4u64, 8u64)
+        pbt_ring_batch_fast(payloads) == pbt_ring_batch_oracle(payloads, 1u64)
+    }
+    let p_crc = verify.check(
+        .{ name: "ring_checksum_mutant", seed, trials: 4u64, shrink_replays: 8u64 },
+    ) { mut t => pbt_ring_checksum_check(mut t, 1u64) }
+    let p_var = verify.check(
+        .{ name: "varint_truncation_mutant", seed, trials: 4u64, shrink_replays: 8u64 },
+    ) { mut t => pbt_varint_truncation_check(mut t, 1u64) }
+    verify.breaks("ring_skip_capacity_limit", p_cap, .{}).assert_caught()
+    verify.breaks("ring_skip_checksum_verify", p_crc, .{}).assert_caught()
+    verify.breaks("varint_ignore_truncation", p_var, .{}).assert_caught()
+}
+
+priv fn pbt_make_ring_wire(mode: ChecksumMode, kind: u8, seq: u64, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64 + payload.len())
+    out.push_byte(0xF1u8)
+    out.push_byte(if mode == .Crc32c { 0u8 } else { 1u8 })
+    out.push_byte(kind)
+    encode_varint_u64(mut out, seq)
+    encode_varint_u64(mut out, payload.len())
+    out.push_bytes(payload)
+    let body = std.slice.to_vec(out.view_of())
+    match mode {
+        .Crc32c => out.push_u32_le(std.hash.crc32c(body.view_of()))
+        .Fnv1a64 => out.push_u64_le(std.hash.fnv1a(body.view_of()))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pbt_wire_parsers_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> bool {
+    let raw_len = t.uint_span(0u64, 96u64)
+    let raw = t.bytes(raw_len)
+    let off = t.uint_span(0u64, raw.len() + 2u64)
+    let saw_ok = false
+    let saw_err = false
+
+    match try FrameHeader.parse(raw.view_of(), off) {
+        .Ok((h, _)) => {
+            if h.payload_len > MAX_FRAME_BYTES || h.total_len() < h.header_len() { return false }
+            saw_ok = true
+        }
+        .Err(_) => { saw_err = true }
+    }
+    match try RingFrame.parse(raw.view_of(), off) {
+        .Ok((f, _)) => { if f.payload.len() > MAX_FRAME_BYTES { return false }; saw_ok = true }
+        .Err(_) => { saw_err = true }
+    }
+    match try OriginCapToken.parse_at(raw.view_of(), off) {
+        .Ok((tok, _)) => {
+            if tok.origin.is_empty() || (tok.perms & ~CAP_ALL) != 0u32 { return false }
+            if tok.renderer_pid == 0u32 || tok.issued_at_ms >= tok.expires_at_ms { return false }
+            saw_ok = true
+        }
+        .Err(_) => { saw_err = true }
+    }
+    match try ShmFrameHeader.parse(raw.view_of(), off) {
+        .Ok((hdr, _)) => {
+            if hdr.magic != SHM_FRAME_MAGIC || hdr.version != SHM_FRAME_VERSION { return false }
+            if hdr.payload_len.to_u64() > SHM_MAX_PAYLOAD { return false }
+            saw_ok = true
+        }
+        .Err(_) => { saw_err = true }
+    }
+    match try ShmFrame.parse(raw.view_of(), off) {
+        .Ok((f, next)) => {
+            let stride = shm_frame_stride(f.header.payload_len.to_u64())
+            if next != off + stride || f.payload.len() != f.header.payload_len.to_u64() { return false }
+            saw_ok = true
+        }
+        .Err(_) => { saw_err = true }
+    }
+    let _ = try decode_batch_wire(raw.view_of())
+    let _ = try decode_cap_token_at(raw.view_of(), off)
+    let _ = try decode_varint_u64(raw.view_of(), off)
+    let _ = try BlobRef.decode_at(raw.view_of(), off)
+    match try decode_varint_u64(raw.view_of(), raw.len() + 1u64) {
+        .Err(_) => { saw_err = true }
+        .Ok(_) => { return false }
+    }
+
+    if t.pick(2u64) == 0u64 {
+        let mode = if t.bool() { ChecksumMode.Crc32c } else { ChecksumMode.Fnv1a64 }
+        let payload = t.bytes(t.uint_span(0u64, 24u64))
+        let wire = pbt_make_ring_wire(mode, t.pick(256u64).to_u8(), t.draw<u64>(), payload.view_of())
+        match try FrameHeader.parse(wire.view_of(), 0u64) {
+            .Ok((h, _)) => if h.total_len() != wire.len() { return false }
+            .Err(_) => return false
+        }
+        match try RingFrame.parse(wire.view_of(), 0u64) {
+            .Ok((f, next)) => {
+                if next != wire.len() || f.payload != payload { return false }
+                saw_ok = true
+            }
+            .Err(_) => return false
+        }
+    }
+    let _ = rt.always("pbt_wire_parsers_total", true)
+    let _ = rt.sometimes("pbt_wire_parse_ok", saw_ok)
+    let _ = rt.sometimes("pbt_wire_parse_err", saw_err)
+    true
+}
+
+@tag("pbt")
+test "pbt new wire parsers are total on arbitrary bytes and preserve parsed invariants" (seed: u64) {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Always, "pbt_wire_parsers_total")
+    rt.expect(.Sometimes, "pbt_wire_parse_ok")
+    rt.expect(.Sometimes, "pbt_wire_parse_err")
+    let opts: verify.TrialOptions = .{
+        name: "pbt_wire_parsers_total", seed, trials: 90u64, shrink_replays: 64u64,
+    }
+    verify.property(opts) { mut t => pbt_wire_parsers_trial(mut t, mut rt) }
+    rt.assert_all()
+}
+
+priv fn pbt_blob_token_plan_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> bool {
+    let region_seed = t.pick(3u64)
+    let offset = if region_seed == 0u64 { t.uint_span(0u64, 512u64) } else if t.bool() { t.uint_span(0u64, 4096u64) } else { t.draw<u64>() }
+    let len = if region_seed == 0u64 { t.uint_span(1u64, 256u64) } else if t.bool() { t.uint_span(0u64, 4096u64) } else { t.draw<u64>() }
+    let region_len = if region_seed == 0u64 { offset + len + t.uint_span(0u64, 512u64) } else if t.bool() { t.uint_span(0u64, 8192u64) } else { t.draw<u64>() }
+    let region_ok = false
+    match try BlobRegion.parse(offset, len, region_len) {
+        .Ok(rgn) => {
+            if rgn.offset != offset || rgn.len != len || rgn.end() != offset + len || rgn.region_len() != region_len { return false }
+            if rgn.end() > region_len { return false }
+            region_ok = true
+        }
+        .Err(e) => {
+            let expect_zero = len == 0u64
+            let expect_big = !expect_zero && len > BLOB_MAX_BYTES
+            let expect_overflow = !expect_zero && !expect_big && offset > std.u64.MAX - len
+            let expect_oob = !expect_zero && !expect_big && !expect_overflow
+            let matched = match e {
+                .ZeroLength => expect_zero
+                .TooLarge(n) => expect_big && n == len
+                .RangeOverflow => expect_overflow
+                .OutOfBounds { end, region_len: rl } => expect_oob && rl == region_len && end == offset + len && end > region_len
+                _ => false
+            }
+            if !matched { return false }
+        }
+    }
+    let _ = rt.sometimes("pbt_region_accept", region_ok)
+    let _ = rt.sometimes("pbt_region_reject", !region_ok)
+
+    let make_valid_geom = t.pick(3u64) == 0u64
+    let width = if make_valid_geom { t.uint_span(1u64, 64u64).to_u32() } else if t.bool() { t.uint_span(0u64, 64u64).to_u32() } else { t.draw<u32>() }
+    let height = if make_valid_geom { t.uint_span(1u64, 64u64).to_u32() } else if t.bool() { t.uint_span(0u64, 64u64).to_u32() } else { t.draw<u32>() }
+    let stride = if make_valid_geom { width * 4u32 + t.pick(4u64).to_u32() * 4u32 } else if t.bool() { (t.uint_span(0u64, 256u64) * 4u64).to_u32() } else { t.draw<u32>() }
+    let blob_len = if make_valid_geom { stride.to_u64() * height.to_u64() + t.uint_span(0u64, 128u64) } else if t.bool() { t.uint_span(0u64, 100000u64) } else { t.draw<u64>() }
+    let dims_ok = width >= 1u32 && height >= 1u32 && width <= BLOB_MAX_DIM && height <= BLOB_MAX_DIM
+    let stride_bad = stride.to_u64() < width.to_u64() * 4u64 || (stride.to_u64() & 3u64) != 0u64
+    let geom_ok = false
+    match try BlobGeometry.parse(width, height, stride, blob_len) {
+        .Ok(g) => {
+            if !dims_ok || stride_bad { return false }
+            let needed = stride.to_u64() * height.to_u64()
+            if needed > blob_len || g.width != width || g.height != height || g.stride != stride || g.byte_len() != needed { return false }
+            geom_ok = true
+        }
+        .Err(e) => {
+            if !(e is .InvalidFrameGeometry(_)) { return false }
+            let needed_too_big = dims_ok && !stride_bad && stride.to_u64() * height.to_u64() > blob_len
+            if !(!dims_ok || stride_bad || needed_too_big) { return false }
+        }
+    }
+    let _ = rt.sometimes("pbt_geometry_accept", geom_ok)
+    let _ = rt.sometimes("pbt_geometry_reject", !geom_ok)
+
+    let origin = match t.pick(4u64) {
+        0u64 => ""
+        1u64 => "https://*.wild.example:443"
+        _ => "https://token-pbt.example:443"
+    }
+    let pid = if t.pick(4u64) == 0u64 { 0u32 } else { t.uint_span(1u64, 9999u64).to_u32() }
+    let perms = if t.pick(3u64) == 0u64 { t.draw<u32>() } else { t.pick(8u64).to_u32() }
+    let issued = if t.bool() { t.uint_span(0u64, 10000u64) } else { t.draw<u64>() }
+    let expires = if t.bool() { issued + t.uint_span(0u64, 10000u64) } else { t.draw<u64>() }
+    let nonce = t.draw<u64>()
+    let auth = CapAuthority.from_seed(t.bytes(16u64).view_of())
+    let cap_ok = !origin.is_empty() && !origin.contains("*") && (perms & ~CAP_ALL) == 0u32 && pid != 0u32 && issued < expires
+    match try auth.try_mint(origin, pid, perms, issued, expires, nonce) {
+        .Ok(tok) => {
+            if !cap_ok { return false }
+            let enc = std.bytes.Bytes.with_capacity(128u64)
+            encode_cap_token_into(tok, mut enc)
+            match try OriginCapToken.parse_at(enc.view_of(), 0u64) {
+                .Ok((dec, end)) => if dec != tok || end != enc.len() { return false }
+                .Err(_) => return false
+            }
+            let _ = rt.sometimes("pbt_cap_accept", true)
+        }
+        .Err(e) => {
+            if cap_ok || !(e is .InvalidCapToken(_)) { return false }
+            let _ = rt.sometimes("pbt_cap_reject", true)
+        }
+    }
+    let legacy = auth.mint(origin, pid, perms, issued, expires, nonce)
+    let legacy_wire = std.bytes.Bytes.with_capacity(128u64)
+    encode_cap_token_into(legacy, mut legacy_wire)
+    match try OriginCapToken.parse_at(legacy_wire.view_of(), 0u64) {
+        .Ok((dec, _)) => if !cap_ok || dec != legacy { return false }
+        .Err(_) => if cap_ok { return false }
+    }
+
+    let site_ok_branch = t.bool()
+    let site = if site_ok_branch { "https://plan-pbt.example:443" } else { if t.bool() { "" } else { "https://*.plan-pbt.example:443" } }
+    let epoch = if t.pick(4u64) == 0u64 { 0u64 } else { t.uint_span(1u64, 1000u64) }
+    let abi = match t.pick(4u64) { 0u64 => 3u32, 1u64 => 7u32, 2u64 => 4u32, _ => 6u32 }
+    let allow: Vec<u32> = Vec.with_capacity(6u64)
+    if site_ok_branch && epoch != 0u64 && abi >= 4u32 && abi <= 6u32 {
+        let n = t.uint_span(1u64, 4u64)
+        for i in 0..n { allow.push((200u64 + i * 20u64 + t.pick(5u64)).to_u32()) }
+    } else {
+        let n = t.uint_span(0u64, 4u64)
+        for _ in 0..n { allow.push(t.uint_span(0u64, 100u64).to_u32()) }
+    }
+    let mut_allow_ok = allow.len() > 0u64
+    if mut_allow_ok {
+        for i in 0..allow.len() {
+            if i > 0u64 && allow[i] <= allow[i - 1u64] { mut_allow_ok = false }
+            if is_denied_syscall(.X86_64, allow[i]) { mut_allow_ok = false }
+        }
+    }
+    let plan_ok = !site.is_empty() && !site.contains("*") && epoch != 0u64 && abi >= 4u32 && abi <= 6u32 && mut_allow_ok
+    match try SandboxPlan.parse(site, epoch, .X86_64, .StrictLite, abi, allow.view_of()) {
+        .Ok(plan) => {
+            if !plan_ok || !(plan.validate() is .None) { return false }
+            let _ = rt.sometimes("pbt_plan_accept", true)
+        }
+        .Err(e) => {
+            if plan_ok { return false }
+            if !(e is .InvalidPolicy(_) || e is .UnsupportedAbi(_)) { return false }
+            let _ = rt.sometimes("pbt_plan_reject", true)
+        }
+    }
+
+    if t.pick(2u64) == 0u64 {
+        let valid_prog: [SockFilter; 2] = [
+            SockFilter.stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARCH_OFF),
+            SockFilter.stmt(BPF_RET_K, SECCOMP_RET_ALLOW),
+        ]
+        match try SockFilterProgram.parse(valid_prog) {
+            .Ok(prog) => {
+                let input = SeccompEvalInput { nr: t.uint_span(0u64, 500u64).to_u32(), arch: if t.bool() { AUDIT_ARCH_X86_64 } else { t.draw<u32>() } }
+                match try prog.eval(input) {
+                    .Ok(word) => match try SeccompAction.parse(word) { .Ok(action) => if action != .Allow { return false }, .Err(_) => return false }
+                    .Err(_) => return false
+                }
+                let _ = rt.sometimes("pbt_bpf_accept", true)
+            }
+            .Err(_) => return false
+        }
+    } else {
+        let bpf_n = t.uint_span(0u64, 6u64)
+        let filters: Vec<SockFilter> = Vec.with_capacity(bpf_n)
+        for _ in 0..bpf_n {
+            let code = match t.pick(6u64) {
+                0u64 => BPF_LD_W_ABS
+                1u64 => BPF_ALU_AND_K
+                2u64 => BPF_JMP_JA
+                3u64 => BPF_JMP_JEQ_K
+                4u64 => BPF_RET_K
+                _ => t.draw<u16>()
+            }
+            let jt = if t.bool() { t.pick(4u64).to_u8() } else { t.draw<u8>() }
+            let jf = if t.bool() { t.pick(4u64).to_u8() } else { t.draw<u8>() }
+            let k = if t.pick(3u64) == 0u64 { SECCOMP_DATA_ARCH_OFF } else if t.pick(2u64) == 0u64 { t.uint_span(0u64, 10u64).to_u32() } else { t.draw<u32>() }
+            filters.push(SockFilter { code, jt, jf, k })
+        }
+        match try SockFilterProgram.parse(filters.view_of()) {
+            .Ok(prog) => {
+                if prog.len() != bpf_n { return false }
+                let input = SeccompEvalInput { nr: t.uint_span(0u64, 500u64).to_u32(), arch: if t.bool() { AUDIT_ARCH_X86_64 } else { t.draw<u32>() } }
+                match try prog.eval(input) {
+                    .Ok(word) => match try SeccompAction.parse(word) { .Ok(_) => (), .Err(_) => return false }
+                    .Err(_) => return false
+                }
+                let _ = rt.sometimes("pbt_bpf_accept", true)
+            }
+            .Err(e) => {
+                if !(e is .InvalidBpfProgram(_)) { return false }
+                let _ = rt.sometimes("pbt_bpf_reject", true)
+            }
+        }
+    }
+    let _ = rt.always("pbt_blob_token_plan_invariants", true)
+    true
+}
+
+@tag("pbt")
+test "pbt blob region geometry token plan and bpf parsers match acceptance oracles" (seed: u64) {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Always, "pbt_blob_token_plan_invariants")
+    rt.expect(.Sometimes, "pbt_region_accept")
+    rt.expect(.Sometimes, "pbt_region_reject")
+    rt.expect(.Sometimes, "pbt_geometry_accept")
+    rt.expect(.Sometimes, "pbt_geometry_reject")
+    rt.expect(.Sometimes, "pbt_cap_accept")
+    rt.expect(.Sometimes, "pbt_cap_reject")
+    rt.expect(.Sometimes, "pbt_plan_accept")
+    rt.expect(.Sometimes, "pbt_plan_reject")
+    rt.expect(.Sometimes, "pbt_bpf_accept")
+    rt.expect(.Sometimes, "pbt_bpf_reject")
+    let opts: verify.TrialOptions = .{
+        name: "pbt_parser_acceptance_oracles", seed, trials: 120u64, shrink_replays: 64u64,
+    }
+    verify.property(opts) { mut t => pbt_blob_token_plan_trial(mut t, mut rt) }
+    rt.assert_all()
+}
+
+priv fn pbt_parse_regression_gate(mut t: std.Tape, bug: u64) -> bool {
+    let payload = t.bytes(t.uint_span(1u64, 16u64))
+    if bug == 1u64 {
+        let auth = CapAuthority.from_seed(std.bytes.of_str("gate-ring-secret").view_of())
+        let attacker = CapAuthority.from_seed(std.bytes.of_str("gate-ring-attacker").view_of())
+        let origin = "https://gate-ring.example:443"
+        let tok = attacker.mint(origin, 4242u32, CAP_STORAGE, 1000u64, 9000u64, t.uint_span(0u64, 1000u64))
+        let ring = match try IpcRingBuffer.with_exact_capacity(512u64, .Crc32c) {
+            .Ok(r) => r
+            .Err(_) => return false
+        }
+        match try ring.push_authorized(tok, 5u8, t.uint_span(0u64, 1000u64), payload.view_of()) {
+            .Ok(_) => ()
+            .Err(_) => return false
+        }
+        let used_before = ring.used_bytes()
+        let _ = try ring.pop_authorized(auth, origin, CAP_STORAGE, 2000u64)
+        return ring.used_bytes() != used_before || ring.is_empty() || ring.frames_popped() != 0u64
+    }
+    if bug == 2u64 {
+        let plan = SandboxPlan.for_tab("https://gate-attest.example:443", 3u64, .X86_64)
+        plan.strict_seccomp = false
+        let att = plan.attestation()
+        return !att.verified && att.shm_authenticated
+    }
+    if bug == 3u64 {
+        let oob_ja: [SockFilter; 3] = [
+            SockFilter.stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARCH_OFF),
+            SockFilter.jump(BPF_JMP_JA, 1u32, 0u8, 0u8),
+            SockFilter.stmt(BPF_RET_K, SECCOMP_RET_ALLOW),
+        ]
+        return (try SockFilterProgram.parse(oob_ja)).is_ok()
+    }
+    if bug == 4u64 {
+        let allow: [u32; 2] = [1u32, 0u32]
+        return (try SandboxPlan.parse("https://gate-plan.example:443", 1u64, .X86_64, .StrictLite, 6u32, allow)).is_ok()
+    }
+    if bug == 5u64 {
+        let auth = CapAuthority.from_seed(std.bytes.of_str("gate-cap-secret").view_of())
+        let bad = auth.mint("https://gate-cap.example:443", 4242u32, CAP_STORAGE, 9000u64, 1000u64, 1u64)
+        let wire = std.bytes.Bytes.with_capacity(128u64)
+        encode_cap_token_into(bad, mut wire)
+        return (try OriginCapToken.parse_at(wire.view_of(), 0u64)).is_ok()
+    }
+    if bug == 6u64 {
+        let allow: [u32; 2] = [0u32, 1u32]
+        return (try SandboxPlan.parse("", 1u64, .X86_64, .StrictLite, 6u32, allow)).is_ok()
+    }
+    (try verify_site_key("", "https://gate-site.example:443")).is_ok()
+}
+
+test "verify.breaks catches pop-before-verify shm auth bpf plan cap and site_key regressions" (seed: u64) {
+    let p_pop = verify.check(
+        .{ name: "parse_regression_pop", seed, trials: 4u64, shrink_replays: 8u64 },
+    ) { mut t => pbt_parse_regression_gate(mut t, 1u64) }
+    let p_shm = verify.check(
+        .{ name: "parse_regression_shm", seed, trials: 4u64, shrink_replays: 8u64 },
+    ) { mut t => pbt_parse_regression_gate(mut t, 2u64) }
+    let p_bpf = verify.check(
+        .{ name: "parse_regression_bpf", seed, trials: 4u64, shrink_replays: 8u64 },
+    ) { mut t => pbt_parse_regression_gate(mut t, 3u64) }
+    let p_plan = verify.check(
+        .{ name: "parse_regression_plan", seed, trials: 4u64, shrink_replays: 8u64 },
+    ) { mut t => pbt_parse_regression_gate(mut t, 4u64) }
+    let p_cap = verify.check(
+        .{ name: "parse_regression_cap", seed, trials: 4u64, shrink_replays: 8u64 },
+    ) { mut t => pbt_parse_regression_gate(mut t, 5u64) }
+    let p_site_plan = verify.check(
+        .{ name: "parse_regression_empty_plan_site", seed, trials: 4u64, shrink_replays: 8u64 },
+    ) { mut t => pbt_parse_regression_gate(mut t, 6u64) }
+    let p_site_verify = verify.check(
+        .{ name: "parse_regression_empty_verify_site", seed, trials: 4u64, shrink_replays: 8u64 },
+    ) { mut t => pbt_parse_regression_gate(mut t, 7u64) }
+    verify.assert_all_break([
+        verify.breaks("ring_pop_consumes_unauthorized", p_pop, .{}),
+        verify.breaks("unverified_attestation_shm_true", p_shm, .{}),
+        verify.breaks("bpf_accepts_oob_jump", p_bpf, .{}),
+        verify.breaks("plan_accepts_unsorted_allowlist", p_plan, .{}),
+        verify.breaks("cap_accepts_invalid_window", p_cap, .{}),
+        verify.breaks("plan_accepts_empty_site_key", p_site_plan, .{}),
+        verify.breaks("verify_accepts_empty_site_key", p_site_verify, .{}),
+    ])
+}

@@ -1,0 +1,696 @@
+namespace web_js
+
+priv fn erm_init_suppressed_err(mut vm: Vm, oid: ObjId, error: Value, suppressed: Value, msg_opt: Option<str>) -> Value {
+    vm.heap.set_prop(oid, "\0is_error", .Bool(true))
+    vm.heap.set_prop_meta(oid, "\0is_error", PropMeta { writable: false, enumerable: false, configurable: false })
+    if msg_opt is .Some(msg) { es_set_hidden(mut vm.heap, oid, "message", .Str(vm.heap.alloc_str(msg))) }
+    es_set_hidden(mut vm.heap, oid, "error", error)
+    es_set_hidden(mut vm.heap, oid, "suppressed", suppressed)
+    capture_error_stack_for_oid(mut vm, oid, .None)
+    .Object(oid)
+}
+
+priv fn make_suppressed_error_val(mut vm: Vm, error: Value, suppressed: Value, msg: str) -> Value {
+    let oid = vm.heap.alloc_object_with_proto(.Some(vm.suppressed_error_proto))
+    erm_init_suppressed_err(mut vm, oid, error, suppressed, if msg.is_empty() { .None } else { .Some(msg.clone()) })
+}
+
+priv fn construct_suppressed_error_nt(mut vm: Vm, args: Vec<Value>, new_target: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let proto_val: Value = if new_target is .Undefined { .Object(vm.suppressed_error_proto) }
+        else { get_prototype_from_constructor(mut vm, new_target, "SuppressedError", .Object(vm.suppressed_error_proto))? }
+    let oid = alloc_obj_with_val_proto(mut vm, proto_val, vm.suppressed_error_proto)
+    // ES2025 §20.5.7.1.1: evaluate ToString(message) BEFORE installing error/suppressed
+    let msg_opt: Option<str> = if args.len() >= 3 && !(args[2] is .Undefined) { .Some(to_string_vm(mut vm, args[2])?) } else { .None }
+    let err_v = if args.is_empty() { Value.Undefined } else { args[0] }
+    let sup_v = if args.len() < 2 { Value.Undefined } else { args[1] }
+    erm_init_suppressed_err(mut vm, oid, err_v, sup_v, msg_opt)
+}
+
+priv fn make_disp_entry(mut heap: Heap, val: Value, method: Value, has_arg: bool, is_sync_wrap: bool) -> Value {
+    let e = heap.alloc_object_with_proto(.None)
+    heap.set_prop(e, "v", val); heap.set_prop(e, "m", method)
+    heap.set_prop(e, "has_arg", .Bool(has_arg)); heap.set_prop(e, "sync_wrap", .Bool(is_sync_wrap))
+    .Object(e)
+}
+
+priv fn add_disposable_resource_to_arr(mut vm: Vm, arr_id: ArrId, val: Value, is_async: bool) -> () needs { HostBridge } fails { ExecError } {
+    if val is .Null || val is .Undefined {
+        if is_async { let _ = vm.heap.array_push(arr_id, make_disp_entry(mut vm.heap, .Undefined, .Undefined, false, false)) }
+        return
+    }
+    if !is_js_object_like(val) { fail pm_type_err(mut vm.heap, "Disposable resource must be an object, null, or undefined") }
+    let (method, sync_wrap): (Value, bool) = if is_async {
+        let m = { let sym_id = vm.sym_async_dispose; get_member_sym(mut vm, val, sym_id)? }
+        if m is .Undefined || m is .Null {
+            let sm = { let sym_id = vm.sym_dispose; get_member_sym(mut vm, val, sym_id)? }
+            if sm is .Undefined || sm is .Null || !is_callable_value(vm, sm) { fail pm_type_err(mut vm.heap, "Object is not async disposable") }
+            (sm, true)
+        } else if !is_callable_value(vm, m) { fail pm_type_err(mut vm.heap, "Symbol.asyncDispose is not callable") }
+        else { (m, false) }
+    } else {
+        let m = { let sym_id = vm.sym_dispose; get_member_sym(mut vm, val, sym_id)? }
+        if m is .Undefined || m is .Null || !is_callable_value(vm, m) { fail pm_type_err(mut vm.heap, "Object is not disposable") }
+        (m, false)
+    }
+    let _ = vm.heap.array_push(arr_id, make_disp_entry(mut vm.heap, val, method, false, sync_wrap))
+}
+
+priv fn dispose_entries_sync(mut vm: Vm, items: Vec<Value>, initial_err: Option<Value>) -> () needs { HostBridge } fails { ExecError } {
+    let cur_err = initial_err
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        let .Object(eoid) = items[i] else { continue }
+        let m = vm.heap.get_own_prop(eoid, "m") ?? .Undefined
+        if m is .Undefined { continue }
+        let v = vm.heap.get_own_prop(eoid, "v") ?? .Undefined
+        let has_arg = pm_own_bool(vm.heap, eoid, "has_arg", false)
+        let call_res = if has_arg { try invoke_value(mut vm, m, .Undefined, [v]) } else { try invoke_value(mut vm, m, v, []) }
+        match move call_res {
+            .Ok(_) => {}
+            .Err(.JsThrow(thrown)) => {
+                cur_err = .Some(match cur_err {
+                    .Some(prev) => make_suppressed_error_val(mut vm, thrown, prev, "An error was suppressed during disposal.")
+                    .None => thrown
+                })
+            }
+            .Err(.VmError(e)) => fail ExecError.VmError(e)
+        }
+    }
+    if cur_err is .Some(final_err) { fail ExecError.JsThrow(final_err) }
+}
+
+priv fn dispose_entries_async_start(mut vm: Vm, items: Vec<Value>, initial_err: Option<Value>, fulfill_val: Option<Value>) -> PromiseId needs { HostBridge } fails { ExecError } {
+    let out_pid = vm.heap.alloc_promise()
+    let st = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.set_prop(st, "items", .Array(vm.heap.alloc_array_with(items.clone())))
+    vm.heap.set_prop(st, "has_err", .Bool(initial_err.is_some()))
+    vm.heap.set_prop(st, "err", initial_err ?? .Undefined)
+    vm.heap.set_prop(st, "out", .Promise(out_pid))
+    vm.heap.set_prop(st, "fval", fulfill_val ?? .Undefined)
+    vm.heap.set_prop(st, "needs_await", .Bool(false))
+    dispose_entries_async_step(mut vm, st)?
+    out_pid
+}
+
+priv fn attach_promise_reaction(mut vm: Vm, pid: PromiseId, reaction: PromiseReaction) {
+    let pidx = pid.raw.to_u64()
+    if pidx < vm.heap.promises.len() && vm.heap.promises[pidx].alive {
+        match vm.heap.promises[pidx].state {
+            .Pending => vm.heap.promise_add_reaction(PromiseId { raw: pidx.to_u32() }, reaction)
+            .Fulfilled => enqueue_reaction(mut vm, reaction, false, vm.heap.promises[pidx].value)
+            .Rejected => enqueue_reaction(mut vm, reaction, true, vm.heap.promises[pidx].value)
+        }
+    }
+}
+
+priv fn dispose_entries_async_finish(mut vm: Vm, st: ObjId, out_pid: PromiseId) -> () needs { HostBridge } fails { ExecError } {
+    if pm_own_bool(vm.heap, st, "needs_await", false) {
+        vm.heap.set_prop(st, "needs_await", .Bool(false))
+        let p = promise_resolve_intrinsic_vm(mut vm, .Undefined)?
+        let ok_fn = vm.heap.alloc_bound_native_fn(NAT_ADISP_STEP_OK, "", .Some(.Object(st)))
+        attach_promise_reaction(mut vm, p, PromiseReaction { on_fulfilled: .Some(.Function(ok_fn)), child: .Some(vm.heap.alloc_promise()) })
+        return
+    }
+    if pm_own_bool(vm.heap, st, "has_err", false) { reject_promise(mut vm, out_pid, vm.heap.get_own_prop(st, "err") ?? .Undefined) }
+    else { fulfill_promise(mut vm, out_pid, vm.heap.get_own_prop(st, "fval") ?? .Undefined) }
+}
+
+priv fn dispose_entries_async_await_value(mut vm: Vm, st: ObjId, awaited_val: Value) -> bool needs { HostBridge } fails { ExecError } {
+    let p_res = try promise_resolve_intrinsic_vm(mut vm, awaited_val)
+    match move p_res {
+        .Ok(pid) => {
+            let ok_fn = vm.heap.alloc_bound_native_fn(NAT_ADISP_STEP_OK, "", .Some(.Object(st)))
+            let err_fn = vm.heap.alloc_bound_native_fn(NAT_ADISP_STEP_ERR, "", .Some(.Object(st)))
+            attach_promise_reaction(mut vm, pid, PromiseReaction {
+                on_fulfilled: .Some(.Function(ok_fn)), on_rejected: .Some(.Function(err_fn)), child: .Some(vm.heap.alloc_promise()),
+            })
+            true
+        }
+        .Err(.JsThrow(thrown)) => { record_async_disp_err(mut vm, st, thrown); false }
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+}
+
+priv fn dispose_entries_async_step(mut vm: Vm, st: ObjId) -> () needs { HostBridge } fails { ExecError } {
+    let .Some(.Array(iaid)) = vm.heap.get_own_prop(st, "items") else { return }
+    let .Some(.Promise(out_pid)) = vm.heap.get_own_prop(st, "out") else { return }
+    loop {
+        tick(mut vm)?
+        if vm.heap.array_len(iaid) == 0 { dispose_entries_async_finish(mut vm, st, out_pid)?; return }
+        let .Object(eoid) = vm.heap.array_pop(iaid) else { continue }
+        let m = vm.heap.get_own_prop(eoid, "m") ?? .Undefined
+        if m is .Undefined { vm.heap.set_prop(st, "needs_await", .Bool(true)); continue }
+        let v = vm.heap.get_own_prop(eoid, "v") ?? .Undefined
+        let has_arg = pm_own_bool(vm.heap, eoid, "has_arg", false)
+        let is_sync_wrap = pm_own_bool(vm.heap, eoid, "sync_wrap", false)
+        vm.heap.set_prop(st, "needs_await", .Bool(false))
+        let call_res = if has_arg { try invoke_value(mut vm, m, .Undefined, [v]) } else { try invoke_value(mut vm, m, v, []) }
+        match move call_res {
+            .Ok(rv) => if dispose_entries_async_await_value(mut vm, st, if is_sync_wrap { Value.Undefined } else { rv })? { return }
+            .Err(.JsThrow(thrown)) => record_async_disp_err(mut vm, st, thrown)
+            .Err(.VmError(e)) => fail ExecError.VmError(e)
+        }
+    }
+}
+
+priv fn record_async_disp_err(mut vm: Vm, st: ObjId, thrown: Value) {
+    if pm_own_bool(vm.heap, st, "has_err", false) {
+        let prev = vm.heap.get_own_prop(st, "err") ?? .Undefined
+        vm.heap.set_prop(st, "err", make_suppressed_error_val(mut vm, thrown, prev, "An error was suppressed during disposal."))
+    } else {
+        vm.heap.set_prop(st, "has_err", .Bool(true)); vm.heap.set_prop(st, "err", thrown)
+    }
+}
+
+priv fn drain_disp_stack_items(mut vm: Vm, oid: ObjId, is_async: bool) -> Vec<Value> {
+    let stack_key = if is_async { "\0adisp_stack" } else { "\0disp_stack" }
+    if vm.heap.get_own_prop(oid, stack_key) is .Some(.Array(aid)) {
+        let n = vm.heap.array_len(aid)
+        let out: Vec<Value> = Vec.with_capacity(n)
+        for i in 0..n { out.push(vm.heap.array_get(aid, i)) }
+        vm.heap.set_prop(oid, stack_key, .Array(vm.heap.alloc_array()))
+        out
+    } else { [] }
+}
+
+priv fn erm_stack_method(mut vm: Vm, is_async: bool, op: u32, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let label = if is_async { "AsyncDisposableStack" } else { "DisposableStack" }
+    let disp_key = if is_async { "\0adisp_disposed" } else { "\0disp_disposed" }
+    let stack_key = if is_async { "\0adisp_stack" } else { "\0disp_stack" }
+    let .Object(oid) = receiver else { fail pm_type_err(mut vm.heap, "$label.prototype method called on incompatible receiver") }
+    let .Some(.Bool(disposed)) = vm.heap.get_own_prop(oid, disp_key) else {
+        fail pm_type_err(mut vm.heap, "$label.prototype method called on incompatible receiver")
+    }
+    if op == 0u32 { return .Bool(disposed) }
+    if op == 5u32 {
+        if disposed { return .Undefined }
+        vm.heap.set_prop(oid, disp_key, .Bool(true))
+        let items = drain_disp_stack_items(mut vm, oid, false)
+        dispose_entries_sync(mut vm, items, .None)?
+        return .Undefined
+    }
+    if disposed { fail ExecError.JsThrow(new_js_error(mut vm.heap, "ReferenceError", "Cannot operate on an already disposed $label")) }
+    let .Some(.Array(aid)) = vm.heap.get_own_prop(oid, stack_key) else { return .Undefined }
+    match op {
+        1u32 => { let v = if args.is_empty() { Value.Undefined } else { args[0] }; add_disposable_resource_to_arr(mut vm, aid, v, is_async)?; v }
+        2u32 => {
+            let v = if args.is_empty() { Value.Undefined } else { args[0] }
+            let cb = if args.len() < 2 { Value.Undefined } else { args[1] }
+            if !is_callable_value(vm, cb) { fail pm_type_err(mut vm.heap, if is_async { "onDisposeAsync must be a function" } else { "onDispose must be a function" }) }
+            vm.heap.array_push(aid, make_disp_entry(mut vm.heap, v, cb, true, false)); v
+        }
+        3u32 => {
+            let cb = if args.is_empty() { Value.Undefined } else { args[0] }
+            if !is_callable_value(vm, cb) { fail pm_type_err(mut vm.heap, if is_async { "onDisposeAsync must be a function" } else { "onDispose must be a function" }) }
+            vm.heap.array_push(aid, make_disp_entry(mut vm.heap, .Undefined, cb, false, false)); .Undefined
+        }
+        4u32 => {
+            let proto = if is_async { vm.async_disposable_stack_proto } else { vm.disposable_stack_proto }
+            let new_oid = vm.heap.alloc_object_with_proto(.Some(proto))
+            vm.heap.set_prop(new_oid, disp_key, .Bool(false)); vm.heap.set_prop(new_oid, stack_key, .Array(aid))
+            vm.heap.set_prop(oid, stack_key, .Array(vm.heap.alloc_array())); vm.heap.set_prop(oid, disp_key, .Bool(true))
+            .Object(new_oid)
+        }
+        _ => .Undefined
+    }
+}
+
+priv fn call_adisp_stack_dispose_async(mut vm: Vm, receiver: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let valid_disposed: Option<(ObjId, bool)> = match receiver {
+        .Object(oid) => match vm.heap.get_own_prop(oid, "\0adisp_disposed") { .Some(.Bool(d)) => .Some((oid, d)), _ => .None }
+        _ => .None
+    }
+    let .Some((oid, disposed)) = valid_disposed else {
+        let rej_pid = vm.heap.alloc_promise()
+        reject_promise(mut vm, rej_pid, new_js_error(mut vm.heap, "TypeError", "AsyncDisposableStack.prototype.disposeAsync called on incompatible receiver"))
+        return .Promise(rej_pid)
+    }
+    if disposed { let p = vm.heap.alloc_promise(); fulfill_promise(mut vm, p, .Undefined); return .Promise(p) }
+    vm.heap.set_prop(oid, "\0adisp_disposed", .Bool(true))
+    let items = drain_disp_stack_items(mut vm, oid, true)
+    .Promise(dispose_entries_async_start(mut vm, items, .None, .None)?)
+}
+
+priv fn call_erm_native(mut vm: Vm, fid: FnId, native_id: u32, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    match native_id {
+        NAT_SUPPRESSED_ERROR_CTOR => construct_suppressed_error_nt(mut vm, args, .Undefined)?
+        NAT_DISP_STACK_CTOR => fail pm_type_err(mut vm.heap, "Constructor DisposableStack requires 'new'")
+        NAT_ADISP_STACK_CTOR => fail pm_type_err(mut vm.heap, "Constructor AsyncDisposableStack requires 'new'")
+        NAT_ADISP_STEP_OK => {
+            if vm.heap.functions[fid.raw.to_u64()].bound_data is .Some(.Object(st)) { dispose_entries_async_step(mut vm, st)? }
+            .Undefined
+        }
+        NAT_ADISP_STEP_ERR => {
+            if vm.heap.functions[fid.raw.to_u64()].bound_data is .Some(.Object(st)) {
+                record_async_disp_err(mut vm, st, if args.is_empty() { Value.Undefined } else { args[0] })
+                dispose_entries_async_step(mut vm, st)?
+            }
+            .Undefined
+        }
+        NAT_ADISP_STACK_DISPOSE_ASYNC => call_adisp_stack_dispose_async(mut vm, receiver)?
+        NAT_DISP_STACK_DISPOSED_GET => erm_stack_method(mut vm, false, 0u32, receiver, args)?
+        NAT_DISP_STACK_USE => erm_stack_method(mut vm, false, 1u32, receiver, args)?
+        NAT_DISP_STACK_ADOPT => erm_stack_method(mut vm, false, 2u32, receiver, args)?
+        NAT_DISP_STACK_DEFER => erm_stack_method(mut vm, false, 3u32, receiver, args)?
+        NAT_DISP_STACK_MOVE => erm_stack_method(mut vm, false, 4u32, receiver, args)?
+        NAT_DISP_STACK_DISPOSE => erm_stack_method(mut vm, false, 5u32, receiver, args)?
+        NAT_ADISP_STACK_DISPOSED_GET => erm_stack_method(mut vm, true, 0u32, receiver, args)?
+        NAT_ADISP_STACK_USE => erm_stack_method(mut vm, true, 1u32, receiver, args)?
+        NAT_ADISP_STACK_ADOPT => erm_stack_method(mut vm, true, 2u32, receiver, args)?
+        NAT_ADISP_STACK_DEFER => erm_stack_method(mut vm, true, 3u32, receiver, args)?
+        NAT_ADISP_STACK_MOVE => erm_stack_method(mut vm, true, 4u32, receiver, args)?
+        _ => .Undefined
+    }
+}
+
+priv fn builtin_iter_resolve_len(mut vm: Vm, target: Value, mut idx: u64) -> u64 needs { HostBridge } fails { ExecError } {
+    match target {
+        .Array(aid) => vm.heap.array_len(aid)
+        .Str(sid) => vm.heap.utf16_units_of_str(sid).len()
+        .Map(mid) => {
+            let midx = mid.raw.to_u64()
+            if midx >= vm.heap.maps.len() || !vm.heap.maps[midx].alive { return 0 }
+            let n = vm.heap.maps[midx].entries.len()
+            while idx < n && vm.heap.maps[midx].entries[idx].key is .Uninitialized { idx += 1 }
+            n
+        }
+        .Set(sid) => {
+            let sidx = sid.raw.to_u64()
+            if sidx >= vm.heap.sets.len() || !vm.heap.sets[sidx].alive { return 0 }
+            let n = vm.heap.sets[sidx].items.len()
+            while idx < n && vm.heap.sets[sidx].items[idx] is .Uninitialized { idx += 1 }
+            n
+        }
+        .Uint8Array(uid) => typed_array_validate_len(mut vm, uid)?
+        _ => to_length_vm(mut vm, get_member(mut vm, target, "length")?)?
+    }
+}
+
+priv fn builtin_iter_step_str(mut vm: Vm, iter_oid: ObjId, sid: StrId, idx: u64) -> Value {
+    let u16s = vm.heap.utf16_units_of_str(sid)
+    let first = u16s[idx]
+    let is_pair = first >= 0xD800u16 && first <= 0xDBFFu16 && idx + 1 < u16s.len() && u16s[idx + 1] >= 0xDC00u16 && u16s[idx + 1] <= 0xDFFFu16
+    let step: u64 = if is_pair { 2 } else { 1 }
+    vm.heap.set_prop(iter_oid, "\0iter_idx", .Number((idx + step).to_f64()))
+    let slice_u16: Vec<u16> = if step == 2 { [first, u16s[idx + 1]] } else { [first] }
+    new_iter_result(mut vm.heap, .Str(vm.heap.alloc_str(str_from_utf16_units(slice_u16))), false)
+}
+
+priv fn builtin_iter_read_item(mut vm: Vm, target: Value, idx: u64, kind: u32) -> Value needs { HostBridge } fails { ExecError } {
+    match target {
+        .Map(mid) => {
+            let e = vm.heap.maps[mid.raw.to_u64()].entries[idx]
+            if kind == 0 { e.key } else if kind == 1 { e.value } else { .Array(vm.heap.alloc_array_with([e.key, e.value])) }
+        }
+        .Set(sid) => {
+            let v = vm.heap.sets[sid.raw.to_u64()].items[idx]
+            if kind == 2 { .Array(vm.heap.alloc_array_with([v, v])) } else { v }
+        }
+        _ => {
+            if kind == 0 { .Number(idx.to_f64()) }
+            else {
+                let elem = get_index(mut vm, target, .Number(idx.to_f64()))?
+                if kind == 2 { .Array(vm.heap.alloc_array_with([.Number(idx.to_f64()), elem])) } else { elem }
+            }
+        }
+    }
+}
+
+priv fn call_builtin_iter_next(mut vm: Vm, expected_brand: str, receiver: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let .Object(iter_oid) = receiver else {
+        fail pm_type_err(mut vm.heap, "Method $expected_brand Iterator.prototype.next called on incompatible receiver")
+    }
+    let has_brand = match vm.heap.get_own_prop(iter_oid, "\0iter_brand") { .Some(.Str(bsid)) => vm.heap.get_str(bsid) == expected_brand, _ => false }
+    if !has_brand { fail pm_type_err(mut vm.heap, "Method $expected_brand Iterator.prototype.next called on incompatible receiver") }
+    if vm.heap.get_own_prop(iter_oid, "\0iter_done") is .Some(.Bool(true)) { return new_iter_result(mut vm.heap, .Undefined, true) }
+    let target = vm.heap.get_own_prop(iter_oid, "\0iter_target") ?? .Undefined
+    let idx = (vm.heap.get_own_prop(iter_oid, "\0iter_idx") ?? .Number(0.0)).to_number(vm.heap).to_u64()
+    let kind = (vm.heap.get_own_prop(iter_oid, "\0iter_kind") ?? .Number(1.0)).to_number(vm.heap).to_u32()
+    let len = builtin_iter_resolve_len(mut vm, target, mut idx)?
+    if idx >= len { vm.heap.set_prop(iter_oid, "\0iter_done", .Bool(true)); return new_iter_result(mut vm.heap, .Undefined, true) }
+    if target is .Str(sid) { return builtin_iter_step_str(mut vm, iter_oid, sid, idx) }
+    vm.heap.set_prop(iter_oid, "\0iter_idx", .Number((idx + 1).to_f64()))
+    new_iter_result(mut vm.heap, builtin_iter_read_item(mut vm, target, idx, kind)?, false)
+}
+
+priv fn make_async_from_sync_iterator(mut vm: Vm, sync_iter: Value, sync_next: Value) -> Value {
+    let oid = vm.heap.alloc_object_with_proto(.Some(vm.async_from_sync_iter_proto))
+    vm.heap.set_prop(oid, "\0sync_iter", sync_iter); vm.heap.set_prop(oid, "\0sync_next", sync_next)
+    .Object(oid)
+}
+
+priv fn async_from_sync_continuation(mut vm: Vm, result: Value, sync_iter: Value, out_pid: PromiseId) -> () needs { HostBridge } fails { ExecError } {
+    let _tr = try get_member(mut vm, result, "done")
+    let done = match move _tr {
+        .Ok(dv) => dv.is_truthy(vm.heap)
+        .Err(.JsThrow(thrown)) => { reject_promise(mut vm, out_pid, thrown); return }
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+    let _tr = try get_member(mut vm, result, "value")
+    let value = match move _tr {
+        .Ok(vv) => vv
+        .Err(.JsThrow(thrown)) => { reject_promise(mut vm, out_pid, thrown); return }
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+    let _tr = try promise_resolve_intrinsic_vm(mut vm, value)
+    let vw_pid = match move _tr {
+        .Ok(pid) => pid
+        .Err(.JsThrow(thrown)) => { if !done { iterator_close_on_error(mut vm, sync_iter) }; reject_promise(mut vm, out_pid, thrown); return }
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+    let f_st = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.set_prop(f_st, "done", .Bool(done))
+    let on_f = vm.heap.alloc_bound_native_fn(NAT_ASYNC_FROM_SYNC_UNWRAP, "", .Some(.Object(f_st)))
+    let on_r: Option<Value> = if !done {
+        let r_st = vm.heap.alloc_object_with_proto(.None)
+        vm.heap.set_prop(r_st, "iter", sync_iter)
+        .Some(.Function(vm.heap.alloc_bound_native_fn(NAT_ASYNC_FROM_SYNC_REJECT_CLOSE, "", .Some(.Object(r_st)))))
+    } else { .None }
+    attach_promise_reaction(mut vm, vw_pid, PromiseReaction { on_fulfilled: .Some(.Function(on_f)), on_rejected: on_r, child: .Some(out_pid) })
+}
+
+priv fn async_from_sync_invoke_checked(mut vm: Vm, func: Value, sync_iter: Value, call_args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let result = invoke_value(mut vm, func, sync_iter, call_args)?
+    if !is_js_object_like(result) { fail pm_type_err(mut vm.heap, "Iterator result is not an object") }
+    result
+}
+
+priv fn async_from_sync_run(mut vm: Vm, native_id: u32, oid: ObjId, sync_iter: Value, args: Vec<Value>, out_pid: PromiseId) -> () needs { HostBridge } fails { ExecError } {
+    let call_args: Vec<Value> = if args.is_empty() { [] } else { [args[0]] }
+    let func: Value = if native_id == NAT_ASYNC_FROM_SYNC_NEXT {
+        vm.heap.get_own_prop(oid, "\0sync_next") ?? .Undefined
+    } else if native_id == NAT_ASYNC_FROM_SYNC_RETURN {
+        let ret_fn = get_member(mut vm, sync_iter, "return")?
+        if ret_fn is .Undefined || ret_fn is .Null {
+            fulfill_promise(mut vm, out_pid, new_iter_result(mut vm.heap, if args.is_empty() { Value.Undefined } else { args[0] }, true))
+            return
+        }
+        if !is_callable_value(vm, ret_fn) { fail pm_type_err(mut vm.heap, "Iterator return is not callable") }
+        ret_fn
+    } else {
+        let throw_fn = get_member(mut vm, sync_iter, "throw")?
+        if throw_fn is .Undefined || throw_fn is .Null {
+            let ret_fn = get_member(mut vm, sync_iter, "return")?
+            if !(ret_fn is .Undefined) && !(ret_fn is .Null) {
+                if !is_callable_value(vm, ret_fn) { fail pm_type_err(mut vm.heap, "Iterator return is not callable") }
+                let _ = async_from_sync_invoke_checked(mut vm, ret_fn, sync_iter, [])?
+            }
+            fail pm_type_err(mut vm.heap, "The iterator does not provide a 'throw' method")
+        }
+        if !is_callable_value(vm, throw_fn) { fail pm_type_err(mut vm.heap, "Iterator throw is not callable") }
+        throw_fn
+    }
+    let result = async_from_sync_invoke_checked(mut vm, func, sync_iter, call_args)?
+    async_from_sync_continuation(mut vm, result, sync_iter, out_pid)?
+}
+
+priv fn call_async_from_sync_method(mut vm: Vm, native_id: u32, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let out_pid = vm.heap.alloc_promise()
+    let .Object(oid) = receiver else {
+        reject_promise(mut vm, out_pid, new_js_error(mut vm.heap, "TypeError", "AsyncFromSyncIterator method called on incompatible receiver"))
+        return .Promise(out_pid)
+    }
+    let .Some(sync_iter) = vm.heap.get_own_prop(oid, "\0sync_iter") else {
+        reject_promise(mut vm, out_pid, new_js_error(mut vm.heap, "TypeError", "AsyncFromSyncIterator method called on incompatible receiver"))
+        return .Promise(out_pid)
+    }
+    let _tr = try async_from_sync_run(mut vm, native_id, oid, sync_iter, args, out_pid)
+    match move _tr {
+        .Ok(_) => {}, .Err(.JsThrow(thrown)) => reject_promise(mut vm, out_pid, thrown), .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+    .Promise(out_pid)
+}
+
+priv fn validate_uint8_array_receiver(mut vm: Vm, receiver: Value, method: str) -> Uint8ArrayId fails { ExecError } {
+    if receiver is .Uint8Array(uid) {
+        let idx = uid.raw.to_u64()
+        if idx < vm.heap.uint8_arrays.len() && vm.heap.uint8_arrays[idx].alive && vm.heap.uint8_arrays[idx].kind == .Uint8 { return uid }
+    }
+    fail pm_type_err(mut vm.heap, "Method Uint8Array.prototype.$method called on incompatible receiver")
+}
+
+priv fn erm_require_str_arg(mut vm: Vm, args: Vec<Value>, label: str) -> StrId fails { ExecError } {
+    if !args.is_empty() && args[0] is .Str(sid) { return sid }
+    fail pm_type_err(mut vm.heap, "$label requires a string")
+}
+
+priv fn skip_ascii_ws(s: str, start: u64) -> u64 {
+    let i = start; let n = s.len()
+    while i < n { let b = s.byte(i); if b != 0x09u8 && b != 0x0Au8 && b != 0x0Cu8 && b != 0x0Du8 && b != 0x20u8 { break }; i += 1 }
+    i
+}
+
+priv fn decode_b64_digit(b: u8, is_url: bool) -> Option<u8> {
+    if b >= 'A' && b <= 'Z' { return .Some(b - 'A') }
+    if b >= 'a' && b <= 'z' { return .Some(b - 'a' + 26u8) }
+    if b >= '0' && b <= '9' { return .Some(b - '0' + 52u8) }
+    if is_url { if b == '-' { .Some(62u8) } else if b == '_' { .Some(63u8) } else { .None } }
+    else { if b == '+' { .Some(62u8) } else if b == '/' { .Some(63u8) } else { .None } }
+}
+
+priv fn decode_hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') } else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) } else { .None }
+}
+
+priv fn parse_b64_alphabet_opt(mut vm: Vm, opts_val: Value) -> bool needs { HostBridge } fails { ExecError } {
+    let alph_v = get_member(mut vm, opts_val, "alphabet")?
+    if alph_v is .Undefined { return false }
+    let .Str(asid) = alph_v else { fail pm_type_err(mut vm.heap, "alphabet option must be a string") }
+    match vm.heap.get_str(asid) { "base64" => false, "base64url" => true, _ => fail pm_type_err(mut vm.heap, "Invalid alphabet option") }
+}
+
+priv fn parse_b64_decode_opts(mut vm: Vm, opts_val: Value) -> (bool, u8) needs { HostBridge } fails { ExecError } {
+    if opts_val is .Undefined { return (false, 0u8) }
+    if !is_js_object_like(opts_val) { fail pm_type_err(mut vm.heap, "Options must be an object") }
+    let is_url = parse_b64_alphabet_opt(mut vm, opts_val)?
+    let lch_v = get_member(mut vm, opts_val, "lastChunkHandling")?
+    let mode: u8 = if lch_v is .Undefined { 0u8 }
+        else if lch_v is .Str(lsid) {
+            match vm.heap.get_str(lsid) {
+                "loose" => 0u8, "strict" => 1u8, "stop-before-partial" => 2u8
+                _ => fail pm_type_err(mut vm.heap, "Invalid lastChunkHandling option")
+            }
+        } else { fail pm_type_err(mut vm.heap, "lastChunkHandling option must be a string") }
+    (is_url, mode)
+}
+
+priv fn decode_b64_fits_limit(decoded_len: u64, max_len_opt: Option<u64>) -> bool {
+    match max_len_opt { .None => true, .Some(max_len) => decoded_len <= max_len }
+}
+
+priv fn decode_base64_try_fast(s: str, is_url: bool, mode: u8, max_len_opt: Option<u64>) -> Option<Vec<u8>> {
+    let len = s.len()
+    let can_try_fast = match max_len_opt { .None => true, .Some(max_len) => (if len >= 4 { (len / 4) * 3 - 2 } else { 0 }) <= max_len }
+    if !can_try_fast { return .None }
+    let alph_pad = if is_url { std.enc.Base64.Url } else { std.enc.Base64.Standard }
+    if (try std.enc.base64_decode_vec(s, alph_pad)).ok() is .Some(decoded) {
+        return if decode_b64_fits_limit(decoded.len(), max_len_opt) { .Some(move decoded) } else { .None }
+    }
+    if mode == 0u8 && std.bytes.find_byte(s, 0, len, '=') == len {
+        let alph_nopad = if is_url { std.enc.Base64.UrlNoPad } else { std.enc.Base64.StandardNoPad }
+        if (try std.enc.base64_decode_vec_with(s, alph_nopad, std.enc.Base64Mode.Lenient)).ok() is .Some(decoded) {
+            if decode_b64_fits_limit(decoded.len(), max_len_opt) { return .Some(move decoded) }
+        }
+    }
+    .None
+}
+
+priv fn decode_b64_push_partial(chunk: Vec<u8>, mut bytes: Vec<u8>) {
+    bytes.push(((chunk[0].to_u32() << 2) | (chunk[1].to_u32() >> 4)).to_u8())
+    if chunk.len() == 3 { bytes.push((((chunk[1].to_u32() & 0xFu32) << 4) | (chunk[2].to_u32() >> 2)).to_u8()) }
+}
+
+priv fn decode_base64_finish_pad(s: str, start_idx: u64, len: u64, read: u64, mode: u8, chunk: Vec<u8>, move bytes: Vec<u8>) -> (u64, Vec<u8>, Option<str>) {
+    if chunk.len() < 2 { return (read, move bytes, .Some("Unexpected base64 padding")) }
+    let index = skip_ascii_ws(s, start_idx + 1)
+    if chunk.len() == 2 {
+        if index == len { return (read, move bytes, if mode == 2u8 { .None } else { .Some("Incomplete base64 padding") }) }
+        if s.byte(index) != '=' { return (read, move bytes, .Some("Invalid base64 padding")) }
+        index = skip_ascii_ws(s, index + 1)
+    }
+    if index < len { return (read, move bytes, .Some("Unexpected characters after base64 padding")) }
+    let has_nz = if chunk.len() == 2 { (chunk[1] & 0xFu8) != 0u8 } else { (chunk[2] & 0x3u8) != 0u8 }
+    if mode == 1u8 && has_nz { return (read, move bytes, .Some("Non-zero padding bits in strict base64 mode")) }
+    decode_b64_push_partial(chunk, mut bytes)
+    (len, move bytes, .None)
+}
+
+priv fn decode_base64_finish_eof(len: u64, read: u64, mode: u8, chunk: Vec<u8>, move bytes: Vec<u8>) -> (u64, Vec<u8>, Option<str>) {
+    if chunk.is_empty() { return (len, move bytes, .None) }
+    if mode == 2u8 { return (read, move bytes, .None) }
+    if mode == 1u8 { return (read, move bytes, .Some("Incomplete base64 chunk in strict mode")) }
+    if chunk.len() == 1 { return (read, move bytes, .Some("Invalid single base64 character")) }
+    decode_b64_push_partial(chunk, mut bytes)
+    (len, move bytes, .None)
+}
+
+priv fn decode_base64_impl(s: str, is_url: bool, mode: u8, max_len_opt: Option<u64>) -> (u64, Vec<u8>, Option<str>) {
+    if max_len_opt is .Some(0) || s.is_empty() { return (0, [], .None) }
+    let len = s.len()
+    if decode_base64_try_fast(s, is_url, mode, max_len_opt) is .Some(decoded) { return (len, move decoded, .None) }
+    let bytes: Vec<u8> = []; let chunk: Vec<u8> = []; let read: u64 = 0; let index: u64 = 0
+    loop {
+        index = skip_ascii_ws(s, index)
+        if index == len { return decode_base64_finish_eof(len, read, mode, chunk, move bytes) }
+        let ch = s.byte(index)
+        if ch == '=' { return decode_base64_finish_pad(s, index, len, read, mode, chunk, move bytes) }
+        let .Some(d) = decode_b64_digit(ch, is_url) else { return (read, move bytes, .Some("Invalid base64 character")) }
+        if max_len_opt is .Some(max_len) {
+            let rem = max_len - bytes.len()
+            if (chunk.len() == 2 && rem < 2) || (chunk.len() == 3 && rem < 3) { return (read, move bytes, .None) }
+        }
+        chunk.push(d); index += 1
+        if chunk.len() == 4 {
+            bytes.push(((chunk[0].to_u32() << 2) | (chunk[1].to_u32() >> 4)).to_u8())
+            bytes.push((((chunk[1].to_u32() & 0xFu32) << 4) | (chunk[2].to_u32() >> 2)).to_u8())
+            bytes.push((((chunk[2].to_u32() & 0x3u32) << 6) | chunk[3].to_u32()).to_u8())
+            chunk.clear(); read = index
+            if max_len_opt is .Some(max_len) && bytes.len() == max_len { return (read, move bytes, .None) }
+        }
+    }
+}
+
+priv fn decode_hex_impl(s: str, max_len_opt: Option<u64>) -> (u64, Vec<u8>, Option<str>) {
+    if max_len_opt.is_none() {
+        let len = s.len()
+        if (len % 2u64) != 0u64 { return (0u64, [], .Some("Hex string must have even length")) }
+        return match try std.enc.hex_decode_vec(s) {
+            .Ok(bytes) => (len, move bytes, .None), .Err(_) => (0u64, [], .Some("Invalid hex character"))
+        }
+    }
+    let u16_len = utf16_units_of_str(s).len()
+    if (u16_len % 2) != 0 { return (0, [], .Some("Hex string must have even length")) }
+    let bytes: Vec<u8> = []; let read: u64 = 0; let i: u64 = 0; let len = s.len()
+    let max_bytes = max_len_opt ?? (u16_len / 2)
+    while i < len && bytes.len() < max_bytes {
+        if i + 1 >= len { return (read, move bytes, .Some("Invalid hex character")) }
+        let .Some(hi) = decode_hex_digit(s.byte(i)) else { return (read, move bytes, .Some("Invalid hex character")) }
+        let .Some(lo) = decode_hex_digit(s.byte(i + 1)) else { return (read, move bytes, .Some("Invalid hex character")) }
+        bytes.push(((hi.to_u32() << 4) | lo.to_u32()).to_u8()); i += 2; read += 2
+    }
+    (read, move bytes, .None)
+}
+
+priv fn fin_reg_require_cells(mut vm: Vm, receiver: Value, method: str) -> (ObjId, ArrId) fails { ExecError } {
+    let .Object(oid) = receiver else { fail pm_type_err(mut vm.heap, "Method FinalizationRegistry.prototype.$method called on incompatible receiver") }
+    let .Some(.Array(caid)) = vm.heap.get_own_prop(oid, "\0fr_cells") else {
+        fail pm_type_err(mut vm.heap, "Method FinalizationRegistry.prototype.$method called on incompatible receiver")
+    }
+    (oid, caid)
+}
+
+priv fn fin_reg_register(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value fails { ExecError } {
+    let (_, caid) = fin_reg_require_cells(mut vm, receiver, "register")?
+    let target = if args.is_empty() { Value.Undefined } else { args[0] }
+    let held = if args.len() < 2 { Value.Undefined } else { args[1] }
+    let token = if args.len() < 3 { Value.Undefined } else { args[2] }
+    if !is_weak_key(target, vm.heap) { fail pm_type_err(mut vm.heap, "Invalid value used as weak target") }
+    if target.same_value(held, vm.heap) { fail pm_type_err(mut vm.heap, "target and heldValue cannot be the same") }
+    if !(token is .Undefined) && !is_weak_key(token, vm.heap) { fail pm_type_err(mut vm.heap, "Invalid unregisterToken") }
+    let _ = vm.heap.array_push(caid, .Array(vm.heap.alloc_array_with([target, held, token])))
+    .Undefined
+}
+
+priv fn fin_reg_unregister(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value fails { ExecError } {
+    let (oid, caid) = fin_reg_require_cells(mut vm, receiver, "unregister")?
+    let token = if args.is_empty() { Value.Undefined } else { args[0] }
+    if !is_weak_key(token, vm.heap) { fail pm_type_err(mut vm.heap, "Invalid unregisterToken") }
+    let kept: Vec<Value> = []; let removed = false
+    for i in 0..vm.heap.array_len(caid) {
+        let entry = vm.heap.array_get(caid, i)
+        if entry is .Array(eaid) && vm.heap.array_len(eaid) >= 3 && vm.heap.array_get(eaid, 2).same_value(token, vm.heap) { removed = true }
+        else { kept.push(entry) }
+    }
+    if removed { vm.heap.set_prop(oid, "\0fr_cells", .Array(vm.heap.alloc_array_with(move kept))) }
+    .Bool(removed)
+}
+
+priv fn u8_from_decoded_bytes(mut vm: Vm, move bytes: Vec<u8>, err_opt: Option<str>) -> Value fails { ExecError } {
+    if err_opt is .Some(msg) { fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", msg)) }
+    let blen = bytes.len()
+    let bid = heap_alloc_array_buffer_full(mut vm.heap, move bytes, ArrayBufferInit { max_byte_length: blen })
+    .Uint8Array(vm.heap.alloc_uint8_array(bid, 0, blen))
+}
+
+priv fn u8_finish_set_from(mut vm: Vm, bidx: u64, byte_offset: u64, read: u64, bytes: Vec<u8>, err_opt: Option<str>) -> Value fails { ExecError } {
+    let written = bytes.len()
+    for i in 0..written { vm.heap.array_buffers[bidx].bytes[byte_offset + i] = bytes[i] }
+    if err_opt is .Some(msg) { fail ExecError.JsThrow(new_js_error(mut vm.heap, "SyntaxError", msg)) }
+    let res_oid = vm.heap.alloc_object()
+    vm.heap.set_prop(res_oid, "read", .Number(read.to_f64()))
+    vm.heap.set_prop(res_oid, "written", .Number(written.to_f64()))
+    .Object(res_oid)
+}
+
+priv fn u8_validated_buf(mut vm: Vm, uid: Uint8ArrayId, require_mutable: bool) -> (u64, u64, u64) fails { ExecError } {
+    let ta_len = typed_array_validate_len(mut vm, uid)?
+    let ta = vm.heap.uint8_arrays[uid.raw.to_u64()]
+    let bidx = ta.buffer.raw.to_u64()
+    if require_mutable && vm.heap.array_buffers[bidx].immutable { fail pm_type_err(mut vm.heap, "Cannot modify immutable ArrayBuffer") }
+    (bidx, ta.byte_offset, ta_len)
+}
+
+priv fn u8_to_base64(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let uid = validate_uint8_array_receiver(mut vm, receiver, "toBase64")?
+    let is_url = false; let omit_padding = false
+    if !args.is_empty() && !(args[0] is .Undefined) {
+        if !is_js_object_like(args[0]) { fail pm_type_err(mut vm.heap, "Options must be an object") }
+        is_url = parse_b64_alphabet_opt(mut vm, args[0])?
+        omit_padding = get_member(mut vm, args[0], "omitPadding")?.is_truthy(vm.heap)
+    }
+    let (bidx, byte_offset, ta_len) = u8_validated_buf(mut vm, uid, false)?
+    let alph = if is_url { if omit_padding { std.enc.Base64.UrlNoPad } else { std.enc.Base64.Url } }
+        else { if omit_padding { std.enc.Base64.StandardNoPad } else { std.enc.Base64.Standard } }
+    let encoded = std.enc.base64_str(vm.heap.array_buffers[bidx].bytes[byte_offset..(byte_offset + ta_len)], alph)
+    .Str(vm.heap.alloc_str_owned(move encoded))
+}
+
+priv fn u8_set_from_base64(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let uid = validate_uint8_array_receiver(mut vm, receiver, "setFromBase64")?
+    let bidx_pre = vm.heap.uint8_arrays[uid.raw.to_u64()].buffer.raw.to_u64()
+    if bidx_pre < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx_pre].immutable {
+        fail pm_type_err(mut vm.heap, "Cannot modify immutable ArrayBuffer")
+    }
+    let sid = erm_require_str_arg(mut vm, args, "Uint8Array.prototype.setFromBase64")?
+    let (is_url, mode) = parse_b64_decode_opts(mut vm, if args.len() < 2 { Value.Undefined } else { args[1] })?
+    let (bidx, byte_offset, ta_len) = u8_validated_buf(mut vm, uid, true)?
+    let (read, bytes, err_opt) = decode_base64_impl(vm.heap.get_str(sid), is_url, mode, .Some(ta_len))
+    u8_finish_set_from(mut vm, bidx, byte_offset, read, bytes, err_opt)?
+}
+
+priv fn call_wave4_native(mut vm: Vm, native_id: u32, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    match native_id {
+        NAT_FIN_REG_CTOR => fail pm_type_err(mut vm.heap, "Constructor FinalizationRegistry requires 'new'")
+        NAT_FIN_REG_REGISTER => fin_reg_register(mut vm, receiver, args)?
+        NAT_FIN_REG_UNREGISTER => fin_reg_unregister(mut vm, receiver, args)?
+        NAT_U8_FROM_BASE64 => {
+            let sid = erm_require_str_arg(mut vm, args, "Uint8Array.fromBase64")?
+            let (is_url, mode) = parse_b64_decode_opts(mut vm, if args.len() < 2 { Value.Undefined } else { args[1] })?
+            let (_, bytes, err_opt) = decode_base64_impl(vm.heap.get_str(sid), is_url, mode, .None)
+            u8_from_decoded_bytes(mut vm, move bytes, err_opt)?
+        }
+        NAT_U8_FROM_HEX => {
+            let sid = erm_require_str_arg(mut vm, args, "Uint8Array.fromHex")?
+            let (_, bytes, err_opt) = decode_hex_impl(vm.heap.get_str(sid), .None)
+            u8_from_decoded_bytes(mut vm, move bytes, err_opt)?
+        }
+        NAT_U8_TO_BASE64 => u8_to_base64(mut vm, receiver, args)?
+        NAT_U8_TO_HEX => {
+            let uid = validate_uint8_array_receiver(mut vm, receiver, "toHex")?
+            let (bidx, byte_offset, ta_len) = u8_validated_buf(mut vm, uid, false)?
+            let encoded = std.enc.hex_str(vm.heap.array_buffers[bidx].bytes[byte_offset..(byte_offset + ta_len)])
+            .Str(vm.heap.alloc_str_owned(move encoded))
+        }
+        NAT_U8_SET_FROM_BASE64 => u8_set_from_base64(mut vm, receiver, args)?
+        NAT_U8_SET_FROM_HEX => {
+            let uid = validate_uint8_array_receiver(mut vm, receiver, "setFromHex")?
+            let sid = erm_require_str_arg(mut vm, args, "Uint8Array.prototype.setFromHex")?
+            let (bidx, byte_offset, ta_len) = u8_validated_buf(mut vm, uid, true)?
+            let (read, bytes, err_opt) = decode_hex_impl(vm.heap.get_str(sid), .Some(ta_len))
+            u8_finish_set_from(mut vm, bidx, byte_offset, read, bytes, err_opt)?
+        }
+        _ => .Undefined
+    }
+}

@@ -1,0 +1,530 @@
+namespace css
+
+// Pure-DOM stylesheet rule model, parser, stylesheet element collection, and keyframe/font-face scanning.
+
+pub struct CssRawRule {
+    pub selector: str
+    pub decls: Vec<(str, str, bool)>
+    pub order: u64
+    pub layer_order: u32 = 65535u32
+    pub layer_path: str = ""
+    pub container_cond: Option<str> = .None
+    pub extra_container_conds: Vec<str> = []
+    pub scopes: Vec<CssScopeFrame> = []
+    pub tree_level: u8 = 1u8
+    pub spec_override: Option<u64> = .None
+    pub vp_w: f64 = 900.0
+    pub vp_h: f64 = 600.0
+    pub ns_uri: Option<str> = .None
+    pub meta_ready: bool = false
+    pub sel_base: str = ""
+    pub sel_pseudo: str = ""
+    pub leading_id: Option<str> = .None
+    pub fast_tag: str = ""
+    pub fast_tag_lw: str = ""
+    pub fast_id: str = ""
+    pub fast_class: str = ""
+    pub simple_kind: u8 = 0u8
+    pub is_visited_sel: bool = false
+    pub pre_spec: u64 = 0u64
+    pub reg_props_rule: bool = false
+    pub reg_props_defs: Vec<PropertyDefinition> = []
+}
+
+pub struct CssElFastInfo {
+    pub is_el: bool = false
+    pub tag_raw: str = ""
+    pub tag_lw: str = ""
+    pub id: str = ""
+    pub class_raw: str = ""
+    pub ns: str = ""
+    pub is_html_ns: bool = true
+}
+
+pub struct CssLayeredAtBlock {
+    pub kind: str
+    pub name: str
+    pub body: str
+    pub layer_path: str
+    pub order: u64
+}
+
+priv fn css_build_el_fast_info(dom: web_html.Arena, nid: web_html.NodeId) -> CssElFastInfo {
+    if nid.index() >= dom.nodes.len() { return CssElFastInfo {} }
+    let .Element(el) = dom.nodes[nid.index()].kind else { return CssElFastInfo {} }
+    let (el_ns, el_is_html_ns) = if el.r#namespace == "\0null" { ("", false) }
+        else if el.r#namespace.is_empty() || el.r#namespace == "http://www.w3.org/1999/xhtml" { ("http://www.w3.org/1999/xhtml", true) }
+        else { (el.r#namespace.clone(), false) }
+    CssElFastInfo {
+        is_el: true, tag_raw: el.tag.clone(), tag_lw: std.text.ascii_lower_str(el.tag),
+        id: el.attr("id") ?? "", class_raw: el.attr("class") ?? "", ns: el_ns, is_html_ns: el_is_html_ns,
+    }
+}
+
+priv fn css_clear_fast_keys(mut r: CssRawRule) { r.fast_tag = ""; r.fast_tag_lw = ""; r.fast_id = ""; r.fast_class = "" }
+
+priv fn css_parse_fast_compound_key(s: str, mut r: CssRawRule) {
+    let n = s.len(); let start = css_find_rightmost_compound_start(s)
+    if start >= n { return }
+    let (has_comb, i, saw_star, saw_colon, id_count, cls_count) = (start > 0, start, false, false, 0u32, 0u32)
+    let b0 = s.byte(i)
+    if b0 == '*' { saw_star = true; i += 1 } else if b0 != '.' && b0 != '#' && b0 != ':' {
+        let end_i = css_scan_sel_token_end(s, i, n)
+        let t_str = { let tv: view str = s[i..end_i]; tv.to_owned() }
+        if !css_is_simple_ident(t_str) { return }
+        r.fast_tag_lw = std.text.ascii_lower_str(t_str); r.fast_tag = move t_str; i = end_i
+    }
+    while i < n {
+        let b = s.byte(i)
+        if b == ':' { saw_colon = true; break }
+        if b != '#' && b != '.' { css_clear_fast_keys(mut r); return }
+        let end_i = css_scan_sel_token_end(s, i + 1, n)
+        let tok = { let tv: view str = s[(i + 1)..end_i]; tv.to_owned() }
+        if !css_is_simple_ident(tok) { css_clear_fast_keys(mut r); return }
+        if b == '#' { id_count += 1u32; if r.fast_id.is_empty() { r.fast_id = move tok } }
+        else { cls_count += 1u32; if r.fast_class.is_empty() { r.fast_class = move tok } }
+        i = end_i
+    }
+    if !has_comb && !saw_colon && r.scopes.is_empty() {
+        r.simple_kind = css_classify_simple_kind(SimpleSelKindInput { has_tag: !r.fast_tag.is_empty(), saw_star, id_count, cls_count })
+    }
+}
+
+pub fn css_prepare_raw_rule(mut r: CssRawRule) {
+    r.meta_ready = true; r.sel_base = ""; r.sel_pseudo = ""; r.leading_id = .None
+    css_clear_fast_keys(mut r); r.simple_kind = 0u8; r.is_visited_sel = false; r.pre_spec = 0u64
+    if r.reg_props_rule { return }
+    let (sb, sp) = if !r.selector.contains(":") { (r.selector.clone(), "") } else { css_split_selector_pseudo(r.selector) }
+    r.sel_base = sb; r.sel_pseudo = sp; r.is_visited_sel = r.sel_base.contains(":visited")
+    r.pre_spec = r.spec_override ?? css_approx_specificity(r.sel_base)
+    r.leading_id = anim_selector_leading_id(r.selector)
+    let s = r.sel_base.trim()
+    if s.is_empty() { if r.scopes.is_empty() { r.simple_kind = 1u8 }; return }
+    if !css_sel_has_complex_syntax(s) { css_parse_fast_compound_key(s, mut r) }
+}
+
+priv fn css_prepare_raw_rules(mut rules: Vec<CssRawRule>) { for r in mut rules { if !r.meta_ready { css_prepare_raw_rule(mut r) } } }
+
+pub fn parse_raw_css_rules(css_text: view str, start_order: u64) -> (Vec<CssRawRule>, u64) {
+    let layer_paths: Vec<str> = []; let next_anon: u32 = 1u32; let ord = start_order
+    let out = parse_raw_css_rules_nested(css_text, "", "", [], .None, 900.0, 600.0, mut layer_paths, mut next_anon, mut ord)
+    css_apply_layer_ranks(mut out, layer_paths); css_prepare_raw_rules(mut out)
+    (out, ord)
+}
+
+pub fn css_decode_data_css_url(href: view str) -> Option<str> {
+    let t = href.trim()
+    if !std.text.ascii_lower_str(t).starts_with("data:") { return .None }
+    let comma_i = (try t.find(",")).ok()?
+    let meta = { let v: view str = t[5..comma_i]; std.text.ascii_lower_str(v.to_owned()) }
+    let body_raw = { let v: view str = t[(comma_i + 1)..t.len()]; v.to_owned() }
+    if meta.ends_with(";base64") { css_base64_decode_to_str(body_raw) } else { .Some(css_percent_decode(body_raw)) }
+}
+
+pub fn s16_apply_stylesheet_namespaces(css_text: view str, move rules: Vec<CssRawRule>) -> Vec<CssRawRule> {
+    let (def_ns, prefixes) = s16_extract_stylesheet_namespaces(css_text)
+    let has_ns = def_ns.is_some() || prefixes.len() > 0
+    if !has_ns {
+        let any_pipe = for r in rules { if r.selector.contains("|") { break true } } else { false }
+        if !any_pipe { return rules }
+    }
+    let out: Vec<CssRawRule> = Vec.with_capacity(rules.len())
+    for r in rules {
+        if !has_ns && !r.selector.contains("|") { out.push(r.clone()); continue }
+        if s16_resolve_selector_namespace(r.selector, def_ns, prefixes) is .Some((new_sel, ns_opt)) {
+            let nr = r.clone(); nr.selector = new_sel; nr.ns_uri = ns_opt; css_prepare_raw_rule(mut nr); out.push(nr)
+        }
+    }
+    out
+}
+
+pub fn css_collect_at_properties_from_sheets(sheets: Vec<str>) -> Map<str, PropertyDefinition> {
+    let out: Map<str, PropertyDefinition> = Map.new(); let best_rank: Map<str, (u32, u64)> = Map.new()
+    let layer_paths: Vec<str> = []; let next_anon: u32 = 1u32; let ord: u64 = 0; let blocks: Vec<CssLayeredAtBlock> = []
+    for stxt in sheets { css_scan_layered_at_blocks(stxt, "", mut layer_paths, mut next_anon, mut ord, mut blocks) }
+    let ranks = if !layer_paths.is_empty() { css_compute_hierarchical_layer_ranks(layer_paths) } else { Map.new() }
+    for b in blocks {
+        if b.kind != "property" { continue }
+        let .Some(def) = parse_at_property_rule("@property ${b.name.trim()} {${b.body}}") else { continue }
+        let lr: u32 = if b.layer_path.is_empty() { 65535u32 } else { ranks.lookup(b.layer_path) ?? 65535u32 }
+        let wins = match best_rank.lookup(b.name) { .Some((pr, po)) => lr > pr || (lr == pr && b.order >= po), .None => true }
+        if wins {
+            best_rank.insert(b.name.clone(), (lr, b.order))
+            out.insert(b.name.clone(), PropertyDefinition { name: def.name, syntax: def.syntax, inherits: def.inherits, initial_value: def.initial_value })
+        }
+    }
+    out
+}
+
+priv fn css_at_hdr_matches(hlw: str, kw: str) -> bool {
+    hlw == kw || hlw.starts_with("$kw ") || hlw.starts_with("$kw\t") || hlw.starts_with("$kw\n")
+}
+
+priv fn css_hdr_arg(hdr: str, pfx_len: u64) -> str {
+    if hdr.len() > pfx_len { let v: view str = hdr[pfx_len..hdr.len()]; v.to_owned().trim() } else { "" }
+}
+
+priv fn css_core_eval_import_header(stmt: str, cur_layer_path: str, vw: f64, vh: f64, mut layer_paths: Vec<str>, mut next_anon: u32) -> Option<(str, Option<str>, str)> {
+    let (href, layer_opt, supports_opt, scope_opt, media_text) = css_parse_import_stmt_parts(stmt)?
+    let sup_ok = match supports_opt { .Some(sc) => !sc.is_empty() && css_supports_eval_cond(sc, 0), .None => true }
+    if !sup_ok || (!media_text.is_empty() && !css_eval_media_query(media_text, vw, vh, 0)) { return .None }
+    let eff_layer = if layer_opt is .Some(ln) {
+        let seg = if ln.is_empty() { let aid = next_anon; next_anon += 1u32; "__anon_$aid" } else { ln }
+        let full = if cur_layer_path.is_empty() { seg } else { "$cur_layer_path.$seg" }
+        css_register_layer_path(full, mut layer_paths); full
+    } else { cur_layer_path.clone() }
+    .Some((href, scope_opt, eff_layer))
+}
+
+priv fn css_core_emit_rules_for_sel_list(sel_list: str, decls: Vec<(str, str, bool)>, cur_layer_path: str, cur_scopes: Vec<CssScopeFrame>, mut ord: u64, mut out: Vec<CssRawRule>) {
+    for s_part in css_split_top_level(sel_list, ',') {
+        let st = s_part.trim()
+        if st.is_empty() { continue }
+        out.push(CssRawRule { selector: st, decls: decls.clone(), order: ord, layer_order: 65535u32, layer_path: cur_layer_path.clone(), scopes: cur_scopes.clone() })
+        ord += 1
+    }
+}
+
+priv fn css_core_handle_import_nested(stmt: str, cur_layer_path: str, cur_scopes: Vec<CssScopeFrame>, owner_parent: Option<web_html.NodeId>, vw: f64, vh: f64, mut layer_paths: Vec<str>, mut next_anon: u32, mut ord: u64, import_cache: Map<str, str>, import_base: str, import_depth: u32, mut out: Vec<CssRawRule>) {
+    let .Some((href, scope_opt, eff_layer)) = css_core_eval_import_header(stmt, cur_layer_path, vw, vh, mut layer_paths, mut next_anon) else { return }
+    let imp_scopes = cur_scopes.clone()
+    if scope_opt is .Some(sc_raw) {
+        if sc_raw.is_empty() { imp_scopes.push(CssScopeFrame { start_sel: .None, end_sel: .None, implicit_root: owner_parent }) }
+        else if (match css_parse_scope_prelude(sc_raw) { .Some(p) => Option.Some(p), .None => css_parse_scope_prelude("($sc_raw)") }) is .Some((st_o, en_o)) {
+            imp_scopes.push(CssScopeFrame { start_sel: st_o.clone(), end_sel: en_o, implicit_root: if st_o.is_none() { owner_parent } else { .None } })
+        }
+    }
+    let imp_resolved = s16_resolve_css_url(import_base, href)
+    let imp_css_opt: Option<str> = match css_decode_data_css_url(href) {
+        .Some(d) => .Some(d)
+        .None => if import_depth < 8u32 && !imp_resolved.is_empty() { import_cache.lookup(imp_resolved) } else { .None }
+    }
+    if imp_css_opt is .Some(imp_css) {
+        let sub = parse_raw_css_rules_nested(imp_css, "", eff_layer, imp_scopes, owner_parent, vw, vh, mut layer_paths, mut next_anon, mut ord, import_cache, imp_resolved, import_depth + 1u32)
+        out.append_move(move sub)
+    }
+}
+
+priv fn css_core_handle_at_scope_nested(header_raw: str, body: str, parent_sel: str, cur_layer_path: str, cur_scopes: Vec<CssScopeFrame>, owner_parent: Option<web_html.NodeId>, vw: f64, vh: f64, mut layer_paths: Vec<str>, mut next_anon: u32, mut ord: u64, mut out: Vec<CssRawRule>) {
+    if header_raw.len() > 6 && header_raw.byte(6) != ' ' && header_raw.byte(6) != '\t' && header_raw.byte(6) != '\n' && header_raw.byte(6) != '(' { return }
+    let .Some((start_opt, end_opt)) = css_parse_scope_prelude(css_hdr_arg(header_raw, 6)) else { return }
+    let eff_start: Option<str> = match start_opt {
+        .Some(s) if !parent_sel.is_empty() => {
+            let resolved_sp: Vec<str> = []
+            for sp in css_split_top_level(s, ',') {
+                let spt = sp.trim()
+                if !spt.is_empty() { resolved_sp.push(if spt.contains("&") { spt.replace("&", ":is($parent_sel)") } else { ":is($parent_sel) $spt" }) }
+            }
+            .Some(std.text.join(resolved_sp, ", "))
+        }
+        other => other
+    }
+    let next_scopes = cur_scopes.clone()
+    let imp_r: Option<web_html.NodeId> = if eff_start.is_none() { owner_parent } else { .None }
+    next_scopes.push(CssScopeFrame { start_sel: eff_start, end_sel: end_opt, implicit_root: imp_r })
+    let sub = parse_raw_css_rules_nested(body, "", cur_layer_path, next_scopes, owner_parent, vw, vh, mut layer_paths, mut next_anon, mut ord)
+    out.append_move(move sub)
+}
+
+priv fn css_core_handle_at_block_nested(header_raw: str, body: str, parent_sel: str, cur_layer_path: str, cur_scopes: Vec<CssScopeFrame>, owner_parent: Option<web_html.NodeId>, vw: f64, vh: f64, mut layer_paths: Vec<str>, mut next_anon: u32, mut ord: u64, mut out: Vec<CssRawRule>) {
+    let header = std.text.ascii_lower_str(header_raw)
+    if header.starts_with("@property") { return }
+    if css_at_hdr_matches(header, "@starting-style") {
+        let _ = parse_raw_css_rules_nested(body, parent_sel, cur_layer_path, cur_scopes, owner_parent, vw, vh, mut layer_paths, mut next_anon, mut ord); return
+    }
+    if (header.starts_with("@media") && css_eval_media_query(css_hdr_arg(header_raw, 6), vw, vh, 0))
+        || (header.starts_with("@supports") && css_supports_eval_cond(css_hdr_arg(header, 9), 0))
+    {
+        let sub = parse_raw_css_rules_nested(body, parent_sel, cur_layer_path, cur_scopes, owner_parent, vw, vh, mut layer_paths, mut next_anon, mut ord)
+        out.append_move(move sub); return
+    }
+    if header.starts_with("@media") || header.starts_with("@supports") { return }
+    if header.starts_with("@container") {
+        let cq = css_hdr_arg(header_raw, 10)
+        if cq.is_empty() { return }
+        for r in parse_raw_css_rules_nested(body, parent_sel, cur_layer_path, cur_scopes, owner_parent, vw, vh, mut layer_paths, mut next_anon, mut ord) {
+            let ex = r.extra_container_conds.clone()
+            if r.container_cond is .Some(icq) { ex.push(icq.clone()) }
+            out.push(CssRawRule { selector: r.selector.clone(), decls: r.decls.clone(), order: r.order, layer_order: r.layer_order, layer_path: r.layer_path.clone(), container_cond: .Some(cq.clone()), extra_container_conds: move ex, scopes: r.scopes.clone() })
+        }
+        return
+    }
+    if header.starts_with("@scope") { css_core_handle_at_scope_nested(header_raw, body, parent_sel, cur_layer_path, cur_scopes, owner_parent, vw, vh, mut layer_paths, mut next_anon, mut ord, mut out); return }
+    if css_at_hdr_matches(header, "@layer") {
+        let .Some(full_lp) = css_core_resolve_layer_path(cur_layer_path, css_hdr_arg(header_raw, 6), mut next_anon) else { return }
+        css_register_layer_path(full_lp, mut layer_paths)
+        let sub = parse_raw_css_rules_nested(body, parent_sel, full_lp, cur_scopes, owner_parent, vw, vh, mut layer_paths, mut next_anon, mut ord)
+        out.append_move(move sub)
+    }
+}
+
+priv fn css_core_emit_style_rule_chunks(sel_str: str, body: str, cur_layer_path: str, cur_scopes: Vec<CssScopeFrame>, owner_parent: Option<web_html.NodeId>, vw: f64, vh: f64, mut layer_paths: Vec<str>, mut next_anon: u32, mut ord: u64, mut out: Vec<CssRawRule>) {
+    let chunks = cs_scan_style_body_chunks(body)
+    if chunks.is_empty() { css_core_emit_rules_for_sel_list(sel_str, [], cur_layer_path, cur_scopes, mut ord, mut out); return }
+    for ch in chunks {
+        match ch {
+            .Decls(d) => { let pd = css_parse_decl_list_to_tuples(d); if !pd.is_empty() { css_core_emit_rules_for_sel_list(sel_str, pd, cur_layer_path, cur_scopes, mut ord, mut out) } }
+            .Stmt(st) => { let sub = parse_raw_css_rules_nested("$st;", sel_str, cur_layer_path, cur_scopes, owner_parent, vw, vh, mut layer_paths, mut next_anon, mut ord); out.append_move(move sub) }
+            .Block { header: bh, body: bb } => { let sub = parse_raw_css_rules_nested("$bh { $bb }", sel_str, cur_layer_path, cur_scopes, owner_parent, vw, vh, mut layer_paths, mut next_anon, mut ord); out.append_move(move sub) }
+        }
+    }
+}
+
+priv fn css_is_ws_or_semi(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ';'
+}
+
+priv fn css_core_step_at_rule_nested(clean: str, at_start: u64, parent_sel: str, cur_layer_path: str, cur_scopes: Vec<CssScopeFrame>, owner_parent: Option<web_html.NodeId>, vw: f64, vh: f64, mut layer_paths: Vec<str>, mut next_anon: u32, mut ord: u64, import_cache: Map<str, str>, import_base: str, import_depth: u32, mut in_import_pre: bool, mut out: Vec<CssRawRule>) -> u64 {
+    let n = clean.len()
+    let i = css_core_scan_at_header_end(clean, at_start)
+    if i >= n { return n }
+    let hdr = { let v: view str = clean[at_start..i]; v.to_owned().trim() }
+    if clean.byte(i) == ';' {
+        let slw = std.text.ascii_lower_str(hdr)
+        if slw.starts_with("@layer ") && parent_sel.is_empty() { css_register_layer_stmt(hdr, cur_layer_path, mut layer_paths) }
+        else if slw.starts_with("@import") && in_import_pre { css_core_handle_import_nested(hdr, cur_layer_path, cur_scopes, owner_parent, vw, vh, mut layer_paths, mut next_anon, mut ord, import_cache, import_base, import_depth, mut out) }
+        else if !slw.starts_with("@charset") && !slw.starts_with("@namespace") { in_import_pre = false }
+        return i + 1
+    }
+    let (body, next_i) = css_core_scan_brace_block(clean, i, false); in_import_pre = false
+    css_core_handle_at_block_nested(hdr, body, parent_sel, cur_layer_path, cur_scopes, owner_parent, vw, vh, mut layer_paths, mut next_anon, mut ord, mut out)
+    next_i
+}
+
+pub fn parse_raw_css_rules_nested(css_text: view str, parent_sel: view str, cur_layer_path: view str, cur_scopes: Vec<CssScopeFrame>, owner_parent: Option<web_html.NodeId>, vw: f64, vh: f64, mut layer_paths: Vec<str>, mut next_anon: u32, mut ord: u64, import_cache: Map<str, str> = Map.new(), import_base: view str = "", import_depth: u32 = 0u32) -> Vec<CssRawRule> {
+    let css_text_o = css_text.to_owned(); let parent_sel_o = parent_sel.to_owned(); let cur_layer_path_o = cur_layer_path.to_owned(); let import_base_o = import_base.to_owned()
+    let clean = css_strip_comments(css_text_o); let out: Vec<CssRawRule> = []
+    let in_import_pre = parent_sel_o.is_empty()
+    let eff_parent = if !parent_sel_o.is_empty() { parent_sel_o.clone() } else if !cur_scopes.is_empty() { ":where(:scope)" } else { "" }
+    let (i, n) = (0u64, clean.len())
+    while i < n {
+        while i < n && css_is_ws_or_semi(clean.byte(i)) { i += 1 }
+        if i >= n { break }
+        if clean.byte(i) == '@' {
+            i = css_core_step_at_rule_nested(clean, i, parent_sel_o, cur_layer_path_o, cur_scopes, owner_parent, vw, vh, mut layer_paths, mut next_anon, mut ord, import_cache, import_base_o, import_depth, mut in_import_pre, mut out)
+            continue
+        }
+        if !eff_parent.is_empty() && css_core_try_scan_nested_decl(clean, i) is .Some((rd, next_i)) {
+            i = next_i; let dt = css_parse_decl_list_to_tuples(rd)
+            if !dt.is_empty() { css_core_emit_rules_for_sel_list(eff_parent, dt, cur_layer_path_o, cur_scopes, mut ord, mut out) }
+            continue
+        }
+        let sel_start = i; i = css_core_scan_sel_until_brace(clean, i)
+        if i >= n || clean.byte(i) == '}' { i += 1; continue }
+        in_import_pre = false
+        let raw_sel = { let v: view str = clean[sel_start..i]; v.to_owned().trim() }
+        let sel_str = css_resolve_nested_selector(parent_sel_o, css_core_norm_scoped_sel(raw_sel, parent_sel_o, cur_scopes))
+        let (body, next_i) = css_core_scan_brace_block(clean, i, true); i = next_i
+        if !sel_str.is_empty() { css_core_emit_style_rule_chunks(sel_str, body, cur_layer_path_o, cur_scopes, owner_parent, vw, vh, mut layer_paths, mut next_anon, mut ord, mut out) }
+    }
+    out
+}
+
+priv fn css_core_scan_layered_at_block_item(hdr: str, body: str, cur_layer_path: str, mut layer_paths: Vec<str>, mut next_anon: u32, mut ord: u64, mut out: Vec<CssLayeredAtBlock>) {
+    let hlw = std.text.ascii_lower_str(hdr)
+    let leaf: Option<(str, str)> = if css_at_hdr_matches(hlw, "@property") { let pn = css_hdr_arg(hdr, 9); if parse_custom_property_name(pn) is .Some(_) { .Some(("property", pn)) } else { return } }
+        else if css_at_hdr_matches(hlw, "@keyframes") { match anim_validate_keyframes_name(css_hdr_arg(hdr, 10), false) { .Some(vkn) => .Some(("keyframes", vkn)), .None => return } }
+        else if css_at_hdr_matches(hlw, "@font-face") { .Some(("font-face", "")) } else { .None }
+    if leaf is .Some((kind, name)) { out.push(CssLayeredAtBlock { kind, name, body: body.clone(), layer_path: cur_layer_path.clone(), order: ord }); ord += 1; return }
+    if css_at_hdr_matches(hlw, "@layer") {
+        let .Some(full_lp) = css_core_resolve_layer_path(cur_layer_path, css_hdr_arg(hdr, 6), mut next_anon) else { return }
+        css_register_layer_path(full_lp, mut layer_paths)
+        css_scan_layered_at_blocks(body, full_lp, mut layer_paths, mut next_anon, mut ord, mut out); return
+    }
+    let descend = if hlw.starts_with("@media") { let mq = css_hdr_arg(hdr, 6); mq.is_empty() || css_eval_media_query(mq, 900.0, 600.0, 0) }
+        else if hlw.starts_with("@supports") { css_supports_eval_cond(css_hdr_arg(hdr, 9), 0) }
+        else { hlw.starts_with("@scope") || hlw.starts_with("@container") || css_at_hdr_matches(hlw, "@starting-style") }
+    if descend { css_scan_layered_at_blocks(body, cur_layer_path, mut layer_paths, mut next_anon, mut ord, mut out) }
+}
+
+pub fn css_scan_layered_at_blocks(css_text: view str, cur_layer_path: view str, mut layer_paths: Vec<str>, mut next_anon: u32, mut ord: u64, mut out: Vec<CssLayeredAtBlock>) {
+    let css_text_o = css_text.to_owned(); let cur_layer_path_o = cur_layer_path.to_owned()
+    let clean = css_strip_comments(css_text_o); let (i, n) = (0u64, clean.len())
+    while i < n {
+        if clean.byte(i) != '@' { i += 1; continue }
+        let s = i; i = css_core_scan_at_header_end(clean, i)
+        if i >= n { break }
+        let hdr = { let v: view str = clean[s..i]; v.to_owned().trim() }
+        if clean.byte(i) == ';' {
+            let slw = std.text.ascii_lower_str(hdr)
+            if slw.starts_with("@layer ") { css_register_layer_stmt(hdr, cur_layer_path_o, mut layer_paths) }
+            else if slw.starts_with("@import") && css_core_eval_import_header(hdr, cur_layer_path_o, 900.0, 600.0, mut layer_paths, mut next_anon) is .Some((href, _, eff_layer)) {
+                if css_decode_data_css_url(href) is .Some(imp_css) { css_scan_layered_at_blocks(imp_css, eff_layer, mut layer_paths, mut next_anon, mut ord, mut out) }
+            }
+            i += 1; continue
+        }
+        let (body, next_i) = css_core_scan_brace_block(clean, i, false); i = next_i
+        css_core_scan_layered_at_block_item(hdr, body, cur_layer_path_o, mut layer_paths, mut next_anon, mut ord, mut out)
+    }
+}
+
+pub fn dom_collect_style_elements_from(dom: web_html.Arena, root: web_html.NodeId) -> Vec<web_html.NodeId> {
+    let out: Vec<web_html.NodeId> = []; let stack: Vec<web_html.NodeId> = [root]
+    while !stack.is_empty() {
+        let last = stack.len() - 1; let nid = stack[last]; stack.truncate(last)
+        if nid.index() >= dom.nodes.len() { continue }
+        if dom.nodes[nid.index()].kind is .Element(el) {
+            let tag_lw = std.text.ascii_lower_str(el.tag)
+            if tag_lw == "template" { continue }
+            if tag_lw == "style" { out.push(nid); continue }
+            if tag_lw == "link" && css_is_stylesheet_link(dom, nid) && el.attr("disabled").is_none() {
+                if !(el.attr("href") ?? "").trim().is_empty() { out.push(nid) }
+                continue
+            }
+        }
+        push_children_rev(dom, nid, mut stack)
+    }
+    out
+}
+
+pub fn dom_collect_style_elements(dom: web_html.Arena) -> Vec<web_html.NodeId> { dom_collect_style_elements_from(dom, web_html.ROOT_NODE) }
+
+pub fn dom_collect_style_texts(dom: web_html.Arena) -> Vec<str> {
+    let out: Vec<str> = []; for snid in dom_collect_style_elements(dom) { out.push(dom.text_content(snid)) }; out
+}
+
+pub fn dom_set_text_content_simple(mut dom: web_html.Arena, nid: web_html.NodeId, text: view str) {
+    for k in dom.children_ids(nid) { let _ = dom.remove_child(nid, k) }
+    if !text.is_empty() { let tnid = dom.create_text(text); dom.append_child(nid, tnid) }
+}
+
+pub fn css_apply_layer_ranks(mut out: Vec<CssRawRule>, layer_paths: Vec<str>) {
+    let ranks = css_compute_hierarchical_layer_ranks(layer_paths)
+    for ri in 0..out.len() { if !out[ri].layer_path.is_empty() && ranks.lookup(out[ri].layer_path) is .Some(rk) { out[ri].layer_order = rk } }
+}
+
+pub fn css_collect_keyframes_from_texts(texts: Vec<str>) -> Map<str, Vec<CssKeyframeStop>> {
+    let (layer_paths, next_anon, ord, blocks): (Vec<str>, u32, u64, Vec<CssLayeredAtBlock>) = ([], 1u32, 0u64, [])
+    for txt in texts { if !txt.is_empty() { css_scan_layered_at_blocks(txt, "", mut layer_paths, mut next_anon, mut ord, mut blocks) } }
+    css_collect_keyframes_from_blocks(layer_paths, blocks)
+}
+
+pub fn css_collect_keyframes_for_root(dom: web_html.Arena, root: web_html.NodeId) -> Map<str, Vec<CssKeyframeStop>> {
+    let texts: Vec<str> = []; for snid in dom_collect_style_elements_from(dom, root) { texts.push(dom.text_content(snid)) }
+    css_collect_keyframes_from_texts(texts)
+}
+
+pub fn css_collect_ancestor_ids(dom: web_html.Arena, nid: web_html.NodeId) -> Vec<str> {
+    let out: Vec<str> = []; let cur: Option<web_html.NodeId> = .Some(nid); let steps: u32 = 0
+    while cur is .Some(cn) && steps < 128 && cn.index() < dom.nodes.len() {
+        if dom.nodes[cn.index()].kind is .Element(el) && el.attr("id") is .Some(idv) && !idv.is_empty() { out.push(idv) }
+        cur = dom.nodes[cn.index()].parent; steps += 1
+    }
+    out
+}
+
+priv fn css_collect_keyframes_from_blocks(layer_paths: Vec<str>, blocks: Vec<CssLayeredAtBlock>) -> Map<str, Vec<CssKeyframeStop>> {
+    let out: Map<str, Vec<CssKeyframeStop>> = Map.new(); let best_rank: Map<str, (u32, u64)> = Map.new()
+    let ranks = if !layer_paths.is_empty() { css_compute_hierarchical_layer_ranks(layer_paths) } else { Map.new() }
+    for b in blocks {
+        if b.kind != "keyframes" { continue }
+        let lr: u32 = if b.layer_path.is_empty() { 65535u32 } else { ranks.lookup(b.layer_path) ?? 65535u32 }
+        if match best_rank.lookup(b.name) { .Some((pr, po)) => lr > pr || (lr == pr && b.order >= po), .None => true } {
+            best_rank.insert(b.name.clone(), (lr, b.order)); out.insert(b.name.clone(), anim_parse_keyframe_body(b.body))
+        }
+    }
+    out
+}
+
+priv fn css_core_collect_font_face_blocks(dom: web_html.Arena) -> (Vec<str>, Vec<CssLayeredAtBlock>) {
+    let lp_ff: Vec<str> = []; let na_ff: u32 = 1u32; let ord_ff: u64 = 0; let ff_blocks: Vec<CssLayeredAtBlock> = []
+    for stxt in dom_collect_style_texts(dom) {
+        if std.text.ascii_lower_str(stxt).contains("@font-face") { css_scan_layered_at_blocks(stxt, "", mut lp_ff, mut na_ff, mut ord_ff, mut ff_blocks) }
+    }
+    (lp_ff, ff_blocks)
+}
+
+pub fn css_core_find_winning_font_face_ahem(dom: web_html.Arena, ff_cur: view str) -> Option<bool> {
+    let (lp_ff, ff_blocks) = css_core_collect_font_face_blocks(dom)
+    let best_rank: u32 = 0u32; let best_ord: u64 = 0; let best_is_ahem: Option<bool> = .None
+    for b in ff_blocks {
+        if b.kind != "font-face" { continue }
+        let (b_fam, b_src) = css_parse_font_face_fam_src(b.body)
+        if b_fam.is_empty() || !ff_cur.contains(b_fam) { continue }
+        let rk: u32 = if b.layer_path.is_empty() { u32.MAX } else {
+            for li in 0..lp_ff.len() { if lp_ff[li] == b.layer_path { break (li + 1).to_u32() } } else { 0u32 }
+        }
+        if best_is_ahem.is_none() || rk > best_rank || (rk == best_rank && b.order >= best_ord) {
+            best_rank = rk; best_ord = b.order; best_is_ahem = .Some(b_src.contains("ahem"))
+        }
+    }
+    best_is_ahem
+}
+
+pub fn css_core_is_ahem_font_face(dom: web_html.Arena, ff_cur: view str) -> bool {
+    if ff_cur.contains("ahem") { return true }
+    for b in css_core_collect_font_face_blocks(dom).1 {
+        if b.kind == "font-face" { let (f, s) = css_parse_font_face_fam_src(b.body); if !f.is_empty() && ff_cur.contains(f) && s.contains("ahem") { return true } }
+    }
+    false
+}
+
+priv fn css_link_rel_has(dom: web_html.Arena, nid: web_html.NodeId, want_alt: bool) -> bool {
+    if nid.index() >= dom.nodes.len() { return false }
+    let .Element(el) = dom.nodes[nid.index()].kind else { return false }
+    if std.text.ascii_lower_str(el.tag) != "link" { return false }
+    let has_alt = false; let has_ss = false
+    for tok in css_split_ws_top_level(std.text.ascii_lower_str((el.attr("rel") ?? "").trim())) {
+        if tok == "alternate" { has_alt = true } else if tok == "stylesheet" { has_ss = true }
+    }
+    if want_alt { has_alt && has_ss } else { has_ss }
+}
+
+pub fn css_is_stylesheet_link(dom: web_html.Arena, nid: web_html.NodeId) -> bool { css_link_rel_has(dom, nid, false) }
+
+pub fn css_is_alternate_stylesheet_link(dom: web_html.Arena, nid: web_html.NodeId) -> bool { css_link_rel_has(dom, nid, true) }
+
+pub fn css_percent_decode(s: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len()); let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() && std.enc.hex_nibble(s.byte(i + 1)) is .Some(h1) && std.enc.hex_nibble(s.byte(i + 2)) is .Some(h2) {
+            out.push_byte((h1 * 16u8) + h2); i += 3; continue
+        }
+        out.push_byte(s.byte(i)); i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn css_forgiving_base64_decode(input: view str) -> Option<Vec<u8>> {
+    let clean = std.bytes.Bytes.with_capacity(input.len()); let first_eq: u64 = std.u64.MAX
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8 { continue }
+        if b == '=' && first_eq == std.u64.MAX { first_eq = clean.len() }
+        clean.push_byte(b)
+    }
+    let view_b = clean.view_of(); let end = view_b.len
+    if (end & 3u64) == 0u64 { if end >= 2 && view_b[end - 1] == '=' && view_b[end - 2] == '=' { end -= 2 } else if end >= 1 && view_b[end - 1] == '=' { end -= 1 } }
+    if (end & 3u64) == 1u64 || first_eq < end { return .None }
+    (try std.enc.base64_decode_vec_with(view_b[0..end], std.enc.Base64.StandardNoPad, std.enc.Base64Mode.Lenient)).ok()
+}
+
+pub fn css_base64_decode_to_str(input: view str) -> Option<str> { let decoded = css_forgiving_base64_decode(input)?; (try std.text.from_utf8(decoded)).ok() }
+
+pub fn dom_find_first_tag_in(dom: web_html.Arena, root: web_html.NodeId, tag: view str) -> Option<web_html.NodeId> {
+    let stack: Vec<web_html.NodeId> = []; push_children_rev(dom, root, mut stack)
+    while !stack.is_empty() {
+        let last = stack.len() - 1; let cid = stack[last]; stack.truncate(last)
+        if cid.index() < dom.nodes.len() && dom.nodes[cid.index()].kind is .Element(el) && std.text.ascii_lower_str(el.tag) == tag { return .Some(cid) }
+        push_children_rev(dom, cid, mut stack)
+    }
+    .None
+}
+
+pub fn css_contains_ascii_ci(haystack: view str, lower_needle: view str) -> bool {
+    let hb: [u8] = haystack; let nb: [u8] = lower_needle
+    let hl = hb.len(); let nl = nb.len()
+    if nl == 0 { return true }
+    if nl > hl { return false }
+    let first = nb[0]
+    for i in 0..(hl - nl + 1) {
+        let c0 = hb[i]
+        if (if c0 >= 'A' && c0 <= 'Z' { c0 + 32u8 } else { c0 }) != first { continue }
+        let matched = for j in 1..nl {
+            let cj = hb[i + j]
+            if (if cj >= 'A' && cj <= 'Z' { cj + 32u8 } else { cj }) != nb[j] { break false }
+        } else { true }
+        if matched { return true }
+    }
+    false
+}

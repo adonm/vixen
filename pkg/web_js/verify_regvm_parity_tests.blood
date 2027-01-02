@@ -1,0 +1,313 @@
+namespace web_js
+
+@derive(Eq, Show)
+priv enum RegParityDigest {
+    OkUndef, OkNull, OkBool(bool), OkNumBits(u64), OkNaN, OkStr(str), OkDisplay(str),
+    JsThrow(str), VmErr(str), CompileErr(str), RegCompileMissed(str),
+}
+
+@derive(Copy, Eq)
+priv enum RegParityMutant { Sound, DivergeResult, SwapCatchFinallyOrder }
+
+priv fn reg_parity_digest_value(h: Heap, v: Value) -> RegParityDigest {
+    match v {
+        .Undefined => .OkUndef, .Null => .OkNull, .Bool(b) => .OkBool(b)
+        .Number(x) => if std.f64.is_nan(x) { .OkNaN } else { .OkNumBits(std.f64.to_bits(x)) }
+        .Str(sid) => .OkStr(h.get_str(sid).clone()), _ => .OkDisplay(v.to_display(h))
+    }
+}
+
+priv fn reg_parity_eval_one(mut vm: Vm, src: str, force_stack: bool, require_all_reg: bool) -> (RegParityDigest, Vec<str>) {
+    vm.instructions = 0u64; vm.max_instructions = 300_000u64; vm.console_logs.clear()
+    let start_ci = vm.chunks.len()
+    let cid = match try compile_source(src, mut vm.ast, mut vm.chunks, mut vm.heap) {
+        .Ok(c) => c, .Err(e) => return (.CompileErr(e.message()), [])
+    }
+    if force_stack {
+        while vm.reg_chunks.len() < vm.chunks.len() {
+            vm.reg_chunks.push(RegChunk {}); vm.reg_compiled.push(0u8)
+            vm.chunk_hot_calls.push(0u32); vm.chunk_tier2_ids.push(TIER2_INELIGIBLE)
+        }
+        for ci in start_ci..vm.chunks.len() { vm.reg_compiled[ci] = 2u8; vm.chunk_tier2_ids[ci] = TIER2_INELIGIBLE }
+    }
+    let gle = vm.global_lex_env; let ge = vm.global_env
+    let res = provide { HostBridge.None } { try run_chunk(mut vm, cid, gle, ge) }
+    if !force_stack && require_all_reg {
+        for ci in start_ci..vm.chunks.len() {
+            let direct_ok = compile_chunk_to_reg(vm.chunks[ci]).is_some()
+            let ensured = ensure_reg_chunk(mut vm, ci)
+            if !direct_ok || !ensured {
+                let ops_s = ""
+                for oi in 0..vm.chunks[ci].ops.len() {
+                    if oi > 0 { ops_s.push(",") }
+                    ops_s.push("${oi}:${vm.chunks[ci].ops[oi]}")
+                }
+                return (.RegCompileMissed("#${ci - start_ci}:${vm.chunks[ci].name}(ops=${vm.chunks[ci].ops.len()}):[${ops_s}]"), [])
+            }
+        }
+    }
+    let logs = vm.take_console()
+    let digest: RegParityDigest = match move res {
+        .Ok(v) => reg_parity_digest_value(vm.heap, v)
+        .Err(.JsThrow(thrown)) => .JsThrow(format_uncaught(vm.heap, thrown))
+        .Err(.VmError(e)) => .VmErr(e.message())
+    }
+    (digest, move logs)
+}
+
+priv fn reg_parity_apply_mutant_digest(move d: RegParityDigest, mutant: RegParityMutant) -> RegParityDigest {
+    if mutant == .DivergeResult {
+        return match move d {
+            .OkStr(s) => .OkStr("${s}!"), .OkNumBits(bits) => .OkNumBits(bits ^ 1u64)
+            .OkBool(b) => .OkBool(!b), .JsThrow(m) => .JsThrow("${m}!"), other => move other
+        }
+    }
+    move d
+}
+
+priv fn reg_parity_check_pair(mut vm_reg: Vm, mut vm_st: Vm, src_reg: str, src_st: str, mutant: RegParityMutant, mut t: std.Tape) -> bool {
+    let (d_reg_raw, logs_reg) = reg_parity_eval_one(mut vm_reg, src_reg, false, true)
+    let d_reg = reg_parity_apply_mutant_digest(move d_reg_raw, mutant)
+    let (d_st, logs_st) = reg_parity_eval_one(mut vm_st, src_st, true, false)
+    t.show("src", src_st); t.show("reg", d_reg); t.show("stack", d_st)
+    if d_reg is .CompileErr(_) || d_st is .CompileErr(_) || d_reg is .RegCompileMissed(_) { return false }
+    d_reg == d_st && logs_reg == logs_st
+}
+
+priv fn gen_try_action(mut t: std.Tape, in_loop: bool, tag: str) -> str {
+    match t.pick(6u64) {
+        0u64 => "log.push('${tag}N');", 1u64 => "log.push('${tag}T'); throw 'err_${tag}';"
+        2u64 => "log.push('${tag}E'); throw new TypeError('te_${tag}');", 3u64 => "log.push('${tag}R'); return 'ret_${tag}';"
+        4u64 => if in_loop { "log.push('${tag}B'); break;" } else { "log.push('${tag}N2');" }
+        _ => if in_loop { "log.push('${tag}C'); continue;" } else { "log.push('${tag}R2'); return -0;" }
+    }
+}
+
+priv fn gen_try_catch_finally_program(mut t: std.Tape) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    let use_loop = t.bool(); let has_inner_catch = t.bool(); let has_inner_finally = !has_inner_catch || t.bool()
+    let has_outer_catch = t.bool(); let has_outer_finally = !has_outer_catch || t.bool()
+    let cross_frame_depth = t.uint_span(1u64, 4u64); let let_escape = t.pick(5u64) == 0u64
+
+    b.push_str("(function() { const log = []; function deep(d) { log.push('d' + d); if (d <= 0) { ")
+    b.push_str(if t.bool() { "throw 'deep_boom'; " } else { "return 7; " })
+    b.push_str("} return deep(d - 1) + d; } function run() { ")
+    if use_loop { b.push_str("for (let i = 0; i < 3; i++) { log.push('L' + i); ") }
+    b.push_str("try { log.push('OT'); ")
+    if t.bool() { b.push_str("log.push('D' + deep(${cross_frame_depth})); ") }
+    b.push_str("try { log.push('IT'); "); b.push_str(gen_try_action(mut t, use_loop, "I")); b.push_str(" } ")
+    if has_inner_catch { b.push_str("catch (e1) { log.push('IC:' + (e1 && e1.message ? e1.message : String(e1))); "); b.push_str(gen_try_action(mut t, use_loop, "IC")); b.push_str(" } ") }
+    if has_inner_finally { b.push_str("finally { log.push('IF'); "); if t.pick(3u64) == 0u64 { b.push_str(gen_try_action(mut t, use_loop, "IF")) }; b.push_str(" } ") }
+    b.push_str(gen_try_action(mut t, use_loop, "O")); b.push_str(" } ")
+    if has_outer_catch { b.push_str("catch (e2) { log.push('OC:' + (e2 && e2.message ? e2.message : String(e2))); "); if t.bool() { b.push_str(gen_try_action(mut t, use_loop, "OC")) }; b.push_str(" } ") }
+    if has_outer_finally { b.push_str("finally { log.push('OF'); "); if t.pick(4u64) == 0u64 { b.push_str(gen_try_action(mut t, use_loop, "OF")) }; b.push_str(" } ") }
+    if use_loop { b.push_str("} ") }
+    b.push_str("return 'end'; } ")
+    if let_escape { b.push_str("const r = run(); return String(r) + '|' + log.join(','); })()") }
+    else { b.push_str("let r = ''; try { r = String(run()); } catch (u) { r = 'UNC:' + String(u); } return r + '|' + log.join(','); })()") }
+    b.to_str() ?? "''"
+}
+
+priv fn gen_class_super_program(mut t: std.Tape) -> str {
+    let base_init = t.int_span(-10i64, 20i64); let sub_delta = t.int_span(1i64, 9i64)
+    let arg_a = t.int_span(-5i64, 15i64); let arg_b = t.int_span(-5i64, 15i64)
+    let use_mid = t.bool(); let use_spread_super = t.bool()
+    let test_brand_miss = t.pick(4u64) == 0u64; let test_super_tdz = t.pick(7u64) == 0u64
+
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("(function() { const log = []; let hits = 0; class Base { static s = ${base_init}; baseF = ${sub_delta}; constructor(x, y = 1) { this.x = x; this.y = y; log.push('B'); } calc(a, b) { return this.x + this.y + a * 2 + b; } get tag() { return 'B' + this.x; } set tag(v) { this.x = v; } static stat(k) { return this.s + k; } } ")
+    let parent_name = if use_mid {
+        b.push_str("class Mid extends Base { midF = this.baseF + 3; constructor(...args) { super(...args); log.push('M'); } calc(...xs) { return super.calc(...xs) + this.midF; } get tag() { return super.tag + ':M'; } } "); "Mid"
+    } else { "Base" }
+    b.push_str("class Sub extends ${parent_name} { #p = ${sub_delta + 2i64}; subF = this.baseF * 2; constructor(a, b) { ")
+    if test_super_tdz { b.push_str("let err = 'none'; try { log.push(this.x); } catch (e) { err = e.name; } ") }
+    b.push_str(if use_spread_super { "const pair = [a + 1, b + 2]; super(...pair); " } else { "super(a + 1, b + 2); " })
+    if test_super_tdz { b.push_str("this.tdz = err; ") }
+    b.push_str("hits += 2; log.push('S'); } calc(...xs) { const before = hits++; ++hits; return super.calc(...xs) + this.#p + this.subF + before; } get tag() { return super.tag + ':S'; } hasP(o) { return #p in o; } readP(o) { return o.#p; } static stat(k) { return super.stat(k) + 10; } } ")
+    b.push_str("const s = new Sub(${arg_a}, ${arg_b}); const c1 = s.calc(${arg_b}, ${arg_a}); const t1 = s.tag; s.tag = ${base_init + 3i64}; const t2 = s.tag; const h1 = s.hasP(s); const h2 = s.hasP({}); const st = Sub.stat(5); ")
+    if test_brand_miss { b.push_str("let bm = 'ok'; try { s.readP({}); } catch (e) { bm = e.name; } return [c1, t1, t2, h1, h2, st, bm, hits, s.tdz || '', log.join(',')].join('|'); })()") }
+    else { b.push_str("const pval = s.readP(s); return [c1, t1, t2, h1, h2, st, pval, hits, s.tdz || '', log.join(',')].join('|'); })()") }
+    b.to_str() ?? "''"
+}
+
+priv fn gen_spread_ops_program(mut t: std.Tape) -> str {
+    let n1 = t.int_span(-8i64, 12i64); let n2 = t.int_span(-8i64, 12i64); let n3 = t.int_span(1i64, 6i64)
+    let exp_p = t.uint_span(0u64, 5u64); let throw_mid_spread = t.bool(); let null_branch = t.bool()
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("(function() { const log = []; function sum(a, ...rest) { let s = a; for (let i = 0; i < rest.length; i++) s += rest[i]; return s; } function Box(x, ...ys) { this.v = x + ys.length; } ")
+    b.push_str("const a1 = [${n1}, ${n2}]; const a2 = [${n3}, ${n1 + n2}]; const arr = [0, ...a1, 9, ...a2]; const [head, second, ...tail] = arr; const dyn = 'k' + ${n3}; ")
+    b.push_str("const obj = { a: ${n1}, ...{ b: ${n2}, c: ${n3} }, [dyn]: 42, get g() { return this.a + this.b; } }; const { a, ...orest } = obj; const delOk = delete orest.b; const hasB = 'b' in orest; const bx = new Box(...a1, ...a2); const isBx = bx instanceof Box; ")
+    if throw_mid_spread { b.push_str("function boom() { log.push('boom'); throw 'mid_spread'; } try { sum(1, ...a1, boom(), ...a2); } catch (e) { log.push('caught:' + e); } ") }
+    b.push_str("const sCall = sum(...a1, ${n3}, ...a2); const holder = ${if null_branch { "{ sub: null, v: undefined }" } else { "{ sub: { fn(x) { return x * 3; } }, v: 0 }" }}; ")
+    b.push_str("const opt = holder?.sub?.fn?.(${n3}) ?? 'fb'; holder.v ??= 77; const pow = 2 ** ${exp_p}; const tu = typeof totallyUndeclaredVarXYZ; ")
+    b.push_str("return [head, second, tail.length, a, orest.c, obj[dyn], obj.g, delOk, hasB, bx.v, isBx, sCall, opt, holder.v, pow, tu, log.join(',')].map(String).join('|'); })()")
+    b.to_str() ?? "''"
+}
+
+priv fn gen_iterator_close_program(mut t: std.Tape) -> str {
+    let limit = t.uint_span(2u64, 6u64); let stop_at = t.uint_span(1u64, limit)
+    let abrupt_mode = t.pick(4u64); let return_throws = t.pick(4u64) == 0u64; let destruct_stop = t.bool()
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("(function() { const log = []; function makeIter(tag, max) { return { [Symbol.iterator]() { let i = 0; return { next() { i++; log.push(tag + 'n' + i); return i <= max ? { value: i * 10, done: false } : { done: true }; }, ")
+    b.push_str(if return_throws { "return() { log.push(tag + 'R!'); throw new RangeError('close_' + tag); } }; } }; } " } else { "return() { log.push(tag + 'R'); return { done: true }; } }; } }; } " })
+    b.push_str("function runLoop() { let acc = 0; for (const x of makeIter('A', ${limit})) { acc += x; ")
+    if abrupt_mode == 0u64 { b.push_str("if (x === ${stop_at * 10u64}) break; ") }
+    else if abrupt_mode == 1u64 { b.push_str("if (x === ${stop_at * 10u64}) return acc; ") }
+    else if abrupt_mode == 2u64 { b.push_str("if (x === ${stop_at * 10u64}) throw 'body_err'; ") }
+    b.push_str("} return acc; } let out = ''; try { out = String(runLoop()); } catch (e) { out = 'E:' + (e && e.name ? e.name + ':' + e.message : String(e)); } ")
+    if destruct_stop { b.push_str("try { const [d1, d2] = makeIter('D', ${limit + 2u64}); out += ':' + d1 + ',' + d2; } catch (e) { out += ':DE:' + e.name; } ") }
+    b.push_str("const o = { p1: 1, p2: 2, p3: 3 }; const ks = []; for (const k in o) { if (k === 'p1') delete o.p2; ks.push(k); } return out + '|' + ks.join(',') + '|' + log.join(','); })()")
+    b.to_str() ?? "''"
+}
+
+priv fn gen_using_annex_b_program(mut t: std.Tape) -> str {
+    let body_throws = t.bool(); let d1_throws = t.bool(); let d2_throws = t.bool()
+    let has_null_res = t.bool(); let early_ret = !body_throws && t.bool(); let seed_n = t.int_span(1i64, 9i64)
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("(function() { const log = []; function fmtErr(e) { if (!e) return 'none'; if (e.name === 'SuppressedError') return 'Sup(' + fmtErr(e.error) + ',' + fmtErr(e.suppressed) + ')'; return e.message || String(e); } ")
+    b.push_str("function runUsing() { using r1 = { [Symbol.dispose]() { log.push('d1'); ")
+    if d1_throws { b.push_str("throw new Error('e1'); ") }
+    b.push_str("} }; ")
+    if has_null_res { b.push_str("using rNull = null; using rUndef = undefined; ") }
+    b.push_str("using r2 = { [Symbol.dispose]() { log.push('d2'); ")
+    if d2_throws { b.push_str("throw new Error('e2'); ") }
+    b.push_str("} }; log.push('body'); ")
+    if body_throws { b.push_str("throw new Error('ebody'); ") } else if early_ret { b.push_str("return 'early'; ") }
+    b.push_str("return 'done'; } let uRes = ''; try { uRes = runUsing(); } catch (e) { uRes = 'ERR:' + fmtErr(e); } ")
+    b.push_str("var bf = 0; { function bf() { return ${seed_n * 3i64}; } } function dp(a = ${seed_n}, f = () => a) { var a = ${seed_n + 10i64}; return f() + a; } function cv() { try { throw ${seed_n}; } catch (e) { var captured = e + 2; } return captured; } ")
+    b.push_str("return [uRes, log.join(','), bf(), dp(), cv()].join('|'); })()")
+    b.to_str() ?? "''"
+}
+
+test "verify RegVM parity: try/catch/finally nested throws, returns, breaks, and cross-frame unwind" {
+    let vm_reg = Vm.new(); let vm_st = Vm.new()
+    verify.property(verify.TrialOptions { name: "regvm_parity_try_catch_finally", seed: 0x5245_4754_0001u64, trials: 60u64, shrink_replays: 24u64 }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "reg_stack_bit_exact_parity")
+        let src = gen_try_catch_finally_program(mut t)
+        let ok = reg_parity_check_pair(mut vm_reg, mut vm_st, src, src, .Sound, mut t)
+        let _ = rt.always("reg_stack_bit_exact_parity", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
+}
+
+test "verify RegVM parity: class/extends/super, private fields, getters/setters, and statics" {
+    let vm_reg = Vm.new(); let vm_st = Vm.new()
+    verify.property(verify.TrialOptions { name: "regvm_parity_class_super", seed: 0x5245_4743_0002u64, trials: 45u64, shrink_replays: 24u64 }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "reg_stack_bit_exact_parity")
+        let src = gen_class_super_program(mut t)
+        let ok = reg_parity_check_pair(mut vm_reg, mut vm_st, src, src, .Sound, mut t)
+        let _ = rt.always("reg_stack_bit_exact_parity", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
+}
+
+test "verify RegVM parity: spread/rest calls and literals, mid-spread throws, and nullish/optional" {
+    let vm_reg = Vm.new(); let vm_st = Vm.new()
+    verify.property(verify.TrialOptions { name: "regvm_parity_spread_rest_ops", seed: 0x5245_4753_0003u64, trials: 50u64, shrink_replays: 24u64 }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "reg_stack_bit_exact_parity")
+        let src = gen_spread_ops_program(mut t)
+        let ok = reg_parity_check_pair(mut vm_reg, mut vm_st, src, src, .Sound, mut t)
+        let _ = rt.always("reg_stack_bit_exact_parity", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
+}
+
+test "verify RegVM parity: >250-arg static calls (PushArgsRangeR)" {
+    let vm_reg = Vm.new(); let vm_st = Vm.new()
+    verify.property(verify.TrialOptions { name: "regvm_parity_big_argc_260", seed: 0x5245_4742_0260u64, trials: 10u64, shrink_replays: 8u64 }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "reg_stack_bit_exact_parity")
+        let base = t.int_span(-100i64, 100i64); let b = std.bytes.Bytes.with_capacity(2048u64)
+        b.push_str("(function() { function sumAll() { let s = 0; for (let i = 0; i < arguments.length; i++) s += arguments[i]; return s; } return sumAll(")
+        for i in 0u64..260u64 { if i > 0u64 { b.push_byte(',') }; b.push_str("${base + i.to_i64()}") }
+        b.push_str("); })()")
+        let src = b.to_str() ?? "0"
+        let ok = reg_parity_check_pair(mut vm_reg, mut vm_st, src, src, .Sound, mut t)
+        let _ = rt.always("reg_stack_bit_exact_parity", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
+}
+
+test "verify RegVM parity: for..of/for..in and custom iterator closing on abrupt completion" {
+    let vm_reg = Vm.new(); let vm_st = Vm.new()
+    verify.property(verify.TrialOptions { name: "regvm_parity_iterators_close", seed: 0x5245_4749_0004u64, trials: 50u64, shrink_replays: 24u64 }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "reg_stack_bit_exact_parity")
+        let src = gen_iterator_close_program(mut t)
+        let ok = reg_parity_check_pair(mut vm_reg, mut vm_st, src, src, .Sound, mut t)
+        let _ = rt.always("reg_stack_bit_exact_parity", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
+}
+
+test "verify RegVM parity: sync using disposal order, SuppressedError chaining, and Annex B scopes" {
+    let vm_reg = Vm.new(); let vm_st = Vm.new()
+    verify.property(verify.TrialOptions { name: "regvm_parity_using_annex_b", seed: 0x5245_4755_0005u64, trials: 50u64, shrink_replays: 24u64 }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "reg_stack_bit_exact_parity")
+        let src = gen_using_annex_b_program(mut t)
+        let ok = reg_parity_check_pair(mut vm_reg, mut vm_st, src, src, .Sound, mut t)
+        let _ = rt.always("reg_stack_bit_exact_parity", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
+}
+
+test "verify RegVM parity mutation gates: verify.breaks catches diverged result, wrong catch/finally order, and silent fallback" {
+    let vm_reg = Vm.new(); let vm_st = Vm.new()
+    let p_div = verify.check(verify.TrialOptions { name: "regvm_mut_diverge", seed: 0x524D_5554_0001u64, trials: 16u64, shrink_replays: 8u64 }) { mut t =>
+        let src = gen_spread_ops_program(mut t); reg_parity_check_pair(mut vm_reg, mut vm_st, src, src, .DivergeResult, mut t)
+    }
+    let p_order = verify.check(verify.TrialOptions { name: "regvm_mut_catch_finally_order", seed: 0x524D_5554_0002u64, trials: 16u64, shrink_replays: 8u64 }) { mut t =>
+        let k = t.int_span(1i64, 50i64)
+        let src_ok = "(function() { const l = []; try { l.push('t'); throw ${k}; } catch (e) { l.push('c' + e); } finally { l.push('f'); } return l.join(','); })()"
+        let src_bad = "(function() { const l = []; try { l.push('t'); throw ${k}; } catch (e) { l.push('f'); l.push('c' + e); } finally { } return l.join(','); })()"
+        reg_parity_check_pair(mut vm_reg, mut vm_st, src_bad, src_ok, .SwapCatchFinallyOrder, mut t)
+    }
+    let p_fallback = verify.check(verify.TrialOptions { name: "regvm_mut_silent_fallback", seed: 0x524D_5554_0003u64, trials: 10u64, shrink_replays: 8u64 }) { mut t =>
+        let v = t.int_span(1i64, 20i64)
+        let src = "(function() { const o = { a: ${v} }; let r = 0; with (o) { r = a + 1; } return r; })()"
+        reg_parity_check_pair(mut vm_reg, mut vm_st, src, src, .Sound, mut t)
+    }
+    verify.assert_all_break([
+        verify.breaks("regvm_diverged_result", p_div, .{}),
+        verify.breaks("regvm_wrong_catch_finally_order", p_order, .{}),
+        verify.breaks("regvm_silent_stackvm_fallback", p_fallback, .{}),
+    ])
+}
+
+test "verify RegVM parity: bt1 replay and regress tokens reproduce a parity divergence" (seed: u64) {
+    let opts = verify.TrialOptions { name: "regvm_replay_seed", seed: seed ^ 0x5245_504C_0001u64, trials: 4u64, shrink_replays: 8u64 }
+    let bad = verify.check(opts) { mut t =>
+        let vm_reg = Vm.new(); let vm_st = Vm.new()
+        let src = gen_spread_ops_program(mut t)
+        reg_parity_check_pair(mut vm_reg, mut vm_st, src, src, .DivergeResult, mut t)
+    }
+    let .Some(tok) = bad.token() else { assert false; return }
+    let replay = verify.check(verify.TrialOptions { name: "regvm_replay_seed", replay: tok.clone(), trials: 0u64 }) { mut t =>
+        let vm_reg = Vm.new(); let vm_st = Vm.new()
+        let src = gen_spread_ops_program(mut t)
+        reg_parity_check_pair(mut vm_reg, mut vm_st, src, src, .DivergeResult, mut t)
+    }
+    assert replay is verify.Proof.Violated { .. }
+    let regress = verify.check(verify.TrialOptions { name: "regvm_replay_seed", regress: [tok], trials: 0u64 }) { mut t =>
+        let vm_reg = Vm.new(); let vm_st = Vm.new()
+        let src = gen_spread_ops_program(mut t)
+        reg_parity_check_pair(mut vm_reg, mut vm_st, src, src, .DivergeResult, mut t)
+    }
+    assert regress is verify.Proof.Violated { .. }
+}

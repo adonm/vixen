@@ -1,0 +1,280 @@
+namespace js_aot_core
+
+// ============================================================================
+// Flow-Sensitive Partial Escape Analysis & Scalar Replacement (`P04 §2.3`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum EscapeState { Virtual, Materialized, Escaped }
+
+@derive(Eq, Show)
+pub struct VirtualObjState {
+    pub alloc_val: u32
+    pub is_array: bool
+    pub shape: u64
+    pub n_slots: u32
+    pub fields: Map<u32, u32>
+    pub state: EscapeState
+    pub deopt_id: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct PeaStats {
+    pub virtualized_allocs: u32
+    pub scalarized_loads: u32
+    pub scalarized_stores: u32
+    pub eliminated_shape_guards: u32
+    pub materialized_escapes: u32
+    pub deopt_virtual_recipes: u32
+}
+
+priv struct PeaCtx {
+    candidate_allocs: Set<u32>
+    materialized_allocs: Set<u32>
+    mat_remap: Map<u32, u32>
+    undef_v: u32
+    stats: PeaStats
+}
+
+priv fn sorted_field_pairs(fields: Map<u32, u32>, n_slots: u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for s in 0u32..n_slots { if fields.get_cloned(s) is .Some(fv) { out.push((s, fv)) } }
+    out
+}
+
+priv fn build_virtual_recipe(f: T2Fn, v: VirtualObjState) -> VirtualObjRecipe {
+    let frecs: Vec<VirtualFieldRecipe> = []
+    for s in 0u32..v.n_slots {
+        if v.fields.get_cloned(s) is .Some(fv) {
+            let rfv = t2_resolve_copy(f, fv)
+            let repr = if rfv.to_u64() < f.values.len() { f.values[rfv.to_u64()].repr } else { Repr.Tagged }
+            frecs.push(VirtualFieldRecipe { slot_offset: s, val_id: rfv, repr })
+        }
+    }
+    VirtualObjRecipe { alloc_val: v.alloc_val, is_array: v.is_array, shape: v.shape, n_slots: v.n_slots, fields: frecs }
+}
+
+priv fn attach_virtuals_to_deopt(mut f: T2Fn, deopt_id: u32, state_map: Map<u32, VirtualObjState>, mut stats: PeaStats) {
+    let du = deopt_id.to_u64()
+    if du >= f.deopt_table.len() { return }
+    let existing: Set<u32> = Set.new()
+    for vr in f.deopt_table[du].virtuals { existing.insert(vr.alloc_val) }
+    for ak in state_map.keys_view() {
+        if state_map.get_cloned(ak) is .Some(vs) && vs.state == .Virtual && !existing.contains(vs.alloc_val) {
+            f.deopt_table[du].virtuals.push(build_virtual_recipe(f, vs))
+            existing.insert(vs.alloc_val); stats.deopt_virtual_recipes += 1u32
+        }
+    }
+}
+
+priv fn materialize_virtual_in_block(mut f: T2Fn, alloc_val: u32, mut state_map: Map<u32, VirtualObjState>, mut out_ops: Vec<u32>, mut materialized_set: Set<u32>, mut stats: PeaStats) -> u32 {
+    let .Some(vs) = state_map.get_cloned(alloc_val) else { return alloc_val }
+    if vs.state != .Virtual { return alloc_val }
+    let resolved_pairs: Vec<(u32, u32)> = []
+    for (slot, fv) in sorted_field_pairs(vs.fields, vs.n_slots) {
+        let rfv = t2_resolve_copy(f, fv)
+        let mat_fv = if state_map.get_cloned(rfv) is .Some(inner) && inner.state == .Virtual {
+            materialize_virtual_in_block(mut f, rfv, mut state_map, mut out_ops, mut materialized_set, mut stats)
+        } else { rfv }
+        resolved_pairs.push((slot, mat_fv))
+    }
+    let mat_id = t2_add_val(mut f, if vs.is_array { Repr.Arr { kind: 0u8 } } else { Repr.Obj { shape: vs.shape } }, .MaterializeObj { alloc_val, shape: vs.shape, n_slots: vs.n_slots, fields: resolved_pairs, deopt_id: vs.deopt_id }, f.values[alloc_val.to_u64()].pc, f.values[alloc_val.to_u64()].reg_hint)
+    out_ops.push(mat_id); materialized_set.insert(alloc_val); stats.materialized_escapes += 1u32
+    let updated = vs.clone(); updated.state = .Materialized; state_map.insert(alloc_val, updated)
+    mat_id
+}
+
+priv fn const_i32_of(f: T2Fn, vid: u32) -> Option<i32> {
+    let r = t2_resolve_copy(f, vid)
+    if r.to_u64() < f.values.len() && f.values[r.to_u64()].op is .ConstI32 { val } { .Some(val) } else { .None }
+}
+
+priv fn pea_has_alloc(f: T2Fn) -> bool {
+    for v in f.values { if !v.dead && (v.op is .AllocObj { .. } || v.op is .AllocArr { .. }) { return true } }
+    false
+}
+
+priv fn pea_prepend_undef(mut f: T2Fn) -> u32 {
+    let undef_v = t2_add_val(mut f, .Undef, .ConstUndef, 0u32, .None)
+    let entry_u = f.entry.to_u64()
+    if entry_u < f.blocks.len() {
+        let new_entry_ops: Vec<u32> = [undef_v]
+        for oid in f.blocks[entry_u].ops { new_entry_ops.push(oid) }
+        f.blocks[entry_u].ops = new_entry_ops
+    }
+    undef_v
+}
+
+priv fn pea_mat_if_virt(mut f: T2Fn, mut ctx: PeaCtx, val_id: u32, mut cur_state: Map<u32, VirtualObjState>, mut new_ops: Vec<u32>) -> Option<u32> {
+    if cur_state.get_cloned(val_id) is .Some(vs) && vs.state == .Virtual {
+        let mid = materialize_virtual_in_block(mut f, val_id, mut cur_state, mut new_ops, mut ctx.materialized_allocs, mut ctx.stats)
+        ctx.mat_remap.insert(val_id, mid); return .Some(mid)
+    }
+    .None
+}
+
+priv fn pea_scalarize_load(mut f: T2Fn, mut ctx: PeaCtx, oid: u32, fv: u32) {
+    let rfv = t2_resolve_copy(f, fv)
+    f.values[oid.to_u64()].op = .Copy { src: rfv }
+    if rfv.to_u64() < f.values.len() { f.values[oid.to_u64()].repr = f.values[rfv.to_u64()].repr }
+    f.values[oid.to_u64()].proof = .PeaVirtual; ctx.stats.scalarized_loads += 1u32
+}
+
+priv fn pea_scalarize_store(mut f: T2Fn, mut ctx: PeaCtx, oid: u32, robj: u32, slot: u32, rval: u32, vs: VirtualObjState, mut cur_state: Map<u32, VirtualObjState>) {
+    let updated = vs.clone(); updated.fields.insert(slot, rval); cur_state.insert(robj, updated)
+    f.values[oid.to_u64()].dead = true; f.values[oid.to_u64()].proof = .PeaVirtual; ctx.stats.scalarized_stores += 1u32
+}
+
+priv fn pea_merge_slot(mut f: T2Fn, bu: u64, ak: u32, s: u32, vs0: VirtualObjState, reach_preds: [u32], out_states: [Map<u32, VirtualObjState>], undef_v: u32, mut merged_fields: Map<u32, u32>) {
+    let first_v = vs0.fields.get_cloned(s) ?? undef_v
+    let same = true
+    for pi in 1u64..reach_preds.len() {
+        if out_states[reach_preds[pi].to_u64()].get_view(ak) is .Some(vsi) && (vsi.fields.get_cloned(s) ?? undef_v) != first_v { same = false }
+    }
+    if same {
+        if vs0.fields.contains(s) { merged_fields.insert(s, first_v) }
+        return
+    }
+    let phi_inputs: Vec<(u32, u32)> = []
+    for p in reach_preds {
+        let pv = if out_states[p.to_u64()].get_view(ak) is .Some(vsi) { vsi.fields.get_cloned(s) ?? undef_v } else { undef_v }
+        phi_inputs.push((p, pv))
+    }
+    let frepr = if first_v.to_u64() < f.values.len() { f.values[first_v.to_u64()].repr } else { Repr.Tagged }
+    let phi_id = t2_add_val(mut f, frepr, .Phi { inputs: phi_inputs }, 0u32, .None)
+    f.blocks[bu].phis.push(phi_id); merged_fields.insert(s, phi_id)
+}
+
+priv fn pea_merge_pred_states(mut f: T2Fn, mut ctx: PeaCtx, bu: u64, reach_preds: [u32], mut out_states: Vec<Map<u32, VirtualObjState>>) -> Map<u32, VirtualObjState> {
+    let cur_state: Map<u32, VirtualObjState> = Map.new()
+    if reach_preds.is_empty() { return cur_state }
+    if reach_preds.len() == 1u64 { return out_states[reach_preds[0].to_u64()].clone() }
+    let p0 = reach_preds[0].to_u64()
+    let p0_keys: Vec<u32> = []
+    for ak in out_states[p0].keys_view() { p0_keys.push(ak) }
+    for ak in p0_keys {
+        let .Some(vs0) = out_states[p0].get_cloned(ak) else { continue }
+        let (all_present, all_virtual) = (true, vs0.state == .Virtual)
+        for pi in 1u64..reach_preds.len() {
+            if out_states[reach_preds[pi].to_u64()].get_view(ak) is .Some(vsi) {
+                if vsi.state != .Virtual { all_virtual = false }
+            } else { all_present = false; all_virtual = false }
+        }
+        if !all_present { continue }
+        if all_virtual {
+            let merged_fields: Map<u32, u32> = Map.new()
+            for s in 0u32..vs0.n_slots { pea_merge_slot(mut f, bu, ak, s, vs0, reach_preds, out_states, ctx.undef_v, mut merged_fields) }
+            let merged = vs0.clone(); merged.fields = merged_fields; cur_state.insert(ak, merged)
+        } else {
+            for p in reach_preds {
+                let pu = p.to_u64()
+                if out_states[pu].get_cloned(ak) is .Some(vsp) && vsp.state == .Virtual {
+                    let (p_ops, p_state) = (f.blocks[pu].ops.clone(), out_states[pu].clone())
+                    let mid = materialize_virtual_in_block(mut f, ak, mut p_state, mut p_ops, mut ctx.materialized_allocs, mut ctx.stats)
+                    f.blocks[pu].ops = p_ops; out_states[pu] = p_state; ctx.mat_remap.insert(ak, mid)
+                }
+            }
+            let esc = vs0.clone(); esc.state = .Escaped; cur_state.insert(ak, esc)
+        }
+    }
+    cur_state
+}
+
+priv fn pea_register_alloc(mut ctx: PeaCtx, oid: u32, is_array: bool, shape: u64, n_slots: u32, deopt_id: u32, mut cur_state: Map<u32, VirtualObjState>, mut new_ops: Vec<u32>) {
+    if n_slots <= 16u32 {
+        ctx.candidate_allocs.insert(oid)
+        cur_state.insert(oid, VirtualObjState { alloc_val: oid, is_array, shape, n_slots, fields: Map.new(), state: .Virtual, deopt_id })
+    }
+    new_ops.push(oid)
+}
+
+priv fn pea_handle_access(mut f: T2Fn, mut ctx: PeaCtx, oid: u32, target: u32, slot_opt: Option<u32>, shape_opt: Option<u64>, val_opt: Option<u32>, deopt_id: u32, mut cur_state: Map<u32, VirtualObjState>, mut new_ops: Vec<u32>) {
+    let rt = t2_resolve_copy(f, target)
+    let is_arr = shape_opt.is_none()
+    if cur_state.get_cloned(rt) is .Some(vs) && vs.state == .Virtual && (!is_arr || vs.is_array) {
+        let shape_ok = match shape_opt { .Some(sh) => sh == 0u64 || sh == vs.shape, .None => true }
+        if shape_ok && slot_opt is .Some(slot) && slot < vs.n_slots {
+            match val_opt {
+                .None => pea_scalarize_load(mut f, mut ctx, oid, vs.fields.get_cloned(slot) ?? ctx.undef_v)
+                .Some(val) => pea_scalarize_store(mut f, mut ctx, oid, rt, slot, t2_resolve_copy(f, val), vs, mut cur_state)
+            }
+            return
+        }
+        let _ = pea_mat_if_virt(mut f, mut ctx, rt, mut cur_state, mut new_ops)
+    }
+    if val_opt is .Some(val) { let _ = pea_mat_if_virt(mut f, mut ctx, t2_resolve_copy(f, val), mut cur_state, mut new_ops) }
+    attach_virtuals_to_deopt(mut f, deopt_id, cur_state, mut ctx.stats)
+    new_ops.push(oid)
+}
+
+priv fn pea_process_op(mut f: T2Fn, mut ctx: PeaCtx, oid: u32, mut cur_state: Map<u32, VirtualObjState>, mut new_ops: Vec<u32>) {
+    let v = f.values[oid.to_u64()].clone()
+    if v.dead { return }
+    match v.op {
+        .AllocObj { shape, n_slots, deopt_id } => pea_register_alloc(mut ctx, oid, false, shape, n_slots, deopt_id, mut cur_state, mut new_ops)
+        .AllocArr { n_slots, deopt_id, .. } => pea_register_alloc(mut ctx, oid, true, 0x5A0A_0000u64, n_slots, deopt_id, mut cur_state, mut new_ops)
+        .Guard { kind, src, deopt_id, .. } => {
+            let rsrc = t2_resolve_copy(f, src)
+            if kind is .Shape { expected_shape } && cur_state.get_cloned(rsrc) is .Some(vs) && vs.state == .Virtual {
+                if expected_shape == vs.shape {
+                    f.values[oid.to_u64()].dead = true; f.values[oid.to_u64()].proof = .PeaVirtual
+                    ctx.stats.eliminated_shape_guards += 1u32; return
+                }
+                let _ = pea_mat_if_virt(mut f, mut ctx, rsrc, mut cur_state, mut new_ops)
+            }
+            attach_virtuals_to_deopt(mut f, deopt_id, cur_state, mut ctx.stats); new_ops.push(oid)
+        }
+        .LoadSlot { obj, shape, slot, deopt_id, .. } => pea_handle_access(mut f, mut ctx, oid, obj, .Some(slot), .Some(shape), .None, deopt_id, mut cur_state, mut new_ops)
+        .StoreSlot { obj, shape, slot, val, deopt_id, .. } => pea_handle_access(mut f, mut ctx, oid, obj, .Some(slot), .Some(shape), .Some(val), deopt_id, mut cur_state, mut new_ops)
+        .LoadElem { arr, idx, deopt_id, .. } => {
+            let slot_opt: Option<u32> = match const_i32_of(f, idx) { .Some(ci) if ci >= 0i32 => .Some(ci.to_u32()), _ => .None }
+            pea_handle_access(mut f, mut ctx, oid, arr, slot_opt, .None, .None, deopt_id, mut cur_state, mut new_ops)
+        }
+        .StoreElem { arr, idx, val, deopt_id, .. } => {
+            let slot_opt: Option<u32> = match const_i32_of(f, idx) { .Some(ci) if ci >= 0i32 => .Some(ci.to_u32()), _ => .None }
+            pea_handle_access(mut f, mut ctx, oid, arr, slot_opt, .None, .Some(val), deopt_id, mut cur_state, mut new_ops)
+        }
+        _ => {
+            for opnd in t2_op_operands(v.op) { let _ = pea_mat_if_virt(mut f, mut ctx, t2_resolve_copy(f, opnd), mut cur_state, mut new_ops) }
+            if t2_op_deopt_id(v.op) is .Some(did) { attach_virtuals_to_deopt(mut f, did, cur_state, mut ctx.stats) }
+            new_ops.push(oid)
+        }
+    }
+}
+
+/// Run flow-sensitive Partial Escape Analysis & Scalar Replacement over SSA `T2Fn`.
+pub fn run_pea(mut f: T2Fn) -> PeaStats {
+    let empty_stats = PeaStats { virtualized_allocs: 0u32, scalarized_loads: 0u32, scalarized_stores: 0u32, eliminated_shape_guards: 0u32, materialized_escapes: 0u32, deopt_virtual_recipes: 0u32 }
+    if !pea_has_alloc(f) { return empty_stats }
+    let cfg = compute_t2_graph(f.blocks, f.entry)
+    let (out_states, visited): (Vec<Map<u32, VirtualObjState>>, Vec<bool>) = ([], [])
+    for _ in 0u64..f.blocks.len() { out_states.push(Map.new()); visited.push(false) }
+    let ctx = PeaCtx { candidate_allocs: Set.new(), materialized_allocs: Set.new(), mat_remap: Map.new(), undef_v: pea_prepend_undef(mut f), stats: empty_stats }
+    for bid in cfg.rpo {
+        let bu = bid.to_u64()
+        let reach_preds: Vec<u32> = []
+        for p in cfg.preds[bu] { if cfg.reachable[p.to_u64()] && visited[p.to_u64()] { reach_preds.push(p) } }
+        let cur_state = pea_merge_pred_states(mut f, mut ctx, bu, reach_preds, mut out_states)
+        let (new_ops, orig_ops): (Vec<u32>, Vec<u32>) = ([], f.blocks[bu].ops.clone())
+        for oid in orig_ops { pea_process_op(mut f, mut ctx, oid, mut cur_state, mut new_ops) }
+        match f.blocks[bu].term {
+            .Return { val, .. } => {
+                let rv = t2_resolve_copy(f, val)
+                if cur_state.get_cloned(rv) is .Some(vs) && vs.state == .Virtual {
+                    let mid = materialize_virtual_in_block(mut f, rv, mut cur_state, mut new_ops, mut ctx.materialized_allocs, mut ctx.stats)
+                    f.blocks[bu].term = .Return { val: mid, repr: f.values[mid.to_u64()].repr }
+                }
+            }
+            .Deopt { deopt_id } => attach_virtuals_to_deopt(mut f, deopt_id, cur_state, mut ctx.stats)
+            _ => {}
+        }
+        f.blocks[bu].ops = new_ops; out_states[bu] = cur_state; visited[bu] = true
+    }
+    for aid in ctx.candidate_allocs.items_view() {
+        if !ctx.materialized_allocs.contains(aid) {
+            f.values[aid.to_u64()].dead = true; f.values[aid.to_u64()].proof = .PeaVirtual; ctx.stats.virtualized_allocs += 1u32
+        } else if ctx.mat_remap.get_cloned(aid) is .Some(_) { f.values[aid.to_u64()].dead = true }
+    }
+    t2_rewrite_collapsed_copies(mut f)
+    ctx.stats
+}

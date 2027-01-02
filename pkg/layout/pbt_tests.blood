@@ -1,0 +1,365 @@
+namespace layout
+
+priv fn pbt_f32_bit_exact(a: f32, b: f32) -> bool { a.to_bits() == b.to_bits() }
+
+priv fn pbt_rect_0ulp(ra: Rect, rb: Rect) -> bool {
+    pbt_f32_bit_exact(ra.x, rb.x) && pbt_f32_bit_exact(ra.y, rb.y)
+        && pbt_f32_bit_exact(ra.width, rb.width) && pbt_f32_bit_exact(ra.height, rb.height)
+}
+
+priv fn pbt_fragments_0ulp(a: FragmentTree, b: FragmentTree) -> bool {
+    if !pbt_f32_bit_exact(a.content_height, b.content_height) { return false }
+    if a.fragments.len() != b.fragments.len() { return false }
+    for i in 0..a.fragments.len() {
+        let fid = FragId { raw: i.to_u32() }
+        if a.fragments[i].dom_id != b.fragments[i].dom_id { return false }
+        if !pbt_rect_0ulp(a.fragment_rect(fid), b.fragment_rect(fid)) { return false }
+    }
+    if a.node_to_frag.len() != b.node_to_frag.len() { return false }
+    for ni in 0..a.node_to_frag.len() {
+        let nid = web_html.NodeId { raw: ni.to_u32() }
+        match (a.fragment_for_node(nid), b.fragment_for_node(nid)) {
+            (.Some(fa), .Some(fb)) => {
+                if fa.dom_id != fb.dom_id || !pbt_rect_0ulp(fa.rect, fb.rect) { return false }
+            }
+            (.None, .None) => {}
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn pbt_assert_fragments_0ulp(a: FragmentTree, b: FragmentTree) {
+    assert pbt_fragments_0ulp(a, b)
+}
+
+priv fn pbt_near(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    (if d < 0.0 { -d } else { d }) <= eps
+}
+
+priv fn pbt_opt_box(dom: web_html.Arena, tree: FragmentTree, id: str) -> Option<Rect> {
+    match dom.get_element_by_id(id) {
+        .Some(nid) => tree.bounding_box(nid)
+        .None => .None
+    }
+}
+
+priv fn pbt_try_mutate_p_text(mut dom: web_html.Arena, id_str: str, new_txt: str) -> Option<web_html.NodeId> {
+    if dom.get_element_by_id("p-$id_str") is .Some(p_el) {
+        if dom.nodes[p_el.index()].first_child is .Some(txt_nid) {
+            dom.nodes[txt_nid.index()].kind = .Text(new_txt.clone())
+            return .Some(txt_nid)
+        }
+    }
+    .None
+}
+
+priv fn pbt_check_relayout_parity(
+    prev: FragmentTree, mut st: IncrementalLayoutState, dom: web_html.Arena, styles: css.Tree, vp: Viewport, dirty: web_html.NodeId,
+) -> bool {
+    let inc = relayout_dirty_subtrees(prev, dom, styles, vp, [dirty])
+    let _ = st.relayout_dirty_subtrees(dom, styles, vp, [dirty])
+    let full = layout_to_fragments(dom, styles, vp)
+    pbt_fragments_0ulp(inc, full) && pbt_fragments_0ulp(st.fragment_tree(), full)
+}
+
+@tag("pbt")
+test "pbt layout relayout_dirty_subtrees 0-ULP bit-exact parity on random block and flex trees" (seed: u64) {
+    verify.property(
+        .{ name: "layout_relayout_block_flex_parity", seed, trials: 80u64, shrink_replays: 64u64 },
+        |mut t| {
+            let vp = Viewport { width: t.uint_span(320, 1024).to_f32(), height: t.uint_span(240, 768).to_f32() }
+            let num_sections = t.uint_span(3, 7)
+            let sb = std.bytes.Bytes.with_capacity(1024)
+            sb.push_str("<!doctype html><html><head><style>body{margin:0;padding:8px;font-size:16px;line-height:1.5}.blk{padding:6px;margin-bottom:8px;border:1px solid #333}.flx{display:flex;gap:8px;padding:6px;margin-bottom:8px;align-items:stretch}.item{flex:1;padding:4px}</style></head><body>")
+            let ids: Vec<str> = []
+            let next_id: u64 = 0
+            for _ in 0..num_sections {
+                let is_flex = t.bool()
+                let sec_id = "n$next_id"; next_id += 1; ids.push(sec_id.clone())
+                sb.push_str("<div class=\"${if is_flex { "flx" } else { "blk" }}\" id=\"$sec_id\">")
+                for _ in 0..t.uint_span(1, 3) {
+                    let cid = "n$next_id"; next_id += 1; ids.push(cid.clone())
+                    let w_kind = t.pick(3)
+                    let extra_style = if w_kind == 0 { " style=\"height: ${t.uint_span(24, 80)}px;\"" }
+                        else if w_kind == 1 { " style=\"padding: ${t.uint_span(2, 16)}px;\"" } else { "" }
+                    let txt = match t.pick(3) { 0 => "Short", 1 => "Medium length paragraph text", _ => "Longer block of text that can wrap across multiple lines in narrower viewports" }
+                    sb.push_str("<div class=\"${if is_flex { "item" } else { "blk" }}\" id=\"$cid\"$extra_style><p id=\"p-$cid\">$txt</p></div>")
+                }
+                sb.push_str("</div>")
+            }
+            sb.push_str("</body></html>")
+            let dom = web_html.parse_html(sb.to_str() ?? "")
+            let styles = css.resolve_styles(dom, css.Palette.dark())
+            let prev = layout_to_fragments(dom, styles, vp)
+            let st = IncrementalLayoutState.new()
+            let _ = st.layout(dom, styles, vp)
+            let target_id = ids[t.pick(ids.len())].clone()
+            let .Some(target) = dom.get_element_by_id(target_id) else { return false }
+            let dirty_node = target
+            let mk = t.pick(4)
+            if mk == 0 {
+                let new_txt = if t.bool() { "Expanded multi-line text content pushed by property-based testing to trigger line wrapping and sibling height shift across the subtree!" } else { "X" }
+                if pbt_try_mutate_p_text(mut dom, target_id, new_txt) is .Some(tn) { dirty_node = tn }
+                else { styles.styles[target.index()].padding.top = t.uint_span(0, 32).to_f32() }
+            } else if mk == 1 {
+                styles.styles[target.index()].padding.top = t.uint_span(0, 36).to_f32()
+                styles.styles[target.index()].padding.bottom = t.uint_span(0, 36).to_f32()
+            } else if mk == 2 {
+                styles.styles[target.index()].margin.bottom = t.uint_span(0, 40).to_f32()
+            } else {
+                styles.styles[target.index()].height = .Some(t.uint_span(20, 140).to_f32())
+            }
+            pbt_check_relayout_parity(prev, mut st, dom, styles, vp, dirty_node)
+        },
+    )
+}
+
+@tag("pbt")
+test "pbt layout css anchor positioning sides and flip-block flip-inline fallback invariants" (seed: u64) {
+    verify.property(
+        .{ name: "layout_anchor_fallback_contract", seed, trials: 90u64, shrink_replays: 64u64 },
+        |mut t| {
+            let (vw, vh) = (t.uint_span(300, 900).to_f32(), t.uint_span(250, 700).to_f32())
+            let vp = Rect { x: 0.0, y: 0.0, width: vw, height: vh }
+            let (aw, ah) = (t.uint_span(30, 120).to_f32(), t.uint_span(20, 80).to_f32())
+            let (ax, ay) = (t.uint_span(0, (vw - aw).to_u64()).to_f32(), t.uint_span(0, (vh - ah).to_u64()).to_f32())
+            let (pw, ph) = (t.uint_span(40, 160).to_f32(), t.uint_span(30, 120).to_f32())
+
+            let idx = AnchorIndex.new()
+            idx.insert(move AnchorRecord { name: "--anc", dom_id: web_html.NodeId { raw: 10 }, frag_id: FragId { raw: 1 }, rect: Rect { x: ax, y: ay, width: aw, height: ah }, tree_order: 1 })
+
+            let res_exact = idx.resolve_box(AnchorSpec {
+                dom_id: web_html.NodeId { raw: 20 }, query_order: 2, default_anchor: .Some("--anc"),
+                raw_top: .Some("anchor(bottom)"), raw_left: .Some("anchor(right)"),
+                raw_width: .Some("anchor-size(width)"), raw_height: .Some("anchor-size(height)"),
+            }, vp, vp, 16.0, 16.0)
+            if !(res_exact.anchored && res_exact.used_fallback_index == -1) { return false }
+            if !(pbt_near(res_exact.rect.x, ax + aw, 0.05) && pbt_near(res_exact.rect.y, ay + ah, 0.05)) { return false }
+            if !(pbt_near(res_exact.rect.width, aw, 0.05) && pbt_near(res_exact.rect.height, ah, 0.05)) { return false }
+
+            let res_tl = idx.resolve_box(AnchorSpec {
+                dom_id: web_html.NodeId { raw: 21 }, query_order: 3, default_anchor: .Some("--anc"),
+                raw_top: .Some("anchor(top)"), raw_left: .Some("anchor(left)"),
+                fallback_width: pw, fallback_height: ph, has_explicit_width: true, has_explicit_height: true,
+            }, vp, vp, 16.0, 16.0)
+            if !(res_tl.anchored && pbt_near(res_tl.rect.x, ax, 0.05) && pbt_near(res_tl.rect.y, ay, 0.05)) { return false }
+
+            let res_fb = idx.resolve_box(AnchorSpec {
+                dom_id: web_html.NodeId { raw: 22 }, query_order: 4, default_anchor: .Some("--anc"),
+                raw_top: .Some("anchor(bottom)"), raw_left: .Some("anchor(left)"),
+                fallback_width: pw, fallback_height: ph, has_explicit_width: true, has_explicit_height: true,
+                try_fallbacks: .Some("flip-block, flip-inline, flip-block flip-inline"),
+            }, vp, vp, 16.0, 16.0)
+            if !res_fb.anchored { return false }
+            if !(pbt_near(res_fb.rect.width, pw, 0.05) && pbt_near(res_fb.rect.height, ph, 0.05)) { return false }
+
+            let base_fits = ax >= -0.01 && (ay + ah) >= -0.01 && (ax + pw) <= vw + 0.01 && (ay + ah + ph) <= vh + 0.01
+            let flip_block_fits = ax >= -0.01 && (ay - ph) >= -0.01 && (ax + pw) <= vw + 0.01 && ay <= vh + 0.01
+            let flip_inline_fits = (ax + aw - pw) >= -0.01 && (ay + ah) >= -0.01 && (ax + aw) <= vw + 0.01 && (ay + ah + ph) <= vh + 0.01
+            let flip_both_fits = (ax + aw - pw) >= -0.01 && (ay - ph) >= -0.01 && (ax + aw) <= vw + 0.01 && ay <= vh + 0.01
+            if base_fits {
+                if !(!res_fb.overflowed && res_fb.used_fallback_index == -1) { return false }
+                if !(pbt_near(res_fb.rect.x, ax, 0.05) && pbt_near(res_fb.rect.y, ay + ah, 0.05)) { return false }
+            } else if flip_block_fits {
+                if !(!res_fb.overflowed && res_fb.used_fallback_index == 0) { return false }
+                if !(pbt_near(res_fb.rect.y + res_fb.rect.height, ay, 0.05) && pbt_near(res_fb.rect.x, ax, 0.05)) { return false }
+            } else if flip_inline_fits {
+                if !(!res_fb.overflowed && res_fb.used_fallback_index == 1) { return false }
+                if !(pbt_near(res_fb.rect.y, ay + ah, 0.05) && pbt_near(res_fb.rect.x + res_fb.rect.width, ax + aw, 0.05)) { return false }
+            } else if flip_both_fits {
+                if !(!res_fb.overflowed && res_fb.used_fallback_index == 2) { return false }
+                if !(pbt_near(res_fb.rect.y + res_fb.rect.height, ay, 0.05) && pbt_near(res_fb.rect.x + res_fb.rect.width, ax + aw, 0.05)) { return false }
+            } else {
+                if !(res_fb.overflowed && res_fb.used_fallback_index == -1) { return false }
+                if !(pbt_near(res_fb.rect.x, ax, 0.05) && pbt_near(res_fb.rect.y, ay + ah, 0.05)) { return false }
+            }
+            if !res_fb.overflowed {
+                if !(res_fb.rect.x >= vp.x - 0.05 && res_fb.rect.y >= vp.y - 0.05
+                    && res_fb.rect.x + res_fb.rect.width <= vp.x + vp.width + 0.05
+                    && res_fb.rect.y + res_fb.rect.height <= vp.y + vp.height + 0.05) { return false }
+            }
+            true
+        },
+    )
+}
+
+@tag("pbt")
+test "pbt layout css subgrid children align strictly to parent column and row track boundaries" (seed: u64) {
+    verify.property(
+        .{ name: "layout_subgrid_track_alignment", seed, trials: 70u64, shrink_replays: 64u64 },
+        |mut t| {
+            let (c0, c1, c2) = (t.uint_span(40, 160), t.uint_span(40, 160), t.uint_span(40, 160))
+            let (r0, r1, cgap, rgap) = (t.uint_span(24, 90), t.uint_span(24, 90), t.uint_span(0, 24), t.uint_span(0, 24))
+            let total_w = c0 + c1 + c2 + cgap * 2
+            let (pad_l, pad_r) = (t.uint_span(0, 12), t.uint_span(0, 12))
+            let markup = "<!doctype html><html><head><style>body{margin:0;padding:0}.parent{display:grid;grid-template-columns:${c0}px ${c1}px ${c2}px;grid-template-rows:${r0}px ${r1}px;column-gap:${cgap}px;row-gap:${rgap}px;width:${total_w}px}.sub2d{display:grid;grid-column:1/4;grid-row:1/3;grid-template-columns:subgrid;grid-template-rows:subgrid}.parent-pad{display:grid;grid-template-columns:${c0}px ${c1}px ${c2}px;column-gap:${cgap}px;width:${total_w}px}.sub-pad{display:grid;grid-column:1/4;grid-template-columns:subgrid;padding-left:${pad_l}px;padding-right:${pad_r}px}</style></head><body><div class=\"parent\"><div class=\"sub2d\"><div id=\"g00\" style=\"grid-column:1;grid-row:1\">A</div><div id=\"g01\" style=\"grid-column:2;grid-row:1\">B</div><div id=\"g02\" style=\"grid-column:3;grid-row:1\">C</div><div id=\"g10\" style=\"grid-column:1;grid-row:2\">D</div><div id=\"g11\" style=\"grid-column:2;grid-row:2\">E</div><div id=\"g12\" style=\"grid-column:3;grid-row:2\">F</div></div></div><div class=\"parent-pad\"><div class=\"sub-pad\"><div id=\"p0\" style=\"grid-column:1;height:20px\">P0</div><div id=\"p1\" style=\"grid-column:2;height:20px\">P1</div><div id=\"p2\" style=\"grid-column:3;height:20px\">P2</div></div></div></body></html>"
+            let dom = web_html.parse_html(markup)
+            let styles = css.resolve_styles(dom, css.Palette.light())
+            let tree = layout_to_fragments(dom, styles, Viewport { width: std.num.max(total_w + 64, 600).to_f32(), height: 600.0 })
+            let .Some(b00) = pbt_opt_box(dom, tree, "g00") else { return false }
+            let .Some(b01) = pbt_opt_box(dom, tree, "g01") else { return false }
+            let .Some(b02) = pbt_opt_box(dom, tree, "g02") else { return false }
+            let .Some(b10) = pbt_opt_box(dom, tree, "g10") else { return false }
+            let .Some(b11) = pbt_opt_box(dom, tree, "g11") else { return false }
+            let .Some(b12) = pbt_opt_box(dom, tree, "g12") else { return false }
+            let (x0, x1, x2) = (0.0f32, (c0 + cgap).to_f32(), (c0 + cgap + c1 + cgap).to_f32())
+            let (y0, y1) = (b00.y, b00.y + (r0 + rgap).to_f32())
+            if !(pbt_near(b00.x, x0, 0.1) && pbt_near(b00.width, c0.to_f32(), 0.1) && pbt_near(b00.height, r0.to_f32(), 0.1)) { return false }
+            if !(pbt_near(b01.x, x1, 0.1) && pbt_near(b01.width, c1.to_f32(), 0.1) && pbt_near(b01.y, y0, 0.1)) { return false }
+            if !(pbt_near(b02.x, x2, 0.1) && pbt_near(b02.width, c2.to_f32(), 0.1) && pbt_near(b02.y, y0, 0.1)) { return false }
+            if !(pbt_near(b10.x, x0, 0.1) && pbt_near(b10.y, y1, 0.1) && pbt_near(b10.height, r1.to_f32(), 0.1)) { return false }
+            if !(pbt_near(b11.x, x1, 0.1) && pbt_near(b11.y, y1, 0.1) && pbt_near(b11.width, c1.to_f32(), 0.1)) { return false }
+            if !(pbt_near(b12.x, x2, 0.1) && pbt_near(b12.y, y1, 0.1) && pbt_near(b12.width, c2.to_f32(), 0.1)) { return false }
+            let .Some(bp0) = pbt_opt_box(dom, tree, "p0") else { return false }
+            let .Some(bp1) = pbt_opt_box(dom, tree, "p1") else { return false }
+            let .Some(bp2) = pbt_opt_box(dom, tree, "p2") else { return false }
+            if !(pbt_near(bp0.x, pad_l.to_f32(), 0.1) && pbt_near(bp0.width, (c0 - pad_l).to_f32(), 0.1)) { return false }
+            if !(pbt_near(bp1.x, x1, 0.1) && pbt_near(bp1.width, c1.to_f32(), 0.1)) { return false }
+            if !(pbt_near(bp2.x, x2, 0.1) && pbt_near(bp2.width, (c2 - pad_r).to_f32(), 0.1)) { return false }
+            true
+        },
+    )
+}
+
+@tag("pbt")
+test "pbt layout relayout_dirty_subtrees 0-ULP parity on CSS Grid and Tables" (seed: u64) {
+    verify.property(
+        .{ name: "layout_relayout_grid_table_parity", seed, trials: 70u64, shrink_replays: 64u64 },
+        |mut t| {
+            let vp = Viewport { width: t.uint_span(420, 960).to_f32(), height: t.uint_span(300, 720).to_f32() }
+            let (g_cols, gap) = (t.uint_span(2, 4), t.uint_span(0, 12))
+            let (collapse, bsp) = (if t.bool() { "collapse" } else { "separate" }, t.uint_span(0, 6))
+            let sb = std.bytes.Bytes.with_capacity(1536)
+            sb.push_str("<!doctype html><html><head><style>body{margin:0;padding:8px;font-size:16px;line-height:1.5}.grid{display:grid;grid-template-columns:repeat($g_cols,1fr);gap:${gap}px;margin-bottom:12px}.gcell{padding:6px;border:1px solid #444}.span2{grid-column:span 2}table{width:100%;border-collapse:$collapse;border-spacing:${bsp}px;margin-bottom:12px}td,th{padding:5px;border:1px solid #555}</style></head><body><div class=\"grid\" id=\"grid0\">")
+            let ids: Vec<str> = []
+            for gi in 0..t.uint_span(3, 6) {
+                let gid = "g$gi"; ids.push(gid.clone())
+                let sp = if gi == 0 && g_cols >= 2 && t.bool() { " span2" } else { "" }
+                let hs = if t.bool() { " style=\"min-height: ${t.uint_span(24, 60)}px;\"" } else { "" }
+                let txt = if t.bool() { "Grid item $gi" } else { "Longer grid cell content $gi wrapping across tracks" }
+                sb.push_str("<div class=\"gcell$sp\" id=\"$gid\"$hs><p id=\"p-$gid\">$txt</p></div>")
+            }
+            sb.push_str("</div><table id=\"tbl0\"><thead><tr>")
+            let (t_cols, t_rows) = (t.uint_span(2, 4), t.uint_span(2, 3))
+            for hc in 0..t_cols { sb.push_str("<th>H$hc</th>") }
+            sb.push_str("</tr></thead><tbody>")
+            for r in 0..t_rows {
+                sb.push_str("<tr>")
+                if r == 0 && t_cols >= 3 && t.bool() {
+                    let tid = "t${r}_0"; ids.push(tid.clone())
+                    sb.push_str("<td colspan=\"2\" id=\"$tid\"><p id=\"p-$tid\">Spanning cell</p></td>")
+                    for c in 2..t_cols { let cid = "t${r}_$c"; ids.push(cid.clone()); sb.push_str("<td id=\"$cid\"><p id=\"p-$cid\">Cell $r,$c</p></td>") }
+                } else {
+                    for c in 0..t_cols {
+                        let cid = "t${r}_$c"; ids.push(cid.clone())
+                        let txt = if t.bool() { "C$r,$c" } else { "Table cell text $r-$c" }
+                        sb.push_str("<td id=\"$cid\"><p id=\"p-$cid\">$txt</p></td>")
+                    }
+                }
+                sb.push_str("</tr>")
+            }
+            sb.push_str("</tbody></table><div id=\"footer\"><p id=\"p-footer\">After grid and table</p></div></body></html>")
+            let dom = web_html.parse_html(sb.to_str() ?? "")
+            let styles = css.resolve_styles(dom, css.Palette.light())
+            let prev = layout_to_fragments(dom, styles, vp)
+            let st = IncrementalLayoutState.new()
+            let _ = st.layout(dom, styles, vp)
+            // Grid row track invalidation is covered via the grid container; table cells and footer
+            // exercise content, padding, and explicit-height mutations alongside it.
+            let targets: Vec<str> = []
+            for id_v in ids { if id_v.starts_with("t") { targets.push(id_v.clone()) } }
+            targets.push("footer")
+            targets.push("grid0")
+            let target_id = targets[t.pick(targets.len())].clone()
+            let .Some(target) = dom.get_element_by_id(target_id) else { return false }
+            let dirty_node = target
+            let is_grid_target = target_id == "grid0"
+            let mk = t.pick(3)
+            if mk == 0 && !is_grid_target {
+                let nt = if t.bool() { "Updated expanded content for Grid/Table incremental parity check with line wrap" } else { "OK" }
+                if pbt_try_mutate_p_text(mut dom, target_id, nt) is .Some(tn) { dirty_node = tn }
+            } else if mk == 1 || mk == 0 {
+                styles.styles[target.index()].padding.top = t.uint_span(2, 28).to_f32()
+                styles.styles[target.index()].padding.bottom = t.uint_span(2, 28).to_f32()
+            } else if is_grid_target {
+                styles.styles[target.index()].width = .Some(t.uint_span(28, 120).to_f32())
+            } else {
+                styles.styles[target.index()].height = .Some(t.uint_span(28, 120).to_f32())
+            }
+            pbt_check_relayout_parity(prev, mut st, dom, styles, vp, dirty_node)
+        },
+    )
+}
+
+@tag("pbt")
+test "pbt layout relayout_dirty_subtrees 0-ULP parity on Floats, OOF, and BFC margin collapsing" (seed: u64) {
+    verify.property(
+        .{ name: "layout_relayout_float_oof_bfc_parity", seed, trials: 70u64, shrink_replays: 64u64 },
+        |mut t| {
+            let vp = Viewport { width: t.uint_span(380, 900).to_f32(), height: t.uint_span(280, 700).to_f32() }
+            let (flt_side, flt_w, flt_h) = (if t.bool() { "left" } else { "right" }, t.uint_span(70, 150), t.uint_span(36, 90))
+            let (abs_top, abs_left, bfc_mode) = (t.uint_span(4, 30), t.uint_span(8, 120), if t.bool() { "overflow:hidden;" } else { "" })
+            let (m1, m2, m3) = (t.uint_span(8, 28), t.uint_span(4, 32), t.uint_span(6, 24))
+            let markup = "<!doctype html><html><head><style>body{margin:0;font-size:16px;line-height:1.5}.rel{position:relative;padding:10px;border:1px solid #333;margin-bottom:${m1}px}.flt{float:$flt_side;width:${flt_w}px;height:${flt_h}px;margin:6px}.clr{clear:both}.oof{position:absolute;top:${abs_top}px;left:${abs_left}px;width:90px;height:32px}.bfc{$bfc_mode;margin-top:${m2}px;margin-bottom:${m2}px}.mblk{margin-top:${m1}px;margin-bottom:${m3}px}.empty{margin-top:${m2}px;margin-bottom:${m3}px}</style></head><body><div class=\"rel\" id=\"sec_flt\"><div class=\"flt\" id=\"flt0\"><p id=\"p-flt0\">Floated box</p></div><div class=\"oof\" id=\"oof0\"><p id=\"p-oof0\">OOF</p></div><div id=\"flow0\"><p id=\"p-flow0\">Flowing text beside the floated element that may wrap onto several lines depending on viewport width.</p></div><div class=\"clr\" id=\"clr0\"><p id=\"p-clr0\">Cleared footer</p></div></div><div class=\"bfc\" id=\"bfc0\"><div class=\"mblk\" id=\"mb0\"><p id=\"p-mb0\">First collapsing block</p></div><div class=\"empty\" id=\"mempty\"></div><div class=\"mblk\" id=\"mb1\"><p id=\"p-mb1\">Second collapsing block</p></div></div><div class=\"mblk\" id=\"tail0\"><p id=\"p-tail0\">Tail block</p></div></body></html>"
+            let dom = web_html.parse_html(markup)
+            let styles = css.resolve_styles(dom, css.Palette.light())
+            let prev = layout_to_fragments(dom, styles, vp)
+            let st = IncrementalLayoutState.new()
+            let _ = st.layout(dom, styles, vp)
+            let targets: [str; 7] = ["flt0", "oof0", "flow0", "clr0", "mb0", "mempty", "mb1"]
+            let tid = targets[t.pick(7)]
+            let .Some(target) = dom.get_element_by_id(tid) else { return false }
+            let dirty_node = target
+            let mk = t.pick(4)
+            if mk == 0 {
+                styles.styles[target.index()].margin.top = t.uint_span(0, 48).to_f32()
+                styles.styles[target.index()].margin.bottom = t.uint_span(0, 48).to_f32()
+            } else if mk == 1 {
+                styles.styles[target.index()].padding.top = t.uint_span(0, 20).to_f32()
+                styles.styles[target.index()].height = .Some(t.uint_span(16, 110).to_f32())
+            } else if mk == 2 {
+                if tid == "oof0" {
+                    styles.styles[target.index()].top = .Some(t.uint_span(0, 80).to_f32())
+                    styles.styles[target.index()].left = .Some(t.uint_span(0, 180).to_f32())
+                } else { styles.styles[target.index()].width = .Some(t.uint_span(60, 200).to_f32()) }
+            } else {
+                let nt = if t.bool() { "Mutated multi-line paragraph text to trigger float/BFC height reflow" } else { "Z" }
+                if pbt_try_mutate_p_text(mut dom, tid, nt) is .Some(tn) { dirty_node = tn }
+                else { styles.styles[target.index()].margin.bottom = t.uint_span(0, 44).to_f32() }
+            }
+            pbt_check_relayout_parity(prev, mut st, dom, styles, vp, dirty_node)
+        },
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_relayout_noop_zero_alloc(mut st: IncrementalLayoutState, dom: web_html.Arena, styles: css.Tree, vp: Viewport) -> PassStats {
+    st.relayout_dirty_subtrees(dom, styles, vp, [])
+}
+
+@budget(max_heap_allocs: 16)
+priv fn run_relayout_single_dirty_bounded(mut st: IncrementalLayoutState, dom: web_html.Arena, styles: css.Tree, vp: Viewport, dirty: Vec<web_html.NodeId>) -> PassStats {
+    st.relayout_dirty_subtrees(dom, styles, vp, dirty)
+}
+
+test "layout @budget gates on relayout_dirty_subtrees no-op and single-node dirty paths" {
+    let sb = std.bytes.Bytes.with_capacity(2048)
+    sb.push_str("<!doctype html><html><head><style>body{margin:0;padding:8px;font-size:16px;line-height:1.5}.sec{padding:8px;margin-bottom:8px;border:1px solid #333}</style></head><body>")
+    for i in 0..24 { sb.push_str("<div class=\"sec\" id=\"s$i\"><p id=\"p$i\">Section $i body text</p></div>") }
+    sb.push_str("</body></html>")
+    let dom = web_html.parse_html(sb.to_str() ?? "")
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let vp = Viewport { width: 640.0, height: 480.0 }
+    let st = IncrementalLayoutState.new()
+    let _ = st.layout(dom, styles, vp)
+    assert run_relayout_noop_zero_alloc(mut st, dom, styles, vp).relaid_out_blocks == 0
+    let .Some(p12) = dom.get_element_by_id("p12") else { assert false; return }
+    let .Some(txt_nid) = dom.nodes[p12.index()].first_child else { assert false; return }
+    dom.nodes[txt_nid.index()].kind = .Text("Updated single-node leaf content")
+    let dirty: Vec<web_html.NodeId> = [txt_nid]
+    let _ = run_relayout_single_dirty_bounded(mut st, dom, styles, vp, dirty)
+    pbt_assert_fragments_0ulp(st.fragment_tree(), layout_to_fragments(dom, styles, vp))
+}
+

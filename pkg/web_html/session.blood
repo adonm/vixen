@@ -1,0 +1,338 @@
+namespace web_html
+
+@derive(Copy, Eq, Show) pub enum ScriptKind { Classic, Svg }
+
+@derive(Eq, Show) pub struct FragmentContext {
+    pub tag: str, pub ns: ElementNamespace = .Html,
+    pub element: Option<NodeId> = .None, pub allow_scripting: bool = true,
+}
+
+@derive(Copy, Eq, Show) pub struct ParseOptions {
+    pub scripting: bool = true, pub allow_declarative_shadow: bool = true,
+    pub yield_custom_elements: bool = true, pub yield_scripts: bool = true,
+    pub track_effects: bool = true, pub form_pointer: Option<NodeId> = .None,
+    pub max_steps: u64 = 0, pub source_line: u32 = 1,
+}
+
+@derive(Eq, Show) pub struct CreateElementRequest {
+    pub intended_parent: NodeId, pub ns: ElementNamespace, pub local_name: str,
+    pub attrs: Vec<Attr>, pub is_value: Option<str>, pub keep_registry_null: bool,
+    pub parsing_template_contents: bool, pub fragment_context_present: bool,
+    pub form_pointer: Option<NodeId>, pub scripting_disabled: bool,
+    pub is_script: bool, pub script_kind: Option<ScriptKind>,
+    pub source_line: u32, pub will_execute_script_eligible: bool,
+}
+
+@derive(Copy, Eq, Show) pub enum ElementCreation {
+    Uncustomized
+    Handled { node: NodeId, will_execute_script: bool, ce_state: u8 }
+    Dropped
+}
+
+@derive(Copy, Eq, Show) pub struct ScriptRequest {
+    pub script_node: NodeId, pub kind: ScriptKind, pub in_template_contents: bool,
+    pub from_document_write: bool, pub source_line: u32,
+}
+
+@derive(Eq, Show) pub enum ParseStep {
+    NeedElement(CreateElementRequest)
+    RunScript(ScriptRequest)
+    NeedMoreInput
+    StepBudgetReached
+    Done
+    Aborted
+}
+
+@derive(Eq, Show) pub enum ParseEffect {
+    NodeCreated { node: NodeId, parent: Option<NodeId>, prev: Option<NodeId>, next: Option<NodeId> }
+    TextInserted { node: NodeId, parent: NodeId, prev: Option<NodeId>, next: Option<NodeId>, data: str, merged: bool }
+    NodeRemoved { parent: NodeId, node: NodeId, prev: Option<NodeId>, next: Option<NodeId> }
+    AttrAppended { element: NodeId, name: str, value: str, r#namespace: str }
+    DeclarativeShadowAttached {
+        host: NodeId, shadow: NodeId, template: NodeId, open: bool,
+        delegates_focus: bool, clonable: bool, serializable: bool,
+        slot_manual: bool, registry_null: bool, reference_target: Option<str>,
+    }
+    ScriptState {
+        node: NodeId, parser_document: NodeId, intended_document: Option<NodeId>,
+        already_started: bool, force_async: bool,
+    }
+    QuirksMode { quirks: bool }
+}
+
+priv struct InputFrame {
+    buf: std.bytes.Bytes, cursor: u64 = 0, text_cache: str = "", text_valid: bool = false,
+    utf8_pending: Vec<u8>, pending_cr: bool = false, eof: bool = false, is_inserted: bool = false,
+}
+priv fn InputFrame.new(cap: u64, is_inserted: bool) -> InputFrame {
+    InputFrame { buf: std.bytes.Bytes.with_capacity(cap), utf8_pending: [], is_inserted }
+}
+priv fn InputFrame.remaining_len(f: InputFrame) -> u64 {
+    let n = f.buf.len()
+    if f.cursor >= n { 0 } else { n - f.cursor }
+}
+priv fn InputFrame.is_empty_remaining(f: InputFrame) -> bool { f.cursor >= f.buf.len() }
+priv fn InputFrame.invalidate_text(mut f: InputFrame) { f.text_valid = false; f.text_cache = "" }
+priv fn InputFrame.flush_utf8_pending(mut f: InputFrame) -> bool {
+    if f.utf8_pending.is_empty() { return false }
+    f.utf8_pending.clear(); f.buf.push_str("\u{FFFD}"); f.invalidate_text()
+    true
+}
+priv fn InputFrame.compact(mut f: InputFrame) {
+    if f.cursor == 0 { return }
+    let n = f.buf.len()
+    f.invalidate_text()
+    if f.cursor >= n { f.buf.clear(); f.cursor = 0; return }
+    let next = std.bytes.Bytes.with_capacity(n - f.cursor)
+    next.push_bytes(f.buf.view_of()[f.cursor..n])
+    f.buf = move next; f.cursor = 0
+}
+priv fn InputFrame.maybe_compact(mut f: InputFrame) {
+    let n = f.buf.len()
+    if f.cursor >= n {
+        if n > 0 || f.cursor > 0 { f.buf.clear(); f.cursor = 0; f.invalidate_text() }
+    } else if f.cursor >= 4096 && f.cursor * 2 >= n { f.compact() }
+}
+priv fn InputFrame.ensure_text(mut f: InputFrame) {
+    if f.text_valid { return }
+    f.maybe_compact()
+    f.text_cache = f.buf.to_str() ?? ""
+    f.text_valid = true
+}
+@overflow(wrap) priv fn InputFrame.append_normalized(mut f: InputFrame, raw: [u8]) {
+    let n = raw.len
+    if n == 0 { return }
+    let start: u64 = 0
+    if f.pending_cr {
+        f.pending_cr = false
+        if raw[0] == '\n' { start = 1 }
+    }
+    if start >= n { return }
+    if f.cursor > 0 && f.cursor >= f.buf.len() { f.buf.clear(); f.cursor = 0 }
+    f.invalidate_text()
+    if find_byte_simd(raw, start, n, '\r') >= n { f.buf.push_bytes(raw[start..n]); return }
+    let i = start
+    while i < n {
+        let next_cr = find_byte_simd(raw, i, n, '\r')
+        if next_cr > i { f.buf.push_bytes(raw[i..next_cr]) }
+        if next_cr >= n { break }
+        f.buf.push_byte('\n')
+        if next_cr + 1 < n { i = if raw[next_cr + 1] == '\n' { next_cr + 2 } else { next_cr + 1 } }
+        else { f.pending_cr = true; break }
+    }
+}
+priv fn InputFrame.prepend_bytes(mut f: InputFrame, prefix: [u8]) {
+    if prefix.len == 0 { return }
+    let n = f.buf.len()
+    let rem = if f.cursor < n { n - f.cursor } else { 0 }
+    let merged = std.bytes.Bytes.with_capacity(prefix.len + rem)
+    merged.push_bytes(prefix)
+    if rem > 0 { merged.push_bytes(f.buf.view_of()[f.cursor..n]) }
+    f.buf = move merged; f.cursor = 0; f.invalidate_text()
+}
+@overflow(wrap) priv fn count_newlines_simd_range(b: [u8], start: u64, end: u64) -> u32 {
+    let (count, i) = (0u32, start)
+    while i < end {
+        let nl = find_byte_simd(b, i, end, '\n')
+        if nl >= end { break }
+        count += 1; i = nl + 1
+    }
+    count
+}
+
+pub struct ParseSession {
+    priv parser: Parser, priv frames: Vec<InputFrame>, priv active_scripts: Vec<NodeId> = [],
+    priv pending_fragment_ctx: Option<FragmentContext> = .None,
+    priv awaiting_element: Option<CreateElementRequest> = .None,
+    priv max_steps: u64 = 0, priv paused: bool = false, priv finished: bool = false, priv aborted: bool = false,
+}
+pub fn ParseSession.new_document(doc_node: NodeId, options: ParseOptions) -> ParseSession {
+    ParseSession {
+        parser: parser_new_session(doc_node, false, options),
+        frames: [InputFrame.new(4096, false)],
+        max_steps: options.max_steps,
+    }
+}
+pub fn ParseSession.new_fragment(target: NodeId, ctx: FragmentContext, options: ParseOptions) -> ParseSession {
+    let eff_opts = ParseOptions {
+        scripting: options.scripting && ctx.allow_scripting,
+        allow_declarative_shadow: options.allow_declarative_shadow,
+        yield_custom_elements: options.yield_custom_elements,
+        yield_scripts: options.yield_scripts,
+        track_effects: options.track_effects,
+        form_pointer: options.form_pointer,
+        max_steps: options.max_steps,
+        source_line: options.source_line,
+    }
+    ParseSession {
+        parser: parser_new_session(target, true, eff_opts),
+        frames: [InputFrame.new(1024, false)],
+        pending_fragment_ctx: .Some(ctx.clone()),
+        max_steps: options.max_steps,
+    }
+}
+pub fn ParseSession.feed(mut s: ParseSession, chunk: str) {
+    if s.aborted || s.finished || chunk.is_empty() { return }
+    let _ = s.frames[0].flush_utf8_pending()
+    let raw: [u8] = chunk
+    s.frames[0].append_normalized(raw)
+}
+pub fn ParseSession.feed_bytes(mut s: ParseSession, raw: [u8]) {
+    if s.aborted || s.finished || raw.len == 0 { return }
+    if s.frames[0].utf8_pending.is_empty() && parse_utf8_bytes(raw).is_some() {
+        s.frames[0].append_normalized(raw); return
+    }
+    let decoded = std.bytes.Bytes.with_capacity(raw.len + 4)
+    decode_utf8_stream(mut s.frames[0].utf8_pending, raw, mut decoded)
+    if !decoded.is_empty() { s.frames[0].append_normalized(decoded.view_of()) }
+}
+pub fn ParseSession.feed_at_insertion_point(mut s: ParseSession, text: str) {
+    if s.aborted || s.finished || text.is_empty() { return }
+    if !s.frames[s.frames.len() - 1].is_inserted { s.frames.push(InputFrame.new(text.len() + 16, true)) }
+    let raw: [u8] = text
+    s.frames[s.frames.len() - 1].append_normalized(raw)
+}
+pub fn ParseSession.finish_input(mut s: ParseSession) {
+    if s.aborted { return }
+    let _ = s.frames[0].flush_utf8_pending()
+    s.frames[0].eof = true
+}
+pub fn ParseSession.abort(mut s: ParseSession) {
+    s.aborted = true; s.awaiting_element = .None
+    s.parser.pending_token = .None; s.parser.pending_yield = .None
+    s.parser.resolved_element = .None; s.parser.pre_steps_done = false
+}
+pub fn ParseSession.resolve_element(mut s: ParseSession, result: ElementCreation) {
+    s.awaiting_element = .None; s.parser.pending_yield = .None; s.parser.resolved_element = .Some(result)
+}
+pub fn ParseSession.take_effects(mut s: ParseSession) -> Vec<ParseEffect> { std.mem.replace(mut s.parser.effects, []) }
+pub fn ParseSession.enter_script(mut s: ParseSession, script_node: NodeId) {
+    s.active_scripts.push(script_node)
+    s.frames.push(InputFrame.new(256, true))
+}
+pub fn ParseSession.exit_script(mut s: ParseSession) -> Option<NodeId> {
+    if s.active_scripts.is_empty() { return .None }
+    let last = s.active_scripts.len() - 1
+    let popped = s.active_scripts[last]
+    s.active_scripts.truncate(last)
+    if s.frames.len() > 1 { s.pop_and_merge_top_frame() }
+    if s.active_scripts.is_empty() { s.paused = false }
+    .Some(popped)
+}
+pub fn ParseSession.current_script(s: ParseSession) -> Option<NodeId> {
+    if s.active_scripts.is_empty() { .None } else { .Some(s.active_scripts[s.active_scripts.len() - 1]) }
+}
+pub fn ParseSession.script_nesting_level(s: ParseSession) -> u32 { s.active_scripts.len().to_u32() }
+pub fn ParseSession.has_insertion_point(s: ParseSession) -> bool { !s.active_scripts.is_empty() || s.frames.len() > 1 }
+pub fn ParseSession.has_script_insertion_point(s: ParseSession) -> bool { !s.active_scripts.is_empty() }
+pub fn ParseSession.note_script_prepared(mut s: ParseSession, pending_blocking: bool) { s.paused = pending_blocking }
+pub fn ParseSession.is_paused(s: ParseSession) -> bool { s.paused }
+pub fn ParseSession.set_paused(mut s: ParseSession, paused: bool) { s.paused = paused }
+pub fn ParseSession.is_finished(s: ParseSession) -> bool { s.finished || s.aborted }
+pub fn ParseSession.form_pointer(s: ParseSession) -> Option<NodeId> { s.parser.form_el }
+pub fn ParseSession.doc_node(s: ParseSession) -> NodeId { s.parser.doc_root }
+pub fn ParseSession.source_line(s: ParseSession) -> u32 { s.parser.source_line }
+priv fn ParseSession.pop_and_merge_top_frame(mut s: ParseSession) {
+    if s.frames.len() <= 1 { return }
+    let top_idx = s.frames.len() - 1
+    let rem = s.frames[top_idx].remaining_len()
+    if rem > 0 {
+        let (cur, n) = (s.frames[top_idx].cursor, s.frames[top_idx].buf.len())
+        let tail = std.bytes.Bytes.with_capacity(rem)
+        tail.push_bytes(s.frames[top_idx].buf.view_of()[cur..n])
+        s.frames[top_idx - 1].prepend_bytes(tail.view_of())
+    }
+    if s.frames[top_idx].pending_cr { s.frames[top_idx - 1].pending_cr = true }
+    s.frames.truncate(top_idx)
+}
+priv fn ParseSession.take_yield_step(mut s: ParseSession) -> Option<ParseStep> {
+    let .Some(step) = std.mem.replace(mut s.parser.pending_yield, .None) else { return .None }
+    if step is .NeedElement(req) { s.awaiting_element = .Some(req.clone()) }
+    .Some(step)
+}
+priv fn ParseSession.resume_pending_work(mut s: ParseSession) -> Option<ParseStep> {
+    if std.mem.replace(mut s.pending_fragment_ctx, .None) is .Some(fctx) {
+        parser_init_fragment_in_arena(mut s.parser, fctx)
+    }
+    let .Some(ptok) = std.mem.replace(mut s.parser.pending_token, .None) else { return .None }
+    let foreign = parser_in_foreign(s.parser)
+    let done = parser_ingest_token(mut s.parser, move ptok, foreign)
+    if s.take_yield_step() is .Some(step) { return .Some(step) }
+    if done { s.finished = true; return .Some(.Done) }
+    .None
+}
+priv fn ParseSession.step_empty_frame(
+    mut s: ParseSession, top_idx: u64, is_ins: bool, inserted_only: bool, frame_eof: bool,
+) -> Option<ParseStep> {
+    s.frames[top_idx].maybe_compact()
+    if is_ins {
+        if inserted_only || !s.active_scripts.is_empty() { return .Some(.NeedMoreInput) }
+        s.pop_and_merge_top_frame(); return .None
+    }
+    if !frame_eof { return .Some(.NeedMoreInput) }
+    if s.frames[0].flush_utf8_pending() { return .None }
+    s.parser.in_inserted_input = false
+    let _ = parser_ingest_token(mut s.parser, .Eof, parser_in_foreign(s.parser))
+    if s.take_yield_step() is .Some(step) { return .Some(step) }
+    s.finished = true
+    .Some(.Done)
+}
+priv fn ParseSession.step_frame_tokens(
+    mut s: ParseSession, input: str, b: [u8], is_ins: bool, frame_eof: bool, mut steps: u64,
+) -> (Option<ParseStep>, bool) {
+    while s.parser.tok.pos < b.len {
+        let (tok_start, foreign) = (s.parser.tok.pos, parser_in_foreign(s.parser))
+        let .Ready(tok) = next_token_stream(mut s.parser.tok, input, b, foreign, frame_eof) else { return (.None, true) }
+        if !is_ins && s.parser.tok.pos > tok_start {
+            s.parser.source_line += count_newlines_simd_range(b, tok_start, s.parser.tok.pos)
+        }
+        let done = parser_ingest_token(mut s.parser, move tok, foreign)
+        if s.take_yield_step() is .Some(step) { return (.Some(step), false) }
+        if done { s.finished = true; return (.Some(.Done), false) }
+        steps += 1
+        if s.max_steps > 0 && steps >= s.max_steps { return (.Some(.StepBudgetReached), false) }
+    }
+    (.None, false)
+}
+priv fn ParseSession.step_inner(mut s: ParseSession, inserted_only: bool) -> ParseStep {
+    if s.aborted { return .Aborted }
+    if s.finished { return .Done }
+    if s.paused { return .NeedMoreInput }
+    if s.awaiting_element is .Some(req) { return .NeedElement(req.clone()) }
+    if s.resume_pending_work() is .Some(step) { return step }
+    let steps: u64 = 0
+    while true {
+        let top_idx = s.frames.len() - 1
+        let is_ins = s.frames[top_idx].is_inserted
+        if inserted_only && !is_ins { return .NeedMoreInput }
+        let frame_eof = !is_ins && s.frames[top_idx].eof
+        if s.frames[top_idx].is_empty_remaining() {
+            if s.step_empty_frame(top_idx, is_ins, inserted_only, frame_eof) is .Some(step) { return step }
+            continue
+        }
+        s.frames[top_idx].ensure_text()
+        let input = std.mem.replace(mut s.frames[top_idx].text_cache, "")
+        let b: [u8] = input
+        s.parser.tok.pos = s.frames[top_idx].cursor
+        s.parser.in_inserted_input = is_ins
+        let (step_out, hit_need_more) = s.step_frame_tokens(input, b, is_ins, frame_eof, mut steps)
+        s.frames[top_idx].cursor = s.parser.tok.pos
+        s.parser.tok.pos = 0
+        s.frames[top_idx].text_cache = move input
+        s.frames[top_idx].maybe_compact()
+        if step_out is .Some(ret) { return ret }
+        if hit_need_more {
+            if is_ins && !inserted_only && s.active_scripts.is_empty() { s.pop_and_merge_top_frame(); continue }
+            return .NeedMoreInput
+        }
+    }
+    .Done
+}
+priv fn ParseSession.step_with_arena(mut s: ParseSession, mut dom: Arena, inserted_only: bool) -> ParseStep {
+    s.parser.arena = std.mem.replace(mut dom, Arena { nodes: [] })
+    let res = s.step_inner(inserted_only)
+    dom = std.mem.replace(mut s.parser.arena, Arena { nodes: [] })
+    res
+}
+pub fn ParseSession.step(mut s: ParseSession, mut dom: Arena) -> ParseStep { s.step_with_arena(mut dom, false) }
+pub fn ParseSession.step_inserted(mut s: ParseSession, mut dom: Arena) -> ParseStep { s.step_with_arena(mut dom, true) }

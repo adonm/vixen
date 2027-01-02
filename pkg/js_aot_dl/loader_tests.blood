@@ -1,0 +1,101 @@
+namespace js_aot_dl
+
+priv fn assert_open_failed(target: str) needs { Tier2Loader } {
+    match try load_module(target) {
+        .Err(.OpenFailed { path, detail }) => { assert path == target; assert !detail.is_empty() }
+        .Err(.InvalidPath { .. }) => assert false
+        .Ok(m) => { close_module(move m); assert false }
+    }
+}
+
+test "load_module rejects paths containing NUL bytes with LoadError.InvalidPath" {
+    provide { Tier2Loader } {
+        let bad_path = "bad\0path.so"
+        match try load_module(bad_path) {
+            .Err(.InvalidPath { path }) => assert path == bad_path
+            .Err(.OpenFailed { .. }) => assert false
+            .Ok(m) => { close_module(move m); assert false }
+        }
+    }
+}
+
+test "load_module returns LoadError.OpenFailed for missing or invalid .so files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Tier2Loader } {
+        let td = std.r#test.TempDir.with_prefix("js-aot-dl-test-") catch { std.sys.IoError { .. } => { assert false; return } }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td)
+        assert_open_failed(std.path.join(dir, "does_not_exist.so"))
+        let invalid = std.path.join(dir, "not_a_cdylib.so")
+        let bogus: [u8] = "not-an-elf-binary"
+        std.sys.Fs.write_atomic(invalid, bogus) catch { std.sys.IoError { .. } => { assert false; return } }
+        assert_open_failed(invalid)
+    }
+}
+
+test "written mask helpers require ceil(n/64) words for regs and slots" {
+    assert written_mask_words(0u64) == 0u64 && written_mask_words(1u64) == 1u64
+    assert written_mask_words(64u64) == 1u64 && written_mask_words(65u64) == 2u64 && written_mask_words(128u64) == 2u64
+    let empty: Vec<u64> = []
+    let one: Vec<u64> = [0u64]
+    let two: Vec<u64> = [0u64, 0u64]
+    assert written_masks_valid(0u64, 0u64, empty, empty)
+    assert written_masks_valid(64u64, 65u64, one, two)
+    assert !written_masks_valid(64u64, 65u64, empty, two)
+    assert !written_masks_valid(64u64, 65u64, two, one)
+}
+
+test "outcome_from_rc decodes returned values, deopt PCs, and trap codes" {
+    let ret_out: Vec<u64> = [0xFFF9_0000_0000_002Au64, 0u64]
+    assert outcome_from_rc(0i64, ret_out) == (.Returned { value: 0xFFF9_0000_0000_002Au64 })
+    let deopt_out: Vec<u64> = [0u64, 0u64]
+    assert outcome_from_rc(-1i64, deopt_out) == (.Deopt { pc: 0u32 })
+    assert outcome_from_rc(-78i64, deopt_out) == (.Deopt { pc: 77u32 })
+    assert outcome_from_rc(0i64 - (MAX_DEOPT_PC.to_i64() + 1i64), deopt_out) == (.Deopt { pc: MAX_DEOPT_PC })
+    assert outcome_from_rc(0i64 - (MAX_DEOPT_PC.to_i64() + 2i64), deopt_out) == (.InvalidStatus(-1073741825i32))
+    assert outcome_from_rc(1i64, deopt_out) == (.InvalidStatus(1i32))
+    let trap_out: Vec<u64> = [0u64, 7u64]
+    assert outcome_from_rc(0i64, trap_out) == (.Trapped { trap_code: 7u32 })
+}
+
+priv fn pbt_outcome_status_ok(mut t: std.Tape, mutant: bool) -> bool {
+    let out: Vec<u64> = [0u64, 0u64]
+    let rc: i64 = match t.pick(4u64) {
+        0u64 => 0i64,
+        1u64 => -1i64 - t.pick(100u64).to_i64(),
+        2u64 => 1i64 + t.pick(100u64).to_i64(),
+        _ => 0i64 - (MAX_DEOPT_PC.to_i64() + 2i64 + t.pick(10u64).to_i64()),
+    }
+    let got = outcome_from_rc(rc, out)
+    let expected: ExecOutcome = if rc == 0i64 { .Returned { value: 0u64 } }
+        else if rc < 0i64 {
+            let raw = (0i64 - rc) - 1i64
+            if raw >= 0i64 && raw <= MAX_DEOPT_PC.to_i64() { .Deopt { pc: raw.to_u32() } }
+            else { .InvalidStatus(rc.to_i32()) }
+        } else { .InvalidStatus(rc.to_i32()) }
+    let effective = if mutant && got is .InvalidStatus(_) { ExecOutcome.Deopt { pc: 0u32 } } else { got }
+    effective == expected
+}
+
+@tag("pbt")
+test "verify P0 seed: unknown FFI statuses decode explicitly rather than Deopt{pc:0} (ReachTracker)" (seed: u64) {
+    verify.property(verify.TrialOptions { name: "dl_outcome_status_decode", seed: seed ^ 0xD106_0001u64, trials: 80u64, shrink_replays: 16u64 }) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "unknown_status_is_typed")
+        let ok = pbt_outcome_status_ok(mut t, false)
+        let _ = rt.always("unknown_status_is_typed", ok)
+        if !ok { return false }
+        rt.assert_all()
+        true
+    }
+}
+
+test "verify P0 mutation gate: verify.breaks catches silent Deopt{pc:0} fallback for unknown FFI status" {
+    let sound = verify.check(verify.TrialOptions { name: "dl_outcome_sound", seed: 0xD106_0002u64, trials: 16u64, shrink_replays: 8u64 }) { mut t =>
+        pbt_outcome_status_ok(mut t, false)
+    }
+    assert verify.breaks("dl_outcome_sound", sound, .{}) is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Sampled, .. }
+    let mutant = verify.check(verify.TrialOptions { name: "dl_outcome_mutant", seed: 0xD106_0003u64, trials: 16u64, shrink_replays: 8u64 }) { mut t =>
+        pbt_outcome_status_ok(mut t, true)
+    }
+    verify.breaks("dl_outcome_silent_deopt_fallback", mutant, .{}).assert_caught()
+}

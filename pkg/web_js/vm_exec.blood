@@ -1,0 +1,1341 @@
+namespace web_js
+
+priv struct StackExec {
+    handlers: Vec<TryHandler>, frames: Vec<CallFrame>, stack: Vec<Value>,
+    cid: u64, bp: u64, cur_env: EnvId, fn_env: EnvId, result_slot: Value, pc: u64,
+}
+
+@inline(always) priv fn fast_to_u32(n: f64) -> u32 { std.i32.cast_unsigned(nan_f64_to_i32(n)) }
+
+@inline(always)
+priv fn fast_is_truthy(v: Value, heap: Heap) -> bool {
+    match v {
+        .Bool(b) => b
+        .Number(n) => n != 0.0 && !std.f64.is_nan(n)
+        .Undefined | .Null | .Uninitialized => false
+        .Function(_) => !v.is_html_dda(heap)
+        .Object(_) | .Array(_) | .RegExp(_) | .Promise(_) | .Map(_) | .Set(_) | .Symbol(_) | .Proxy(_) => true
+        _ => v.is_truthy(heap)
+    }
+}
+
+@cold
+priv fn unwind_to_try_handler(mut vm: Vm, mut st: StackExec, h: TryHandler, thrown: Value) {
+    let has_realms = !vm.realm_by_env.is_empty()
+    while st.frames.len() > h.frame_depth {
+        if st.frames.try_pop() is .Some(fr) {
+            let _ = vm.trace_frames.try_pop()
+            st.cid = fr.cid; st.bp = fr.bp; st.fn_env = fr.fn_env; st.result_slot = fr.result_slot
+            vm.call_depth -= 1
+            if has_realms { vm.current_realm_global = fr.prev_realm }
+        }
+    }
+    st.stack.truncate(h.stack_len)
+    if vm.spread_buf.len() > h.spread_depth { vm.spread_buf.truncate(h.spread_depth) }
+    st.cur_env = h.env
+    st.stack.push(thrown)
+    st.pc = h.catch_pc.to_u64()
+}
+
+@cold
+priv fn handle_js_throw(mut vm: Vm, thrown: Value, mut st: StackExec) fails { ExecError } {
+    ensure_error_stack_captured(mut vm, thrown)
+    if st.handlers.try_pop() is .Some(h) { unwind_to_try_handler(mut vm, mut st, h, thrown); return }
+    fail ExecError.JsThrow(thrown)
+}
+
+@cold
+priv fn handle_exec_err(mut vm: Vm, err: ExecError, mut st: StackExec) fails { ExecError } {
+    match err {
+        .JsThrow(thrown) => handle_js_throw(mut vm, thrown, mut st)?
+        .VmError(e) => fail ExecError.VmError(e.clone())
+    }
+}
+
+@cold
+priv fn throw_named_error(mut vm: Vm, kind: str, msg: str, mut st: StackExec) fails { ExecError } {
+    let thrown = new_js_error(mut vm.heap, kind, msg)
+    handle_js_throw(mut vm, thrown, mut st)?
+}
+
+@cold
+priv fn slow_binary_push(mut vm: Vm, bop: Op, l: Value, r: Value, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    let bres = try eval_binary_op_vm(mut vm, bop, l, r)
+    match move bres { .Ok(v) => st.stack.push(v), .Err(err) => handle_exec_err(mut vm, err, mut st)? }
+}
+
+@cold
+priv fn slow_exec_fallible_push(mut vm: Vm, op: Op, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    let res = try exec_fallible_op(mut vm, st.cid, op, st.cur_env, st.fn_env, mut st.stack)
+    match move res { .Ok(.Some(v)) => st.stack.push(v), .Ok(.None) => {}, .Err(err) => handle_exec_err(mut vm, err, mut st)? }
+}
+
+@cold
+priv fn ic_record_own_prop(mut ic: IcEntry, shape: u32, slot: u32) {
+    if shape == DICT_SHAPE.raw { return }
+    if ic.kind != IC_KIND_OWN_PROP { ic.kind = IC_KIND_OWN_PROP; ic.count = 1u8; ic.shape0 = shape; ic.slot0 = slot; ic.target0 = shape; return }
+    if ic.shape0 == shape { ic.slot0 = slot; ic.target0 = shape; return }
+    if ic.count > 1u8 && ic.shape1 == shape { ic.slot1 = slot; ic.target1 = shape; return }
+    if ic.count > 2u8 && ic.shape2 == shape { ic.slot2 = slot; ic.target2 = shape; return }
+    if ic.count > 3u8 && ic.shape3 == shape { ic.slot3 = slot; ic.target3 = shape; return }
+    if ic.count == 1u8 { ic.shape1 = shape; ic.slot1 = slot; ic.target1 = shape; ic.count = 2u8 }
+    else if ic.count == 2u8 { ic.shape2 = shape; ic.slot2 = slot; ic.target2 = shape; ic.count = 3u8 }
+    else if ic.count == 3u8 { ic.shape3 = shape; ic.slot3 = slot; ic.target3 = shape; ic.count = 4u8 }
+    else { ic.shape0 = shape; ic.slot0 = slot; ic.target0 = shape }
+}
+
+@inline(always)
+priv fn ic_lookup_proto_prop(ic: IcEntry, shape: u32, proto_raw: u32, cur_epoch: u32) -> Option<(u32, u32)> {
+    if ic.kind != IC_KIND_PROTO_PROP || ic.epoch != cur_epoch { return .None }
+    if ic.shape0 == shape && ic.proto0 == proto_raw { return .Some((ic.target0, ic.slot0)) }
+    if ic.count > 1u8 {
+        if ic.shape1 == shape && ic.proto1 == proto_raw { return .Some((ic.target1, ic.slot1)) }
+        if ic.count > 2u8 {
+            if ic.shape2 == shape && ic.proto2 == proto_raw { return .Some((ic.target2, ic.slot2)) }
+            if ic.count > 3u8 && ic.shape3 == shape && ic.proto3 == proto_raw { return .Some((ic.target3, ic.slot3)) }
+        }
+    }
+    .None
+}
+
+@cold
+priv fn ic_record_proto_prop(mut ic: IcEntry, shape: u32, proto_raw: u32, holder_raw: u32, holder_slot: u32, cur_epoch: u32) {
+    if shape == DICT_SHAPE.raw { return }
+    if ic.kind != IC_KIND_PROTO_PROP || ic.epoch != cur_epoch {
+        ic.kind = IC_KIND_PROTO_PROP; ic.count = 1u8; ic.epoch = cur_epoch
+        ic.shape0 = shape; ic.proto0 = proto_raw; ic.target0 = holder_raw; ic.slot0 = holder_slot; return
+    }
+    if ic.shape0 == shape && ic.proto0 == proto_raw { ic.target0 = holder_raw; ic.slot0 = holder_slot; return }
+    if ic.count > 1u8 && ic.shape1 == shape && ic.proto1 == proto_raw { ic.target1 = holder_raw; ic.slot1 = holder_slot; return }
+    if ic.count > 2u8 && ic.shape2 == shape && ic.proto2 == proto_raw { ic.target2 = holder_raw; ic.slot2 = holder_slot; return }
+    if ic.count > 3u8 && ic.shape3 == shape && ic.proto3 == proto_raw { ic.target3 = holder_raw; ic.slot3 = holder_slot; return }
+    if ic.count == 1u8 { ic.shape1 = shape; ic.proto1 = proto_raw; ic.target1 = holder_raw; ic.slot1 = holder_slot; ic.count = 2u8 }
+    else if ic.count == 2u8 { ic.shape2 = shape; ic.proto2 = proto_raw; ic.target2 = holder_raw; ic.slot2 = holder_slot; ic.count = 3u8 }
+    else if ic.count == 3u8 { ic.shape3 = shape; ic.proto3 = proto_raw; ic.target3 = holder_raw; ic.slot3 = holder_slot; ic.count = 4u8 }
+    else { ic.shape0 = shape; ic.proto0 = proto_raw; ic.target0 = holder_raw; ic.slot0 = holder_slot }
+}
+
+priv fn compute_fast_this(mut vm: Vm, fid: FnId, cid: u64, receiver: Value) -> Value {
+    if vm.chunks[cid].is_strict || receiver is .Uninitialized || is_js_object_like(receiver) { return receiver }
+    let r_glob = fn_realm_global(vm, fid)
+    match receiver { .Undefined | .Null => .Object(r_glob ?? vm.global_obj), _ => box_primitive_object_in_realm(mut vm, receiver, r_glob) }
+}
+
+@inline(always)
+priv fn pad_stack_undef(mut stack: Vec<Value>, target_len: u64) {
+    if stack.len() < target_len { stack.reserve(target_len - stack.len()); while stack.len() < target_len { stack.push(.Undefined) } }
+}
+
+priv fn recycle_vm_stack(mut vm: Vm, move stack: Vec<Value>) { if vm.stack_pool.len() < 16 { stack.clear(); vm.stack_pool.push(move stack) } }
+priv fn recycle_vm_frames(mut vm: Vm, move frames: Vec<CallFrame>) { if vm.frame_pool.len() < 16 { frames.clear(); vm.frame_pool.push(move frames) } }
+
+@inline(always)
+priv fn pop_call_frame_return(mut vm: Vm, ret_val: Value, mut st: StackExec) -> bool {
+    let .Some(fr) = st.frames.try_pop() else { return false }
+    let _ = vm.trace_frames.try_pop()
+    vm.call_depth -= 1
+    if !vm.realm_by_env.is_empty() { vm.current_realm_global = fr.prev_realm }
+    st.cid = fr.cid; st.pc = fr.pc; st.bp = fr.bp
+    st.cur_env = fr.cur_env; st.fn_env = fr.fn_env; st.result_slot = fr.result_slot
+    if st.stack.len() > fr.stack_base { st.stack[fr.stack_base] = ret_val; st.stack.truncate(fr.stack_base + 1) }
+    else { st.stack.truncate(fr.stack_base); st.stack.push(ret_val) }
+    true
+}
+
+@inline(always)
+priv fn is_dense_plain_array(vm: Vm, aidx: u64) -> bool {
+    !vm.has_exotic_arrays && !vm.heap.array_proto_has_indices && aidx < vm.heap.arrays.len()
+        && vm.heap.arrays[aidx].alive && !vm.heap.arrays[aidx].proto_is_null
+        && vm.heap.arrays[aidx].extra_props.is_none() && vm.heap.arrays[aidx].custom_proto.is_none()
+        && vm.heap.arrays[aidx].proto_proxy.is_none() && vm.heap.arrays[aidx].proto_val.is_none()
+        && vm.heap.arrays[aidx].virtual_len.is_none() && vm.heap.arrays[aidx].sparse.is_none()
+}
+
+@inline(always)
+priv fn try_ic_define_own_prop(mut vm: Vm, cid: u64, op_pc: u64, oidx: u64, obj_shape: u32, val: Value) -> bool {
+    if op_pc < vm.chunks[cid].ic_slots.len() && vm.chunks[cid].ic_slots[op_pc] != IC_NONE_SLOT {
+        let ic_u = vm.chunks[cid].ic_slots[op_pc].to_u64()
+        if vm.chunks[cid].ics[ic_u].shape0 == obj_shape {
+            let target_shape = vm.chunks[cid].ics[ic_u].target0
+            let slot = vm.chunks[cid].ics[ic_u].slot0.to_u64()
+            if target_shape == obj_shape {
+                let nval = val.to_nan(); vm.heap.write_barrier_obj_nan(oidx, nval); vm.heap.obj_set_slot_nan(oidx, slot, nval)
+                vm.ic_hits += 1; return true
+            } else if target_shape != IC_UNINIT {
+                let nval = val.to_nan(); vm.heap.write_barrier_obj_nan(oidx, nval)
+                vm.heap.objects[oidx].shape = ShapeId { raw: target_shape }; let _ = vm.heap.obj_push_slot_nan(oidx, nval)
+                vm.ic_hits += 1; return true
+            }
+        }
+    }
+    false
+}
+
+priv fn resolve_mutable_var_slot(vm: Vm, cid: u64, ni: u32, cur_env: EnvId) -> Option<(u64, u64)> {
+    let name: view str = vm.chunks[cid].names[ni.to_u64()]
+    let walk: Option<EnvId> = .Some(cur_env)
+    while walk is .Some(eid) {
+        let eidx = eid.raw.to_u64()
+        if eidx >= vm.heap.envs.len() || !vm.heap.envs[eidx].alive || vm.heap.env_has_with(eidx) { break }
+        if vm.heap.envs[eidx].bindings.index_of_str_opt(name) is .Some(eslot) {
+            let existing = vm.heap.envs[eidx].bindings.values_view()[eslot]
+            let ok_mut = !existing.is_uninit() && vm.heap.env_is_mutable_binding(eid, name)
+                && (eid != vm.global_env || match vm.heap.get_prop_meta(vm.global_obj, name) { .Some(gm) => gm.writable && !gm.is_accessor, .None => true })
+            return if ok_mut { .Some((eidx, eslot)) } else { .None }
+        }
+        walk = vm.heap.envs[eidx].parent
+    }
+    .None
+}
+
+priv fn resolve_mutable_var_slot_ic(mut vm: Vm, cid: u64, op_pc: u64, ni: u32, cur_env: EnvId) -> Option<(u64, u64)> {
+    let ic_u = vm.chunks[cid].ic_slots[op_pc].to_u64()
+    if vm.chunks[cid].ics[ic_u].target0 == cur_env.raw && vm.chunks[cid].ics[ic_u].epoch == vm.heap.env_epoch {
+        return .Some((vm.chunks[cid].ics[ic_u].shape0.to_u64(), vm.chunks[cid].ics[ic_u].slot0.to_u64()))
+    }
+    let .Some((eidx, eslot)) = resolve_mutable_var_slot(vm, cid, ni, cur_env) else { return .None }
+    vm.chunks[cid].ics[ic_u].shape0 = eidx.to_u32(); vm.chunks[cid].ics[ic_u].slot0 = eslot.to_u32()
+    vm.chunks[cid].ics[ic_u].target0 = cur_env.raw; vm.chunks[cid].ics[ic_u].epoch = vm.heap.env_epoch
+    .Some((eidx, eslot))
+}
+
+priv fn proto_method_is_native(vm: Vm, proto: ObjId, name: str, nat_id: u32) -> bool {
+    let .Some(.Function(fid)) = vm.heap.get_own_prop(proto, name) else { return false }
+    let fidx = fid.raw.to_u64()
+    !(vm.heap.get_prop_meta(proto, name) is .Some(m) && m.is_accessor)
+        && fidx < vm.heap.functions.len() && vm.heap.functions[fidx].legacy_native_id() == nat_id
+}
+
+priv fn try_exec_update_var_fast(mut vm: Vm, cid: u64, op_pc: u64, ni: u32, cur_env: EnvId, is_inc: bool, is_prefix: bool, push_res: bool, mut stack: Vec<Value>) -> bool {
+    let .Some((owner_idx, slot)) = resolve_mutable_var_slot_ic(mut vm, cid, op_pc, ni, cur_env) else { return false }
+    let vals = vm.heap.envs[owner_idx].bindings.values_view_mut()
+    if !vals[slot].is_number() { return false }
+    let n = vals[slot].as_num_f64(); let next = if is_inc { n + 1.0 } else { n - 1.0 }
+    vals[slot] = NanVal.from_f64(next)
+    if push_res { stack.push(.Number(if is_prefix { next } else { n })) }
+    true
+}
+
+@inline(always)
+priv fn try_ic_lookup_proto_prop_val(mut vm: Vm, cid: u64, ic_u: u64, oidx: u64, obj_shape: u32) -> Option<Value> {
+    if vm.chunks[cid].ics[ic_u].kind != IC_KIND_PROTO_PROP { return .None }
+    let .Some(poid) = vm.heap.objects[oidx].proto else { return .None }
+    let .Some((h_raw, h_slot)) = ic_lookup_proto_prop(vm.chunks[cid].ics[ic_u], obj_shape, poid.raw, vm.heap.proto_epoch) else { return .None }
+    let hidx = h_raw.to_u64(); let hsu = h_slot.to_u64()
+    if hidx < vm.heap.objects.len() && vm.heap.objects[hidx].alive && hsu < vm.heap.obj_slot_len(hidx) {
+        vm.ic_hits += 1; return .Some(vm.heap.obj_slot_nan(hidx, hsu).to_value())
+    }
+    .None
+}
+
+priv fn lookup_call_method_obj_ic(mut vm: Vm, cid: u64, op_pc: u64, ni: u32, oid: ObjId, oidx: u64) -> Option<Value> {
+    let obj_shape = vm.heap.objects[oidx].shape.raw
+    let ic_slot_id = vm.chunks[cid].ic_slots[op_pc]
+    if ic_slot_id != IC_NONE_SLOT {
+        let ic_u = ic_slot_id.to_u64()
+        if vm.chunks[cid].ics[ic_u].match_own_shape(obj_shape) is .Some(slot) {
+            let su = slot.to_u64()
+            if su < vm.heap.obj_slot_len(oidx) { vm.ic_hits += 1; return .Some(vm.heap.obj_slot_nan(oidx, su).to_value()) }
+        } else if try_ic_lookup_proto_prop_val(mut vm, cid, ic_u, oidx, obj_shape) is .Some(pv) { return .Some(pv) }
+    }
+    let mname: view str = vm.chunks[cid].names[ni.to_u64()]
+    if mname.starts_with("\0priv:") { return .None }
+    let matom = vm.chunks[cid].name_atoms[ni.to_u64()]
+    if obj_shape == DICT_SHAPE.raw {
+        return match vm.heap.get_own_prop_atom_nan(oid, matom) { .Some(dv) => .Some(dv.to_value()), .None => .None }
+    }
+    if vm.heap.shape_slot_atom(ShapeId { raw: obj_shape }, matom) is .Some(slot) {
+        let su = slot.to_u64()
+        if su < vm.heap.obj_slot_len(oidx) {
+            if ic_slot_id != IC_NONE_SLOT { ic_record_own_prop(mut vm.chunks[cid].ics[ic_slot_id.to_u64()], obj_shape, slot) }
+            vm.ic_misses += 1; return .Some(vm.heap.obj_slot_nan(oidx, su).to_value())
+        }
+    } else if vm.heap.objects[oidx].proto is .Some(poid) && vm.heap.get_proto_prop_atom_ic(oid, matom) is .Some((h_oid, h_slot, pv)) {
+        if ic_slot_id != IC_NONE_SLOT { ic_record_proto_prop(mut vm.chunks[cid].ics[ic_slot_id.to_u64()], obj_shape, poid.raw, h_oid.raw, h_slot, vm.heap.proto_epoch) }
+        vm.ic_misses += 1; return .Some(pv)
+    }
+    .None
+}
+
+priv fn str_is_ascii_bytes(s: str) -> bool { for bi in 0..s.len() { if s.byte(bi) >= 0x80u8 { return false } }; true }
+
+priv fn record_native_call_ic(mut vm: Vm, cid: u64, ic_u: u64, proto_raw: u32, nat_id: u32) {
+    vm.chunks[cid].ics[ic_u].kind = IC_KIND_NATIVE_CALL; vm.chunks[cid].ics[ic_u].shape0 = proto_raw
+    vm.chunks[cid].ics[ic_u].slot0 = nat_id; vm.chunks[cid].ics[ic_u].epoch = vm.heap.proto_epoch
+}
+
+priv fn try_exec_call_method_array_push(mut vm: Vm, cid: u64, op_pc: u64, ni: u32, aidx: u64, arg0: Value) -> Option<Value> {
+    if !is_dense_plain_array(vm, aidx) { return .None }
+    let ic_u = vm.chunks[cid].ic_slots[op_pc].to_u64()
+    let ic_hit = vm.chunks[cid].ics[ic_u].kind == IC_KIND_NATIVE_CALL && vm.chunks[cid].ics[ic_u].shape0 == vm.array_proto.raw
+        && vm.chunks[cid].ics[ic_u].slot0 == NAT_ARRAY_PUSH && vm.chunks[cid].ics[ic_u].epoch == vm.heap.proto_epoch
+    if !ic_hit {
+        if vm.chunks[cid].names[ni.to_u64()] != "push" || !proto_method_is_native(vm, vm.array_proto, "push", NAT_ARRAY_PUSH) { return .None }
+        record_native_call_ic(mut vm, cid, ic_u, vm.array_proto.raw, NAT_ARRAY_PUSH)
+    }
+    let arg_n = arg0.to_nan(); vm.heap.write_barrier_arr_nan(aidx, arg_n); vm.heap.arrays[aidx].items.push(arg_n)
+    .Some(.Number(vm.heap.arrays[aidx].items.len().to_f64()))
+}
+
+priv fn try_exec_regexp_test_cached(mut vm: Vm, rid: RegExpId, ridx: u64, sid: StrId, sidx: u64, is_ascii: bool) -> Option<bool> {
+    if is_ascii && vm.heap.regexps[ridx].ascii_fast.is_some() {
+        let hit = exec_cached_ascii_re_test(mut vm, rid, sidx)
+        if hit && vm.heap.regexps[ridx].custom_proto.is_none() { vm.heap.legacy_re_pending = .Some((rid, sid)) }
+        return .Some(hit)
+    }
+    if !(is_ascii || vm.heap.regexps[ridx].options.unicode || vm.heap.regexps[ridx].options.unicode_sets || !str_has_non_bmp(vm.heap.strings[sidx])) { return .None }
+    let .Some(midx) = vm.heap.regexps[ridx].matcher_idx else { return .None }
+    let .Some(m) = vm.heap.re_matchers[midx.to_u64()] else { return .None }
+    let hit = m.is_match_bytes_at(vm.heap.strings[sidx], 0)
+    if hit && vm.heap.regexps[ridx].custom_proto.is_none() { vm.heap.legacy_re_pending = .Some((rid, sid)) }
+    .Some(hit)
+}
+
+priv fn try_exec_call_method_regexp_fast(mut vm: Vm, cid: u64, op_pc: u64, ni: u32, rid: RegExpId, sid: StrId) -> Option<Value> {
+    vm.heap.ensure_flat_str(sid)
+    let ridx = rid.raw.to_u64(); let sidx = sid.raw.to_u64()
+    if ridx >= vm.heap.regexps.len() || !vm.heap.regexps[ridx].alive || vm.heap.regexps[ridx].extra_props.is_some()
+        || vm.heap.regexps[ridx].fast_kind != 0u8 || vm.heap.regexps[ridx].use_bt
+        || vm.heap.regexps[ridx].options.global || vm.heap.regexps[ridx].options.sticky || sidx >= vm.heap.strings.len()
+    { return .None }
+    let ic_u = vm.chunks[cid].ic_slots[op_pc].to_u64()
+    let cached_nid: u32 = if vm.chunks[cid].ics[ic_u].kind == IC_KIND_NATIVE_CALL
+        && vm.chunks[cid].ics[ic_u].shape0 == vm.regexp_proto.raw && vm.chunks[cid].ics[ic_u].epoch == vm.heap.proto_epoch
+    { vm.chunks[cid].ics[ic_u].slot0 } else { 0u32 }
+    if cached_nid == NAT_REGEXP_EXEC || (cached_nid == 0u32 && vm.chunks[cid].names[ni.to_u64()] == "exec" && proto_method_is_native(vm, vm.regexp_proto, "exec", NAT_REGEXP_EXEC)) {
+        if vm.heap.regexps[ridx].options.has_indices || vm.heap.regexps[ridx].custom_proto.is_some()
+            || vm.heap.regexps[ridx].last_index_is_custom || vm.heap.regexps[ridx].has_named_groups
+            || !str_is_ascii_bytes(vm.heap.strings[sidx])
+        { return .None }
+        if cached_nid == 0u32 { record_native_call_ic(mut vm, cid, ic_u, vm.regexp_proto.raw, NAT_REGEXP_EXEC) }
+        return exec_fast_ascii_regexp_match(mut vm, rid, sid, vm.heap.strings[sidx].len())
+    }
+    if !(cached_nid == NAT_REGEXP_TEST || (cached_nid == 0u32 && vm.chunks[cid].names[ni.to_u64()] == "test" && proto_method_is_native(vm, vm.regexp_proto, "test", NAT_REGEXP_TEST))) { return .None }
+    let .Some(hit) = try_exec_regexp_test_cached(mut vm, rid, ridx, sid, sidx, str_is_ascii_bytes(vm.heap.strings[sidx])) else { return .None }
+    if cached_nid == 0u32 { record_native_call_ic(mut vm, cid, ic_u, vm.regexp_proto.raw, NAT_REGEXP_TEST) }
+    .Some(.Bool(hit))
+}
+
+priv fn try_exec_call_method_str_fast(mut vm: Vm, cid: u64, op_pc: u64, ni: u32, sid: StrId, argc_u: u64, recv_pos: u64, stack: Vec<Value>) -> Option<Value> {
+    let ic_slot_id = vm.chunks[cid].ic_slots[op_pc]
+    let str_nid: u32 = 0u32
+    if ic_slot_id != IC_NONE_SLOT {
+        let ic_u = ic_slot_id.to_u64()
+        if vm.chunks[cid].ics[ic_u].kind == IC_KIND_NATIVE_CALL && vm.chunks[cid].ics[ic_u].shape0 == vm.string_proto.raw && vm.chunks[cid].ics[ic_u].epoch == vm.heap.proto_epoch {
+            str_nid = vm.chunks[cid].ics[ic_u].slot0
+        } else {
+            let mname: view str = vm.chunks[cid].names[ni.to_u64()]
+            if vm.heap.get_own_prop(vm.string_proto, mname) is .Some(.Function(sfid)) {
+                let sfidx = sfid.raw.to_u64()
+                if !(vm.heap.get_prop_meta(vm.string_proto, mname) is .Some(m) && m.is_accessor) && sfidx < vm.heap.functions.len() {
+                    let cand = vm.heap.functions[sfidx].legacy_native_id()
+                    if is_fast_str_native_id(cand) { record_native_call_ic(mut vm, cid, ic_u, vm.string_proto.raw, cand); str_nid = cand }
+                }
+            }
+        }
+    }
+    if str_nid == 0u32 { return .None }
+    let arg_buf: [NanVal; 2] = [if argc_u >= 1 { stack[recv_pos + 1].to_nan() } else { NAN_UNDEF }, if argc_u >= 2 { stack[recv_pos + 2].to_nan() } else { NAN_UNDEF }]
+    let .Some(rv) = try_exec_str_native_fast_nan(mut vm.heap, str_nid, NanVal.from_str(sid), arg_buf, 0u64, argc_u.to_u8()) else { return .None }
+    vm.ic_hits += 1
+    .Some(rv.to_value())
+}
+
+@cold
+priv fn exec_define_var(mut vm: Vm, cid: u64, ni: u32, fn_env: EnvId, val: Value) -> () needs { HostBridge } fails { ExecError } {
+    let name = vm.chunks[cid].names[ni.to_u64()].clone()
+    if vm.realm_by_env.lookup(fn_env.raw) is .Some(global) { define_isolated_global_var(mut vm, cid, global, name, .Some(val))?; return }
+    let is_eval_chunk = vm.chunks[cid].is_eval
+    if fn_env == vm.global_env {
+        if vm.heap.get_prop_meta(vm.global_obj, name) is .Some(gm) {
+            if !gm.configurable {
+                if val is .Function(_) && (!gm.writable || !gm.enumerable || gm.is_accessor) { fail realm_type_err(mut vm, "Cannot redefine property: $name") }
+            } else if val is .Function(_) { vm.heap.set_prop_meta(vm.global_obj, name, PropMeta { writable: true, enumerable: true, configurable: is_eval_chunk }) }
+        } else { vm.heap.set_prop_meta(vm.global_obj, name, PropMeta { writable: true, enumerable: true, configurable: is_eval_chunk }) }
+    } else if is_eval_chunk {
+        let fidx = fn_env.raw.to_u64()
+        if fidx < vm.heap.envs.len() && vm.heap.envs[fidx].alive && !vm.heap.envs[fidx].bindings.contains(name) { vm.heap.env_mark_configurable(fn_env, name) }
+    }
+    vm.heap.env_define(fn_env, name, val)
+}
+
+@cold
+priv fn exec_define_var_if_absent(mut vm: Vm, cid: u64, ni: u32, fn_env: EnvId) -> () needs { HostBridge } fails { ExecError } {
+    let name = vm.chunks[cid].names[ni.to_u64()].clone()
+    if vm.realm_by_env.lookup(fn_env.raw) is .Some(global) { define_isolated_global_var(mut vm, cid, global, name, .None)?; return }
+    let fidx = fn_env.raw.to_u64()
+    if fidx >= vm.heap.envs.len() || !vm.heap.envs[fidx].alive || vm.heap.envs[fidx].bindings.contains(name) { return }
+    if fn_env == vm.global_env && global_obj_has_own(vm, name) { return }
+    let init_val: Value = if vm.heap.envs[fidx].parent is .Some(peid) {
+        let pidx = peid.raw.to_u64()
+        if pidx < vm.heap.envs.len() && vm.heap.envs[pidx].is_param_scope && vm.heap.envs[pidx].bindings.lookup(name) is .Some(nv) { nv.to_value() } else { .Undefined }
+    } else { .Undefined }
+    if vm.chunks[cid].is_eval && fn_env != vm.global_env { vm.heap.env_mark_configurable(fn_env, name) }
+    vm.heap.env_define(fn_env, name, init_val)
+    if fn_env == vm.global_env && vm.heap.get_prop_meta(vm.global_obj, name).is_none() {
+        vm.heap.set_prop_meta(vm.global_obj, name, PropMeta { writable: true, enumerable: true, configurable: vm.chunks[cid].is_eval })
+    }
+}
+
+@cold
+priv fn exec_set_prop_init_slow(mut vm: Vm, cid: u64, op_pc: u64, cur_env: EnvId, ni: u32, obj: Value, val: Value) -> () needs { HostBridge } fails { ExecError } {
+    let key = resolve_runtime_priv_key(vm, .Some(cur_env), vm.chunks[cid].names[ni.to_u64()].clone())
+    if key.starts_with("\0priv:") || key.starts_with("\0priv_brand:") { define_init_private_prop(mut vm, obj, key, val)?; return }
+    if obj is .Object(oid) {
+        let oidx = oid.raw.to_u64()
+        if oidx >= vm.heap.objects.len() || !vm.heap.objects[oidx].alive { return }
+        if key == "__proto__" { set_init_proto(mut vm, obj, val); return }
+        if !vm.heap.objects[oidx].extensible || vm.heap.objects[oidx].has_meta { set_prop_init_define_slow(mut vm, obj, key, val)?; return }
+        if val is .Function(mfid) {
+            let i = mfid.raw.to_u64()
+            if i < vm.heap.functions.len() && vm.heap.functions[i].alive { vm.heap.write_barrier_root(.Object(oid)); vm.heap.functions[i].home_obj = .Some(oid) }
+        }
+        let obj_shape = vm.heap.objects[oidx].shape.raw
+        if try_ic_define_own_prop(mut vm, cid, op_pc, oidx, obj_shape, val) { return }
+        let (new_shape, slot) = vm.heap.set_prop_with_slot(oid, key, val)
+        if op_pc < vm.chunks[cid].ic_slots.len() && vm.chunks[cid].ic_slots[op_pc] != IC_NONE_SLOT && obj_shape != DICT_SHAPE.raw && new_shape != DICT_SHAPE {
+            let ic_u = vm.chunks[cid].ic_slots[op_pc].to_u64()
+            vm.chunks[cid].ics[ic_u].shape0 = obj_shape; vm.chunks[cid].ics[ic_u].slot0 = slot; vm.chunks[cid].ics[ic_u].target0 = new_shape.raw
+        }
+        vm.ic_misses += 1
+    } else if obj is .Function(_) || obj is .Proxy(_) { set_prop_init_define_slow(mut vm, obj, key, val)? }
+}
+
+@inline(always)
+priv fn try_load_var_ic(mut vm: Vm, cid: u64, op_pc: u64, ni: u32, cur_env: EnvId) -> Option<Value> {
+    let ic_u = vm.chunks[cid].ic_slots[op_pc].to_u64()
+    if vm.chunks[cid].ics[ic_u].target0 == cur_env.raw && vm.chunks[cid].ics[ic_u].epoch == vm.heap.env_epoch {
+        let v = vm.heap.envs[vm.chunks[cid].ics[ic_u].shape0.to_u64()].bindings.values_view()[vm.chunks[cid].ics[ic_u].slot0.to_u64()]
+        if !v.is_uninit() { return .Some(v.to_value()) }
+    }
+    let name: view str = vm.chunks[cid].names[ni.to_u64()]
+    let walk: Option<EnvId> = .Some(cur_env)
+    while walk is .Some(eid) {
+        let eidx = eid.raw.to_u64()
+        if eidx >= vm.heap.envs.len() || !vm.heap.envs[eidx].alive || vm.heap.env_has_with(eidx) { break }
+        if vm.heap.envs[eidx].bindings.index_of_str_opt(name) is .Some(slot) {
+            let v = vm.heap.envs[eidx].bindings.values_view()[slot]
+            if v.is_uninit() { return .None }
+            vm.chunks[cid].ics[ic_u].shape0 = eid.raw; vm.chunks[cid].ics[ic_u].slot0 = slot.to_u32()
+            vm.chunks[cid].ics[ic_u].target0 = cur_env.raw; vm.chunks[cid].ics[ic_u].epoch = vm.heap.env_epoch
+            return .Some(v.to_value())
+        }
+        walk = vm.heap.envs[eidx].parent
+    }
+    .None
+}
+
+@inline(always)
+priv fn try_store_var_ic(mut vm: Vm, cid: u64, op_pc: u64, ni: u32, cur_env: EnvId, val: Value) -> bool {
+    let .Some((owner_idx, slot)) = resolve_mutable_var_slot_ic(mut vm, cid, op_pc, ni, cur_env) else { return false }
+    let vals = vm.heap.envs[owner_idx].bindings.values_view_mut()
+    if vals[slot].is_uninit() { return false }
+    let nval = val.to_nan(); vals[slot] = nval; vm.heap.write_barrier_env_nan(EnvId { raw: owner_idx.to_u32() }, nval)
+    true
+}
+
+@inline(always)
+priv fn try_get_obj_prop_ic_miss(mut vm: Vm, cid: u64, ni: u32, ic_slot_id: u16, oid: ObjId, oidx: u64, obj_shape: u32) -> Option<Value> {
+    let patom = vm.chunks[cid].name_atoms[ni.to_u64()]
+    if obj_shape == DICT_SHAPE.raw {
+        return match vm.heap.get_own_prop_atom_nan(oid, patom) { .Some(dv) => .Some(dv.to_value()), .None => .None }
+    }
+    if vm.heap.shape_slot_atom(ShapeId { raw: obj_shape }, patom) is .Some(slot) {
+        let su = slot.to_u64()
+        if su < vm.heap.obj_slot_len(oidx) {
+            if ic_slot_id != IC_NONE_SLOT { ic_record_own_prop(mut vm.chunks[cid].ics[ic_slot_id.to_u64()], obj_shape, slot) }
+            vm.ic_misses += 1; return .Some(vm.heap.obj_slot_nan(oidx, su).to_value())
+        }
+    }
+    let prop: view str = vm.chunks[cid].names[ni.to_u64()]
+    if prop.starts_with("\0priv:") { return .None }
+    if vm.heap.objects[oidx].proto is .Some(poid) && vm.heap.get_proto_prop_atom_ic(oid, patom) is .Some((h_oid, h_slot, pv)) {
+        if ic_slot_id != IC_NONE_SLOT { ic_record_proto_prop(mut vm.chunks[cid].ics[ic_slot_id.to_u64()], obj_shape, poid.raw, h_oid.raw, h_slot, vm.heap.proto_epoch) }
+        vm.ic_misses += 1; return .Some(pv)
+    }
+    if !vm.heap.proto_chain_has_meta(oid) { vm.ic_misses += 1; return .Some(vm.heap.get_prop(oid, prop)) }
+    .None
+}
+
+@inline(always)
+priv fn try_get_obj_prop_ic(mut vm: Vm, cid: u64, op_pc: u64, ni: u32, obj: Value) -> Option<Value> {
+    if obj is .Str(sid) && vm.chunks[cid].names[ni.to_u64()] == "length" {
+        return match vm.heap.str_ascii_len(sid) { .Some(n) => .Some(.Number(n.to_f64())), .None => .None }
+    }
+    if obj is .Array(aid) && vm.chunks[cid].names[ni.to_u64()] == "length" {
+        let aidx = aid.raw.to_u64()
+        return if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive && vm.heap.arrays[aidx].virtual_len.is_none() {
+            .Some(.Number(vm.heap.arrays[aidx].items.len().to_f64()))
+        } else { .None }
+    }
+    let .Object(oid) = obj else { return .None }
+    let oidx = oid.raw.to_u64()
+    if oidx >= vm.heap.objects.len() || !vm.heap.objects[oidx].alive || vm.heap.objects[oidx].is_exotic || vm.heap.objects[oidx].has_meta { return .None }
+    let obj_shape = vm.heap.objects[oidx].shape.raw
+    let ic_slot_id = vm.chunks[cid].ic_slots[op_pc]
+    if ic_slot_id != IC_NONE_SLOT {
+        let ic_u = ic_slot_id.to_u64()
+        if vm.chunks[cid].ics[ic_u].match_own_shape(obj_shape) is .Some(slot) {
+            vm.ic_hits += 1; return .Some(vm.heap.obj_slot_nan(oidx, slot.to_u64()).to_value())
+        }
+        if try_ic_lookup_proto_prop_val(mut vm, cid, ic_u, oidx, obj_shape) is .Some(pv) { return .Some(pv) }
+    }
+    try_get_obj_prop_ic_miss(mut vm, cid, ni, ic_slot_id, oid, oidx, obj_shape)
+}
+
+priv fn try_set_obj_prop_ic_miss(mut vm: Vm, cid: u64, ni: u32, ic_slot_id: u16, oid: ObjId, oidx: u64, obj_shape: u32, val: Value) -> bool {
+    let patom = vm.chunks[cid].name_atoms[ni.to_u64()]
+    if vm.heap.shape_slot_atom(ShapeId { raw: obj_shape }, patom) is .Some(slot) {
+        let su = slot.to_u64()
+        if su < vm.heap.obj_slot_len(oidx) {
+            let nval = val.to_nan(); vm.heap.write_barrier_obj_nan(oidx, nval); vm.heap.obj_set_slot_nan(oidx, su, nval)
+            if vm.heap.obj_is_proto(oidx) { vm.heap.proto_epoch = vm.heap.proto_epoch.wrapping_add(1u32) }
+            if ic_slot_id != IC_NONE_SLOT { ic_record_own_prop(mut vm.chunks[cid].ics[ic_slot_id.to_u64()], obj_shape, slot) }
+            vm.ic_misses += 1; return true
+        }
+    }
+    let prop: view str = vm.chunks[cid].names[ni.to_u64()]
+    if !prop.starts_with("\0priv:") && vm.heap.objects[oidx].extensible && !vm.heap.proto_chain_prop_blocks_set(oid, prop) {
+        let (new_shape, slot) = vm.heap.set_prop_with_slot(oid, prop.to_owned(), val)
+        if ic_slot_id != IC_NONE_SLOT && obj_shape != DICT_SHAPE.raw && new_shape != DICT_SHAPE {
+            let ic_u = ic_slot_id.to_u64()
+            vm.chunks[cid].ics[ic_u].kind = IC_KIND_SET_TRANS; vm.chunks[cid].ics[ic_u].count = 1u8
+            vm.chunks[cid].ics[ic_u].shape0 = obj_shape; vm.chunks[cid].ics[ic_u].slot0 = slot
+            vm.chunks[cid].ics[ic_u].target0 = new_shape.raw; vm.chunks[cid].ics[ic_u].epoch = vm.heap.proto_epoch
+        }
+        vm.ic_misses += 1; return true
+    }
+    false
+}
+
+@inline(always)
+priv fn try_set_obj_prop_ic(mut vm: Vm, cid: u64, op_pc: u64, ni: u32, obj: Value, val: Value) -> bool {
+    let .Object(oid) = obj else { return false }
+    let oidx = oid.raw.to_u64()
+    if oidx >= vm.heap.objects.len() || !vm.heap.objects[oidx].alive || vm.heap.objects[oidx].is_exotic || vm.heap.objects[oidx].has_meta { return false }
+    let obj_shape = vm.heap.objects[oidx].shape.raw
+    let ic_slot_id = vm.chunks[cid].ic_slots[op_pc]
+    if ic_slot_id != IC_NONE_SLOT {
+        let ic_u = ic_slot_id.to_u64()
+        if vm.chunks[cid].ics[ic_u].match_own_shape(obj_shape) is .Some(slot) {
+            let nval = val.to_nan(); vm.heap.write_barrier_obj_nan(oidx, nval); vm.heap.obj_set_slot_nan(oidx, slot.to_u64(), nval)
+            if vm.heap.obj_is_proto(oidx) { vm.heap.proto_epoch = vm.heap.proto_epoch.wrapping_add(1u32) }
+            vm.ic_hits += 1; return true
+        }
+        if vm.chunks[cid].ics[ic_u].kind == IC_KIND_SET_TRANS && vm.chunks[cid].ics[ic_u].shape0 == obj_shape
+            && vm.chunks[cid].ics[ic_u].target0 != IC_UNINIT && vm.heap.objects[oidx].extensible && vm.chunks[cid].ics[ic_u].epoch == vm.heap.proto_epoch
+        {
+            let nval = val.to_nan(); vm.heap.write_barrier_obj_nan(oidx, nval)
+            vm.heap.objects[oidx].shape = ShapeId { raw: vm.chunks[cid].ics[ic_u].target0 }
+            let _ = vm.heap.obj_push_slot_nan(oidx, nval)
+            if vm.heap.obj_is_proto(oidx) { vm.heap.proto_epoch = vm.heap.proto_epoch.wrapping_add(1u32) }
+            vm.ic_hits += 1; return true
+        }
+    }
+    try_set_obj_prop_ic_miss(mut vm, cid, ni, ic_slot_id, oid, oidx, obj_shape, val)
+}
+
+priv fn try_get_index_u64_fast(mut vm: Vm, obj: Value, idx_u: u64) -> Option<Value> {
+    match obj {
+        .Array(aid) => {
+            let aidx = aid.raw.to_u64()
+            if aidx >= vm.heap.arrays.len() || !vm.heap.arrays[aidx].alive || idx_u >= vm.heap.arrays[aidx].items.len() { return .None }
+            let fast_ep_ok = match vm.heap.arrays[aidx].extra_props {
+                .None => true
+                .Some(ep) => { let i = ep.raw.to_u64(); i < vm.heap.objects.len() && vm.heap.objects[i].shape == vm.regexp_result_shape }
+            }
+            if !fast_ep_ok { return .None }
+            let iv = vm.heap.arrays[aidx].items[idx_u]
+            if iv.is_uninit() { .None } else { .Some(iv.to_value()) }
+        }
+        .Uint8Array(uid) => {
+            let uidx = uid.raw.to_u64()
+            if uidx >= vm.heap.uint8_arrays.len() || !vm.heap.uint8_arrays[uidx].alive || vm.heap.uint8_arrays[uidx].is_auto_length { return .None }
+            let ta = vm.heap.uint8_arrays[uidx]; if idx_u >= ta.length { return .None }
+            let bidx = ta.buffer.raw.to_u64()
+            if bidx >= vm.heap.array_buffers.len() || !vm.heap.array_buffers[bidx].alive || vm.heap.array_buffers[bidx].detached { return .None }
+            if ta.kind == .Uint8 && ta.byte_offset + ta.length <= vm.heap.array_buffers[bidx].bytes.len() {
+                return .Some(.Number(vm.heap.array_buffers[bidx].bytes[ta.byte_offset + idx_u].to_f64()))
+            }
+            if ta.kind == .Float64 && ta.byte_offset + ta.length * 8 <= vm.heap.array_buffers[bidx].bytes.len() {
+                return .Some(.Number(std.f64.from_bits(std.bytes.load_u64_le(vm.heap.array_buffers[bidx].bytes, ta.byte_offset + idx_u * 8))))
+            }
+            .None
+        }
+        .Str(sid) => {
+            if vm.heap.ensure_str_flat_classified(sid) != STR_FLAG_FLAT_ASCII { return .None }
+            let sidx = sid.raw.to_u64()
+            if idx_u >= vm.heap.strings[sidx].len() { .None } else { .Some(.Str(vm.heap.ascii_char_id(vm.heap.strings[sidx].byte(idx_u)))) }
+        }
+        _ => .None
+    }
+}
+
+priv fn default_obj_proto_is_plain_empty_chain(vm: Vm, oidx: u64) -> Option<ObjId> {
+    if vm.heap.objects[oidx].proto != vm.heap.default_object_proto { return .None }
+    let .Some(dop) = vm.heap.default_object_proto else { return .None }
+    let pidx = dop.raw.to_u64()
+    if pidx >= vm.heap.objects.len() || !vm.heap.objects[pidx].alive || vm.heap.objects[pidx].has_meta
+        || vm.heap.objects[pidx].proto.is_some() || vm.heap.objects[pidx].proto_proxy.is_some()
+    { return .None }
+    .Some(dop)
+}
+
+priv fn try_get_index_str_key_obj(mut vm: Vm, oid: ObjId, ksid: StrId) -> Option<Value> {
+    let oidx = oid.raw.to_u64()
+    if oidx >= vm.heap.objects.len() || !vm.heap.objects[oidx].alive || vm.heap.objects[oidx].is_exotic || vm.heap.objects[oidx].has_meta
+        || vm.heap.objects[oidx].proto_proxy.is_some() || vm.heap.objects[oidx].proto_arr.is_some() || vm.heap.objects[oidx].proto_val.is_some()
+    { return .None }
+    vm.heap.ensure_flat_str(ksid); let kidx = ksid.raw.to_u64()
+    if kidx >= vm.heap.strings.len() || (!vm.heap.strings[kidx].is_empty() && vm.heap.strings[kidx].byte(0) == 0u8) { return .None }
+    if vm.heap.lookup_atom_for_str_id(ksid) is .Some(atom) {
+        if vm.heap.get_own_prop_atom_nan(oid, atom) is .Some(v) { return .Some(v.to_value()) }
+        if default_obj_proto_is_plain_empty_chain(vm, oidx) is .Some(dop) && vm.heap.get_own_prop_atom_nan(dop, atom).is_none() { return .Some(.Undefined) }
+        return .None
+    }
+    if default_obj_proto_is_plain_empty_chain(vm, oidx).is_some() { .Some(.Undefined) } else { .None }
+}
+
+@inline(always)
+priv fn try_set_index_u64_fast(mut vm: Vm, obj: Value, idx_u: u64, val: Value) -> bool {
+    match obj {
+        .Uint8Array(uid) => {
+            let .Number(nv) = val else { return false }
+            let uidx = uid.raw.to_u64()
+            if uidx >= vm.heap.uint8_arrays.len() || !vm.heap.uint8_arrays[uidx].alive || vm.heap.uint8_arrays[uidx].is_auto_length { return false }
+            let ta = vm.heap.uint8_arrays[uidx]; if idx_u >= ta.length { return false }
+            let bidx = ta.buffer.raw.to_u64()
+            if bidx >= vm.heap.array_buffers.len() || !vm.heap.array_buffers[bidx].alive || vm.heap.array_buffers[bidx].detached || vm.heap.array_buffers[bidx].immutable { return false }
+            if ta.kind == .Uint8 && ta.byte_offset + ta.length <= vm.heap.array_buffers[bidx].bytes.len() {
+                vm.heap.array_buffers[bidx].bytes[ta.byte_offset + idx_u] = (fast_to_u32(nv) & 255u32).to_u8(); return true
+            }
+            if ta.kind == .Float64 && ta.byte_offset + ta.length * 8 <= vm.heap.array_buffers[bidx].bytes.len() {
+                vm.heap.array_buffers[bidx].bytes.put_u64_le(ta.byte_offset + idx_u * 8, std.f64.to_bits(nv)); return true
+            }
+            false
+        }
+        .Array(aid) => {
+            let aidx = aid.raw.to_u64()
+            if aidx >= vm.heap.arrays.len() || !vm.heap.arrays[aidx].alive || vm.heap.arrays[aidx].extra_props.is_some()
+                || vm.heap.arrays[aidx].proto_proxy.is_some() || vm.heap.arrays[aidx].proto_val.is_some()
+                || vm.heap.array_proto_has_indices || idx_u >= vm.heap.arrays[aidx].items.len()
+            { return false }
+            let nval = val.to_nan(); vm.heap.write_barrier_arr_nan(aidx, nval); vm.heap.arrays[aidx].items[idx_u] = nval; true
+        }
+        _ => false
+    }
+}
+
+priv fn resolve_resume_fn_env(vm: Vm, start_env: EnvId, init_fn_env: EnvId) -> EnvId {
+    let walk: Option<EnvId> = .Some(start_env)
+    while walk is .Some(eid) {
+        if eid == init_fn_env { break }
+        let eidx = eid.raw.to_u64()
+        if eidx >= vm.heap.envs.len() || !vm.heap.envs[eidx].alive { break }
+        if vm.heap.env_is_var(eidx) { return eid }
+        walk = vm.heap.envs[eidx].parent
+    }
+    init_fn_env
+}
+
+@cold
+priv fn slow_cmp_jump_if_false(mut vm: Vm, bop: Op, l: Value, r: Value, target: u32, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    let bres = try eval_binary_op_vm(mut vm, bop, l, r)
+    match move bres { .Ok(v) => if !fast_is_truthy(v, vm.heap) { st.pc = target.to_u64() }, .Err(err) => handle_exec_err(mut vm, err, mut st)? }
+}
+
+@cold
+priv fn slow_get_member_push(mut vm: Vm, obj: Value, prop_ni: u32, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    let prop = vm.chunks[st.cid].names[prop_ni.to_u64()].clone()
+    let gres = { let pg = priv_env_enter_if_priv(mut vm, prop, st.cur_env); defer { priv_env_leave(move pg, mut vm) }; try get_member(mut vm, obj, prop) }
+    match move gres { .Ok(v) => st.stack.push(v), .Err(err) => handle_exec_err(mut vm, err, mut st)? }
+}
+
+@inline(always)
+priv fn is_fast_js_callee(vm: Vm, fidx: u64) -> Option<u64> {
+    if fidx >= vm.heap.functions.len() || !vm.heap.functions[fidx].alive || vm.heap.functions[fidx].is_native()
+        || vm.heap.functions[fidx].is_class_ctor || vm.heap.functions[fidx].is_async || vm.heap.functions[fidx].is_generator
+    { return .None }
+    let fn_cid = vm.heap.functions[fidx].chunk_id.to_u64()
+    if vm.chunks[fn_cid].is_fast_frame { .Some(fn_cid) } else { .None }
+}
+
+@inline(always)
+priv fn push_fast_js_frame(mut vm: Vm, fid: FnId, fidx: u64, fn_cid: u64, stack_base: u64, new_bp: u64, argc_u: u64, is_method: bool, recv: Value, arg1_opt: Option<Value>, mut st: StackExec) fails { ExecError } {
+    if vm.call_depth >= MAX_CALL_DEPTH { vm.call_depth_exceeded = true; throw_named_error(mut vm, "RangeError", "Maximum call stack size exceeded", mut st)?; return }
+    if arg1_opt is .Some(a1) { st.stack.push(a1) }
+    let saved_realm = vm.current_realm_global
+    st.frames.push(CallFrame { cid: st.cid, pc: st.pc, bp: st.bp, stack_base, cur_env: st.cur_env, fn_env: st.fn_env, result_slot: st.result_slot, prev_realm: saved_realm })
+    let trace_recv: Value = if is_method || arg1_opt.is_some() { recv } else if vm.chunks[fn_cid].is_strict { .Undefined } else { .Object(saved_realm ?? vm.global_obj) }
+    vm.trace_frames.push(ActiveTraceFrame {
+        cid: fn_cid.to_u32(), pc: 0u32, is_reg: false, is_native: false,
+        is_constructor: false, is_toplevel: false, func: .Some(fid), receiver: trace_recv,
+    })
+    vm.call_depth += 1
+    let num_params = vm.chunks[fn_cid].num_params.to_u64(); let num_locals = vm.chunks[fn_cid].num_locals.to_u64()
+    if argc_u != num_params || num_locals != num_params {
+        if argc_u > num_params { st.stack.truncate(new_bp + num_params) }
+        pad_stack_undef(mut st.stack, new_bp + num_locals)
+    }
+    if arg1_opt.is_none() || fn_cid != st.cid {
+        let fn_parent_env = vm.heap.functions[fidx].env ?? vm.global_env
+        if !vm.realm_by_env.is_empty() { vm.current_realm_global = realm_global_of_env(vm, fn_parent_env) }
+        st.cid = fn_cid; st.cur_env = fn_parent_env; st.fn_env = fn_parent_env
+    }
+    st.bp = new_bp
+    if vm.chunks[fn_cid].this_slot is .Some(ts) { st.stack[st.bp + ts.to_u64()] = if is_method { recv } else { compute_fast_this(mut vm, fid, fn_cid, .Undefined) } }
+    st.pc = 0; st.result_slot = .Undefined
+}
+
+@inline(always)
+priv fn exec_stack_misc_op(mut vm: Vm, op: Op, mut stack: Vec<Value>) {
+    match op {
+        .Dup => stack.push(if stack.is_empty() { Value.Undefined } else { stack[stack.len() - 1] })
+        .Dup2 => if stack.len() >= 2 { let a = stack[stack.len() - 2]; let b = stack[stack.len() - 1]; stack.push(a); stack.push(b) }
+        .PushArg => { let v = stack.try_pop() ?? .Undefined; if !vm.spread_buf.is_empty() { vm.spread_buf[vm.spread_buf.len() - 1].push(v) } }
+        _ => {}
+    }
+}
+
+@inline(always)
+priv fn exec_store_local(mut vm: Vm, slot: u32, is_const: bool, is_pop: bool, mut st: StackExec) fails { ExecError } {
+    let val = if is_pop { st.stack.try_pop() ?? .Undefined } else if st.stack.is_empty() { Value.Undefined } else { st.stack[st.stack.len() - 1] }
+    let idx = st.bp + slot.to_u64()
+    if st.stack[idx] is .Uninitialized { throw_named_error(mut vm, "ReferenceError", "Cannot access variable before initialization", mut st)?; return }
+    if is_const { throw_named_error(mut vm, "TypeError", "Assignment to constant variable", mut st)?; return }
+    st.stack[idx] = val
+}
+
+@inline(always)
+priv fn exec_update_local_op(mut vm: Vm, slot: u32, is_inc: bool, push_val: bool, is_prefix: bool, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    let idx = st.bp + slot.to_u64(); let cur_v = st.stack[idx]
+    if cur_v is .Number(n) {
+        let next = if is_inc { n + 1.0 } else { n - 1.0 }
+        st.stack[idx] = .Number(next)
+        if push_val { st.stack.push(.Number(if is_prefix { next } else { n })) }
+        return
+    }
+    if cur_v is .Uninitialized { throw_named_error(mut vm, "ReferenceError", "Cannot access variable before initialization", mut st)?; return }
+    let ures: Result<(Value, Value), ExecError> = try { let old_num = to_numeric_vm(mut vm, cur_v)?; (old_num, numeric_step_vm(mut vm.heap, old_num, is_inc)) }
+    match move ures {
+        .Ok((old_num, new_v)) => { st.stack[idx] = new_v; if push_val { st.stack.push(if is_prefix { new_v } else { old_num }) } }
+        .Err(err) => handle_exec_err(mut vm, err, mut st)?
+    }
+}
+
+@inline(always)
+priv fn exec_add_assign_local(mut vm: Vm, dst: u32, src: u32, store_res: bool, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    let didx = st.bp + dst.to_u64(); let sidx = st.bp + src.to_u64()
+    if st.stack[didx] is .Number(a) && st.stack[sidx] is .Number(b) {
+        let nv = Value.Number(a + b); st.stack[didx] = nv; if store_res { st.result_slot = nv }; return
+    }
+    if st.stack[didx] is .Str(lsid) && st.stack[sidx] is .Str(rsid) && vm.heap.concat_strs(lsid, rsid) is .Some(csid) {
+        let nv = Value.Str(csid); st.stack[didx] = nv; if store_res { st.result_slot = nv }; return
+    }
+    let bres = try eval_binary_op_vm(mut vm, .Add, st.stack[didx], st.stack[sidx])
+    match move bres { .Ok(v) => { st.stack[didx] = v; if store_res { st.result_slot = v } }, .Err(err) => handle_exec_err(mut vm, err, mut st)? }
+}
+
+@inline(always)
+priv fn exec_stack_local_op(mut vm: Vm, op: Op, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    match op {
+        .LoadLocal(slot) => {
+            let v = st.stack[st.bp + slot.to_u64()]
+            if v is .Uninitialized { throw_named_error(mut vm, "ReferenceError", "Cannot access variable before initialization", mut st)?; return }
+            st.stack.push(v)
+        }
+        .StoreLocal(slot, is_const) => exec_store_local(mut vm, slot, is_const, false, mut st)?
+        .StoreLocalPop(slot, is_const) => exec_store_local(mut vm, slot, is_const, true, mut st)?
+        .UpdateLocal(slot, is_inc, is_prefix) => exec_update_local_op(mut vm, slot, is_inc, true, is_prefix, mut st)?
+        .UpdateLocalDiscard(slot, is_inc) => exec_update_local_op(mut vm, slot, is_inc, false, true, mut st)?
+        .AddAssignLocal(dst, src, store_res) => exec_add_assign_local(mut vm, dst, src, store_res, mut st)?
+        _ => {}
+    }
+}
+
+priv fn exec_store_var_op(mut vm: Vm, op: Op, op_pc: u64, ni: u32, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    let is_pop = op is .StoreVarPop(_); let is_res = op is .StoreVarResult(_)
+    let slen = st.stack.len()
+    let peek_val = if slen > 0 { st.stack[slen - 1] } else { Value.Undefined }
+    if try_store_var_ic(mut vm, st.cid, op_pc, ni, st.cur_env, peek_val) {
+        if (is_pop || is_res) && slen > 0 { st.stack.truncate(slen - 1) }
+        if is_res { st.result_slot = peek_val }
+        return
+    }
+    let call_res = try exec_fallible_op(mut vm, st.cid, .StoreVar(ni), st.cur_env, st.fn_env, mut st.stack)
+    match move call_res {
+        .Ok(_) => { if is_res { st.result_slot = st.stack.try_pop() ?? .Undefined } else if is_pop { let _ = st.stack.try_pop() } }
+        .Err(err) => handle_exec_err(mut vm, err, mut st)?
+    }
+}
+
+@inline(always)
+priv fn exec_stack_var_op(mut vm: Vm, op: Op, op_pc: u64, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    match op {
+        .LoadVar(ni) => {
+            if vm.has_lazy_globals { HostBridge.host_on_missing_global(mut vm, vm.chunks[st.cid].names[ni.to_u64()].clone()) }
+            if try_load_var_ic(mut vm, st.cid, op_pc, ni, st.cur_env) is .Some(v) { st.stack.push(v); return }
+            slow_exec_fallible_push(mut vm, op, mut st)?
+        }
+        .StoreVar(ni) | .StoreVarPop(ni) | .StoreVarResult(ni) => exec_store_var_op(mut vm, op, op_pc, ni, mut st)?
+        .UpdateVar(ni, is_inc, is_prefix) => if !try_exec_update_var_fast(mut vm, st.cid, op_pc, ni, st.cur_env, is_inc, is_prefix, true, mut st.stack) { slow_exec_fallible_push(mut vm, op, mut st)? }
+        .UpdateVarDiscard(ni, is_inc) => if !try_exec_update_var_fast(mut vm, st.cid, op_pc, ni, st.cur_env, is_inc, true, false, mut st.stack) { slow_exec_fallible_push(mut vm, op, mut st)? }
+        _ => {}
+    }
+}
+
+@inline(always)
+priv fn exec_stack_add_op(mut vm: Vm, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    let slen = st.stack.len()
+    if slen >= 2 {
+        if st.stack[slen - 2] is .Number(a) && st.stack[slen - 1] is .Number(b) {
+            st.stack[slen - 2] = .Number(a + b); st.stack.truncate(slen - 1); return
+        }
+        if st.stack[slen - 2] is .Str(lsid) {
+            if st.stack[slen - 1] is .Str(rsid) && vm.heap.concat_strs(lsid, rsid) is .Some(csid) {
+                st.stack[slen - 2] = .Str(csid); st.stack.truncate(slen - 1); return
+            }
+            if st.stack[slen - 1] is .Number(b) && std.f64.is_finite(b) && std.f64.trunc(b) == b && b >= -2147483648.0 && b <= 2147483647.0 {
+                let out = vm.heap.get_str(lsid); std.text.push_i64(mut out, b.to_i64())
+                st.stack[slen - 2] = .Str(alloc_dynamic_str(mut vm, move out)); st.stack.truncate(slen - 1); return
+            }
+        }
+    }
+    let r = st.stack.try_pop() ?? .Undefined; let l = st.stack.try_pop() ?? .Undefined
+    slow_binary_push(mut vm, .Add, l, r, mut st)?
+}
+
+@inline(always)
+priv fn exec_stack_num_binop(mut vm: Vm, op: Op, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    let slen = st.stack.len()
+    if slen >= 2 && st.stack[slen - 2] is .Number(a) && st.stack[slen - 1] is .Number(b) {
+        st.stack[slen - 2] = match op {
+            .Sub => .Number(a - b), .Mul => .Number(a * b), .Div => .Number(a / b), .Rem => .Number(a % b)
+            .Lt => .Bool(a < b), .Le => .Bool(a <= b), .Gt => .Bool(a > b), .Ge => .Bool(a >= b)
+            .Eq => .Bool(a == b), .Ne => .Bool(a != b), _ => .Undefined
+        }
+        st.stack.truncate(slen - 1); return
+    }
+    let r = st.stack.try_pop() ?? .Undefined; let l = st.stack.try_pop() ?? .Undefined
+    slow_binary_push(mut vm, op, l, r, mut st)?
+}
+
+@inline(always)
+priv fn exec_stack_bit_binop(mut vm: Vm, op: Op, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    let slen = st.stack.len()
+    if slen >= 2 && st.stack[slen - 2] is .Number(a) && st.stack[slen - 1] is .Number(b) {
+        let ua = fast_to_u32(a); let ub = fast_to_u32(b)
+        let res: f64 = match op {
+            .BitAnd => std.u32.cast_signed(ua & ub).to_f64(), .BitOr => std.u32.cast_signed(ua | ub).to_f64()
+            .BitXor => std.u32.cast_signed(ua ^ ub).to_f64(), .Shl => std.u32.cast_signed(ua << (ub & 31u32)).to_f64()
+            .Shr => (std.u32.cast_signed(ua) >> (ub & 31u32).to_i32()).to_f64(), .Ushr => (ua >> (ub & 31u32)).to_f64(), _ => 0.0
+        }
+        st.stack[slen - 2] = .Number(res); st.stack.truncate(slen - 1); return
+    }
+    let r = st.stack.try_pop() ?? .Undefined; let l = st.stack.try_pop() ?? .Undefined
+    slow_binary_push(mut vm, op, l, r, mut st)?
+}
+
+@inline(always)
+priv fn exec_stack_unary_or_strict_eq(mut vm: Vm, op: Op, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    match op {
+        .StrictEq | .StrictNe => {
+            let is_eq = op is .StrictEq; let slen = st.stack.len()
+            if slen >= 2 && st.stack[slen - 2] is .Number(a) && st.stack[slen - 1] is .Number(b) {
+                st.stack[slen - 2] = .Bool(if is_eq { a == b } else { a != b }); st.stack.truncate(slen - 1); return
+            }
+            let r = st.stack.try_pop() ?? .Undefined; let l = st.stack.try_pop() ?? .Undefined
+            let eq = l.strict_eq(r, vm.heap); st.stack.push(.Bool(if is_eq { eq } else { !eq }))
+        }
+        .Neg => {
+            let slen = st.stack.len()
+            if slen >= 1 && st.stack[slen - 1] is .Number(a) { st.stack[slen - 1] = .Number(-a); return }
+            let ures = try eval_unary_op_vm(mut vm, .Neg, st.stack.try_pop() ?? .Undefined)
+            match move ures { .Ok(res) => st.stack.push(res), .Err(err) => handle_exec_err(mut vm, err, mut st)? }
+        }
+        .Inc | .Dec => {
+            let is_inc = op is .Inc; let slen = st.stack.len()
+            if slen >= 1 && st.stack[slen - 1] is .Number(a) { st.stack[slen - 1] = .Number(if is_inc { a + 1.0 } else { a - 1.0 }); return }
+            st.stack.push(numeric_step_vm(mut vm.heap, st.stack.try_pop() ?? .Undefined, is_inc))
+        }
+        .TypeOf => {
+            let v = st.stack.try_pop() ?? .Undefined
+            st.stack.push(.Str(vm.heap.alloc_str(typeof_value_str(vm, v))))
+        }
+        _ => {}
+    }
+}
+
+priv fn exec_stack_call_op(mut vm: Vm, op: Op, argc: u32, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    let argc_u = argc.to_u64()
+    if st.stack.len() > argc_u {
+        let callee_pos = st.stack.len() - argc_u - 1
+        if st.stack[callee_pos] is .Function(fid) {
+            let fidx = fid.raw.to_u64()
+            if is_fast_js_callee(vm, fidx) is .Some(fn_cid) {
+                push_fast_js_frame(mut vm, fid, fidx, fn_cid, callee_pos, callee_pos + 1, argc_u, false, .Undefined, .None, mut st)?; return
+            }
+        }
+    }
+    slow_exec_fallible_push(mut vm, op, mut st)?
+}
+
+priv fn try_call_method_obj_fast(mut vm: Vm, op_pc: u64, ni: u32, argc_u: u64, recv_pos: u64, recv: Value, oid: ObjId, mut st: StackExec) -> bool fails { ExecError } {
+    let oidx = oid.raw.to_u64()
+    if oidx >= vm.heap.objects.len() || !vm.heap.objects[oidx].alive || vm.heap.objects[oidx].is_exotic || vm.heap.objects[oidx].has_meta
+        || vm.heap.objects[oidx].proto_proxy.is_some() || vm.heap.objects[oidx].proto_arr.is_some() || vm.heap.objects[oidx].proto_val.is_some()
+    { return false }
+    let .Some(.Function(fid)) = lookup_call_method_obj_ic(mut vm, st.cid, op_pc, ni, oid, oidx) else { return false }
+    let fidx = fid.raw.to_u64()
+    if fidx >= vm.heap.functions.len() || !vm.heap.functions[fidx].alive { return false }
+    if vm.heap.functions[fidx].legacy_native_id() == NAT_MATH_IMUL && argc_u == 2
+        && st.stack[recv_pos + 1] is .Number(a) && st.stack[recv_pos + 2] is .Number(b)
+    {
+        st.stack[recv_pos] = .Number(std.u32.cast_signed(std.u32.wrapping_mul(fast_to_u32(a), fast_to_u32(b))).to_f64())
+        st.stack.truncate(recv_pos + 1); return true
+    }
+    if is_fast_js_callee(vm, fidx) is .Some(fn_cid) {
+        push_fast_js_frame(mut vm, fid, fidx, fn_cid, recv_pos, recv_pos + 1, argc_u, true, recv, .None, mut st)?; return true
+    }
+    false
+}
+
+priv fn exec_stack_call_method_op(mut vm: Vm, op: Op, op_pc: u64, ni: u32, argc: u32, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    let argc_u = argc.to_u64()
+    if st.stack.len() > argc_u {
+        let recv_pos = st.stack.len() - argc_u - 1; let recv = st.stack[recv_pos]
+        if recv is .Object(oid) {
+            if try_call_method_obj_fast(mut vm, op_pc, ni, argc_u, recv_pos, recv, oid, mut st)? { return }
+        } else if argc_u == 1 && recv is .Array(aid) {
+            if try_exec_call_method_array_push(mut vm, st.cid, op_pc, ni, aid.raw.to_u64(), st.stack[recv_pos + 1]) is .Some(nv) {
+                st.stack[recv_pos] = nv; st.stack.truncate(recv_pos + 1); return
+            }
+        } else if argc_u == 1 && recv is .RegExp(rid) && st.stack[recv_pos + 1] is .Str(sid) {
+            if try_exec_call_method_regexp_fast(mut vm, st.cid, op_pc, ni, rid, sid) is .Some(rv) {
+                st.stack[recv_pos] = rv; st.stack.truncate(recv_pos + 1); return
+            }
+        } else if argc_u <= 2 && vm.realm_by_env.is_empty() && recv is .Str(sid) {
+            if try_exec_call_method_str_fast(mut vm, st.cid, op_pc, ni, sid, argc_u, recv_pos, st.stack) is .Some(rv) {
+                st.stack[recv_pos] = rv; st.stack.truncate(recv_pos + 1); return
+            }
+        }
+        if (argc_u == 1 || argc_u == 2) && try_call_map_set_method(mut vm, st.cid, op_pc, ni, argc_u, mut st.stack) { return }
+    }
+    slow_exec_fallible_push(mut vm, op, mut st)?
+}
+
+priv fn exec_define_lex_binding(mut vm: Vm, ni: u32, is_const: bool, val: Value, mut st: StackExec) fails { ExecError } {
+    let name = vm.chunks[st.cid].names[ni.to_u64()].clone()
+    if st.cur_env == vm.global_lex_env && !name.starts_with("\0")
+        && vm.heap.get_prop_meta(vm.global_obj, name) is .Some(gm) && !gm.configurable
+    {
+        throw_named_error(mut vm, "SyntaxError", "Identifier '$name' has already been declared", mut st)?; return
+    }
+    if is_const { vm.heap.env_define_const(st.cur_env, name, val) } else { vm.heap.env_define(st.cur_env, name, val) }
+    let _ = vm.heap.envs[st.cur_env.raw.to_u64()].lexical_bindings.insert(name.clone())
+}
+
+priv fn exec_stack_env_op(mut vm: Vm, op: Op, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    match op {
+        .AnnexBUpdateFn(ni) => {
+            let ures = try reg_annex_b_update(mut vm, st.cid, ni.to_u16(), st.cur_env, st.fn_env)
+            if move ures is .Err(err) { handle_exec_err(mut vm, err, mut st)? }
+        }
+        .PushWith => {
+            let obj_v = st.stack.try_pop() ?? .Undefined
+            if obj_v is .Null || obj_v is .Undefined { throw_named_error(mut vm, "TypeError", "Cannot convert undefined or null to object", mut st)? }
+            else { let wval = if is_js_object_like(obj_v) { obj_v } else { box_primitive_object(mut vm, obj_v) }; st.cur_env = vm.heap.alloc_with_env(.Some(st.cur_env), wval) }
+        }
+        .PopEnv => if vm.heap.env_parent(st.cur_env) is .Some(p) { st.cur_env = p }
+        .DefineLet(ni) => { let v = st.stack.try_pop() ?? .Undefined; exec_define_lex_binding(mut vm, ni, false, v, mut st)? }
+        .DefineConst(ni) => { let v = st.stack.try_pop() ?? .Undefined; exec_define_lex_binding(mut vm, ni, true, v, mut st)? }
+        .DefineLetUninit(ni) => exec_define_lex_binding(mut vm, ni, false, .Uninitialized, mut st)?
+        .DefineVar(ni) => {
+            let val = st.stack.try_pop() ?? .Undefined
+            let dres = try exec_define_var(mut vm, st.cid, ni, st.fn_env, val)
+            if move dres is .Err(err) { handle_exec_err(mut vm, err, mut st)? }
+        }
+        _ => {}
+    }
+}
+
+priv fn exec_stack_set_prop_init(mut vm: Vm, op_pc: u64, ni: u32, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    let slen = st.stack.len()
+    let val = if slen > 0 { st.stack[slen - 1] } else { Value.Undefined }
+    if slen > 0 { st.stack.truncate(slen - 1) }
+    let obj = if slen >= 2 { st.stack[slen - 2] } else { Value.Undefined }
+    let raw_key_fast = vm.chunks[st.cid].names[ni.to_u64()]
+    if raw_key_fast != "__proto__" && !raw_key_fast.starts_with("\0priv:") && !raw_key_fast.starts_with("\0priv_brand:")
+        && obj is .Object(oid) && !(val is .Function(_))
+    {
+        let oidx = oid.raw.to_u64()
+        if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive && vm.heap.objects[oidx].extensible && !vm.heap.objects[oidx].has_meta
+            && try_ic_define_own_prop(mut vm, st.cid, op_pc, oidx, vm.heap.objects[oidx].shape.raw, val)
+        { return }
+    }
+    let sres = try exec_set_prop_init_slow(mut vm, st.cid, op_pc, st.cur_env, ni, obj, val)
+    if move sres is .Err(err) { handle_exec_err(mut vm, err, mut st)? }
+}
+
+priv fn exec_stack_set_prop(mut vm: Vm, op_pc: u64, ni: u32, is_pop: bool, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    let slen = st.stack.len()
+    let val = if slen >= 1 { st.stack[slen - 1] } else { Value.Undefined }
+    let obj = if slen >= 2 { st.stack[slen - 2] } else { Value.Undefined }
+    if slen >= 2 { st.stack.truncate(slen - 2) } else { st.stack.clear() }
+    if try_set_obj_prop_ic(mut vm, st.cid, op_pc, ni, obj, val) { if !is_pop { st.stack.push(val) }; return }
+    let prop = vm.chunks[st.cid].names[ni.to_u64()].clone()
+    let sres = { let pg = priv_env_enter_if_priv(mut vm, prop, st.cur_env); defer { priv_env_leave(move pg, mut vm) }; try set_member(mut vm, obj, prop, val) }
+    match move sres {
+        .Ok(true) => if !is_pop { st.stack.push(val) }
+        .Ok(false) => {
+            if vm.chunks[st.cid].is_strict { throw_named_error(mut vm, "TypeError", "Cannot assign to property '$prop'", mut st)?; return }
+            if !is_pop { st.stack.push(val) }
+        }
+        .Err(err) => handle_exec_err(mut vm, err, mut st)?
+    }
+}
+
+priv fn exec_stack_get_or_set_index(mut vm: Vm, op: Op, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    let slen = st.stack.len()
+    if op is .GetIndex {
+        if slen >= 2 {
+            let fast_v: Option<Value> = if st.stack[slen - 1] is .Number(kn) && kn >= 0.0 && std.f64.is_finite(kn) && std.f64.floor(kn) == kn && kn < 4294967295.0 {
+                try_get_index_u64_fast(mut vm, st.stack[slen - 2], kn.to_u64())
+            } else if st.stack[slen - 1] is .Str(ksid) && st.stack[slen - 2] is .Object(oid) {
+                try_get_index_str_key_obj(mut vm, oid, ksid)
+            } else { .None }
+            if fast_v is .Some(v) { st.stack[slen - 2] = v; st.stack.truncate(slen - 1); return }
+        }
+    } else if slen >= 3 && st.stack[slen - 2] is .Number(kn) && kn >= 0.0 && std.f64.is_finite(kn) && std.f64.floor(kn) == kn && kn < 4294967295.0 {
+        let val = st.stack[slen - 1]
+        if try_set_index_u64_fast(mut vm, st.stack[slen - 3], kn.to_u64(), val) {
+            if op is .SetIndexDiscard { st.stack.truncate(slen - 3) } else { st.stack[slen - 3] = val; st.stack.truncate(slen - 2) }
+            return
+        }
+    }
+    slow_exec_fallible_push(mut vm, op, mut st)?
+}
+
+priv fn exec_stack_prop_or_index_op(mut vm: Vm, op: Op, op_pc: u64, entry_call_depth: u32, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    match op {
+        .NewObject => {
+            if entry_call_depth == 0 && vm.heap.needs_safepoint_gc() { run_safepoint_gc(mut vm, st.stack, st.frames, st.handlers, st.cur_env, st.fn_env, st.result_slot) }
+            st.stack.push(.Object(alloc_object_literal(mut vm)))
+        }
+        .NewArray(count) => {
+            if entry_call_depth == 0 && vm.heap.needs_safepoint_gc() { run_safepoint_gc(mut vm, st.stack, st.frames, st.handlers, st.cur_env, st.fn_env, st.result_slot) }
+            let aid = vm.heap.alloc_array_with(pop_n_args(mut st.stack, count))
+            set_array_literal_realm(mut vm, aid); st.stack.push(.Array(aid))
+        }
+        .ArrayPush => {
+            let val = st.stack.try_pop() ?? .Undefined
+            if !st.stack.is_empty() && st.stack[st.stack.len() - 1] is .Array(aid) { let _ = vm.heap.array_push(aid, val) }
+        }
+        .SetPropInit(ni) => exec_stack_set_prop_init(mut vm, op_pc, ni, mut st)?
+        .GetProp(ni) => {
+            let slen = st.stack.len()
+            let obj = if slen > 0 { st.stack[slen - 1] } else { Value.Undefined }
+            if slen > 0 && try_get_obj_prop_ic(mut vm, st.cid, op_pc, ni, obj) is .Some(v) { st.stack[slen - 1] = v; return }
+            let _ = st.stack.try_pop()
+            slow_get_member_push(mut vm, obj, ni, mut st)?
+        }
+        .SetProp(ni) | .SetPropPop(ni) => exec_stack_set_prop(mut vm, op_pc, ni, op is .SetPropPop(_), mut st)?
+        .GetIndex | .SetIndex | .SetIndexDiscard => exec_stack_get_or_set_index(mut vm, op, mut st)?
+        _ => {}
+    }
+}
+
+priv fn exec_iter_next_or_jump(mut vm: Vm, target: u32, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    let w_val = if st.stack.is_empty() { Value.Undefined } else { st.stack[st.stack.len() - 1] }
+    let step_res: Result<Option<Value>, ExecError> = try {
+        if w_val is .Object(w) && !(vm.heap.get_own_prop(w, "\0done") ?? .Bool(true)).is_truthy(vm.heap) {
+            let step = invoke_value(mut vm, vm.heap.get_own_prop(w, "\0next") ?? .Undefined, vm.heap.get_own_prop(w, "\0iter") ?? .Undefined, [])?
+            if !is_js_object_like(step) { vm.heap.set_prop(w, "\0done", .Bool(true)); fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Iterator result is not an object")) }
+            if get_member(mut vm, step, "done")?.is_truthy(vm.heap) { vm.heap.set_prop(w, "\0done", .Bool(true)); .None }
+            else { .Some(get_member(mut vm, step, "value")?) }
+        } else { .None }
+    }
+    match move step_res {
+        .Ok(.Some(v)) => st.stack.push(v)
+        .Ok(.None) => st.pc = target.to_u64()
+        .Err(.JsThrow(thrown)) => { mark_async_iter_done(mut vm.heap, w_val); handle_js_throw(mut vm, thrown, mut st)? }
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+}
+
+priv fn exec_stack_iter_op(mut vm: Vm, op: Op, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    match op {
+        .YieldStarNext(target) | .YieldStarThrow(target) => {
+            let w_val = st.stack.try_pop() ?? .Undefined; let arg_val = st.stack.try_pop() ?? .Undefined
+            let step_res = if op is .YieldStarThrow(_) { try exec_yield_star_throw(mut vm, st.cid, w_val, arg_val) } else { try exec_yield_star_next(mut vm, st.cid, w_val, arg_val) }
+            match move step_res {
+                .Ok((v, done)) => { st.stack.push(v); if done { st.pc = target.to_u64() } }
+                .Err(.JsThrow(thrown)) => { mark_async_iter_done(mut vm.heap, w_val); handle_js_throw(mut vm, thrown, mut st)? }
+                .Err(.VmError(e)) => fail ExecError.VmError(e)
+            }
+        }
+        .IterNextOrJump(target) => exec_iter_next_or_jump(mut vm, target, mut st)?
+        _ => {
+            let ares = try exec_async_iter_op(mut vm, st.cid, op, mut st.stack)
+            match move ares { .Ok(.Some(jump_pc)) => st.pc = jump_pc.to_u64(), .Ok(.None) => {}, .Err(err) => handle_exec_err(mut vm, err, mut st)? }
+        }
+    }
+}
+
+@inline(always)
+priv fn exec_stack_rel_jump_if_false(mut vm: Vm, op: Op, target: u32, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    let slen = st.stack.len()
+    if slen >= 2 && st.stack[slen - 2] is .Number(a) && st.stack[slen - 1] is .Number(b) {
+        st.stack.truncate(slen - 2)
+        if !match op { .LtJumpIfFalse(_) => a < b, .LeJumpIfFalse(_) => a <= b, .GtJumpIfFalse(_) => a > b, _ => a >= b } { st.pc = target.to_u64() }
+        return
+    }
+    let r = st.stack.try_pop() ?? .Undefined; let l = st.stack.try_pop() ?? .Undefined
+    let bop: Op = match op { .LtJumpIfFalse(_) => .Lt, .LeJumpIfFalse(_) => .Le, .GtJumpIfFalse(_) => .Gt, _ => .Ge }
+    slow_cmp_jump_if_false(mut vm, bop, l, r, target, mut st)?
+}
+
+@inline(always)
+priv fn exec_stack_cond_jump_op(vm: Vm, op: Op, mut stack: Vec<Value>, mut pc: u64) {
+    match op {
+        .JumpIfFalse(t) => if !fast_is_truthy(stack.try_pop() ?? .Undefined, vm.heap) { pc = t.to_u64() }
+        .JumpIfTrue(t) => if fast_is_truthy(stack.try_pop() ?? .Undefined, vm.heap) { pc = t.to_u64() }
+        .JumpIfFalseKeep(t) => if !fast_is_truthy(if stack.is_empty() { Value.Undefined } else { stack[stack.len() - 1] }, vm.heap) { pc = t.to_u64() } else { let _ = stack.try_pop() }
+        .JumpIfTrueKeep(t) => if fast_is_truthy(if stack.is_empty() { Value.Undefined } else { stack[stack.len() - 1] }, vm.heap) { pc = t.to_u64() } else { let _ = stack.try_pop() }
+        .JumpIfNullish(t) => { let top = if stack.is_empty() { Value.Undefined } else { stack[stack.len() - 1] }; if top is .Null || top is .Undefined { let _ = stack.try_pop(); pc = t.to_u64() } }
+        .JumpIfNullishPop2(t) => { let top = if stack.is_empty() { Value.Undefined } else { stack[stack.len() - 1] }; if top is .Null || top is .Undefined { let _ = stack.try_pop(); let _ = stack.try_pop(); pc = t.to_u64() } }
+        .JumpIfNotNullishKeep(t) => { let top = if stack.is_empty() { Value.Undefined } else { stack[stack.len() - 1] }; if !(top is .Null || top is .Undefined) { pc = t.to_u64() } else { let _ = stack.try_pop() } }
+        .JumpIfGenReturnSentinel(t) => if gen_return_sentinel_val(vm.heap, stack.try_pop() ?? .Undefined).is_some() { pc = t.to_u64() }
+        .YieldStarCheckAbrupt(t) => {
+            let w_val = stack.try_pop() ?? .Undefined; let ab_val = stack.try_pop() ?? .Undefined
+            if gen_return_sentinel_val(vm.heap, ab_val) is .Some(rv) { stack.push(rv); stack.push(w_val); pc = t.to_u64() }
+            else { stack.push(ab_val); stack.push(w_val) }
+        }
+        _ => {}
+    }
+}
+
+@inline(always)
+priv fn exec_stack_jump_op(mut vm: Vm, op: Op, mut st: StackExec) needs { HostBridge } fails { ExecError } {
+    match op {
+        .LtJumpIfFalse(t) | .LeJumpIfFalse(t) | .GtJumpIfFalse(t) | .GeJumpIfFalse(t) => exec_stack_rel_jump_if_false(mut vm, op, t, mut st)?
+        .StrictEqJumpIfFalse(t) => {
+            let slen = st.stack.len()
+            if slen >= 2 && st.stack[slen - 2] is .Number(a) && st.stack[slen - 1] is .Number(b) {
+                st.stack.truncate(slen - 2); if !(a == b) { st.pc = t.to_u64() }; return
+            }
+            let r = st.stack.try_pop() ?? .Undefined; let l = st.stack.try_pop() ?? .Undefined
+            if !l.strict_eq(r, vm.heap) { st.pc = t.to_u64() }
+        }
+        _ => exec_stack_cond_jump_op(vm, op, mut st.stack, mut st.pc)
+    }
+}
+
+priv fn extract_tail_method(mut vm: Vm, cid: u64, cur_env: EnvId, ni: u32, move args: Vec<Value>, mut stack: Vec<Value>) -> (Value, Value, Vec<Value>, bool) needs { HostBridge } fails { ExecError } {
+    let recv = stack.try_pop() ?? .Undefined
+    let method = vm.chunks[cid].names[ni.to_u64()].clone()
+    let callee = { let pg = priv_env_enter_if_priv(mut vm, method, cur_env); defer { priv_env_leave(move pg, mut vm) }; get_member(mut vm, recv, method)? }
+    (callee, recv, move args, false)
+}
+
+priv fn extract_tail_call_parts(mut vm: Vm, op: Op, cid: u64, cur_env: EnvId, mut stack: Vec<Value>) -> (Value, Value, Vec<Value>, bool) needs { HostBridge } fails { ExecError } {
+    match op {
+        .TailCall(argc) => { let args = pop_n_args(mut stack, argc); (stack.try_pop() ?? .Undefined, .Undefined, move args, false) }
+        .TailCallSpread => { let args = pop_spread_args(mut vm); (stack.try_pop() ?? .Undefined, .Undefined, move args, false) }
+        .TailDirectEval(argc) => { let args = pop_n_args(mut stack, argc); (stack.try_pop() ?? .Undefined, .Undefined, move args, true) }
+        .TailDirectEvalSpread => { let args = pop_spread_args(mut vm); (stack.try_pop() ?? .Undefined, .Undefined, move args, true) }
+        .TailCallMethod(ni, argc) => extract_tail_method(mut vm, cid, cur_env, ni, pop_n_args(mut stack, argc), mut stack)?
+        .TailCallMethodSpread(ni) => extract_tail_method(mut vm, cid, cur_env, ni, pop_spread_args(mut vm), mut stack)?
+        .TailCallBound(argc) => { let args = pop_n_args(mut stack, argc); let c = stack.try_pop() ?? .Undefined; (c, stack.try_pop() ?? .Undefined, move args, false) }
+        _ => { let args = pop_spread_args(mut vm); let c = stack.try_pop() ?? .Undefined; (c, stack.try_pop() ?? .Undefined, move args, false) }
+    }
+}
+
+priv fn try_tail_call_reuse_frame(mut vm: Vm, t_callee: Value, t_recv: Value, t_args: Vec<Value>, allow_await: bool, allow_yield: bool, mut st: StackExec) -> bool {
+    let no_cur_handlers = st.handlers.is_empty() || st.handlers[st.handlers.len() - 1].frame_depth < st.frames.len()
+    if allow_await || allow_yield || !no_cur_handlers { return false }
+    let .Function(tfid) = t_callee else { return false }
+    let tidx = tfid.raw.to_u64()
+    if tidx >= vm.heap.functions.len() || !vm.heap.functions[tidx].alive || vm.heap.functions[tidx].is_native()
+        || vm.heap.functions[tidx].is_class_ctor || vm.heap.functions[tidx].is_async || vm.heap.functions[tidx].is_generator
+    { return false }
+    let new_cid = vm.heap.functions[tidx].chunk_id.to_u64()
+    if new_cid < vm.chunks.len() && vm.chunks[new_cid].lazy_desc.is_some() && (try ensure_chunk_compiled(mut vm, new_cid)).is_err() { return false }
+    if !vm.realm_by_env.is_empty() { vm.current_realm_global = fn_realm_global(vm, tfid) }
+    st.stack.truncate(st.bp)
+    if vm.chunks[new_cid].is_fast_frame {
+        let fn_parent_env = vm.heap.functions[tidx].env ?? vm.global_env
+        let num_params = vm.chunks[new_cid].num_params.to_u64()
+        let copy_n = if t_args.len() < num_params { t_args.len() } else { num_params }
+        for ai in 0..copy_n { st.stack.push(t_args[ai]) }
+        pad_stack_undef(mut st.stack, st.bp + vm.chunks[new_cid].num_locals.to_u64())
+        if vm.chunks[new_cid].this_slot is .Some(ts) { st.stack[st.bp + ts.to_u64()] = compute_fast_this(mut vm, tfid, new_cid, t_recv) }
+        st.cur_env = fn_parent_env; st.fn_env = fn_parent_env
+    } else {
+        let new_env = prepare_js_call_env(mut vm, tfid, t_recv, .None, .Undefined, t_args)
+        pad_stack_undef(mut st.stack, st.bp + vm.chunks[new_cid].num_locals.to_u64())
+        st.cur_env = new_env; st.fn_env = new_env
+    }
+    st.cid = new_cid; st.pc = 0; st.result_slot = .Undefined; true
+}
+
+priv fn exec_stack_tail_call_op(mut vm: Vm, op: Op, allow_await: bool, allow_yield: bool, mut st: StackExec) -> Option<RunOutcome> needs { HostBridge } fails { ExecError } {
+    let tail_res = try extract_tail_call_parts(mut vm, op, st.cid, st.cur_env, mut st.stack)
+    let (t_callee, t_recv, t_args, is_direct_eval) = match move tail_res {
+        .Ok(parts) => parts, .Err(err) => { handle_exec_err(mut vm, err, mut st)?; return .None }
+    }
+    if is_direct_eval && t_callee is .Function(cfid) {
+        let cidx = cfid.raw.to_u64()
+        if cidx < vm.heap.functions.len() && vm.heap.functions[cidx].alive && vm.heap.functions[cidx].legacy_native_id() == NAT_EVAL && fn_realm_global(vm, cfid) == vm.current_realm_global {
+            let ev_res = if t_args.is_empty() { Value.Undefined } else { js_eval_in_env(mut vm, t_args[0], st.cur_env, st.fn_env, vm.chunks[st.cid].is_strict, vm.chunks[st.cid].priv_scopes.clone())? }
+            return if pop_call_frame_return(mut vm, ev_res, mut st) { .None } else { .Some(.Returned(ev_res)) }
+        }
+    }
+    if try_tail_call_reuse_frame(mut vm, t_callee, t_recv, t_args, allow_await, allow_yield, mut st) { return .None }
+    let ret_res = try invoke_value(mut vm, t_callee, t_recv, t_args)
+    match move ret_res {
+        .Ok(ret_v) => if pop_call_frame_return(mut vm, ret_v, mut st) { .None } else { .Some(.Returned(ret_v)) }
+        .Err(err) => { handle_exec_err(mut vm, err, mut st)?; .None }
+    }
+}
+
+priv fn exec_stack_control_op(mut vm: Vm, op: Op, allow_await: bool, allow_yield: bool, mut st: StackExec) -> Option<RunOutcome> needs { HostBridge } fails { ExecError } {
+    match op {
+        .Return => {
+            let ret_val = if st.stack.is_empty() { Value.Undefined } else { st.stack[st.stack.len() - 1] }
+            if pop_call_frame_return(mut vm, ret_val, mut st) { .None } else { .Some(.Returned(ret_val)) }
+        }
+        .Throw => {
+            let thrown = st.stack.try_pop() ?? .Undefined
+            if gen_return_sentinel_val(vm.heap, thrown) is .Some(ret_val) {
+                while st.handlers.try_pop() is .Some(h) {
+                    if h.is_finally { unwind_to_try_handler(mut vm, mut st, h, thrown); return .None }
+                }
+                return .Some(.Returned(ret_val))
+            }
+            handle_js_throw(mut vm, thrown, mut st)?; .None
+        }
+        _ => exec_stack_tail_call_op(mut vm, op, allow_await, allow_yield, mut st)?
+    }
+}
+
+priv fn run_chunk_from(
+    mut vm: Vm, chunk_id: u32, start_pc: u64,
+    move init_stack: Vec<Value>, move init_handlers: Vec<TryHandler>,
+    start_env: EnvId, init_fn_env: EnvId, allow_await: bool, allow_yield: bool,
+) -> RunOutcome needs { HostBridge } fails { ExecError } {
+    let cd_guard = call_depth_enter(mut vm)?
+    let entry_call_depth = call_depth_saved(cd_guard)
+    defer { call_depth_leave(move cd_guard, mut vm) }
+    let realm_guard = realm_global_enter_if_realms(mut vm, init_fn_env)
+    defer { realm_global_leave(move realm_guard, mut vm) }
+    let sb_guard = spread_buf_enter(vm)
+    defer { spread_buf_leave(move sb_guard, mut vm) }
+
+    let fn_env = if start_pc > 0 && start_env != init_fn_env { resolve_resume_fn_env(vm, start_env, init_fn_env) } else { init_fn_env }
+    let cid = chunk_id.to_u64()
+    if cid < vm.chunks.len() && vm.chunks[cid].lazy_desc.is_some() { ensure_chunk_compiled(mut vm, cid)? }
+    let init_stack_was_empty = init_stack.is_empty()
+    if start_pc == 0 && init_handlers.is_empty() && !allow_await && !allow_yield && ensure_reg_chunk(mut vm, cid) {
+        let init_guard = init_stack_pool_wrap(move init_stack, !init_stack_was_empty)
+        defer { init_stack_pool_recycle(move init_guard, mut vm) }
+        return .Returned(exec_reg_chunk(mut vm, chunk_id, init_guard.stack, start_env, fn_env, entry_call_depth)?)
+    }
+    let entry_tf = take_next_frame_meta(mut vm, cid, start_env, false)
+    let trace_guard = trace_frames_push(mut vm, entry_tf)
+    defer { trace_frames_leave(move trace_guard, mut vm) }
+    let stack_buf: Vec<Value> = if init_stack_was_empty { vm.stack_pool.try_pop() ?? Vec.with_capacity(16) } else { move init_stack }
+    let frame_buf: Vec<CallFrame> = vm.frame_pool.try_pop() ?? []
+    let st = StackExec {
+        handlers: move init_handlers, frames: move frame_buf, stack: move stack_buf,
+        cid, bp: 0, cur_env: start_env, fn_env, result_slot: .Undefined, pc: start_pc,
+    }
+    let pool_guard = run_pools_enter()
+    defer { let StackExec { stack, frames, .. } = move st; run_pools_leave(move pool_guard, mut vm, move stack, move frames) }
+    let max_ins = vm.max_instructions
+
+    if start_pc == 0 {
+        pad_stack_undef(mut st.stack, vm.chunks[st.cid].num_locals.to_u64())
+        if init_stack_was_empty && vm.chunks[st.cid].this_slot is .Some(ts) {
+            st.stack[ts.to_u64()] = vm.heap.env_get(st.cur_env, "this") ?? .Undefined
+        }
+    }
+
+    while st.pc < vm.chunks[st.cid].ops.len() {
+        vm.instructions += 1
+        if vm.instructions > max_ins { fail ExecError.VmError(.FuelExhausted) }
+        let op_pc = st.pc
+        vm.trace_frames[vm.trace_frames.len() - 1u64].pc = op_pc.to_u32()
+        let op = vm.chunks[st.cid].ops[op_pc]
+        st.pc += 1
+        match op {
+            .Const(ci) => st.stack.push(vm.chunks[st.cid].consts[ci.to_u64()])
+            .Null => st.stack.push(.Null), .Undefined => st.stack.push(.Undefined), .Hole => st.stack.push(.Uninitialized)
+            .True => st.stack.push(.Bool(true)), .False => st.stack.push(.Bool(false))
+            .Pop => { let _ = st.stack.try_pop() }
+            .StoreResult => st.result_slot = st.stack.try_pop() ?? .Undefined
+            .LoadResult => st.stack.push(st.result_slot)
+            .LoadLocalFast(slot) => st.stack.push(st.stack[st.bp + slot.to_u64()])
+            .InitLocal(slot) => st.stack[st.bp + slot.to_u64()] = st.stack.try_pop() ?? .Undefined
+            .InitLocalUninit(slot) => st.stack[st.bp + slot.to_u64()] = .Uninitialized
+            .PushEnv => st.cur_env = vm.heap.alloc_env(.Some(st.cur_env))
+            .PushSimpleCatchEnv => { st.cur_env = vm.heap.alloc_env(.Some(st.cur_env)); vm.heap.envs[st.cur_env.raw.to_u64()].is_simple_catch = true }
+            .AnnexBHoistFn(ni) => reg_annex_b_hoist(mut vm, st.cid, ni.to_u16(), st.cur_env, st.fn_env)
+            .PushVarEnv => { let next_e = vm.heap.alloc_env(.Some(st.cur_env)); vm.heap.env_set_var(next_e); st.cur_env = next_e; st.fn_env = next_e }
+            .DefineVarIfAbsent(ni) => exec_define_var_if_absent(mut vm, st.cid, ni, st.fn_env)?
+            .Not => { let v = st.stack.try_pop() ?? .Undefined; st.stack.push(.Bool(!fast_is_truthy(v, vm.heap))) }
+            .Void => { let _ = st.stack.try_pop(); st.stack.push(.Undefined) }
+            .MakeClosure(fn_cid) => st.stack.push(.Function(make_bytecode_closure(mut vm, fn_cid, st.cur_env)))
+            .MakeGenReturnSentinel => { let v = st.stack.try_pop() ?? .Undefined; st.stack.push(make_gen_return_sentinel(mut vm.heap, v)) }
+            .BeginArgs => vm.spread_buf.push([])
+            .Jump(target) => st.pc = target.to_u64()
+            .PushTry(catch_pc) => st.handlers.push(TryHandler { catch_pc, stack_len: st.stack.len(), env: st.cur_env, is_finally: false, frame_depth: st.frames.len(), spread_depth: vm.spread_buf.len() })
+            .PushFinally(catch_pc) => st.handlers.push(TryHandler { catch_pc, stack_len: st.stack.len(), env: st.cur_env, is_finally: true, frame_depth: st.frames.len(), spread_depth: vm.spread_buf.len() })
+            .PopTry => { let _ = st.handlers.try_pop() }
+            .Dup | .Dup2 | .PushArg => exec_stack_misc_op(mut vm, op, mut st.stack)
+            .LoadLocal(_) | .StoreLocal(_, _) | .StoreLocalPop(_, _) | .UpdateLocal(_, _, _) | .UpdateLocalDiscard(_, _) | .AddAssignLocal(_, _, _) => exec_stack_local_op(mut vm, op, mut st)?
+            .LoadVar(_) | .StoreVar(_) | .StoreVarPop(_) | .StoreVarResult(_) | .UpdateVar(_, _, _) | .UpdateVarDiscard(_, _) => exec_stack_var_op(mut vm, op, op_pc, mut st)?
+            .Add => exec_stack_add_op(mut vm, mut st)?
+            .Sub | .Mul | .Div | .Rem | .Lt | .Le | .Gt | .Ge | .Eq | .Ne => exec_stack_num_binop(mut vm, op, mut st)?
+            .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .Ushr => exec_stack_bit_binop(mut vm, op, mut st)?
+            .StrictEq | .StrictNe | .Neg | .Inc | .Dec | .TypeOf => exec_stack_unary_or_strict_eq(mut vm, op, mut st)?
+            .Call(argc) => exec_stack_call_op(mut vm, op, argc, mut st)?
+            .CallMethod(ni, argc) => exec_stack_call_method_op(mut vm, op, op_pc, ni, argc, mut st)?
+            .PushWith | .PopEnv | .AnnexBUpdateFn(_) | .DefineLet(_) | .DefineConst(_) | .DefineLetUninit(_) | .DefineVar(_) => exec_stack_env_op(mut vm, op, mut st)?
+            .DefineGetterInit(_) | .DefineSetterInit(_) | .SetFieldInitChunk(_) | .DefineClassGetter(_, _) | .DefineClassSetter(_, _) | .ArraySliceFrom | .DefineClassMethod(_, _) => exec_struct_op(mut vm, st.cid, op, st.cur_env, mut st.stack)
+            .NewObject | .NewArray(_) | .ArrayPush | .SetPropInit(_) | .GetProp(_) | .SetProp(_) | .SetPropPop(_) | .GetIndex | .SetIndex | .SetIndexDiscard => exec_stack_prop_or_index_op(mut vm, op, op_pc, entry_call_depth, mut st)?
+            .YieldStarNext(_) | .YieldStarThrow(_) | .IterNextOrJump(_) | .AsyncIterNextCall | .AsyncIterCheckDone(_) | .AsyncIterClosePrep(_)
+            | .AsyncIterCloseCheck | .YieldStarNextPrep | .YieldStarCheckDone(_) | .YieldStarThrowPrep(_) | .YieldStarReturnPrep(_)
+            | .ThrowNoThrowMethod | .ThrowInvalidLhs | .NewDisposeScope | .AddDisposable(_) | .DisposeScopeSync(_) | .DisposeScopeAsync(_, _) => exec_stack_iter_op(mut vm, op, mut st)?
+            .LtJumpIfFalse(_) | .LeJumpIfFalse(_) | .GtJumpIfFalse(_) | .GeJumpIfFalse(_) | .StrictEqJumpIfFalse(_) | .JumpIfFalse(_)
+            | .JumpIfTrue(_) | .JumpIfFalseKeep(_) | .JumpIfTrueKeep(_) | .JumpIfNullish(_) | .JumpIfNullishPop2(_) | .JumpIfNotNullishKeep(_)
+            | .JumpIfGenReturnSentinel(_) | .YieldStarCheckAbrupt(_) => exec_stack_jump_op(mut vm, op, mut st)?
+            .Return | .Throw | .TailCall(_) | .TailCallSpread | .TailDirectEval(_) | .TailDirectEvalSpread
+            | .TailCallMethod(_, _) | .TailCallMethodSpread(_) | .TailCallBound(_) | .TailCallBoundSpread => {
+                if exec_stack_control_op(mut vm, op, allow_await, allow_yield, mut st)? is .Some(out) { return out }
+            }
+            .Await => {
+                let awaited = st.stack.try_pop() ?? .Undefined
+                if allow_await {
+                    let susp_stack = std.mem.replace(mut st.stack, [])
+                    let susp_handlers = std.mem.replace(mut st.handlers, [])
+                    run_pools_mark_stack_taken(mut pool_guard); spread_buf_disarm(mut sb_guard)
+                    return .Suspended { awaited, pc: st.pc, stack: move susp_stack, handlers: move susp_handlers, cur_env: st.cur_env }
+                }
+                st.stack.push(awaited)
+            }
+            .Yield => {
+                let val = st.stack.try_pop() ?? .Undefined
+                if allow_yield {
+                    let yield_stack = std.mem.replace(mut st.stack, [])
+                    let yield_handlers = std.mem.replace(mut st.handlers, [])
+                    run_pools_mark_stack_taken(mut pool_guard); spread_buf_disarm(mut sb_guard)
+                    return .Yielded { value: val, pc: st.pc, stack: move yield_stack, handlers: move yield_handlers, cur_env: st.cur_env }
+                }
+                st.stack.push(val)
+            }
+            _ => slow_exec_fallible_push(mut vm, op, mut st)?
+        }
+    }
+    .Returned(st.result_slot)
+}

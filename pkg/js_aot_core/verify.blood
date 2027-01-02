@@ -1,0 +1,254 @@
+namespace js_aot_core
+
+// ============================================================================
+// Strict IR Verifier
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum VerifyError {
+    InvalidFunctionName { name: str }
+    RegCountOutOfRange { reg_count: u32, max_regs: u32 }
+    ArgCountExceedsRegs { arg_count: u32, reg_count: u32 }
+    EmptyBlocks
+    MissingEntryBlock
+    DuplicateBlockId { id: u32 }
+    NonDenseBlockId { id: u32, block_count: u32 }
+    InvalidTargetBlock { from_block: u32, target: u32 }
+    RegisterOutOfBounds { block: u32, reg: u32, reg_count: u32 }
+    DeoptPcOutOfRange { block: u32, pc: u32 }
+    CallSelfArityMismatch { block: u32, expected: u32, got: u32 }
+    InvalidBrandRange { block: u32, brand_min: u32, brand_max: u32 }
+    EmptyModule
+    InvalidEntryFn { entry_fn: u32, fn_count: u32 }
+    CallFnOutsideModule { block: u32, fn_idx: u32 }
+    InvalidCalleeFn { block: u32, fn_idx: u32, fn_count: u32 }
+    CallFnArityMismatch { block: u32, fn_idx: u32, expected: u32, got: u32 }
+    DeoptMapPcOutOfRange { map_index: u32, pc: u32 }
+    DeoptMapRegOutOfBounds { map_index: u32, reg: u32, reg_count: u32 }
+    InvalidVecPlanBlock { block: u32, plan_id: u32, target: u32 }
+    InvalidVecPlanNode { block: u32, plan_id: u32, node_index: u32, node_count: u32 }
+}
+
+/// Sealed wrapper produced only by `verify_fn`; private field prevents bypassing verification.
+pub struct VerifiedFn { priv spec: FnSpec }
+
+pub fn VerifiedFn.into_spec(move v: VerifiedFn) -> FnSpec {
+    let VerifiedFn { spec } = move v
+    spec
+}
+
+pub fn VerifiedFn.spec(v: VerifiedFn) -> FnSpec { v.spec.clone() }
+
+@derive(Eq, Show)
+pub struct VerifiedIdent { priv text: str }
+
+pub fn VerifiedIdent.text(v: VerifiedIdent) -> str { v.text.clone() }
+
+/// Parse a safe Blood/C identifier fragment (`[A-Za-z_][A-Za-z0-9_]*`).
+pub fn parse_ident(name: str) -> Option<VerifiedIdent> {
+    let raw: [u8] = name
+    if raw.len == 0u64 || raw.len > 64u64 { return .None }
+    let first = raw[0]
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_') { return .None }
+    for i in 1u64..raw.len {
+        let b = raw[i]
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') { return .None }
+    }
+    .Some(VerifiedIdent { text: name.clone() })
+}
+
+priv fn check_reg(block_id: u32, reg: u32, reg_count: u32) fails { VerifyError } {
+    if reg >= reg_count { fail .RegisterOutOfBounds { block: block_id, reg, reg_count } }
+}
+
+priv fn check_pc(block_id: u32, pc: u32) fails { VerifyError } {
+    if pc > MAX_DEOPT_PC { fail .DeoptPcOutOfRange { block: block_id, pc } }
+}
+
+priv fn check_target(from_block: u32, target: u32, valid_ids: Set<u32>) fails { VerifyError } {
+    if !valid_ids.contains(target) { fail .InvalidTargetBlock { from_block, target } }
+}
+
+priv fn check_regs(block_id: u32, limit: u32, regs: [u32]) fails { VerifyError } {
+    for r in regs { check_reg(block_id, r, limit)? }
+}
+
+priv fn check_regs_pc(block_id: u32, reg_count: u32, regs: [u32], pc: u32) fails { VerifyError } {
+    check_regs(block_id, reg_count, regs)?; check_pc(block_id, pc)?
+}
+
+priv fn check_vec_plan_node_ref(block_id: u32, plan_id: u32, node_idx: u32, node_count: u64) fails { VerifyError } {
+    if node_idx.to_u64() >= node_count { fail .InvalidVecPlanNode { block: block_id, plan_id, node_index: node_idx, node_count: node_count.to_u32() } }
+}
+
+priv fn verify_vec_plan_nodes(block_id: u32, plan: VecPlan) fails { VerifyError } {
+    let n = plan.nodes.len()
+    for node in plan.nodes {
+        match node {
+            .AddF64 { lhs, rhs } | .SubF64 { lhs, rhs } | .MulF64 { lhs, rhs } | .DivF64 { lhs, rhs }
+            | .WrapAddI32 { lhs, rhs } | .WrapSubI32 { lhs, rhs } => {
+                check_vec_plan_node_ref(block_id, plan.id, lhs, n)?; check_vec_plan_node_ref(block_id, plan.id, rhs, n)?
+            }
+            _ => {}
+        }
+    }
+    for st in plan.stores { check_vec_plan_node_ref(block_id, plan.id, st.val_node, n)? }
+    for red in plan.reductions { check_vec_plan_node_ref(block_id, plan.id, red.val_node, n)? }
+}
+
+priv fn verify_op(block_id: u32, op: Op, reg_count: u32, arg_count: u32, module_arities: [u32]) fails { VerifyError } {
+    match op {
+        .ConstI32 { dst, .. } | .ConstF64 { dst, .. } | .ConstTagged { dst, .. }
+        | .BytesLen { dst } | .WriteBackReg { reg: dst, .. } => check_reg(block_id, dst, reg_count)?
+        .Move { dst, src } | .MoveI32 { dst, src } | .MoveF64 { dst, src } | .Int32ToF64 { dst, src }
+        | .BoxInt32 { dst, src } | .BoxFloat64 { dst, src } | .NotI32 { dst, src } | .BitNotI32 { dst, src }
+        | .NegF64 { dst, src } | .NotF64 { dst, src } | .AbsF64 { dst, src } | .FloorF64 { dst, src }
+        | .CeilF64 { dst, src } | .TruncF64 { dst, src } | .SqrtF64 { dst, src } | .Clz32 { dst, src }
+        | .F64ToI32Wrap { dst, src } | .LoadTypedF64Unchecked { dst, idx_reg: src, .. }
+        | .StoreTypedF64Unchecked { idx_reg: dst, src, .. } | .LoadCharAtByte { dst, idx_reg: src } => check_regs(block_id, reg_count, [dst, src])?
+        .AddF64 { dst, lhs, rhs } | .SubF64 { dst, lhs, rhs } | .MulF64 { dst, lhs, rhs } | .DivF64 { dst, lhs, rhs }
+        | .BitAnd { dst, lhs, rhs } | .BitOr { dst, lhs, rhs } | .BitXor { dst, lhs, rhs }
+        | .Shl { dst, lhs, rhs } | .Shr { dst, lhs, rhs } | .Ushr { dst, lhs, rhs }
+        | .AddI32Wrap { dst, lhs, rhs } | .SubI32Wrap { dst, lhs, rhs } | .MulI32Wrap { dst, lhs, rhs }
+        | .LtI32 { dst, lhs, rhs } | .LeI32 { dst, lhs, rhs } | .EqI32 { dst, lhs, rhs } | .NeI32 { dst, lhs, rhs }
+        | .LtF64 { dst, lhs, rhs } | .LeF64 { dst, lhs, rhs } | .EqF64 { dst, lhs, rhs } | .NeF64 { dst, lhs, rhs }
+        | .RemI32Unchecked { dst, lhs, rhs } | .RemF64 { dst, lhs, rhs }
+        | .MinI32 { dst, lhs, rhs } | .MaxI32 { dst, lhs, rhs } | .MinF64 { dst, lhs, rhs } | .MaxF64 { dst, lhs, rhs } => check_regs(block_id, reg_count, [dst, lhs, rhs])?
+        .GuardInt32 { reg, deopt_pc } | .GuardFloat64 { reg, deopt_pc } | .GuardShape { obj_reg: reg, deopt_pc, .. }
+        | .VecU8AddMask { len_reg: reg, deopt_pc, .. } | .GuardAscii { flag_reg: reg, deopt_pc }
+        | .GuardTypedF64Range { len_reg: reg, deopt_pc, .. } | .AllocObjSlots { dst: reg, deopt_pc, .. }
+        | .VecSlpF64x4 { idx_reg: reg, deopt_pc, .. } => check_regs_pc(block_id, reg_count, [reg], deopt_pc)?
+        .UnboxInt32 { dst, src, deopt_pc } | .UnboxFloat64 { dst, src, deopt_pc } | .FloorF64ToI32 { dst, src, deopt_pc }
+        | .NegI32Ovf { dst, src, deopt_pc } | .AbsI32Ovf { dst, src, deopt_pc }
+        | .LoadSlot { dst, obj_reg: src, deopt_pc, .. } | .StoreSlot { obj_reg: dst, src, deopt_pc, .. }
+        | .LoadTypedF64 { dst, idx_reg: src, deopt_pc, .. } | .StoreTypedF64 { idx_reg: dst, src, deopt_pc, .. }
+        | .LoadSlotIndexed { dst, idx_reg: src, deopt_pc, .. } | .StoreSlotIndexed { idx_reg: dst, src, deopt_pc, .. }
+        | .CheckShape { dst, obj_reg: src, deopt_pc, .. } | .VecF64Dot { dst, len_reg: src, deopt_pc, .. }
+        | .VecI32Sum { dst, len_reg: src, deopt_pc, .. } | .LoadByteAt { dst, idx_reg: src, deopt_pc } => check_regs_pc(block_id, reg_count, [dst, src], deopt_pc)?
+        .AddI32Ovf { dst, lhs, rhs, deopt_pc } | .SubI32Ovf { dst, lhs, rhs, deopt_pc }
+        | .MulI32Ovf { dst, lhs, rhs, deopt_pc } | .RemI32Ovf { dst, lhs, rhs, deopt_pc }
+        | .VecF64Saxpy { dst, len_reg: lhs, alpha_reg: rhs, deopt_pc, .. }
+        | .VecF64DotAdd { dst, len_reg: lhs, delta_reg: rhs, deopt_pc, .. } => check_regs_pc(block_id, reg_count, [dst, lhs, rhs], deopt_pc)?
+        .VecF64StridedDot { dst, len_reg, x_off_reg, x_stride_reg, y_off_reg, y_stride_reg, deopt_pc, .. } => check_regs_pc(block_id, reg_count, [dst, len_reg, x_off_reg, x_stride_reg, y_off_reg, y_stride_reg], deopt_pc)?
+        .CallSelf { dst, arg_regs, deopt_pc, .. } => {
+            check_regs_pc(block_id, reg_count, [dst], deopt_pc)?
+            if arg_regs.len().to_u32() != arg_count { fail .CallSelfArityMismatch { block: block_id, expected: arg_count, got: arg_regs.len().to_u32() } }
+            check_regs(block_id, reg_count, arg_regs)?
+        }
+        .CallHostDirect { dst, receiver_reg, arg_regs, brand_min, brand_max, deopt_pc, .. } => {
+            check_regs_pc(block_id, reg_count, [dst, receiver_reg], deopt_pc)?
+            if brand_min > brand_max { fail .InvalidBrandRange { block: block_id, brand_min, brand_max } }
+            check_regs(block_id, reg_count, arg_regs)?
+        }
+        .CallFn { dst, fn_idx, arg_regs, deopt_pc, .. } => {
+            check_regs_pc(block_id, reg_count, [dst], deopt_pc)?; check_regs(block_id, reg_count, arg_regs)?
+            if module_arities.len == 0u64 { fail .CallFnOutsideModule { block: block_id, fn_idx } }
+            let n_fns = module_arities.len.to_u32()
+            if fn_idx >= n_fns { fail .InvalidCalleeFn { block: block_id, fn_idx, fn_count: n_fns } }
+            let (expected, got) = (module_arities[fn_idx.to_u64()], arg_regs.len().to_u32())
+            if got != expected { fail .CallFnArityMismatch { block: block_id, fn_idx, expected, got } }
+        }
+        .VecI32Reset { arr_id } => check_reg(block_id, arr_id, 8u32)?
+        .VecI32Len { dst, arr_id } => { check_reg(block_id, arr_id, 8u32)?; check_reg(block_id, dst, reg_count)? }
+        .VecI32Push { dst, arr_id, val_reg } => { check_reg(block_id, arr_id, 8u32)?; check_regs(block_id, reg_count, [dst, val_reg])? }
+        .VecI32Get { dst, arr_id, idx_reg, deopt_pc } | .VecI32Set { arr_id, idx_reg: dst, val_reg: idx_reg, deopt_pc } => { check_reg(block_id, arr_id, 8u32)?; check_regs_pc(block_id, reg_count, [dst, idx_reg], deopt_pc)? }
+        .VecI32LoadFromSlots { arr_id, len_reg, deopt_pc, .. } => { check_reg(block_id, arr_id, 8u32)?; check_regs_pc(block_id, reg_count, [len_reg], deopt_pc)? }
+        .VecI32WriteToSlots { arr_id, deopt_pc, .. } => { check_reg(block_id, arr_id, 8u32)?; check_pc(block_id, deopt_pc)? }
+        .StrBufClear { buf_id } | .StrBufPushLit { buf_id, .. } => check_reg(block_id, buf_id, 4u32)?
+        .MapLoadFromSlots { map_id: id, deopt_pc, .. } | .MapWriteToSlots { map_id: id, deopt_pc, .. }
+        | .SetLoadFromSlots { set_id: id, deopt_pc, .. } | .SetWriteToSlots { set_id: id, deopt_pc, .. }
+        | .StrBufWriteBytesToSlots { buf_id: id, deopt_pc, .. } => { check_reg(block_id, id, 4u32)?; check_pc(block_id, deopt_pc)? }
+        .MapSizeI32 { dst: r, map_id: id } | .SetAddI32 { set_id: id, key_reg: r, .. }
+        | .SetSizeI32 { dst: r, set_id: id } | .StrBufPushI32 { buf_id: id, val_reg: r }
+        | .StrBufLen { dst: r, buf_id: id } | .StrBufPushByte { buf_id: id, byte_reg: r } => { check_reg(block_id, id, 4u32)?; check_reg(block_id, r, reg_count)? }
+        .MapSetI32 { map_id: id, key_reg: a, val_reg: b, .. } | .MapHasI32 { dst: a, map_id: id, key_reg: b, .. }
+        | .MapDeleteI32 { dst: a, map_id: id, key_reg: b, .. } | .SetHasI32 { dst: a, set_id: id, key_reg: b, .. }
+        | .SetDeleteI32 { dst: a, set_id: id, key_reg: b, .. } => { check_reg(block_id, id, 4u32)?; check_regs(block_id, reg_count, [a, b])? }
+        .MapGetI32 { dst: a, map_id: id, key_reg: b, deopt_pc, .. }
+        | .StrBufByteAt { dst: a, buf_id: id, idx_reg: b, deopt_pc } => { check_reg(block_id, id, 4u32)?; check_regs_pc(block_id, reg_count, [a, b], deopt_pc)? }
+        .StrBufSlice { dst_buf_id, src_buf_id, start_reg, end_reg } => { check_regs(block_id, 4u32, [dst_buf_id, src_buf_id])?; check_regs(block_id, reg_count, [start_reg, end_reg])? }
+        .VecPlanLoop { plan } => {
+            check_regs_pc(block_id, reg_count, [plan.iv_reg, plan.bound_reg], plan.deopt_pc)?
+            for n in plan.nodes { if n is .SplatF64Reg { reg } | .SplatI32Reg { reg } { check_reg(block_id, reg, reg_count)? } }
+            for r in plan.reductions { check_reg(block_id, r.acc_reg, reg_count)? }
+            verify_vec_plan_nodes(block_id, plan)?
+        }
+    }
+}
+
+priv fn verify_deopt_maps(spec: FnSpec) fails { VerifyError } {
+    let map_i = 0u32
+    for dm in spec.deopt_maps {
+        if dm.pc > MAX_DEOPT_PC { fail .DeoptMapPcOutOfRange { map_index: map_i, pc: dm.pc } }
+        for sp in dm.spills {
+            if sp.dst_reg >= spec.reg_count { fail .DeoptMapRegOutOfBounds { map_index: map_i, reg: sp.dst_reg, reg_count: spec.reg_count } }
+            if sp.src_reg >= spec.reg_count { fail .DeoptMapRegOutOfBounds { map_index: map_i, reg: sp.src_reg, reg_count: spec.reg_count } }
+        }
+        map_i += 1u32
+    }
+}
+
+priv fn verify_block_term(b: Block, reg_count: u32, valid_ids: Set<u32>) fails { VerifyError } {
+    match b.term {
+        .Jump { target } => check_target(b.id, target, valid_ids)?,
+        .Branch { cond_reg, then_bb, else_bb, .. } => {
+            check_reg(b.id, cond_reg, reg_count)?; check_target(b.id, then_bb, valid_ids)?; check_target(b.id, else_bb, valid_ids)?
+        }
+        .Return { reg, .. } => check_reg(b.id, reg, reg_count)?,
+        .Deopt { pc } => check_pc(b.id, pc)?,
+    }
+}
+
+priv fn verify_module_ops(b: Block, op_reg_count: u32, arg_count: u32, module_arities: [u32], valid_ids: Set<u32>) fails { VerifyError } {
+    for op in b.ops {
+        verify_op(b.id, op, op_reg_count, arg_count, module_arities)?
+        if op is .VecPlanLoop { plan } {
+            for target in [plan.loop_header, plan.body_block, plan.exit_block] {
+                if !valid_ids.contains(target) { fail .InvalidVecPlanBlock { block: b.id, plan_id: plan.id, target } }
+            }
+        }
+    }
+}
+
+priv fn verify_fn_impl(spec: FnSpec, module_arities: [u32]) fails { VerifyError } {
+    if parse_ident(spec.name) is .None { fail .InvalidFunctionName { name: spec.name.clone() } }
+    if spec.reg_count == 0u32 || spec.reg_count > MAX_REGS { fail .RegCountOutOfRange { reg_count: spec.reg_count, max_regs: MAX_REGS } }
+    if spec.arg_count > spec.reg_count { fail .ArgCountExceedsRegs { arg_count: spec.arg_count, reg_count: spec.reg_count } }
+    if spec.blocks.is_empty() { fail .EmptyBlocks }
+
+    let valid_ids: Set<u32> = Set.new()
+    let n_blocks = spec.blocks.len().to_u32()
+    for b in spec.blocks {
+        if b.id >= n_blocks { fail .NonDenseBlockId { id: b.id, block_count: n_blocks } }
+        if valid_ids.contains(b.id) { fail .DuplicateBlockId { id: b.id } }
+        valid_ids.insert(b.id)
+    }
+    if !valid_ids.contains(0u32) { fail .MissingEntryBlock }
+    for g in spec.ic_guards {
+        check_regs_pc(0u32, spec.reg_count, [g.reg], g.deopt_pc)?
+        if g.kind is .HostBrand { brand_min, brand_max } && brand_min > brand_max { fail .InvalidBrandRange { block: 0u32, brand_min, brand_max } }
+    }
+    verify_deopt_maps(spec)?
+    for b in spec.blocks {
+        verify_module_ops(b, spec.reg_count, spec.arg_count, module_arities, valid_ids)?
+        verify_block_term(b, spec.reg_count, valid_ids)?
+    }
+}
+
+/// Strictly verify a standalone `FnSpec` and return the sealed verified artifact.
+pub fn verify_fn(spec: FnSpec) -> VerifiedFn fails { VerifyError } {
+    let empty: Vec<u32> = []
+    verify_fn_impl(spec, empty)?
+    VerifiedFn { spec: spec.clone() }
+}
+
+/// Strictly verify a multi-function `ModuleSpec` (including cross-function `CallFn` targets & arities).
+pub fn verify_module(mspec: ModuleSpec) fails { VerifyError } {
+    if parse_ident(mspec.name) is .None { fail .InvalidFunctionName { name: mspec.name.clone() } }
+    if mspec.fns.is_empty() { fail .EmptyModule }
+    let fn_count = mspec.fns.len().to_u32()
+    if mspec.entry_fn >= fn_count { fail .InvalidEntryFn { entry_fn: mspec.entry_fn, fn_count } }
+    let arities: Vec<u32> = []
+    for f in mspec.fns { arities.push(f.arg_count) }
+    for f in mspec.fns { verify_fn_impl(f, arities)? }
+}

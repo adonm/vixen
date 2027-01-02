@@ -1,0 +1,422 @@
+namespace web_js
+
+priv fn call_ab_proto_native(mut vm: Vm, native_id: u32, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let bid = require_non_shared_array_buffer(mut vm, receiver, "ArrayBuffer.prototype method")?; let bidx = bid.raw.to_u64()
+    match native_id {
+        NAT_AB_MAX_BYTE_LEN_GET => {
+            if vm.heap.array_buffers[bidx].detached { return .Number(0.0) }
+            .Number((if vm.heap.array_buffers[bidx].resizable { vm.heap.array_buffers[bidx].max_byte_length } else { vm.heap.array_buffers[bidx].bytes.len() }).to_f64())
+        }
+        NAT_AB_RESIZABLE_GET => .Bool(vm.heap.array_buffers[bidx].resizable),
+        NAT_AB_DETACHED_GET => .Bool(vm.heap.array_buffers[bidx].detached),
+        NAT_AB_IMMUTABLE_GET => .Bool(vm.heap.array_buffers[bidx].immutable),
+        NAT_AB_RESIZE => {
+            if !vm.heap.array_buffers[bidx].resizable { fail es_type_err(mut vm.heap, "ArrayBuffer is not resizable") }
+            let new_len = if args.is_empty() { 0u64 } else { to_index_vm(mut vm, args[0])? }
+            if vm.heap.array_buffers[bidx].detached { fail es_type_err(mut vm.heap, "Cannot resize a detached ArrayBuffer") }
+            if new_len > vm.heap.array_buffers[bidx].max_byte_length { fail es_range_err(mut vm.heap, "New byteLength exceeds maxByteLength") }
+            if new_len < vm.heap.array_buffers[bidx].bytes.len() { vm.heap.array_buffers[bidx].bytes.truncate(new_len) }
+            else { while vm.heap.array_buffers[bidx].bytes.len() < new_len { vm.heap.array_buffers[bidx].bytes.push(0u8) } }
+            .Undefined
+        }
+        NAT_AB_TRANSFER => array_buffer_transfer_impl(mut vm, receiver, args, 0)?,
+        NAT_AB_TRANSFER_FIXED => array_buffer_transfer_impl(mut vm, receiver, args, 1)?,
+        NAT_AB_TRANSFER_IMMUTABLE => array_buffer_transfer_impl(mut vm, receiver, args, 2)?,
+        NAT_AB_SLICE_IMMUTABLE => array_buffer_slice_impl(mut vm, receiver, args, true)?,
+        _ => .Undefined
+    }
+}
+
+priv fn dataview_check_bounds(mut vm: Vm, dvid: DataViewId, get_index: u64, elem_sz: u64, check_mut: bool) fails { ExecError } {
+    let .Some(eff_len) = dataview_effective_len(vm.heap, dvid) else { fail es_type_err(mut vm.heap, "DataView buffer is detached or out-of-bounds") }
+    if check_mut && vm.heap.array_buffers[vm.heap.data_views[dvid.raw.to_u64()].buffer.raw.to_u64()].immutable {
+        fail es_type_err(mut vm.heap, "Cannot write to immutable ArrayBuffer")
+    }
+    if get_index + elem_sz > eff_len { fail es_range_err(mut vm.heap, "Offset is outside the bounds of the DataView") }
+}
+
+priv fn call_dataview_proto_native(mut vm: Vm, native_id: u32, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let .Some(dvid) = receiver_data_view(vm, receiver) else { fail es_type_err(mut vm.heap, "DataView.prototype method called on non-DataView") }
+    let dv = vm.heap.data_views[dvid.raw.to_u64()]
+    match native_id {
+        NAT_DV_BUFFER_GET => return .ArrayBuffer(dv.buffer),
+        NAT_DV_BYTE_LEN_GET => return .Number((dataview_effective_len(vm.heap, dvid) ?? 0u64).to_f64()),
+        NAT_DV_BYTE_OFF_GET => return .Number(if dataview_effective_len(vm.heap, dvid).is_none() { 0.0 } else { dv.byte_offset.to_f64() }),
+        _ => {}
+    }
+    let (kind, is_set) = dataview_kind_for_nat(native_id)
+    if is_set {
+        let bidx = dv.buffer.raw.to_u64()
+        if bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx].immutable { fail es_type_err(mut vm.heap, "Cannot modify immutable ArrayBuffer") }
+    }
+    let get_index = if args.is_empty() { 0u64 } else { to_index_vm(mut vm, args[0])? }
+    if is_set {
+        let (num_val, bi_bits) = coerce_elem_value(mut vm, kind, es_arg(args, 1))?
+        let le = args.len() >= 3 && args[2].is_truthy(vm.heap)
+        dataview_check_bounds(mut vm, dvid, get_index, kind.byte_size(), true)?
+        write_raw_element_converted(mut vm.heap, dv.buffer, dv.byte_offset + get_index, kind, num_val, bi_bits, le)
+        return .Undefined
+    }
+    let le = args.len() >= 2 && args[1].is_truthy(vm.heap)
+    dataview_check_bounds(mut vm, dvid, get_index, kind.byte_size(), false)?
+    read_raw_element(mut vm.heap, dv.buffer, dv.byte_offset + get_index, kind, le)
+}
+
+priv fn ta_construct_checked_dst(mut vm: Vm, receiver: Value, len: u64) -> Uint8ArrayId needs { HostBridge } fails { ExecError } {
+    let .Uint8Array(dst) = construct_value(mut vm, receiver, [.Number(len.to_f64())])? else { fail es_type_err(mut vm.heap, "TypedArray constructor did not return a TypedArray") }
+    if typed_array_validate_len(mut vm, dst)? < len { fail es_type_err(mut vm.heap, "Derived TypedArray constructor created too small array") }
+    ta_require_mutable(mut vm, dst, "Cannot write to immutable TypedArray")?
+    dst
+}
+
+priv fn ta_static_of(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if !is_constructor_value(vm, receiver) { fail es_type_err(mut vm.heap, "%TypedArray%.of requires a constructor") }
+    let dst = ta_construct_checked_dst(mut vm, receiver, args.len())?
+    for i in 0..args.len() { let _ = typed_array_write_elem(mut vm, dst, i, args[i])? }
+    .Uint8Array(dst)
+}
+
+priv fn ta_static_from(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if !is_constructor_value(vm, receiver) { fail es_type_err(mut vm.heap, "%TypedArray%.from requires a constructor") }
+    let src = es_arg(args, 0)
+    let mapfn: Option<Value> = if args.len() >= 2 && !(args[1] is .Undefined) {
+        if !is_callable_value(vm, args[1]) { fail es_type_err(mut vm.heap, "%TypedArray%.from mapfn is not callable") }
+        .Some(args[1])
+    } else { .None }
+    let this_arg = es_arg(args, 2)
+    require_object_coercible(mut vm, src, "TypedArray.from")?
+    let using_iter = { let sym_id = vm.sym_iterator; get_member_sym(mut vm, src, sym_id)? }
+    if !(using_iter is .Undefined) && !(using_iter is .Null) {
+        if !is_callable_value(vm, using_iter) { fail es_type_err(mut vm.heap, "Symbol.iterator is not callable") }
+        let iter = invoke_value(mut vm, using_iter, src, [])?
+        if !is_js_object_like(iter) { fail es_type_err(mut vm.heap, "Iterator result is not an object") }
+        let vals = drain_iterator_loop(mut vm, iter, get_member(mut vm, iter, "next")?)?
+        let dst = ta_construct_checked_dst(mut vm, receiver, vals.len())?
+        for i in 0..vals.len() {
+            let v = match mapfn { .Some(mf) => invoke_value(mut vm, mf, this_arg, [vals[i], .Number(i.to_f64())])?, .None => vals[i] }
+            let _ = typed_array_write_elem(mut vm, dst, i, v)?
+        }
+        return .Uint8Array(dst)
+    }
+    let len = to_length_vm(mut vm, get_member(mut vm, src, "length")?)?
+    let dst = ta_construct_checked_dst(mut vm, receiver, len)?
+    for i in 0..len {
+        let elem = get_index(mut vm, src, .Number(i.to_f64()))?
+        let v = match mapfn { .Some(mf) => invoke_value(mut vm, mf, this_arg, [elem, .Number(i.to_f64())])?, .None => elem }
+        let _ = typed_array_write_elem(mut vm, dst, i, v)?
+    }
+    .Uint8Array(dst)
+}
+
+priv fn call_json_raw_json(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let s = to_string_vm(mut vm, es_arg(args, 0))?
+    if s.is_empty() { fail es_err(mut vm.heap, "SyntaxError", "JSON.rawJSON cannot be empty") }
+    let fb = s.byte(0); let lb = s.byte(s.len() - 1)
+    if fb == ' ' || fb == '\t' || fb == '\n' || fb == '\r' || lb == ' ' || lb == '\t' || lb == '\n' || lb == '\r' {
+        fail es_err(mut vm.heap, "SyntaxError", "JSON.rawJSON cannot start or end with whitespace")
+    }
+    let parsed = json_parse(s, mut vm.heap)?
+    if parsed is .Object(_) || parsed is .Array(_) { fail es_err(mut vm.heap, "SyntaxError", "JSON.rawJSON must be a JSON primitive value") }
+    let oid = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.objects[oid.raw.to_u64()].is_raw_json = true
+    vm.heap.set_prop(oid, "rawJSON", .Str(vm.heap.alloc_str(s)))
+    vm.heap.set_prop_meta(oid, "rawJSON", PropMeta { writable: false, enumerable: true, configurable: false, is_accessor: false })
+    vm.heap.objects[oid.raw.to_u64()].extensible = false
+    .Object(oid)
+}
+
+priv fn get_or_insert_value(mut vm: Vm, is_comp: bool, k: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if is_comp { invoke_value(mut vm, args[1], .Undefined, [k])? } else { es_arg(args, 1) }
+}
+
+priv fn call_map_get_or_insert(mut vm: Vm, receiver: Value, args: Vec<Value>, is_comp: bool) -> Value needs { HostBridge } fails { ExecError } {
+    let .Map(mid) = receiver else { fail es_type_err(mut vm.heap, "Method Map.prototype called on incompatible receiver") }
+    let k = norm_neg_zero(es_arg(args, 0))
+    if is_comp && !is_callable_value(vm, es_arg(args, 1)) { fail es_type_err(mut vm.heap, "Map.prototype.getOrInsertComputed requires a callable callback") }
+    let midx = mid.raw.to_u64()
+    if midx < vm.heap.maps.len() && vm.heap.maps[midx].alive {
+        for e in vm.heap.maps[midx].entries { if !(e.key is .Uninitialized) && e.key.same_value_zero(k, vm.heap) { return e.value } }
+    }
+    let val = get_or_insert_value(mut vm, is_comp, k, args)?
+    let _ = call_map_method(mut vm, mid, "set", [k, val])?
+    val
+}
+
+priv fn call_wmap_get_or_insert(mut vm: Vm, receiver: Value, args: Vec<Value>, is_comp: bool) -> Value needs { HostBridge } fails { ExecError } {
+    let .WeakMap(wmid) = receiver else { fail es_type_err(mut vm.heap, "Method WeakMap.prototype called on incompatible receiver") }
+    let k = es_arg(args, 0)
+    if !is_weak_key(k, vm.heap) { fail es_type_err(mut vm.heap, "Invalid value used as weak map key") }
+    if is_comp && !is_callable_value(vm, es_arg(args, 1)) { fail es_type_err(mut vm.heap, "WeakMap.prototype.getOrInsertComputed requires a callable callback") }
+    let widx = wmid.raw.to_u64()
+    if widx < vm.heap.weak_maps.len() && vm.heap.weak_maps[widx].alive {
+        for e in vm.heap.weak_maps[widx].entries { if e.key.strict_eq(k, vm.heap) { return e.value } }
+    }
+    let val = get_or_insert_value(mut vm, is_comp, k, args)?
+    weak_map_set_entry(mut vm, wmid, k, val)?
+    val
+}
+
+priv fn format_non_finite_num(num_val: f64) -> str {
+    if std.f64.is_nan(num_val) { "NaN" } else if num_val > 0.0 { "Infinity" } else { "-Infinity" }
+}
+
+priv fn call_num_format_native(mut vm: Vm, is_exponential: bool, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let num_val = unbox_num_receiver(mut vm, receiver)?
+    let has_arg = !args.is_empty() && !(args[0] is .Undefined)
+    if is_exponential {
+        let fd_raw = if has_arg { to_number_vm(mut vm, args[0])? } else { 0.0 }
+        if !std.f64.is_finite(num_val) { return .Str(vm.heap.alloc_str(format_non_finite_num(num_val))) }
+        let f: u64 = if has_arg {
+            let fi = if std.f64.is_nan(fd_raw) { 0.0 } else { std.f64.trunc(fd_raw) }
+            if fi < 0.0 || fi > 100.0 || !std.f64.is_finite(fi) { fail es_range_err(mut vm.heap, "toExponential() argument must be between 0 and 100") }
+            fi.to_u64()
+        } else { 0u64 }
+        return .Str(vm.heap.alloc_str(format_num_exponential(num_val, has_arg, f)))
+    }
+    if !has_arg { return .Str(vm.heap.alloc_str(format_js_number(num_val))) }
+    let p_raw = to_number_vm(mut vm, args[0])?
+    if !std.f64.is_finite(num_val) { return .Str(vm.heap.alloc_str(format_non_finite_num(num_val))) }
+    let pi = if std.f64.is_nan(p_raw) { 0.0 } else { std.f64.trunc(p_raw) }
+    if pi < 1.0 || pi > 100.0 || !std.f64.is_finite(pi) { fail es_range_err(mut vm.heap, "toPrecision() argument must be between 1 and 100") }
+    .Str(vm.heap.alloc_str(format_num_precision(num_val, pi.to_u64())))
+}
+
+priv fn call_promise_finally_then(mut vm: Vm, fid: FnId, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let .Some(.Object(st_oid)) = vm.heap.functions[fid.raw.to_u64()].bound_data else { return .Undefined }
+    let cb = vm.heap.get_prop(st_oid, "cb"); let ctor = vm.heap.get_prop(st_oid, "ctor"); let is_rej = vm.heap.get_prop(st_oid, "is_rej").is_truthy(vm.heap)
+    let arg0 = es_arg(args, 0)
+    let p = promise_resolve_static(mut vm, ctor, [invoke_value(mut vm, cb, .Undefined, [])?])?
+    let thunk = vm.heap.alloc_bound_native_fn(if is_rej { NAT_PROMISE_THROW_BOUND } else { NAT_PROMISE_RETURN_BOUND }, "", .Some(arg0))
+    let then_fn = get_member(mut vm, p, "then")?
+    invoke_value(mut vm, then_fn, p, [.Function(thunk)])?
+}
+
+priv fn call_promise_then_cap_wrap(mut vm: Vm, fid: FnId, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let .Some(.Object(w_oid)) = vm.heap.functions[fid.raw.to_u64()].bound_data else { return .Undefined }
+    let handler = vm.heap.get_prop(w_oid, "handler"); let cap_res = vm.heap.get_prop(w_oid, "resolve"); let cap_rej = vm.heap.get_prop(w_oid, "reject")
+    let arg0 = es_arg(args, 0)
+    if !is_callable_value(vm, handler) {
+        let _ = invoke_value(mut vm, if vm.heap.get_prop(w_oid, "is_rej").is_truthy(vm.heap) { cap_rej } else { cap_res }, .Undefined, [arg0])?
+        return .Undefined
+    }
+    let h_res = try invoke_value(mut vm, handler, .Undefined, [arg0])
+    match move h_res {
+        .Ok(v) => { let _ = invoke_value(mut vm, cap_res, .Undefined, [v])? }
+        .Err(.JsThrow(thrown)) => { let _ = invoke_value(mut vm, cap_rej, .Undefined, [thrown])? }
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+    .Undefined
+}
+
+priv fn promise_keyed_prep(mut vm: Vm, receiver: Value, args: Vec<Value>) -> (Vec<Value>, Vec<Value>, Value) needs { HostBridge } fails { ExecError } {
+    let resolve_fn = get_promise_resolve(mut vm, receiver)?
+    let input = es_arg(args, 0)
+    if !is_js_object_like(input) { fail es_type_err(mut vm.heap, "Promise keyed combinator requires an object") }
+    let keys: Vec<Value> = []; let vals: Vec<Value> = []
+    if own_keys_of_value(mut vm, input)? is .Array(kaid) {
+        for i in 0..vm.heap.array_len(kaid) {
+            let kv = vm.heap.array_get(kaid, i)
+            if object_get_own_prop_descriptor(mut vm, input, kv)? is .Object(doid) && (vm.heap.get_own_prop(doid, "enumerable") ?? .Bool(false)).is_truthy(vm.heap) {
+                let pk = value_to_prop_key_of(kv, vm.heap)
+                let pv = get_member_key(mut vm, input, pk)?
+                keys.push(kv); vals.push(pv)
+            }
+        }
+    }
+    (move keys, move vals, resolve_fn)
+}
+
+priv fn promise_keyed_make_step_fn(mut vm: Vm, state_oid: ObjId, called_box: ObjId, key: Value, is_settled: bool, is_rej: bool) -> Value {
+    let oid = vm.heap.alloc_object()
+    vm.heap.set_prop(oid, "state", .Object(state_oid)); vm.heap.set_prop(oid, "called_box", .Object(called_box))
+    vm.heap.set_prop(oid, "key", key); vm.heap.set_prop(oid, "settled", .Bool(is_settled)); vm.heap.set_prop(oid, "is_rej", .Bool(is_rej))
+    alloc_arity1_bound(mut vm.heap, NAT_PROMISE_KEYED_STEP, .Object(oid))
+}
+
+priv fn promise_keyed_resolve_result(mut vm: Vm, cap_res: Value, cap_rej: Value, result_oid: ObjId) needs { HostBridge } fails { ExecError } {
+    let res_call = try invoke_value(mut vm, cap_res, .Undefined, [.Object(result_oid)])
+    match move res_call { .Ok(_) => {}, .Err(.JsThrow(thrown)) => { let _ = invoke_value(mut vm, cap_rej, .Undefined, [thrown])? }, .Err(.VmError(e)) => fail ExecError.VmError(e) }
+}
+
+priv fn call_promise_keyed_combinator(mut vm: Vm, receiver: Value, args: Vec<Value>, is_settled: bool) -> Value needs { HostBridge } fails { ExecError } {
+    if !is_js_object_like(receiver) { fail es_type_err(mut vm.heap, "Promise keyed combinator called on non-object") }
+    let (cap_prom, cap_res, cap_rej) = new_promise_capability(mut vm, receiver)?
+    let prep_res = try promise_keyed_prep(mut vm, receiver, args)
+    let (keys, vals, resolve_fn) = match move prep_res {
+        .Ok(triple) => triple,
+        .Err(.JsThrow(thrown)) => { let _ = invoke_value(mut vm, cap_rej, .Undefined, [thrown])?; return cap_prom }
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
+    let result_oid = vm.heap.alloc_object_with_proto(.None)
+    if keys.is_empty() { promise_keyed_resolve_result(mut vm, cap_res, cap_rej, result_oid)?; return cap_prom }
+    for k in keys { set_property_by_value_key(mut vm, result_oid, k, .Undefined) }
+    let state_oid = vm.heap.alloc_object()
+    vm.heap.set_prop(state_oid, "result", .Object(result_oid)); vm.heap.set_prop(state_oid, "remaining", .Number(1.0)); vm.heap.set_prop(state_oid, "resolve", cap_res)
+    for i in 0..keys.len() {
+        let step_res: Result<(), ExecError> = try {
+            let p_val = invoke_value(mut vm, resolve_fn, receiver, [vals[i]])?
+            vm.heap.set_prop(state_oid, "remaining", .Number(vm.heap.get_prop(state_oid, "remaining").to_number(vm.heap) + 1.0))
+            let called_box = vm.heap.alloc_object(); vm.heap.set_prop(called_box, "called", .Bool(false))
+            let on_f = promise_keyed_make_step_fn(mut vm, state_oid, called_box, keys[i], is_settled, false)
+            let on_r = if is_settled { promise_keyed_make_step_fn(mut vm, state_oid, called_box, keys[i], true, true) } else { cap_rej }
+            let then_fn = get_member(mut vm, p_val, "then")?
+            let _ = invoke_value(mut vm, then_fn, p_val, [on_f, on_r])?
+        }
+        match move step_res { .Ok(_) => {}, .Err(.JsThrow(thrown)) => { let _ = invoke_value(mut vm, cap_rej, .Undefined, [thrown])?; return cap_prom }, .Err(.VmError(e)) => fail ExecError.VmError(e) }
+    }
+    let end_rem = vm.heap.get_prop(state_oid, "remaining").to_number(vm.heap) - 1.0
+    vm.heap.set_prop(state_oid, "remaining", .Number(end_rem))
+    if end_rem <= 0.0 { promise_keyed_resolve_result(mut vm, cap_res, cap_rej, result_oid)? }
+    cap_prom
+}
+
+priv fn call_promise_keyed_step(mut vm: Vm, fid: FnId, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let .Some(.Object(step_oid)) = vm.heap.functions[fid.raw.to_u64()].bound_data else { return .Undefined }
+    if vm.heap.get_prop(step_oid, "called_box") is .Object(box_oid) {
+        if vm.heap.get_prop(box_oid, "called").is_truthy(vm.heap) { return .Undefined }
+        vm.heap.set_prop(box_oid, "called", .Bool(true))
+    }
+    let v = es_arg(args, 0); let key_v = vm.heap.get_prop(step_oid, "key")
+    let .Object(state_oid) = vm.heap.get_prop(step_oid, "state") else { return .Undefined }
+    if vm.heap.get_prop(state_oid, "result") is .Object(res_oid) {
+        let stored: Value = if vm.heap.get_prop(step_oid, "settled").is_truthy(vm.heap) {
+            let rec = vm.heap.alloc_object()
+            if vm.heap.get_prop(step_oid, "is_rej").is_truthy(vm.heap) {
+                vm.heap.set_prop(rec, "status", .Str(vm.heap.alloc_str("rejected"))); vm.heap.set_prop(rec, "reason", v)
+            } else {
+                vm.heap.set_prop(rec, "status", .Str(vm.heap.alloc_str("fulfilled"))); vm.heap.set_prop(rec, "value", v)
+            }
+            .Object(rec)
+        } else { v }
+        set_property_by_value_key(mut vm, res_oid, key_v, stored)
+    }
+    let rem = vm.heap.get_prop(state_oid, "remaining").to_number(vm.heap) - 1.0
+    vm.heap.set_prop(state_oid, "remaining", .Number(rem))
+    if rem <= 0.0 { let _ = invoke_value(mut vm, vm.heap.get_prop(state_oid, "resolve"), .Undefined, [vm.heap.get_prop(state_oid, "result")])? }
+    .Undefined
+}
+
+priv fn call_async_gen_method(mut vm: Vm, native_id: u32, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if receiver is .Generator(gid) {
+        let gidx = gid.raw.to_u64()
+        if gidx < vm.heap.generators.len() && vm.heap.generators[gidx].alive && vm.heap.generators[gidx].is_async {
+            let kind: AsyncGenReqKind = if native_id == NAT_ASYNC_GEN_NEXT { .Next } else if native_id == NAT_ASYNC_GEN_RETURN { .Return } else { .Throw }
+            return async_gen_enqueue(mut vm, gid, kind, es_arg(args, 0))?
+        }
+    }
+    let rej_pid = vm.heap.alloc_promise()
+    reject_promise(mut vm, rej_pid, new_js_error(mut vm.heap, "TypeError", "Method AsyncGenerator.prototype called on incompatible receiver"))
+    .Promise(rej_pid)
+}
+
+priv fn call_async_iter_dispose(mut vm: Vm, receiver: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let out_pid = vm.heap.alloc_promise()
+    let run_res: Result<(), ExecError> = try {
+        let ret_fn = get_member(mut vm, receiver, "return")?
+        if ret_fn is .Undefined || ret_fn is .Null { fulfill_promise(mut vm, out_pid, .Undefined); return .Promise(out_pid) }
+        let p = promise_resolve_intrinsic_vm(mut vm, invoke_value(mut vm, ret_fn, receiver, [])?)?
+        let undef_fn = vm.heap.alloc_native_fn_meta(NAT_ASYNC_ITER_DISPOSE_UNDEF, "", 1, false)
+        attach_promise_reaction(mut vm, p, PromiseReaction { on_fulfilled: .Some(.Function(undef_fn)), on_rejected: .None, child: .Some(out_pid) })
+    }
+    match move run_res { .Ok(_) => {}, .Err(.JsThrow(thrown)) => reject_promise(mut vm, out_pid, thrown), .Err(.VmError(e)) => fail ExecError.VmError(e) }
+    .Promise(out_pid)
+}
+
+priv fn call_promise_cap_exec(mut vm: Vm, fid: FnId, args: Vec<Value>) -> Value fails { ExecError } {
+    if vm.heap.functions[fid.raw.to_u64()].bound_data is .Some(.Object(cap_state)) {
+        if !(vm.heap.get_prop(cap_state, "resolve") is .Undefined) || !(vm.heap.get_prop(cap_state, "reject") is .Undefined) {
+            fail es_type_err(mut vm.heap, "Promise capability executor already called")
+        }
+        vm.heap.set_prop(cap_state, "resolve", es_arg(args, 0)); vm.heap.set_prop(cap_state, "reject", es_arg(args, 1))
+    }
+    .Undefined
+}
+
+priv fn call_str_normalize(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    require_object_coercible(mut vm, receiver, "String.prototype.normalize")?
+    let s = to_string_vm(mut vm, receiver)?
+    let form = if args.is_empty() || args[0] is .Undefined { "NFC" } else { to_string_vm(mut vm, args[0])? }
+    if form != "NFC" && form != "NFD" && form != "NFKC" && form != "NFKD" {
+        fail es_range_err(mut vm.heap, "The normalization form should be one of NFC, NFD, NFKC, NFKD.")
+    }
+    .Str(vm.heap.alloc_str(js_unicode_normalize(s, form)))
+}
+
+priv fn call_array_from_async_callback(mut vm: Vm, fid: FnId, native_id: u32, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let .Some(.Object(st_oid)) = vm.heap.functions[fid.raw.to_u64()].bound_data else { return .Undefined }
+    if native_id == NAT_ARRAY_FROM_ASYNC_CLOSE_REJ {
+        if vm.heap.get_prop(st_oid, "out") is .Promise(out_pid) { reject_promise(mut vm, out_pid, vm.heap.get_prop(st_oid, "saved_err")) }
+        return .Undefined
+    }
+    array_from_async_resume(mut vm, st_oid, es_arg(args, 0), native_id == NAT_ARRAY_FROM_ASYNC_ERR)?
+    .Undefined
+}
+
+priv fn call_async_from_sync_aux(mut vm: Vm, fid: FnId, native_id: u32, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let val = es_arg(args, 0)
+    if native_id == NAT_ASYNC_FROM_SYNC_UNWRAP {
+        let done = vm.heap.functions[fid.raw.to_u64()].bound_data is .Some(.Object(st)) && (vm.heap.get_own_prop(st, "done") ?? .Bool(false)).is_truthy(vm.heap)
+        return new_iter_result(mut vm.heap, val, done)
+    }
+    if vm.heap.functions[fid.raw.to_u64()].bound_data is .Some(.Object(st)) { iterator_close_on_error(mut vm, vm.heap.get_own_prop(st, "iter") ?? .Undefined) }
+    fail ExecError.JsThrow(val)
+}
+
+priv fn call_misc_es2025_native(mut vm: Vm, fid: FnId, native_id: u32, receiver: Value, args: Vec<Value>) -> Option<Value> needs { HostBridge } fails { ExecError } {
+    match native_id {
+        NAT_JSON_IS_RAW_JSON => .Some(.Bool(!args.is_empty() && args[0] is .Object(oid) && oid.raw.to_u64() < vm.heap.objects.len() && vm.heap.objects[oid.raw.to_u64()].alive && vm.heap.objects[oid.raw.to_u64()].is_raw_json)),
+        NAT_JSON_RAW_JSON => .Some(call_json_raw_json(mut vm, args)?),
+        NAT_MAP_GET_OR_INSERT => .Some(call_map_get_or_insert(mut vm, receiver, args, false)?),
+        NAT_MAP_GET_OR_INSERT_COMPUTED => .Some(call_map_get_or_insert(mut vm, receiver, args, true)?),
+        NAT_WMAP_GET_OR_INSERT => .Some(call_wmap_get_or_insert(mut vm, receiver, args, false)?),
+        NAT_WMAP_GET_OR_INSERT_COMPUTED => .Some(call_wmap_get_or_insert(mut vm, receiver, args, true)?),
+        NAT_NUM_TO_EXPONENTIAL => .Some(call_num_format_native(mut vm, true, receiver, args)?),
+        NAT_NUM_TO_PRECISION => .Some(call_num_format_native(mut vm, false, receiver, args)?),
+        NAT_PROMISE_FINALLY_THEN => .Some(call_promise_finally_then(mut vm, fid, args)?),
+        NAT_PROMISE_CAP_EXEC => .Some(call_promise_cap_exec(mut vm, fid, args)?),
+        NAT_PROMISE_THEN_CAP_WRAP => .Some(call_promise_then_cap_wrap(mut vm, fid, args)?),
+        NAT_ARRAY_FROM_ASYNC => .Some(array_from_async_entry(mut vm, receiver, args)?),
+        NAT_ARRAY_FROM_ASYNC_STEP | NAT_ARRAY_FROM_ASYNC_ERR | NAT_ARRAY_FROM_ASYNC_CLOSE_REJ => .Some(call_array_from_async_callback(mut vm, fid, native_id, args)?),
+        NAT_STR_NORMALIZE => .Some(call_str_normalize(mut vm, receiver, args)?),
+        NAT_REGEXP_ESCAPE => {
+            let .Str(sid) = es_arg(args, 0) else { fail es_type_err(mut vm.heap, "RegExp.escape requires a string argument") }
+            .Some(.Str(vm.heap.alloc_str(js_regexp_escape(vm.heap.get_str(sid)))))
+        }
+        NAT_PROMISE_ALL_KEYED => .Some(call_promise_keyed_combinator(mut vm, receiver, args, false)?),
+        NAT_PROMISE_ALL_SETTLED_KEYED => .Some(call_promise_keyed_combinator(mut vm, receiver, args, true)?),
+        NAT_PROMISE_KEYED_STEP => .Some(call_promise_keyed_step(mut vm, fid, args)?),
+        NAT_GENERATOR_FUNCTION_CTOR => .Some(construct_function_from_strings_in_realm(mut vm, fid, args, false, true)?),
+        NAT_ASYNC_GENERATOR_FUNCTION_CTOR => .Some(construct_function_from_strings_in_realm(mut vm, fid, args, true, true)?),
+        NAT_ASYNC_GEN_NEXT | NAT_ASYNC_GEN_RETURN | NAT_ASYNC_GEN_THROW => .Some(call_async_gen_method(mut vm, native_id, receiver, args)?),
+        NAT_ASYNC_FROM_SYNC_NEXT | NAT_ASYNC_FROM_SYNC_RETURN | NAT_ASYNC_FROM_SYNC_THROW => .Some(call_async_from_sync_method(mut vm, native_id, receiver, args)?),
+        NAT_ASYNC_FROM_SYNC_UNWRAP | NAT_ASYNC_FROM_SYNC_REJECT_CLOSE => .Some(call_async_from_sync_aux(mut vm, fid, native_id, args)?),
+        NAT_ITER_DISPOSE => {
+            let ret_fn = get_member(mut vm, receiver, "return")?
+            if !(ret_fn is .Undefined) && !(ret_fn is .Null) { let _ = invoke_value(mut vm, ret_fn, receiver, [])? }
+            .Some(.Undefined)
+        }
+        NAT_ASYNC_ITER_DISPOSE => .Some(call_async_iter_dispose(mut vm, receiver)?),
+        NAT_ASYNC_ITER_DISPOSE_UNDEF => .Some(.Undefined),
+        NAT_MAP_ITER_NEXT => .Some(call_builtin_iter_next(mut vm, "Map", receiver)?),
+        NAT_SET_ITER_NEXT => .Some(call_builtin_iter_next(mut vm, "Set", receiver)?),
+        NAT_STRING_ITER_NEXT => .Some(call_builtin_iter_next(mut vm, "String", receiver)?),
+        NAT_REGEXP_STRING_ITER_NEXT => .Some(call_regexp_string_iter_next(mut vm, receiver)?),
+        _ => .None
+    }
+}
+
+priv fn call_buffer_ta_dv_native(mut vm: Vm, fid: FnId, native_id: u32, receiver: Value, args: Vec<Value>) -> Option<Value> needs { HostBridge } fails { ExecError } {
+    if native_id == NAT_AB_IS_VIEW { return .Some(.Bool(!args.is_empty() && (args[0] is .Uint8Array(_) || receiver_data_view(vm, args[0]).is_some()))) }
+    if native_id >= NAT_AB_MAX_BYTE_LEN_GET && native_id <= NAT_AB_SLICE_IMMUTABLE { return .Some(call_ab_proto_native(mut vm, native_id, receiver, args)?) }
+    if native_id == NAT_DV_CTOR { fail es_type_err(mut vm.heap, "Constructor DataView requires 'new'") }
+    if native_id >= NAT_DV_BUFFER_GET && native_id <= NAT_DV_SET_BU64 { return .Some(call_dataview_proto_native(mut vm, native_id, receiver, args)?) }
+    if native_id == NAT_TA_BASE_CTOR { fail es_type_err(mut vm.heap, "Abstract class TypedArray not directly constructable") }
+    if native_id >= NAT_TA_CTOR_INT8 && native_id <= NAT_TA_CTOR_BIGUINT64 { fail es_type_err(mut vm.heap, "TypedArray constructor requires 'new'") }
+    if native_id == NAT_TA_OF { return .Some(ta_static_of(mut vm, receiver, args)?) }
+    if native_id == NAT_TA_FROM { return .Some(ta_static_from(mut vm, receiver, args)?) }
+    if native_id == NAT_TA_TO_STRING_TAG_GET || (native_id >= NAT_TA_AT && native_id <= NAT_TA_WITH) { return .Some(call_typed_array_proto_v2(mut vm, native_id, receiver, args)?) }
+    if native_id >= NAT_ITERATOR_CTOR && native_id <= NAT_ITER_WINDOWS { return .Some(call_iterator_native(mut vm, native_id, receiver, args)?) }
+    if native_id >= NAT_SUPPRESSED_ERROR_CTOR && native_id <= NAT_ADISP_STEP_ERR { return .Some(call_erm_native(mut vm, fid, native_id, receiver, args)?) }
+    if native_id >= NAT_FIN_REG_CTOR && native_id <= NAT_U8_SET_FROM_HEX { return .Some(call_wave4_native(mut vm, native_id, receiver, args)?) }
+    call_misc_es2025_native(mut vm, fid, native_id, receiver, args)?
+}

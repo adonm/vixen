@@ -1,0 +1,824 @@
+namespace web_js
+
+priv fn lookup_proto_native_ic(mut vm: Vm, cid: u64, op_pc: u64, proto: ObjId, mname: str, expect_nat: u32) -> Option<u32> {
+    let ic_u = vm.chunks[cid].ic_slots[op_pc].to_u64()
+    if vm.chunks[cid].ics[ic_u].kind == IC_KIND_NATIVE_CALL
+        && vm.chunks[cid].ics[ic_u].shape0 == proto.raw
+        && vm.chunks[cid].ics[ic_u].epoch == vm.heap.proto_epoch
+    {
+        return .Some(vm.chunks[cid].ics[ic_u].slot0)
+    }
+    let .Some(.Function(fid)) = vm.heap.get_own_prop(proto, mname) else { return .None }
+    let fidx = fid.raw.to_u64()
+    let is_acc = match vm.heap.get_prop_meta(proto, mname) { .Some(m) => m.is_accessor, .None => false }
+    if is_acc || fidx >= vm.heap.functions.len() || vm.heap.functions[fidx].legacy_native_id() != expect_nat { return .None }
+    record_native_call_ic(mut vm, cid, ic_u, proto.raw, expect_nat)
+    .Some(expect_nat)
+}
+
+priv fn try_call_map_method(mut vm: Vm, cid: u64, op_pc: u64, ni: u32, argc_u: u64, recv_pos: u64, mid: MapId, mut stack: Vec<Value>) -> bool {
+    let midx = mid.raw.to_u64()
+    if midx >= vm.heap.maps.len() || !vm.heap.maps[midx].alive || vm.heap.maps[midx].custom_proto.is_some() { return false }
+    let mname = vm.chunks[cid].names[ni.to_u64()].clone()
+    let expect_nat: u32 = match mname {
+        "get" if argc_u == 1 => NAT_MAP_GET
+        "has" if argc_u == 1 => NAT_MAP_HAS
+        "set" if argc_u == 2 => NAT_MAP_SET
+        _ => return false
+    }
+    let mp = vm.map_proto
+    let .Some(nat) = lookup_proto_native_ic(mut vm, cid, op_pc, mp, mname, expect_nat) else { return false }
+    if nat == NAT_MAP_GET && argc_u == 1 { stack[recv_pos] = vm.heap.map_get(mid, stack[recv_pos + 1]) }
+    else if nat == NAT_MAP_HAS && argc_u == 1 { stack[recv_pos] = .Bool(vm.heap.map_has(mid, stack[recv_pos + 1])) }
+    else if nat == NAT_MAP_SET && argc_u == 2 { vm.heap.map_set(mid, stack[recv_pos + 1], stack[recv_pos + 2]); stack[recv_pos] = .Map(mid) }
+    else { return false }
+    stack.truncate(recv_pos + 1)
+    true
+}
+
+priv fn try_call_set_method(mut vm: Vm, cid: u64, op_pc: u64, ni: u32, recv_pos: u64, sid: SetId, mut stack: Vec<Value>) -> bool {
+    let sidx = sid.raw.to_u64()
+    if sidx >= vm.heap.sets.len() || !vm.heap.sets[sidx].alive || vm.heap.sets[sidx].custom_proto.is_some() { return false }
+    let mname = vm.chunks[cid].names[ni.to_u64()].clone()
+    let expect_nat: u32 = match mname { "add" => NAT_SET_ADD, "has" => NAT_SET_HAS, _ => return false }
+    let sp = vm.set_proto
+    let .Some(nat) = lookup_proto_native_ic(mut vm, cid, op_pc, sp, mname, expect_nat) else { return false }
+    let item = stack[recv_pos + 1]
+    if nat == NAT_SET_ADD { vm.heap.set_add(sid, item); stack[recv_pos] = .Set(sid) }
+    else if nat == NAT_SET_HAS { stack[recv_pos] = .Bool(vm.heap.set_has(sid, item)) }
+    else { return false }
+    stack.truncate(recv_pos + 1)
+    true
+}
+
+priv fn try_call_map_set_method(mut vm: Vm, cid: u64, op_pc: u64, ni: u32, argc_u: u64, mut stack: Vec<Value>) -> bool {
+    let recv_pos = stack.len() - argc_u - 1
+    match stack[recv_pos] {
+        .Map(mid) => try_call_map_method(mut vm, cid, op_pc, ni, argc_u, recv_pos, mid, mut stack)
+        .Set(sid) if argc_u == 1 => try_call_set_method(mut vm, cid, op_pc, ni, recv_pos, sid, mut stack)
+        _ => false
+    }
+}
+
+priv fn ensure_cached_ascii_re(mut vm: Vm, rid: RegExpId) -> bool {
+    if vm.cached_re_id == rid.raw {
+        return !vm.cached_re_steps.is_empty() || vm.cached_re_anchored_s || vm.cached_re_anchored_e
+    }
+    let ridx = rid.raw.to_u64()
+    if ridx < vm.heap.regexps.len() && vm.heap.regexps[ridx].ascii_fast is .Some(af) {
+        let steps_copy = af.steps.clone()
+        vm.cached_re_id = rid.raw; vm.cached_re_steps = move steps_copy
+        vm.cached_re_anchored_s = af.anchored_start; vm.cached_re_anchored_e = af.anchored_end
+        vm.cached_re_has_first = af.has_first_mask; vm.cached_re_first_lo = af.first_lo
+        vm.cached_re_first_hi = af.first_hi; vm.cached_re_num_caps = af.num_caps
+        return true
+    }
+    false
+}
+
+priv fn exec_cached_ascii_re_test(mut vm: Vm, rid: RegExpId, sidx: u64) -> bool {
+    if !ensure_cached_ascii_re(mut vm, rid) { return false }
+    let n = vm.heap.strings[sidx].len()
+    let max_try: u64 = if vm.cached_re_anchored_s { 0u64 } else { n }
+    let slen = vm.cached_re_steps.len()
+    let try_pos: u64 = 0
+    while try_pos <= max_try {
+        if vm.cached_re_has_first {
+            if try_pos >= n { return false }
+            if !ascii_mask_has(vm.cached_re_first_lo, vm.cached_re_first_hi, vm.heap.strings[sidx].byte(try_pos)) {
+                if vm.cached_re_anchored_s { return false }
+                try_pos += 1; continue
+            }
+        }
+        let pos = try_pos
+        let ok = for si in 0..slen {
+            let st = vm.cached_re_steps[si]
+            if st.kind != 0u8 { continue }
+            let count: u32 = 0
+            while pos < n && count < st.max_rep && ascii_mask_has(st.lo_mask, st.hi_mask, vm.heap.strings[sidx].byte(pos)) {
+                pos += 1; count += 1
+            }
+            if count < st.min_rep { break false }
+        } else { true }
+        if ok && (!vm.cached_re_anchored_e || pos == n) { return true }
+        if vm.cached_re_anchored_s { return false }
+        try_pos += 1
+    }
+    false
+}
+
+priv fn exec_fast_ascii_regexp_match(mut vm: Vm, rid: RegExpId, sid: StrId, s_len: u64) -> Option<Value> {
+    let ridx = rid.raw.to_u64()
+    if vm.heap.regexps[ridx].ascii_fast.is_some() {
+        let res_v = build_ascii_fast_re_result(mut vm, rid, sid, s_len)
+        if res_v is .Array(_) { vm.heap.legacy_re_pending = .Some((rid, sid)) }
+        return .Some(res_v)
+    }
+    if vm.heap.regexps[ridx].matcher_idx is .Some(midx) && vm.heap.re_matchers[midx.to_u64()] is .Some(m) {
+        let inp = vm.heap.strings[sid.raw.to_u64()].clone()
+        let res_v: Value = match m.captures_at(inp, 0) {
+            .Some(caps) => {
+                let sp0 = caps.get(0) ?? regex.Span { lo: 0, hi: 0 }
+                let items: Vec<Value> = Vec.with_capacity(caps.len())
+                for g in 0..caps.len() {
+                    match caps.get(g) {
+                        .Some(sp) => {
+                            if sp.lo == 0 && sp.hi == inp.len() { items.push(.Str(sid)) }
+                            else { let sv: view str = inp[sp.lo..sp.hi]; items.push(.Str(vm.heap.alloc_str(sv.to_owned()))) }
+                        }
+                        .None => items.push(.Undefined)
+                    }
+                }
+                vm.heap.legacy_re_pending = .Some((rid, sid))
+                wrap_regexp_result_array(mut vm, sid, sp0.lo, move items)
+            }
+            .None => .Null
+        }
+        return .Some(res_v)
+    }
+    .None
+}
+
+priv struct SmallReCaps {
+    lo0: u64, hi0: u64, lo1: u64, hi1: u64, lo2: u64, hi2: u64, lo3: u64, hi3: u64,
+    has1: bool, has2: bool, has3: bool,
+}
+
+priv fn match_ascii_re_small_at(vm: Vm, sidx: u64, s_len: u64, try_pos: u64) -> Option<SmallReCaps> {
+    let pos = try_pos
+    let lo1: u64 = 0; let hi1: u64 = 0; let has1 = false
+    let lo2: u64 = 0; let hi2: u64 = 0; let has2 = false
+    let lo3: u64 = 0; let hi3: u64 = 0; let has3 = false
+    for si in 0..vm.cached_re_steps.len() {
+        let st = vm.cached_re_steps[si]
+        if st.kind == 1u8 { match st.group { 1u8 => lo1 = pos, 2u8 => lo2 = pos, 3u8 => lo3 = pos, _ => {} }; continue }
+        if st.kind == 2u8 { match st.group { 1u8 => { hi1 = pos; has1 = true }, 2u8 => { hi2 = pos; has2 = true }, 3u8 => { hi3 = pos; has3 = true }, _ => {} }; continue }
+        let count: u32 = 0
+        while pos < s_len && count < st.max_rep && ascii_mask_has(st.lo_mask, st.hi_mask, vm.heap.strings[sidx].byte(pos)) {
+            pos += 1; count += 1
+        }
+        if count < st.min_rep { return .None }
+    }
+    if vm.cached_re_anchored_e && pos != s_len { return .None }
+    .Some(SmallReCaps { lo0: try_pos, hi0: pos, lo1, hi1, lo2, hi2, lo3, hi3, has1, has2, has3 })
+}
+
+priv fn match_ascii_re_small_caps(vm: Vm, sidx: u64, s_len: u64) -> Option<SmallReCaps> {
+    let max_try: u64 = if vm.cached_re_anchored_s { 0u64 } else { s_len }
+    let try_pos: u64 = 0
+    while try_pos <= max_try {
+        if vm.cached_re_has_first {
+            if try_pos >= s_len { break }
+            if !ascii_mask_has(vm.cached_re_first_lo, vm.cached_re_first_hi, vm.heap.strings[sidx].byte(try_pos)) {
+                if vm.cached_re_anchored_s { break }
+                try_pos += 1; continue
+            }
+        }
+        if match_ascii_re_small_at(vm, sidx, s_len, try_pos) is .Some(caps) { return .Some(caps) }
+        if vm.cached_re_anchored_s { break }
+        try_pos += 1
+    }
+    .None
+}
+
+priv fn push_ascii_re_span(mut vm: Vm, sid: StrId, sidx: u64, s_len: u64, lo: u64, hi: u64, mut items: Vec<Value>) {
+    if lo == 0 && hi == s_len { items.push(.Str(sid)) }
+    else { let sv: view str = vm.heap.strings[sidx][lo..hi]; items.push(.Str(alloc_dynamic_str(mut vm, sv.to_owned()))) }
+}
+
+priv fn push_ascii_re_cap1(mut vm: Vm, sid: StrId, sidx: u64, s_len: u64, lo1: u64, hi1: u64, mut items: Vec<Value>) {
+    if lo1 == 0 && hi1 == s_len { items.push(.Str(sid)); return }
+    if vm.cached_cap1_valid && vm.cached_cap1_str.len() == hi1 - lo1 && std.text.matches_at(vm.heap.strings[sidx], lo1, vm.cached_cap1_str) {
+        items.push(.Str(vm.cached_cap1_sid)); return
+    }
+    let sv1: view str = vm.heap.strings[sidx][lo1..hi1]
+    let owned1 = sv1.to_owned()
+    let c1_sid = alloc_dynamic_str(mut vm, owned1.clone())
+    if owned1.len() <= 32 { vm.cached_cap1_str = move owned1; vm.cached_cap1_sid = c1_sid; vm.cached_cap1_valid = true }
+    items.push(.Str(c1_sid))
+}
+
+priv fn wrap_regexp_result_array(mut vm: Vm, sid: StrId, lo0: u64, move items: Vec<Value>) -> Value {
+    let aid = vm.heap.alloc_array_with(move items)
+    let ep_oid = vm.heap.alloc_object_with_shape(.None, vm.regexp_result_shape, [.Number(lo0.to_f64()), .Str(sid), .Undefined], [], false)
+    vm.heap.arrays[aid.raw.to_u64()].extra_props = .Some(ep_oid)
+    .Array(aid)
+}
+
+priv fn build_ascii_fast_re_result(mut vm: Vm, rid: RegExpId, sid: StrId, s_len: u64) -> Value {
+    let sidx = sid.raw.to_u64()
+    if !ensure_cached_ascii_re(mut vm, rid) { return .Null }
+    if vm.cached_re_num_caps <= 3u8 {
+        let .Some(c) = match_ascii_re_small_caps(vm, sidx, s_len) else { return .Null }
+        let ncaps = vm.cached_re_num_caps
+        let items: Vec<Value> = Vec.with_capacity(ncaps.to_u64() + 1)
+        push_ascii_re_span(mut vm, sid, sidx, s_len, c.lo0, c.hi0, mut items)
+        if ncaps >= 1u8 { if c.has1 { push_ascii_re_cap1(mut vm, sid, sidx, s_len, c.lo1, c.hi1, mut items) } else { items.push(.Undefined) } }
+        if ncaps >= 2u8 { if c.has2 { push_ascii_re_span(mut vm, sid, sidx, s_len, c.lo2, c.hi2, mut items) } else { items.push(.Undefined) } }
+        if ncaps >= 3u8 { if c.has3 { push_ascii_re_span(mut vm, sid, sidx, s_len, c.lo3, c.hi3, mut items) } else { items.push(.Undefined) } }
+        return wrap_regexp_result_array(mut vm, sid, c.lo0, move items)
+    }
+    let ridx = rid.raw.to_u64()
+    if ridx >= vm.heap.regexps.len() { return .Null }
+    let .Some(af) = vm.heap.regexps[ridx].ascii_fast else { return .Null }
+    let .Some(spans) = exec_ascii_fast_re_spans(af, vm.heap.strings[sidx], 0, false) else { return .Null }
+    let (lo0, _) = spans[0] ?? (0u64, 0u64)
+    let items: Vec<Value> = Vec.with_capacity(spans.len())
+    for sp_opt in spans {
+        match sp_opt { .Some((lo, hi)) => push_ascii_re_span(mut vm, sid, sidx, s_len, lo, hi, mut items), .None => items.push(.Undefined) }
+    }
+    wrap_regexp_result_array(mut vm, sid, lo0, move items)
+}
+
+priv fn call_method(mut vm: Vm, target: Value, method: str, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if method.starts_with("\0priv:") {
+        let prop_v = get_member(mut vm, target, method)?
+        if prop_v is .Function(_) || is_callable_proxy(vm, prop_v) { return invoke_value(mut vm, prop_v, target, args)? }
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "private member is not a function"))
+    }
+    let prop_val: Value = match target {
+        .Object(id) => {
+            if id == vm.global_obj && vm.heap.env_get(vm.global_env, method) is .Some(v) { return invoke_value(mut vm, v, target, args)? }
+            if id == vm.console_obj && method == "log" { return call_native(mut vm, FnId { raw: 0 }, .Legacy(NAT_CONSOLE_LOG), target, args)? }
+            let pv = lookup_object_prop_with_accessors(mut vm, id, target, method)?
+            if pv is .Undefined && vm.heap.objects[id.raw.to_u64()].proto_val is .Some(ppv) {
+                get_member_with_receiver(mut vm, ppv, method, target)?
+            } else { pv }
+        }
+        .Null | .Undefined => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "cannot call `$method` on ${target.to_display(vm.heap)}"))
+        _ => get_member(mut vm, target, method)?
+    }
+    if prop_val is .Function(_) || is_callable_proxy(vm, prop_val) { return invoke_value(mut vm, prop_val, target, args)? }
+    fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "method `$method` is not a function"))
+}
+
+priv fn clamp_slice_index(n: f64, len: i64) -> u64 {
+    if std.f64.is_nan(n) { return 0 }
+    if std.f64.is_infinite(n) { return if n < 0.0 { 0 } else { len.to_u64() } }
+    let trunc = std.f64.trunc(n).to_i64()
+    let resolved = if trunc < 0 { len + trunc } else { trunc }
+    if resolved < 0 { 0 } else if resolved > len { len.to_u64() } else { resolved.to_u64() }
+}
+
+priv fn flatten_array_into(mut vm: Vm, aid: ArrId, depth: u64, mut out: Vec<Value>, mut seen: Vec<ArrId>) -> () fails { ExecError } {
+    tick(mut vm)?
+    seen.push(aid)
+    for i in 0..vm.heap.array_len(aid) {
+        let item = vm.heap.array_get(aid, i)
+        if depth > 0 && item is .Array(child_aid) && !seen.contains(child_aid) {
+            flatten_array_into(mut vm, child_aid, depth - 1, mut out, mut seen)?
+        } else { out.push(item) }
+    }
+    let _ = seen.try_pop()
+}
+
+priv fn array_method_unshift(mut vm: Vm, aid: ArrId, args: Vec<Value>) -> Value needs { HostBridge } {
+    let idx = aid.raw.to_u64()
+    if idx < vm.heap.arrays.len() && vm.heap.arrays[idx].alive && !args.is_empty() {
+        let ac = args.len()
+        let old_len = vm.heap.arrays[idx].items.len()
+        vm.heap.arrays[idx].items.reserve(ac)
+        for _ in 0u64..ac { vm.heap.arrays[idx].items.push(NAN_UNDEF) }
+        if old_len > 0u64 { vm.heap.arrays[idx].items.copy_within(ac, 0u64, old_len) }
+        for j in 0u64..ac {
+            let na = args[j].to_nan()
+            vm.heap.write_barrier_arr_nan(idx, na)
+            vm.heap.arrays[idx].items[j] = na
+        }
+    }
+    if vm.has_exotic_arrays { HostBridge.host_on_array_mutated(mut vm, aid) }
+    .Number(vm.heap.array_len(aid).to_f64())
+}
+
+priv fn array_sort_collect_items(mut vm: Vm, aid: ArrId, idx: u64, len: u64, is_plain_dense: bool) -> (Vec<Value>, u64) needs { HostBridge } fails { ExecError } {
+    let defined: Vec<Value> = Vec.with_capacity(len)
+    let undef_count: u64 = 0
+    if is_plain_dense {
+        for k in 0..len {
+            let it = vm.heap.arrays[idx].items[k]
+            if it.is_uninit() { continue }
+            if it.is_undef() { undef_count += 1 } else { defined.push(it.to_value()) }
+        }
+        return (move defined, undef_count)
+    }
+    for k in 0..len {
+        tick(mut vm)?
+        let key_v = Value.Number(k.to_f64())
+        if !eval_in_op(mut vm, key_v, .Array(aid))? { continue }
+        let item = get_index(mut vm, .Array(aid), key_v)?
+        if item is .Undefined { undef_count += 1 } else { defined.push(item) }
+    }
+    (move defined, undef_count)
+}
+
+priv fn array_method_sort(mut vm: Vm, aid: ArrId, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let cmp_fn: Option<Value> = if !args.is_empty() && !(args[0] is .Undefined) {
+        if !is_callable_value(vm, args[0]) {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "The comparison function must be either a function or undefined"))
+        }
+        .Some(args[0])
+    } else { .None }
+    let idx = aid.raw.to_u64()
+    if idx >= vm.heap.arrays.len() || !vm.heap.arrays[idx].alive { return .Array(aid) }
+    let len = vm.heap.array_len(aid)
+    let is_plain_dense = vm.heap.arrays[idx].extra_props.is_none() && vm.heap.arrays[idx].custom_proto.is_none()
+        && vm.heap.arrays[idx].proto_proxy.is_none() && vm.heap.arrays[idx].proto_val.is_none()
+        && !vm.heap.arrays[idx].proto_is_null && vm.heap.arrays[idx].virtual_len.is_none()
+        && vm.heap.arrays[idx].sparse.is_none() && !vm.heap.array_proto_has_indices && len == vm.heap.arrays[idx].items.len()
+    let (defined, undef_count) = array_sort_collect_items(mut vm, aid, idx, len, is_plain_dense)?
+    js_stable_sort_values(mut vm, mut defined, cmp_fn)?
+    for _ in 0..undef_count { defined.push(.Undefined) }
+    let item_count = defined.len()
+    if is_plain_dense && vm.heap.arrays[idx].extra_props.is_none() && vm.heap.arrays[idx].virtual_len.is_none()
+        && vm.heap.arrays[idx].sparse.is_none() && item_count == len && len == vm.heap.arrays[idx].items.len()
+    {
+        for j in 0..item_count {
+            let nv = defined[j].to_nan()
+            vm.heap.write_barrier_arr_nan(idx, nv)
+            vm.heap.arrays[idx].items[j] = nv
+        }
+        return .Array(aid)
+    }
+    for j in 0..item_count {
+        if !set_index(mut vm, .Array(aid), .Number(j.to_f64()), defined[j])? {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property '$j'"))
+        }
+    }
+    for d in item_count..len {
+        if !delete_prop_vm(mut vm, .Array(aid), "$d")? {
+            fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Cannot delete property '$d'"))
+        }
+    }
+    .Array(aid)
+}
+
+priv fn array_method_slice(mut vm: Vm, aid: ArrId, args: Vec<Value>) -> Value {
+    let len = vm.heap.array_len(aid)
+    let ilen = len.to_i64()
+    let start: u64 = if args.is_empty() || args[0] is .Undefined { 0 } else { clamp_slice_index(args[0].to_number(vm.heap), ilen) }
+    let end: u64 = if args.len() < 2 || args[1] is .Undefined { len } else { clamp_slice_index(args[1].to_number(vm.heap), ilen) }
+    let items: Vec<Value> = []
+    for i in start..std.num.min(end, len) { items.push(vm.heap.array_get(aid, i)) }
+    .Array(vm.heap.alloc_array_with(move items))
+}
+
+priv fn array_method_search(vm: Vm, aid: ArrId, args: Vec<Value>, use_svz: bool) -> Value {
+    let needle = if args.is_empty() { Value.Undefined } else { args[0] }
+    let len = vm.heap.array_len(aid)
+    let from: u64 = if args.len() < 2 || args[1] is .Undefined { 0 } else { clamp_slice_index(args[1].to_number(vm.heap), len.to_i64()) }
+    for i in from..len {
+        let item = vm.heap.array_get(aid, i)
+        if if use_svz { item.same_value_zero(needle, vm.heap) } else { item.strict_eq(needle, vm.heap) } {
+            return if use_svz { .Bool(true) } else { .Number(i.to_f64()) }
+        }
+    }
+    if use_svz { .Bool(false) } else { .Number(-1.0) }
+}
+
+priv fn array_method_reduce(mut vm: Vm, aid: ArrId, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if args.is_empty() { fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Array.prototype.reduce requires a callback")) }
+    let cb = args[0]
+    let len = vm.heap.array_len(aid)
+    let (acc, start): (Value, u64) = if args.len() >= 2 { (args[1], 0u64) }
+        else if len > 0 { (vm.heap.array_get(aid, 0), 1u64) }
+        else { fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Reduce of empty array with no initial value")) }
+    for i in start..len {
+        tick(mut vm)?
+        acc = invoke_value(mut vm, cb, .Undefined, [acc, vm.heap.array_get(aid, i), .Number(i.to_f64()), .Array(aid)])?
+    }
+    acc
+}
+
+priv fn array_method_hof(mut vm: Vm, aid: ArrId, method: str, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if args.is_empty() || (method == "flatMap" && !(args[0] is .Function(_))) || (method == "find" && !is_callable_value(vm, args[0])) {
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "Array.prototype.$method requires a callback"))
+    }
+    let cb = args[0]
+    let this_arg = if (method == "flatMap" || method == "find") && args.len() >= 2 { args[1] } else { Value.Undefined }
+    let out: Vec<Value> = []
+    for i in 0..vm.heap.array_len(aid) {
+        tick(mut vm)?
+        let item = vm.heap.array_get(aid, i)
+        let res = invoke_value(mut vm, cb, this_arg, [item, .Number(i.to_f64()), .Array(aid)])?
+        match method {
+            "flatMap" => if res is .Array(maid) { for j in 0..vm.heap.array_len(maid) { out.push(vm.heap.array_get(maid, j)) } } else { out.push(res) }
+            "map" => out.push(res)
+            "filter" => if res.is_truthy(vm.heap) { out.push(item) }
+            "find" => if res.is_truthy(vm.heap) { return item }
+            "some" => if res.is_truthy(vm.heap) { return .Bool(true) }
+            "every" => if !res.is_truthy(vm.heap) { return .Bool(false) }
+            _ => {}
+        }
+    }
+    match method {
+        "flatMap" | "map" | "filter" => .Array(vm.heap.alloc_array_with(move out))
+        "some" => .Bool(false), "every" => .Bool(true), _ => .Undefined
+    }
+}
+
+priv fn array_method_shift(mut vm: Vm, aid: ArrId) -> Value needs { HostBridge } {
+    let idx = aid.raw.to_u64()
+    if idx >= vm.heap.arrays.len() || !vm.heap.arrays[idx].alive || vm.heap.arrays[idx].items.is_empty() { return .Undefined }
+    let n = vm.heap.arrays[idx].items.len()
+    let first = vm.heap.arrays[idx].items[0]
+    if n > 1u64 { vm.heap.arrays[idx].items.copy_within(0u64, 1u64, n - 1u64) }
+    let _ = vm.heap.arrays[idx].items.try_pop()
+    if vm.has_exotic_arrays { HostBridge.host_on_array_mutated(mut vm, aid) }
+    if first.is_uninit() { .Undefined } else { first.to_value() }
+}
+
+priv fn array_method_join(mut vm: Vm, aid: ArrId, args: Vec<Value>) -> Value {
+    let sep = if args.is_empty() || args[0] is .Undefined { "," } else { args[0].to_display(vm.heap) }
+    let len = vm.heap.array_len(aid)
+    let parts: Vec<str> = Vec.with_capacity(len)
+    for i in 0..len {
+        let item = vm.heap.array_get(aid, i)
+        parts.push(if item is .Undefined || item is .Null { "" } else { item.to_display(vm.heap) })
+    }
+    .Str(vm.heap.alloc_str(std.text.join(parts, sep)))
+}
+
+priv fn array_method_concat(mut vm: Vm, aid: ArrId, args: Vec<Value>) -> Value {
+    let len = vm.heap.array_len(aid)
+    let items: Vec<Value> = Vec.with_capacity(len)
+    for i in 0..len { items.push(vm.heap.array_get(aid, i)) }
+    for a in args {
+        if a is .Array(other) { for j in 0..vm.heap.array_len(other) { items.push(vm.heap.array_get(other, j)) } }
+        else { items.push(a) }
+    }
+    .Array(vm.heap.alloc_array_with(move items))
+}
+
+priv fn call_array_method(mut vm: Vm, aid: ArrId, method: str, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    match method {
+        "push" => {
+            for a in args { let _ = vm.heap.array_push(aid, a) }
+            if vm.has_exotic_arrays { HostBridge.host_on_array_mutated(mut vm, aid) }
+            .Number(vm.heap.array_len(aid).to_f64())
+        }
+        "pop" => { let popped = vm.heap.array_pop(aid); if vm.has_exotic_arrays { HostBridge.host_on_array_mutated(mut vm, aid) }; popped }
+        "shift" => array_method_shift(mut vm, aid)
+        "unshift" => array_method_unshift(mut vm, aid, args)
+        "join" => array_method_join(mut vm, aid, args)
+        "slice" => array_method_slice(mut vm, aid, args)
+        "concat" => array_method_concat(mut vm, aid, args)
+        "reverse" => {
+            let idx = aid.raw.to_u64()
+            if idx < vm.heap.arrays.len() && vm.heap.arrays[idx].alive { vm.heap.arrays[idx].items.reverse() }
+            if vm.has_exotic_arrays { HostBridge.host_on_array_mutated(mut vm, aid) }
+            .Array(aid)
+        }
+        "sort" => array_method_sort(mut vm, aid, args)?
+        "flat" => {
+            let depth: u64 = if args.is_empty() || args[0] is .Undefined { 1 } else { clamp_nonneg_int(args[0].to_number(vm.heap), 1_000_000) }
+            let out: Vec<Value> = []; let seen: Vec<ArrId> = []
+            flatten_array_into(mut vm, aid, depth, mut out, mut seen)?
+            .Array(vm.heap.alloc_array_with(move out))
+        }
+        "indexOf" => array_method_search(vm, aid, args, false)
+        "includes" => array_method_search(vm, aid, args, true)
+        "reduce" => array_method_reduce(mut vm, aid, args)?
+        "flatMap" | "map" | "filter" | "forEach" | "find" | "some" | "every" => array_method_hof(mut vm, aid, method, args)?
+        "toString" => .Str(vm.heap.alloc_str(Value.Array(aid).to_display(vm.heap)))
+        _ => .Undefined
+    }
+}
+
+pub fn clamp_nonneg_int(n: f64, max_val: u64) -> u64 {
+    if std.f64.is_nan(n) || n <= 0.0 { 0 } else if std.f64.is_infinite(n) || n >= max_val.to_f64() { max_val } else { std.f64.trunc(n).to_u64() }
+}
+
+priv fn chars_find_from(hay: Vec<u32>, needle: Vec<u32>, from: u64) -> Option<u64> {
+    let hlen = hay.len(); let nlen = needle.len()
+    let start = if from > hlen { hlen } else { from }
+    if nlen == 0 { return .Some(start) }
+    if nlen > hlen || start + nlen > hlen { return .None }
+    for i in start..(hlen - nlen + 1) {
+        let ok = for j in 0..nlen { if hay[i + j] != needle[j] { break false } } else { true }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn string_find_index_from(mut vm: Vm, sid: StrId, sidx: u64, is_ascii: bool, args: Vec<Value>) -> Option<u64> needs { HostBridge } fails { ExecError } {
+    if is_ascii {
+        let nsid: StrId = if !args.is_empty() && args[0] is .Str(id) { id } else {
+            let ns = if args.is_empty() { "undefined" } else { to_string_vm(mut vm, args[0])? }
+            vm.heap.alloc_str_owned(move ns)
+        }
+        let nf = vm.heap.ensure_str_flat_classified(nsid)
+        let hlen = vm.heap.strings[sidx].len()
+        let from: u64 = if args.len() < 2 || args[1] is .Undefined { 0 } else { clamp_nonneg_int(to_number_vm(mut vm, args[1])?, hlen) }
+        if nf != STR_FLAG_FLAT_ASCII { return .None }
+        return ascii_find_bytes_from(vm.heap.strings[sidx], vm.heap.strings[nsid.raw.to_u64()], from)
+    }
+    let hay = str_chars(vm.heap.get_str(sid))
+    let nchars = str_chars(if args.is_empty() { "undefined" } else { to_string_vm(mut vm, args[0])? })
+    let from: u64 = if args.len() < 2 || args[1] is .Undefined { 0 } else { clamp_nonneg_int(to_number_vm(mut vm, args[1])?, hay.len()) }
+    chars_find_from(hay, nchars, from)
+}
+
+priv fn str_method_char_at_or_code(mut vm: Vm, sid: StrId, is_ascii: bool, args: Vec<Value>, want_code: bool) -> Value needs { HostBridge } fails { ExecError } {
+    let sidx = sid.raw.to_u64()
+    let raw = if args.is_empty() { 0.0 } else { to_number_vm(mut vm, args[0])? }
+    let idx_f = if std.f64.is_nan(raw) || raw == 0.0 { 0.0 } else { std.f64.trunc(raw) }
+    if idx_f < 0.0 || !std.f64.is_finite(idx_f) {
+        return if want_code { .Number(std.f64.NAN) } else { .Str(vm.heap.empty_str_id()) }
+    }
+    if is_ascii {
+        if idx_f >= vm.heap.strings[sidx].len().to_f64() { return if want_code { .Number(std.f64.NAN) } else { .Str(vm.heap.empty_str_id()) } }
+        let b = vm.heap.strings[sidx].byte(idx_f.to_u64())
+        return if want_code { .Number(b.to_f64()) } else { .Str(vm.heap.ascii_char_id(b)) }
+    }
+    let .Some(u) = vm.heap.utf16_unit_at_str(sid, idx_f.to_u64()) else {
+        return if want_code { .Number(std.f64.NAN) } else { .Str(vm.heap.empty_str_id()) }
+    }
+    if want_code { return .Number(u.to_f64()) }
+    let cp: u32 = if u >= 0xD800u16 && u <= 0xDFFFu16 { 0x10F000u32 + (u.to_u32() - 0xD800u32) } else { u.to_u32() }
+    .Str(vm.heap.alloc_str(std.text.from_scalar(cp)))
+}
+
+priv fn str_method_slice_or_substring(mut vm: Vm, sid: StrId, is_ascii: bool, args: Vec<Value>, is_substring: bool) -> Value needs { HostBridge } fails { ExecError } {
+    let sidx = sid.raw.to_u64()
+    let len = if is_ascii { vm.heap.strings[sidx].len() } else { vm.heap.utf16_len_of_str(sid) }
+    let (start, end): (u64, u64) = if is_substring {
+        let a: u64 = if args.is_empty() || args[0] is .Undefined { 0 } else { clamp_nonneg_int(to_number_vm(mut vm, args[0])?, len) }
+        let b: u64 = if args.len() < 2 || args[1] is .Undefined { len } else { clamp_nonneg_int(to_number_vm(mut vm, args[1])?, len) }
+        if a < b { (a, b) } else { (b, a) }
+    } else {
+        let ilen = len.to_i64()
+        let s: u64 = if args.is_empty() || args[0] is .Undefined { 0 } else { clamp_slice_index(to_number_vm(mut vm, args[0])?, ilen) }
+        let e: u64 = if args.len() < 2 || args[1] is .Undefined { len } else { clamp_slice_index(to_number_vm(mut vm, args[1])?, ilen) }
+        (s, e)
+    }
+    if is_ascii { return .Str(vm.heap.alloc_ascii_slice(sidx, start, end)) }
+    let real_pua = vm.heap.str_real_unicode.contains(sid.raw)
+    let span: u64 = if end > start { end - start } else { 0u64 }
+    let out = if start < end { vm.heap.utf16_slice_str_direct(sid, start, end) } else { "" }
+    .Str(vm.heap.alloc_str_slice_real(out, real_pua, span))
+}
+
+priv fn str_starts_or_ends_with_ascii(mut vm: Vm, sid: StrId, args: Vec<Value>, is_ends: bool) -> Value needs { HostBridge } fails { ExecError } {
+    let sidx = sid.raw.to_u64()
+    let nsid: StrId = if args.is_empty() { vm.heap.alloc_str("undefined") }
+        else if args[0] is .Str(asid) { asid }
+        else { let ns = to_string_vm(mut vm, args[0])?; vm.heap.alloc_str_owned(move ns) }
+    let nf = vm.heap.ensure_str_flat_classified(nsid)
+    let hlen = vm.heap.strings[sidx].len()
+    let pos: u64 = if args.len() < 2 || args[1] is .Undefined { if is_ends { hlen } else { 0u64 } }
+        else { clamp_nonneg_int(to_number_vm(mut vm, args[1])?, hlen) }
+    if nf != STR_FLAG_FLAT_ASCII { return .Bool(false) }
+    .Bool(if is_ends { ascii_ends_with_at(vm.heap.strings[sidx], vm.heap.strings[nsid.raw.to_u64()], pos) }
+          else { ascii_starts_with_at(vm.heap.strings[sidx], vm.heap.strings[nsid.raw.to_u64()], pos) })
+}
+
+priv fn str_method_starts_or_ends_with(mut vm: Vm, sid: StrId, args: Vec<Value>, is_ends: bool) -> Value needs { HostBridge } fails { ExecError } {
+    if !args.is_empty() && is_regexp_vm(mut vm, args[0])? {
+        let mname = if is_ends { "endsWith" } else { "startsWith" }
+        fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "First argument to String.prototype.$mname must not be a regular expression"))
+    }
+    if vm.heap.ensure_str_flat_classified(sid) == STR_FLAG_FLAT_ASCII { return str_starts_or_ends_with_ascii(mut vm, sid, args, is_ends)? }
+    let hay = str_chars(vm.heap.get_str(sid))
+    let nchars = str_chars(if args.is_empty() { "undefined" } else { to_string_vm(mut vm, args[0])? })
+    let pos: u64 = if args.len() < 2 || args[1] is .Undefined { if is_ends { hay.len() } else { 0u64 } }
+        else { clamp_nonneg_int(to_number_vm(mut vm, args[1])?, hay.len()) }
+    let start = if is_ends { if nchars.len() > pos { return .Bool(false) }; pos - nchars.len() }
+        else { if pos + nchars.len() > hay.len() { return .Bool(false) }; pos }
+    for j in 0..nchars.len() { if hay[start + j] != nchars[j] { return .Bool(false) } }
+    .Bool(true)
+}
+
+priv fn str_method_split(mut vm: Vm, sid: StrId, s: str, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if !args.is_empty() && is_js_object_like(args[0]) {
+        let sp_fn = { let sym_id = vm.sym_split; get_member_sym(mut vm, args[0], sym_id)? }
+        if !(sp_fn is .Undefined) && !(sp_fn is .Null) {
+            return invoke_value(mut vm, sp_fn, args[0], [.Str(sid), if args.len() >= 2 { args[1] } else { Value.Undefined }])?
+        }
+    }
+    let limit: Option<u64> = if args.len() >= 2 && !(args[1] is .Undefined) { .Some(js_to_uint32(to_number_vm(mut vm, args[1])?).to_u64()) } else { .None }
+    if args.is_empty() || args[0] is .Undefined {
+        return .Array(if limit == .Some(0) { vm.heap.alloc_array() } else { vm.heap.alloc_array_with([.Str(sid)]) })
+    }
+    let sep = to_string_vm(mut vm, args[0])?
+    if limit == .Some(0) { return .Array(vm.heap.alloc_array()) }
+    let items: Vec<Value> = []
+    if sep.is_empty() {
+        for c in str_chars(s) { if limit is .Some(lim) && items.len() >= lim { break }; items.push(.Str(vm.heap.alloc_str(std.text.from_scalar(c)))) }
+    } else {
+        for p in s.split(sep) { if limit is .Some(lim) && items.len() >= lim { break }; items.push(.Str(vm.heap.alloc_str(p))) }
+    }
+    .Array(vm.heap.alloc_array_with(move items))
+}
+
+priv fn str_method_replace(mut vm: Vm, s: str, args: Vec<Value>, replace_all: bool) -> Value needs { HostBridge } fails { ExecError } {
+    if !args.is_empty() && args[0] is .RegExp(rid) {
+        if replace_all {
+            let ridx = rid.raw.to_u64()
+            if ridx < vm.heap.regexps.len() && !vm.heap.regexps[ridx].options.global {
+                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "replaceAll called with non-global RegExp"))
+            }
+        }
+        return string_replace_regexp(mut vm, s, rid, if args.len() < 2 { Value.Undefined } else { args[1] })?
+    }
+    let search = if args.is_empty() { "undefined" } else { args[0].to_display(vm.heap) }
+    let rep = if args.len() < 2 { "undefined" } else { args[1].to_display(vm.heap) }
+    if replace_all {
+        if search.is_empty() {
+            let out = rep.clone()
+            for c in str_chars(s) { std.text.push_scalar(mut out, c); out.push(rep) }
+            return .Str(vm.heap.alloc_str(out))
+        }
+        return .Str(vm.heap.alloc_str(s.replace(search, rep)))
+    }
+    if search.is_empty() { return .Str(vm.heap.alloc_str("$rep$s")) }
+    let out = match try s.find(search) {
+        .Ok(pos) => { let pre_v: view str = s[0..pos]; let post_v: view str = s[pos + search.len()..]; "${pre_v.to_owned()}$rep${post_v.to_owned()}" }
+        .Err(_) => s
+    }
+    .Str(vm.heap.alloc_str(out))
+}
+
+priv fn str_method_pad(mut vm: Vm, sid: StrId, s: str, args: Vec<Value>, pad_start: bool) -> Value needs { HostBridge } fails { ExecError } {
+    let target_len: u64 = if args.is_empty() || args[0] is .Undefined { 0 } else { to_length_vm(mut vm, args[0])? }
+    let str_len = vm.heap.utf16_units_of_str(sid).len()
+    if target_len <= str_len { return .Str(sid) }
+    let fill_units = if args.len() >= 2 && args[1] is .Str(fsid2) { vm.heap.utf16_units_of_str(fsid2) }
+        else if args.len() < 2 || args[1] is .Undefined { utf16_units_of_str(" ") }
+        else { utf16_units_of_str(to_string_vm(mut vm, args[1])?) }
+    if fill_units.is_empty() { return .Str(sid) }
+    let pad_needed = std.num.min(target_len - str_len, 1_000_000u64)
+    let pad_units: Vec<u16> = Vec.with_capacity(pad_needed)
+    for i in 0..pad_needed { pad_units.push(fill_units[i % fill_units.len()]) }
+    let pad = str_from_utf16_units(pad_units)
+    let real_pua = vm.heap.str_real_unicode.contains(sid.raw)
+        || (args.len() >= 2 && args[1] is .Str(fsid3) && vm.heap.str_real_unicode.contains(fsid3.raw))
+    let combined = if pad_start { "$pad$s" } else { "$s$pad" }
+    .Str(vm.heap.alloc_str_real_if(combined, real_pua))
+}
+
+priv fn str_method_trim(mut vm: Vm, sid: StrId, sidx: u64, is_ascii: bool, left: bool, right: bool) -> Value {
+    if is_ascii { let (lo, hi) = ascii_trim_bounds(vm.heap.strings[sidx], left, right); return .Str(vm.heap.alloc_ascii_slice(sidx, lo, hi)) }
+    .Str(vm.heap.alloc_str(js_trim_str(vm.heap.get_str(sid), left, right)))
+}
+
+priv fn call_string_method(mut vm: Vm, sid: StrId, method: str, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let is_ascii = vm.heap.ensure_str_flat_classified(sid) == STR_FLAG_FLAT_ASCII
+    let sidx = sid.raw.to_u64()
+    match method {
+        "charCodeAt" => str_method_char_at_or_code(mut vm, sid, is_ascii, args, true)?
+        "charAt" => str_method_char_at_or_code(mut vm, sid, is_ascii, args, false)?
+        "slice" => str_method_slice_or_substring(mut vm, sid, is_ascii, args, false)?
+        "substring" => str_method_slice_or_substring(mut vm, sid, is_ascii, args, true)?
+        "indexOf" => match string_find_index_from(mut vm, sid, sidx, is_ascii, args)? { .Some(idx) => .Number(idx.to_f64()), .None => .Number(-1.0) }
+        "includes" => {
+            if !args.is_empty() && is_regexp_vm(mut vm, args[0])? {
+                fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "First argument to String.prototype.includes must not be a regular expression"))
+            }
+            .Bool(string_find_index_from(mut vm, sid, sidx, is_ascii, args)?.is_some())
+        }
+        "startsWith" => str_method_starts_or_ends_with(mut vm, sid, args, false)?
+        "endsWith" => str_method_starts_or_ends_with(mut vm, sid, args, true)?
+        "trim" => str_method_trim(mut vm, sid, sidx, is_ascii, true, true)
+        "trimStart" => str_method_trim(mut vm, sid, sidx, is_ascii, true, false)
+        "trimEnd" => str_method_trim(mut vm, sid, sidx, is_ascii, false, true)
+        "toString" => .Str(sid)
+        "split" => str_method_split(mut vm, sid, vm.heap.get_str(sid), args)?
+        "toLowerCase" => .Str(vm.heap.alloc_str(js_to_lower_str(vm.heap.get_str(sid))))
+        "toUpperCase" => .Str(vm.heap.alloc_str(js_to_upper_str(vm.heap.get_str(sid))))
+        "match" => {
+            if !args.is_empty() && is_js_object_like(args[0]) {
+                let m_fn = { let sym_id = vm.sym_match; get_member_sym(mut vm, args[0], sym_id)? }
+                if !(m_fn is .Undefined) && !(m_fn is .Null) { return invoke_value(mut vm, m_fn, args[0], [.Str(sid)])? }
+            }
+            let pat = if args.is_empty() || args[0] is .Undefined { "" } else { to_string_vm(mut vm, args[0])? }
+            let rid = compile_js_regexp_full(mut vm, pat, "")?
+            let m_fn = { let sym_id = vm.sym_match; get_member_sym(mut vm, .RegExp(rid), sym_id)? }
+            invoke_value(mut vm, m_fn, .RegExp(rid), [.Str(sid)])?
+        }
+        "search" => {
+            let s = vm.heap.get_str(sid)
+            if args.is_empty() || args[0] is .Undefined { return .Number(0.0) }
+            let rid = if args[0] is .RegExp(r) { r } else { compile_js_regexp(mut vm, args[0].to_display(vm.heap), "")? }
+            string_search_regexp(vm, s, rid)
+        }
+        "replace" => str_method_replace(mut vm, vm.heap.get_str(sid), args, false)?
+        "replaceAll" => str_method_replace(mut vm, vm.heap.get_str(sid), args, true)?
+        "repeat" => {
+            let raw = if args.is_empty() { 0.0 } else { to_number_vm(mut vm, args[0])? }
+            let count = if std.f64.is_nan(raw) || raw == 0.0 { 0.0 } else { std.f64.trunc(raw) }
+            if count < 0.0 || std.f64.is_infinite(count) { fail ExecError.JsThrow(new_js_error(mut vm.heap, "RangeError", "Invalid count value")) }
+            let real_pua = vm.heap.str_real_unicode.contains(sid.raw)
+            let repeated = std.text.repeat(vm.heap.get_str(sid), count.to_u64())
+            .Str(vm.heap.alloc_str_real_if(repeated, real_pua))
+        }
+        "padStart" => str_method_pad(mut vm, sid, vm.heap.get_str(sid), args, true)?
+        "padEnd" => str_method_pad(mut vm, sid, vm.heap.get_str(sid), args, false)?
+        _ => fail ExecError.JsThrow(new_js_error(mut vm.heap, "TypeError", "String method `$method` is not a function"))
+    }
+}
+
+priv fn is_js_trim_ws_cp(c: u32) -> bool {
+    c == 0x0009 || c == 0x000A || c == 0x000B || c == 0x000C || c == 0x000D || c == 0x0020 || c == 0x00A0 || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+}
+
+priv fn js_trim_str(s: str, trim_left: bool, trim_right: bool) -> str {
+    let chars = str_chars(s)
+    let lo: u64 = 0; let hi = chars.len()
+    if trim_left { while lo < hi && is_js_trim_ws_cp(chars[lo]) { lo += 1 } }
+    if trim_right { while hi > lo && is_js_trim_ws_cp(chars[hi - 1]) { hi -= 1 } }
+    chars_to_str(chars, lo, hi)
+}
+
+priv fn is_case_ignorable_cp(c: u32) -> bool {
+    c == 0x0027 || c == 0x002E || c == 0x003A || c == 0x00AD || c == 0x055F || c == 0x05F4
+        || c == 0x180E || c == 0x200C || c == 0x200D || c == 0x2018 || c == 0x2019
+        || c == 0x2024 || c == 0x2027 || c == 0xFE52 || c == 0xFE55 || c == 0xFF07 || c == 0xFF0E || c == 0xFF1A
+        || (c >= 0x0300 && c <= 0x036F) || (c >= 0x02B0 && c <= 0x02FF) || (c >= 0x1AB0 && c <= 0x1AFF)
+        || (c >= 0x1DC0 && c <= 0x1DFF) || (c >= 0x20D0 && c <= 0x20FF) || (c >= 0xFE20 && c <= 0xFE2F)
+        || (c >= 0x1D165 && c <= 0x1D1AD) || (c >= 0x1D242 && c <= 0x1D244)
+}
+
+priv fn is_cased_cp(c: u32) -> bool {
+    let ranges: [(u32, u32); 50] = [
+        (0x0041, 0x005A), (0x0061, 0x007A), (0x00AA, 0x00AA), (0x00B5, 0x00B5), (0x00BA, 0x00BA),
+        (0x00C0, 0x00D6), (0x00D8, 0x00F6), (0x00F8, 0x02AF), (0x0370, 0x0377), (0x037B, 0x037D),
+        (0x037F, 0x037F), (0x0386, 0x03FF), (0x0400, 0x0481), (0x048A, 0x052F), (0x0531, 0x0556),
+        (0x0560, 0x0588), (0x10A0, 0x10C5), (0x10C7, 0x10C7), (0x10CD, 0x10CD), (0x10D0, 0x10FA),
+        (0x10FC, 0x10FF), (0x13A0, 0x13F5), (0x13F8, 0x13FD), (0x1C80, 0x1C8A), (0x1C90, 0x1CBA),
+        (0x1CBD, 0x1CBF), (0x1D00, 0x1DBF), (0x1E00, 0x1FFF), (0x2100, 0x214F), (0x2160, 0x2184),
+        (0x24B6, 0x24E9), (0x2C00, 0x2CE4), (0x2CEB, 0x2CEE), (0x2CF2, 0x2CF3), (0x2D00, 0x2D2D),
+        (0xA640, 0xA69D), (0xA722, 0xA7FA), (0xAB30, 0xAB6B), (0xFB00, 0xFB17), (0xFF21, 0xFF3A),
+        (0xFF41, 0xFF5A), (0x10400, 0x1044F), (0x104B0, 0x104FB), (0x10570, 0x105BC), (0x10C80, 0x10CF2),
+        (0x118A0, 0x118DF), (0x16E40, 0x16E7F), (0x16EA0, 0x16ED3), (0x1D400, 0x1D7CB), (0x1E900, 0x1E943),
+    ]
+    for (lo, hi) in ranges { if c >= lo && c <= hi { return true } }
+    false
+}
+
+priv fn js_to_lower_str(s: str) -> str {
+    let chars = str_chars(s)
+    let n = chars.len()
+    let needs_special = for c in chars { if c == 0x03A3 || c == 0x0130 { break true } } else { false }
+    if !needs_special { return std.text.lower(s) }
+    let out = ""
+    for i in 0..n {
+        let c = chars[i]
+        if c == 0x0130 { out.push("i"); std.text.push_scalar(mut out, 0x0307) }
+        else if c == 0x03A3 {
+            let prev_cased = false
+            let pi = i
+            while pi > 0 { pi -= 1; if !is_case_ignorable_cp(chars[pi]) { prev_cased = is_cased_cp(chars[pi]); break } }
+            let next_cased = false
+            let ni = i + 1
+            while ni < n { if !is_case_ignorable_cp(chars[ni]) { next_cased = is_cased_cp(chars[ni]); break }; ni += 1 }
+            std.text.push_scalar(mut out, if prev_cased && !next_cased { 0x03C2u32 } else { 0x03C3u32 })
+        } else { out.push(std.text.lower(std.text.from_scalar(c))) }
+    }
+    out
+}
+
+priv fn push_scalars(mut out: str, cps: [u32]) { for c in cps { std.text.push_scalar(mut out, c) } }
+
+priv fn js_to_upper_special_cp(c: u32, mut out: str) -> bool {
+    if c >= 0x1F80 && c <= 0x1FAF {
+        let base: u32 = if c <= 0x1F8F { 0x1F08 } else if c <= 0x1F9F { 0x1F28 } else { 0x1F68 }
+        push_scalars(mut out, [base + (c & 7u32), 0x0399]); return true
+    }
+    match c {
+        0x00DF => out.push("SS"), 0xFB00 => out.push("FF"), 0xFB01 => out.push("FI"), 0xFB02 => out.push("FL")
+        0xFB03 => out.push("FFI"), 0xFB04 => out.push("FFL"), 0xFB05 | 0xFB06 => out.push("ST")
+        0x0149 => push_scalars(mut out, [0x02BC, 0x004E]), 0x01F0 => push_scalars(mut out, [0x004A, 0x030C])
+        0x0390 => push_scalars(mut out, [0x0399, 0x0308, 0x0301]), 0x03B0 => push_scalars(mut out, [0x03A5, 0x0308, 0x0301])
+        0x0587 => push_scalars(mut out, [0x0535, 0x0552]), 0x1E96 => push_scalars(mut out, [0x0048, 0x0331])
+        0x1E97 => push_scalars(mut out, [0x0054, 0x0308]), 0x1E98 => push_scalars(mut out, [0x0057, 0x030A])
+        0x1E99 => push_scalars(mut out, [0x0059, 0x030A]), 0x1E9A => push_scalars(mut out, [0x0041, 0x02BE])
+        0x1F50 => push_scalars(mut out, [0x03A5, 0x0313]), 0x1F52 => push_scalars(mut out, [0x03A5, 0x0313, 0x0300])
+        0x1F54 => push_scalars(mut out, [0x03A5, 0x0313, 0x0301]), 0x1F56 => push_scalars(mut out, [0x03A5, 0x0313, 0x0342])
+        0x1FB2 => push_scalars(mut out, [0x1FBA, 0x0399]), 0x1FB3 | 0x1FBC => push_scalars(mut out, [0x0391, 0x0399])
+        0x1FB4 => push_scalars(mut out, [0x0386, 0x0399]), 0x1FB6 => push_scalars(mut out, [0x0391, 0x0342])
+        0x1FB7 => push_scalars(mut out, [0x0391, 0x0342, 0x0399]), 0x1FC2 => push_scalars(mut out, [0x1FCA, 0x0399])
+        0x1FC3 | 0x1FCC => push_scalars(mut out, [0x0397, 0x0399]), 0x1FC4 => push_scalars(mut out, [0x0389, 0x0399])
+        0x1FC6 => push_scalars(mut out, [0x0397, 0x0342]), 0x1FC7 => push_scalars(mut out, [0x0397, 0x0342, 0x0399])
+        0x1FD2 => push_scalars(mut out, [0x0399, 0x0308, 0x0300]), 0x1FD3 => push_scalars(mut out, [0x0399, 0x0308, 0x0301])
+        0x1FD6 => push_scalars(mut out, [0x0399, 0x0342]), 0x1FD7 => push_scalars(mut out, [0x0399, 0x0308, 0x0342])
+        0x1FE2 => push_scalars(mut out, [0x03A5, 0x0308, 0x0300]), 0x1FE3 => push_scalars(mut out, [0x03A5, 0x0308, 0x0301])
+        0x1FE4 => push_scalars(mut out, [0x03A1, 0x0313]), 0x1FE6 => push_scalars(mut out, [0x03A5, 0x0342])
+        0x1FE7 => push_scalars(mut out, [0x03A5, 0x0308, 0x0342]), 0x1FF2 => push_scalars(mut out, [0x1FFA, 0x0399])
+        0x1FF3 | 0x1FFC => push_scalars(mut out, [0x03A9, 0x0399]), 0x1FF4 => push_scalars(mut out, [0x038F, 0x0399])
+        0x1FF6 => push_scalars(mut out, [0x03A9, 0x0342]), 0x1FF7 => push_scalars(mut out, [0x03A9, 0x0342, 0x0399])
+        0xFB13 => push_scalars(mut out, [0x0544, 0x0546]), 0xFB14 => push_scalars(mut out, [0x0544, 0x0535])
+        0xFB15 => push_scalars(mut out, [0x0544, 0x053B]), 0xFB16 => push_scalars(mut out, [0x054E, 0x0546])
+        0xFB17 => push_scalars(mut out, [0x0544, 0x053D])
+        _ => return false
+    }
+    true
+}
+
+priv fn js_to_upper_str(s: str) -> str {
+    let has_non_ascii = for i in 0..s.len() { if s.byte(i) >= 0x80u8 { break true } } else { false }
+    if !has_non_ascii { return std.text.upper(s) }
+    let out = ""
+    for c in str_chars(s) { if !js_to_upper_special_cp(c, mut out) { out.push(std.text.upper(std.text.from_scalar(c))) } }
+    out
+}

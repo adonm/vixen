@@ -1,0 +1,219 @@
+namespace automation
+
+priv fn events_contain(events: Vec<str>, method: str) -> bool {
+    let needle = "\"method\":\"$method\""
+    for ev in events { if ev.contains(needle) { break true } } else { false }
+}
+
+priv fn json_res_str(raw: str, key: str) -> str {
+    match parse_json_or_fail(raw).get_view("result") { .Some(r) => val_opt_str(r, key) ?? "", .None => "" }
+}
+
+priv fn json_first_shared_id(raw: str) -> str {
+    match parse_json_or_fail(raw).get_view("result") {
+        .Some(res) => match res.get_view("nodes") {
+            .Some(ns) => match ns.at_view(0) { .Some(n0) => val_opt_str(n0, "sharedId") ?? "", .None => "" }
+            .None => ""
+        }
+        .None => ""
+    }
+}
+
+priv fn png_ihdr_dims(b64: str) -> (u32, u32) {
+    let raw = std.bytes.of_str(b64)
+    let .Some(b) = (try std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard)).ok() else { return (0u32, 0u32) }
+    if b.len() < 24u64 || b[0] != 137u8 || b[1] != 80u8 || b[2] != 78u8 || b[3] != 71u8 { return (0u32, 0u32) }
+    ((b[16].to_u32() << 24u32) | (b[17].to_u32() << 16u32) | (b[18].to_u32() << 8u32) | b[19].to_u32(),
+     (b[20].to_u32() << 24u32) | (b[21].to_u32() << 16u32) | (b[22].to_u32() << 8u32) | b[23].to_u32())
+}
+
+priv layer V10StubLiveNav: PageNavigator {
+    fn navigate(mut pool: SessionPool, session_id: str, input: str, mut policy: web_cap.PermissionPolicy) -> Result<(), web_cap.Error> {
+        let _ = policy
+        if local_navigation(mut pool, session_id, input) is .Some(res) { return res }
+        if input.contains("/fail") {
+            let req_id = pool.next_network_request_id(session_id)
+            pool.record_network_event(session_id, NetworkEventEntry {
+                request_id: move req_id, url: input.clone(), method: "GET", resource_type: "Document",
+                status: 0u16, status_text: "", mime_type: "", failed_error: .Some("net::ERR_CONNECTION_REFUSED"),
+            })
+            return .Err(.Network("net::ERR_CONNECTION_REFUSED"))
+        }
+        let html = if input.contains("/page2") {
+            "<!doctype html><html><head><title>PageTwo</title></head><body><h1 id=\"p2\">Second Page</h1><script>console.log('page2-boot');</script></body></html>"
+        } else {
+            "<!doctype html><html><head><title>PageOne</title></head><body><h1 id=\"p1\">First Page</h1><script>console.log('page1-boot');</script></body></html>"
+        }
+        if !pool.load_html(session_id, input, html) { return .Err(.InvalidUrl("not found")) }
+        pool.record_local_document_network_event(session_id, input, html.len())
+        .Ok(())
+    }
+
+    fn reload(mut pool: SessionPool, session_id: str) -> Result<(), web_cap.Error> {
+        let .Some(idx) = pool.find_page_index(session_id) else { return .Err(.InvalidUrl("not found")) }
+        let cur_url = pool.pages[idx].state.tabs[0].url.href()
+        if !pool.reload_page(session_id) { return .Err(.InvalidUrl("not found")) }
+        pool.record_local_document_network_event(session_id, cur_url, pool.pages[idx].state.tabs[0].raw_html.len())
+        .Ok(())
+    }
+
+    fn fetch(url: str, method: str, body: str, headers: Vec<(str, str)>) -> Result<NetworkFetchResult, str> {
+        let hdr_v = ""; let ck_v = ""
+        for h in headers { if h.0 == "X-Bidi" { hdr_v = h.1.clone() }; if h.0 == "Cookie" { ck_v = h.1.clone() } }
+        .Ok(NetworkFetchResult {
+            final_url: url.clone(), status: 200u16, status_text: "OK", content_type: "application/json",
+            headers: [("content-type", "application/json")], set_cookies: ["bidi_srv=42; Path=/"],
+            body: "{\"ok\":true,\"method\":\"$method\",\"body\":\"$body\",\"hdr\":\"$hdr_v\",\"cookie\":\"$ck_v\"}",
+        })
+    }
+}
+
+test "v10 BiDi session, browser user contexts, subscriptions, and lifecycle events" {
+    let pool = SessionPool.new()
+    let r_stat = parse_json_or_fail(handle_bidi_json(mut pool, "{\"id\":1,\"method\":\"session.status\",\"params\":{}}"))
+    assert (val_opt_str(r_stat, "type") ?? "") == "success" && r_stat.encode().contains("\"ready\":true")
+
+    let (r_new, _) = handle_bidi_json_with_events(mut pool, "{\"id\":2,\"method\":\"session.new\",\"params\":{\"capabilities\":{}}}")
+    assert r_new.contains("\"sessionId\":\"bidi-1\"") && r_new.contains("\"browserName\":") && pool.page_ids().len() == 1u64
+
+    let sub_raw = handle_bidi_json(mut pool, "{\"id\":3,\"method\":\"session.subscribe\",\"params\":{\"events\":[\"browsingContext\",\"script.realmCreated\",\"script.realmDestroyed\"]}}")
+    let sub_id = json_res_str(sub_raw, "subscription")
+    assert sub_raw.contains("\"type\":\"success\"") && !sub_id.is_empty()
+    assert handle_bidi_json(mut pool, "{\"id\":4,\"method\":\"session.subscribe\",\"params\":{\"events\":[\"bogus.event\"]}}").contains("\"error\":\"invalid argument\"")
+
+    let uc_id = json_res_str(handle_bidi_json(mut pool, "{\"id\":5,\"method\":\"browser.createUserContext\",\"params\":{}}"), "userContext")
+    assert !uc_id.is_empty()
+    let r_ucs = handle_bidi_json(mut pool, "{\"id\":6,\"method\":\"browser.getUserContexts\",\"params\":{}}")
+    assert r_ucs.contains("\"default\"") && r_ucs.contains(uc_id)
+    assert handle_bidi_json(mut pool, "{\"id\":7,\"method\":\"browser.getClientWindows\",\"params\":{}}").contains("\"clientWindows\"")
+
+    let (r_create, evs_create) = handle_bidi_json_with_events(mut pool, "{\"id\":8,\"method\":\"browsingContext.create\",\"params\":{\"type\":\"tab\",\"userContext\":\"$uc_id\"}}")
+    assert r_create.contains("\"type\":\"success\"") && events_contain(evs_create, "browsingContext.contextCreated") && events_contain(evs_create, "script.realmCreated")
+    let ctx2 = json_res_str(r_create, "context")
+    assert handle_bidi_json(mut pool, "{\"id\":9,\"method\":\"browsingContext.getTree\",\"params\":{}}").contains("\"userContext\":\"$uc_id\"")
+    assert handle_bidi_json(mut pool, "{\"id\":10,\"method\":\"browsingContext.activate\",\"params\":{\"context\":\"$ctx2\"}}").contains("\"type\":\"success\"")
+
+    assert handle_bidi_json(mut pool, "{\"id\":11,\"method\":\"browser.removeUserContext\",\"params\":{\"userContext\":\"default\"}}").contains("\"error\":\"invalid argument\"")
+    assert handle_bidi_json(mut pool, "{\"id\":12,\"method\":\"browser.removeUserContext\",\"params\":{\"userContext\":\"nope\"}}").contains("\"error\":\"no such user context\"")
+    let (r_rm_uc, evs_rm_uc) = handle_bidi_json_with_events(mut pool, "{\"id\":13,\"method\":\"browser.removeUserContext\",\"params\":{\"userContext\":\"$uc_id\"}}")
+    assert r_rm_uc.contains("\"type\":\"success\"") && events_contain(evs_rm_uc, "browsingContext.contextDestroyed") && events_contain(evs_rm_uc, "script.realmDestroyed") && pool.find_page_index(ctx2).is_none()
+
+    assert handle_bidi_json(mut pool, "{\"id\":14,\"method\":\"session.unsubscribe\",\"params\":{\"subscriptions\":[\"$sub_id\"]}}").contains("\"type\":\"success\"")
+    assert handle_bidi_json(mut pool, "{\"id\":15,\"method\":\"session.unsubscribe\",\"params\":{\"subscriptions\":[\"$sub_id\"]}}").contains("\"error\":\"invalid argument\"")
+    let (_, evs_after) = handle_bidi_json_with_events(mut pool, "{\"id\":16,\"method\":\"browsingContext.create\",\"params\":{\"type\":\"tab\"}}")
+    assert evs_after.is_empty()
+
+    let (r_end, _) = handle_bidi_json_with_events(mut pool, "{\"id\":17,\"method\":\"session.end\",\"params\":{}}")
+    assert r_end.contains("\"type\":\"success\"") && pool.page_ids().is_empty()
+}
+
+test "v10 BiDi live navigate, reload, traverseHistory, network events, and log.entryAdded" {
+    provide { V10StubLiveNav, PageCapture.Basic } {
+        let pool = SessionPool.new()
+        let ctx = pool.create_page("about:blank")
+        assert handle_bidi_json_with_events_hosted(mut pool, "{\"id\":1,\"method\":\"session.subscribe\",\"params\":{\"events\":[\"browsingContext\",\"network\",\"log\"]}}").0.contains("\"type\":\"success\"")
+
+        let (r_n1, evs_n1) = handle_bidi_json_with_events_hosted(mut pool, "{\"id\":2,\"method\":\"browsingContext.navigate\",\"params\":{\"context\":\"$ctx\",\"url\":\"http://127.0.0.1:8080/page1\",\"wait\":\"complete\"}}")
+        assert r_n1.contains("\"type\":\"success\"") && r_n1.contains("\"navigation\":\"nav-1\"") && r_n1.contains("http://127.0.0.1:8080/page1")
+        for ev in ["browsingContext.navigationStarted", "network.beforeRequestSent", "network.responseStarted", "network.responseCompleted", "log.entryAdded", "browsingContext.domContentLoaded", "browsingContext.load"] {
+            assert events_contain(evs_n1, ev)
+        }
+
+        assert handle_bidi_json_with_events_hosted(mut pool, "{\"id\":3,\"method\":\"browsingContext.navigate\",\"params\":{\"context\":\"$ctx\",\"url\":\"http://127.0.0.1:8080/page2\"}}").0.contains("\"navigation\":\"nav-2\"")
+        let (r_back, evs_back) = handle_bidi_json_with_events_hosted(mut pool, "{\"id\":4,\"method\":\"browsingContext.traverseHistory\",\"params\":{\"context\":\"$ctx\",\"delta\":-1}}")
+        assert r_back.contains("\"type\":\"success\"") && events_contain(evs_back, "browsingContext.load")
+        assert handle_bidi_json_with_events_hosted(mut pool, "{\"id\":5,\"method\":\"script.evaluate\",\"params\":{\"expression\":\"document.title\",\"target\":{\"context\":\"$ctx\"}}}").0.contains("PageOne")
+        assert handle_bidi_json_with_events_hosted(mut pool, "{\"id\":6,\"method\":\"browsingContext.traverseHistory\",\"params\":{\"context\":\"$ctx\",\"delta\":-5}}").0.contains("\"error\":\"no such history entry\"")
+
+        assert handle_bidi_json_with_events_hosted(mut pool, "{\"id\":7,\"method\":\"browsingContext.traverseHistory\",\"params\":{\"context\":\"$ctx\",\"delta\":1}}").0.contains("\"type\":\"success\"")
+        assert handle_bidi_json_with_events_hosted(mut pool, "{\"id\":8,\"method\":\"script.evaluate\",\"params\":{\"expression\":\"document.title\",\"target\":{\"context\":\"$ctx\"}}}").0.contains("PageTwo")
+
+        let (r_rel, evs_rel) = handle_bidi_json_with_events_hosted(mut pool, "{\"id\":9,\"method\":\"browsingContext.reload\",\"params\":{\"context\":\"$ctx\",\"ignoreCache\":true}}")
+        assert r_rel.contains("\"type\":\"success\"") && events_contain(evs_rel, "browsingContext.navigationStarted") && events_contain(evs_rel, "network.responseCompleted") && events_contain(evs_rel, "browsingContext.load")
+
+        let (r_fail, evs_fail) = handle_bidi_json_with_events_hosted(mut pool, "{\"id\":10,\"method\":\"browsingContext.navigate\",\"params\":{\"context\":\"$ctx\",\"url\":\"http://127.0.0.1:8080/fail\"}}")
+        assert r_fail.contains("\"type\":\"error\"") && events_contain(evs_fail, "network.fetchError") && events_contain(evs_fail, "browsingContext.navigationFailed")
+    }
+}
+
+test "v10 BiDi script preload/channels, sharedId callFunction, live fetch, locateNodes xpath/startNodes" {
+    provide { V10StubLiveNav, PageCapture.Basic } {
+        let pool = SessionPool.new()
+        let ctx = pool.create_page("about:blank")
+        let _ = handle_bidi_json_with_events_hosted(mut pool, "{\"id\":1,\"method\":\"session.subscribe\",\"params\":{\"events\":[\"script.message\",\"log.entryAdded\",\"network\"]}}")
+
+        let (r_pre, _) = handle_bidi_json_with_events_hosted(mut pool, "{\"id\":2,\"method\":\"script.addPreloadScript\",\"params\":{\"functionDeclaration\":\"function(ch){ globalThis.__pre='ok'; ch('preload-fired'); }\",\"arguments\":[{\"type\":\"channel\",\"value\":{\"channel\":\"boot\"}}]}}")
+        let pre_id = json_res_str(r_pre, "script")
+        assert r_pre.contains("\"type\":\"success\"") && !pre_id.is_empty()
+
+        let html = "<!doctype html><html><body><section id=\"sec\"><h2 class=\"hdr\">Hello BiDi</h2><button id=\"go\" data-k=\"v\">Click Me</button></section><p id=\"out\">init</p></body></html>"
+        let (r_sc, evs_sc) = handle_bidi_json_with_events_hosted(mut pool, "{\"id\":3,\"method\":\"browsingContext.setContent\",\"params\":{\"context\":\"$ctx\",\"url\":\"http://127.0.0.1:8080/app\",\"html\":${std.json.encode(html)}}}")
+        assert r_sc.contains("\"type\":\"success\"") && events_contain(evs_sc, "script.message")
+        assert (for ev in evs_sc { if ev.contains("\"channel\":\"boot\"") && ev.contains("preload-fired") { break true } } else { false })
+
+        let sec_sid = json_first_shared_id(handle_bidi_json_with_events_hosted(mut pool, "{\"id\":4,\"method\":\"browsingContext.locateNodes\",\"params\":{\"context\":\"$ctx\",\"locator\":{\"type\":\"css\",\"value\":\"#sec\"}}}").0)
+        assert sec_sid.starts_with("node-")
+        let (r_xp, _) = handle_bidi_json_with_events_hosted(mut pool, "{\"id\":5,\"method\":\"browsingContext.locateNodes\",\"params\":{\"context\":\"$ctx\",\"startNodes\":[{\"sharedId\":\"$sec_sid\"}],\"locator\":{\"type\":\"xpath\",\"value\":\"//button[@data-k='v']\"}}}")
+        assert r_xp.contains("\"localName\":\"button\"")
+        let btn_sid = json_first_shared_id(r_xp)
+
+        let (r_cf, evs_cf) = handle_bidi_json_with_events_hosted(mut pool, "{\"id\":6,\"method\":\"script.callFunction\",\"params\":{\"target\":{\"context\":\"$ctx\"},\"functionDeclaration\":\"function(el, ch){ ch(el.textContent + ':' + globalThis.__pre); return el; }\",\"arguments\":[{\"sharedId\":\"$btn_sid\"},{\"type\":\"channel\",\"value\":{\"channel\":\"reply\"}}],\"resultOwnership\":\"root\"}}")
+        assert r_cf.contains("\"type\":\"node\"") && r_cf.contains("\"sharedId\":\"$btn_sid\"") && r_cf.contains("\"handle\":\"obj-") && events_contain(evs_cf, "script.message")
+        assert (for ev in evs_cf { if ev.contains("\"channel\":\"reply\"") && ev.contains("Click Me:ok") { break true } } else { false })
+
+        let _ = handle_bidi_json_with_events_hosted(mut pool, "{\"id\":7,\"method\":\"network.setExtraHeaders\",\"params\":{\"contexts\":[\"$ctx\"],\"headers\":[{\"name\":\"X-Bidi\",\"value\":{\"type\":\"string\",\"value\":\"tok-v10\"}}]}}")
+        let (r_fetch, evs_fetch) = handle_bidi_json_with_events_hosted(mut pool, "{\"id\":8,\"method\":\"script.evaluate\",\"params\":{\"target\":{\"context\":\"$ctx\"},\"expression\":\"fetch('/api/ping').then(r=>r.text()).then(t=>{ console.log('fetched:' + t); return t; })\",\"awaitPromise\":true}}")
+        assert r_fetch.contains("tok-v10") && events_contain(evs_fetch, "network.beforeRequestSent") && events_contain(evs_fetch, "network.responseCompleted") && events_contain(evs_fetch, "log.entryAdded")
+        let (r_rej, _) = handle_bidi_json_with_events_hosted(mut pool, "{\"id\":80,\"method\":\"script.evaluate\",\"params\":{\"target\":{\"context\":\"$ctx\"},\"expression\":\"Promise.reject('async-fail')\",\"awaitPromise\":true}}")
+        assert r_rej.contains("\"type\":\"exception\"") && r_rej.contains("async-fail")
+
+        let (r_exc, evs_exc) = handle_bidi_json_with_events_hosted(mut pool, "{\"id\":9,\"method\":\"script.evaluate\",\"params\":{\"target\":{\"context\":\"$ctx\"},\"expression\":\"throw new Error('bidi-boom');\"}}")
+        assert r_exc.contains("\"type\":\"exception\"") && r_exc.contains("bidi-boom") && events_contain(evs_exc, "log.entryAdded")
+
+        let (r_realms, _) = handle_bidi_json_with_events_hosted(mut pool, "{\"id\":10,\"method\":\"script.getRealms\",\"params\":{\"context\":\"$ctx\"}}")
+        assert r_realms.contains("\"type\":\"window\"") && r_realms.contains("\"origin\":\"http://127.0.0.1:8080\"")
+        assert handle_bidi_json_with_events_hosted(mut pool, "{\"id\":11,\"method\":\"script.removePreloadScript\",\"params\":{\"script\":\"$pre_id\"}}").0.contains("\"type\":\"success\"")
+        assert handle_bidi_json_with_events_hosted(mut pool, "{\"id\":12,\"method\":\"script.removePreloadScript\",\"params\":{\"script\":\"$pre_id\"}}").0.contains("\"error\":\"no such script\"")
+    }
+}
+
+test "v10 BiDi input.performActions, storage cookies, network commands, and clipped captureScreenshot" {
+    let pool = SessionPool.new()
+    let ctx = pool.create_page("about:blank")
+    let html = "<!doctype html><html><head><style>body{margin:0;padding:0}#hero{width:120px;height:50px;background:#2266cc}#inp{width:200px;height:32px;display:block}#sub{width:100px;height:32px;display:block}</style></head><body><div id=\"hero\">Hero</div><form id=\"f\"><input id=\"inp\" type=\"text\" value=\"\"><button id=\"sub\" type=\"submit\">Go</button></form><p id=\"res\">idle</p><script>document.getElementById('f').addEventListener('submit',function(e){e.preventDefault();document.getElementById('res').textContent='submitted:'+document.getElementById('inp').getAttribute('value');});</script></body></html>"
+    assert pool.load_html(ctx, "http://127.0.0.1:8080/form", html)
+
+    let inp_sid = json_first_shared_id(handle_bidi_json(mut pool, "{\"id\":1,\"method\":\"browsingContext.locateNodes\",\"params\":{\"context\":\"$ctx\",\"locator\":{\"type\":\"css\",\"value\":\"#inp\"}}}"))
+    let hero_sid = json_first_shared_id(handle_bidi_json(mut pool, "{\"id\":2,\"method\":\"browsingContext.locateNodes\",\"params\":{\"context\":\"$ctx\",\"locator\":{\"type\":\"css\",\"value\":\"#hero\"}}}"))
+    assert inp_sid.starts_with("node-") && hero_sid.starts_with("node-")
+
+    let actions_cmd = "{\"id\":3,\"method\":\"input.performActions\",\"params\":{\"context\":\"$ctx\",\"actions\":[{\"type\":\"pointer\",\"id\":\"ptr\",\"actions\":[{\"type\":\"pointerMove\",\"x\":0,\"y\":0,\"origin\":{\"type\":\"element\",\"element\":{\"sharedId\":\"$inp_sid\"}}},{\"type\":\"pointerDown\",\"button\":0},{\"type\":\"pointerUp\",\"button\":0}]},{\"type\":\"key\",\"id\":\"kbd\",\"actions\":[{\"type\":\"pause\"},{\"type\":\"pause\"},{\"type\":\"pause\"},{\"type\":\"keyDown\",\"value\":\"h\"},{\"type\":\"keyUp\",\"value\":\"h\"},{\"type\":\"keyDown\",\"value\":\"i\"},{\"type\":\"keyUp\",\"value\":\"i\"},{\"type\":\"keyDown\",\"value\":\"!\"},{\"type\":\"keyUp\",\"value\":\"!\"},{\"type\":\"keyDown\",\"value\":\"\\uE007\"},{\"type\":\"keyUp\",\"value\":\"\\uE007\"}]},{\"type\":\"wheel\",\"id\":\"whl\",\"actions\":[{\"type\":\"scroll\",\"x\":0,\"y\":0,\"deltaX\":0,\"deltaY\":120}]}]}}"
+    assert handle_bidi_json(mut pool, actions_cmd).contains("\"type\":\"success\"")
+    assert handle_bidi_json(mut pool, "{\"id\":4,\"method\":\"input.releaseActions\",\"params\":{\"context\":\"$ctx\"}}").contains("\"type\":\"success\"")
+    assert handle_bidi_json(mut pool, "{\"id\":5,\"method\":\"script.evaluate\",\"params\":{\"target\":{\"context\":\"$ctx\"},\"expression\":\"document.getElementById('res').textContent\"}}").contains("submitted:hi!")
+    let .Some(lm) = pool.get_layout_metrics(ctx) else { assert false; return }
+    assert lm.scroll_y >= 120.0
+
+    assert handle_bidi_json(mut pool, "{\"id\":6,\"method\":\"storage.setCookie\",\"params\":{\"cookie\":{\"name\":\"sid\",\"value\":{\"type\":\"string\",\"value\":\"abc\"},\"domain\":\"127.0.0.1\",\"path\":\"/\",\"httpOnly\":true,\"sameSite\":\"strict\"}}}").contains("\"type\":\"success\"")
+    assert handle_bidi_json(mut pool, "{\"id\":7,\"method\":\"storage.setCookie\",\"params\":{\"cookie\":{\"name\":\"b64\",\"value\":{\"type\":\"base64\",\"value\":\"aGVsbG8=\"},\"domain\":\"127.0.0.1\",\"path\":\"/\"}}}").contains("\"type\":\"success\"")
+    let r_cks = handle_bidi_json(mut pool, "{\"id\":8,\"method\":\"storage.getCookies\",\"params\":{\"partition\":{\"type\":\"context\",\"context\":\"$ctx\"},\"filter\":{\"name\":\"b64\"}}}")
+    assert r_cks.contains("\"value\":\"hello\"") && !r_cks.contains("\"name\":\"sid\"")
+    assert handle_bidi_json(mut pool, "{\"id\":9,\"method\":\"storage.deleteCookies\",\"params\":{\"filter\":{\"name\":\"sid\"}}}").contains("\"type\":\"success\"")
+    let r_cks2 = handle_bidi_json(mut pool, "{\"id\":10,\"method\":\"storage.getCookies\",\"params\":{}}")
+    assert !r_cks2.contains("\"name\":\"sid\"") && r_cks2.contains("\"name\":\"b64\"")
+
+    assert handle_bidi_json(mut pool, "{\"id\":11,\"method\":\"network.setCacheBehavior\",\"params\":{\"cacheBehavior\":\"bypass\",\"contexts\":[\"$ctx\"]}}").contains("\"type\":\"success\"")
+    let int_id = json_res_str(handle_bidi_json(mut pool, "{\"id\":12,\"method\":\"network.addIntercept\",\"params\":{\"phases\":[\"beforeRequestSent\"],\"contexts\":[\"$ctx\"]}}"), "intercept")
+    assert !int_id.is_empty()
+    assert handle_bidi_json(mut pool, "{\"id\":13,\"method\":\"network.removeIntercept\",\"params\":{\"intercept\":\"$int_id\"}}").contains("\"type\":\"success\"")
+    assert handle_bidi_json(mut pool, "{\"id\":14,\"method\":\"network.removeIntercept\",\"params\":{\"intercept\":\"$int_id\"}}").contains("\"error\":\"no such intercept\"")
+    assert handle_bidi_json(mut pool, "{\"id\":15,\"method\":\"network.continueRequest\",\"params\":{\"request\":\"req-999\"}}").contains("\"error\":\"no such request\"")
+
+    assert handle_bidi_json(mut pool, "{\"id\":16,\"method\":\"browsingContext.setViewport\",\"params\":{\"context\":\"$ctx\",\"viewport\":{\"width\":320,\"height\":200}}}").contains("\"type\":\"success\"")
+    let (vpw, vph) = png_ihdr_dims(json_res_str(handle_bidi_json(mut pool, "{\"id\":17,\"method\":\"browsingContext.captureScreenshot\",\"params\":{\"context\":\"$ctx\"}}"), "data"))
+    assert vpw == 320u32 && vph == 200u32
+    let (bw, bh) = png_ihdr_dims(json_res_str(handle_bidi_json(mut pool, "{\"id\":18,\"method\":\"browsingContext.captureScreenshot\",\"params\":{\"context\":\"$ctx\",\"clip\":{\"type\":\"box\",\"x\":4,\"y\":4,\"width\":48,\"height\":32}}}"), "data"))
+    assert bw == 48u32 && bh == 32u32
+    let (ew, eh) = png_ihdr_dims(json_res_str(handle_bidi_json(mut pool, "{\"id\":19,\"method\":\"browsingContext.captureScreenshot\",\"params\":{\"context\":\"$ctx\",\"clip\":{\"type\":\"element\",\"element\":{\"sharedId\":\"$hero_sid\"}}}}"), "data"))
+    assert ew > 0u32 && eh > 0u32
+}

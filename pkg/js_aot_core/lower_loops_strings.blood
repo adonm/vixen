@@ -1,0 +1,717 @@
+namespace js_aot_core
+
+// Try 7: Zero-Copy `[u8]` ASCII CharCode / CharAt Scan Loop Lowerer
+// Try 8: Native `std.bytes.Bytes` Loop-Local String Builder Loop Lowerer
+// Whole-Fn: General ASCII String-Transform Function Lowerer (e.g. `escHtml`)
+
+@derive(Copy, Eq)
+priv enum CcSlot { Str, CcFn, CaFn, CaByte, Ascii1, Math, ImulFn }
+
+priv fn is_cc_core(s: CcSlot) -> bool { s == .Str || s == .CcFn || s == .Math || s == .ImulFn }
+
+priv fn clear_cc_core(mut tr: Map<u32, CcSlot>, du: u32) {
+    if tr.get_cloned(du) is .Some(s) && is_cc_core(s) { let _ = tr.remove(du) }
+}
+
+priv struct CharCodeScan {
+    cold_deopt_end: Map<u64, u64>, str_local_reg: Option<u32>, str_var_name: str
+    tr: Map<u32, CcSlot>, env_i32_map: Map<str, u32>, env_i32_vars: Vec<(str, u32)>
+    next_reg: u32, reads: Set<u32>, writes: Set<u32>, saw_charcode_op: bool
+}
+
+priv fn scan_charcode_get_var(vm: web_js.Vm, sess: web_js.RegSession, vname: str, du: u32, mut st: CharCodeScan) -> bool {
+    clear_cc_core(mut st.tr, du)
+    if vname == "Math" { st.tr.insert(du, .Math); return true }
+    let .Some(nv) = vm.read_env_var_nan(sess.cur_env(), vname) else { return false }
+    if nv.is_str() {
+        if st.str_local_reg.is_some() { return false }
+        if st.str_var_name.is_empty() { st.str_var_name = vname.clone() } else if st.str_var_name != vname { return false }
+        st.tr.insert(du, .Str); true
+    } else { intern_env_i32_var(vm, sess, vname, mut st.env_i32_map, mut st.env_i32_vars, mut st.next_reg) }
+}
+
+priv fn scan_charcode_get_prop(vm: web_js.Vm, rc: web_js.RegChunk, du: u32, ou: u32, pname: str, ic_i: u16, mut st: CharCodeScan) -> bool {
+    let os = st.tr.get_cloned(ou); let _ = st.tr.remove(du)
+    if os == .Some(.Str) {
+        if pname == "length" { return true }
+        if pname == "charCodeAt" || pname == "charAt" {
+            if verify_ic_builtin_method(vm, rc, ic_i, "String", pname) is .None { return false }
+            st.tr.insert(du, if pname == "charCodeAt" { .CcFn } else { .CaFn }); return true
+        }
+        false
+    } else if os == .Some(.Math) && pname == "imul" {
+        if verify_builtin_proto_method(vm, "Math", "imul") is .None { return false }
+        st.tr.insert(du, .ImulFn); true
+    } else { false }
+}
+
+priv fn move_cc_core(du: u32, su: u32, mut tr: Map<u32, CcSlot>) -> bool {
+    let sv = tr.get_cloned(su); clear_cc_core(mut tr, du)
+    if sv is .Some(s) && is_cc_core(s) { tr.insert(du, s); true } else { false }
+}
+
+priv fn scan_charcode_call(vm: web_js.Vm, rc: web_js.RegChunk, ch: web_js.Chunk, op: web_js.RegOp, mut st: CharCodeScan) -> bool {
+    match op {
+        .CallBoundR(dst, recv_r, callee_r, _, argc) => {
+            let du = dst.to_u32(); let rs = st.tr.get_cloned(recv_r.to_u32()); let cs = st.tr.get_cloned(callee_r.to_u32())
+            let _ = st.tr.remove(du)
+            if rs == .Some(.Str) && cs == .Some(.CcFn) && argc == 1u8 { st.saw_charcode_op = true; true }
+            else if rs == .Some(.Str) && cs == .Some(.CaFn) && argc == 1u8 { st.tr.insert(du, .CaByte); st.saw_charcode_op = true; true }
+            else { rs == .Some(.Math) && cs == .Some(.ImulFn) && argc == 2u8 }
+        }
+        .CallMethodR(dst, recv_r, ni, _, argc, ic_i) => {
+            let du = dst.to_u32(); let pname = ch.names[ni.to_u64()]; let rs = st.tr.get_cloned(recv_r.to_u32())
+            let _ = st.tr.remove(du)
+            if rs == .Some(.Str) && (pname == "charCodeAt" || pname == "charAt") && argc == 1u8 {
+                if verify_ic_builtin_method(vm, rc, ic_i, "String", pname) is .None { return false }
+                if pname == "charAt" { st.tr.insert(du, .CaByte) }
+                st.saw_charcode_op = true; true
+            } else if rs == .Some(.Math) && pname == "imul" && argc == 2u8 {
+                verify_builtin_proto_method(vm, "Math", "imul") is .Some(_)
+            } else { false }
+        }
+        _ => false
+    }
+}
+
+priv fn scan_charcode_op(vm: web_js.Vm, sess: web_js.RegSession, rc: web_js.RegChunk, ch: web_js.Chunk, header_pc: u64, exit_pc: u64, op: web_js.RegOp, mut st: CharCodeScan) -> bool {
+    reg_op_io_regs(op, mut st.reads, mut st.writes)
+    if reg_op_is_noop_meta(op) || reg_op_is_inc_dec(op) { return true }
+    if reg_op_i32_clear_dst(op, true) is .Some(du) { clear_cc_core(mut st.tr, du); return true }
+    if reg_op_branch_target(op, true, true) is .Some(tu) { return tu >= header_pc && tu <= exit_pc }
+    match op {
+        .GetVarR(dst, ni, _) => scan_charcode_get_var(vm, sess, ch.names[ni.to_u64()], dst.to_u32(), mut st)
+        .SetVarR(ni, _, _, _) => intern_env_i32_var(vm, sess, ch.names[ni.to_u64()], mut st.env_i32_map, mut st.env_i32_vars, mut st.next_reg)
+        .Move(d, s) => { let _ = move_cc_core(d.to_u32(), s.to_u32(), mut st.tr); true }
+        .GetPropR(dst, obj_r, ni, ic_i) => scan_charcode_get_prop(vm, rc, dst.to_u32(), obj_r.to_u32(), ch.names[ni.to_u64()], ic_i, mut st)
+        .CallBoundR(_, _, _, _, _) | .CallMethodR(_, _, _, _, _, _) => scan_charcode_call(vm, rc, ch, op, mut st)
+        .LoadConst(d, ci) => {
+            let cidx = ci.to_u64(); if cidx >= rc.consts.len() { return false }
+            let du = d.to_u32(); let _ = st.tr.remove(du); let cv = rc.consts[cidx]
+            if cv.is_str() {
+                let s = vm.heap.get_str(cv.as_str())
+                if !is_ascii_str(s) || s.len() > 1u64 { return false }
+                st.tr.insert(du, .Ascii1); true
+            } else { cv.is_smi() }
+        }
+        _ => false
+    }
+}
+
+priv fn emit_charcode_prop_or_call(ch: web_js.Chunk, op: web_js.RegOp, pc32: u32, mut cur: Map<u32, CcSlot>, mut instrs: Vec<RegInstr>) -> bool {
+    match op {
+        .GetPropR(dst, obj_r, ni, _) => {
+            let du = dst.to_u32(); let pname = ch.names[ni.to_u64()]; let os = cur.get_cloned(obj_r.to_u32())
+            let _ = cur.remove(du)
+            if os == .Some(.Str) {
+                if pname == "length" { push_op(mut instrs, .BytesLen { dst: du }) }
+                else if pname == "charCodeAt" { cur.insert(du, .CcFn) }
+                else if pname == "charAt" { cur.insert(du, .CaFn) }
+            } else if os == .Some(.Math) && pname == "imul" { cur.insert(du, .ImulFn) }
+            true
+        }
+        .CallBoundR(dst, recv_r, callee_r, arg_base, _) => {
+            let du = dst.to_u32(); let rs = cur.get_cloned(recv_r.to_u32()); let cs = cur.get_cloned(callee_r.to_u32())
+            let _ = cur.remove(du); let a0 = arg_base.to_u32()
+            if rs == .Some(.Str) && cs == .Some(.CcFn) { push_op(mut instrs, .LoadByteAt { dst: du, idx_reg: a0, deopt_pc: pc32 }) }
+            else if rs == .Some(.Str) && cs == .Some(.CaFn) { push_op(mut instrs, .LoadCharAtByte { dst: du, idx_reg: a0 }) }
+            else if rs == .Some(.Math) && cs == .Some(.ImulFn) { push_op(mut instrs, .MulI32Wrap { dst: du, lhs: a0, rhs: a0 + 1u32 }) }
+            true
+        }
+        .CallMethodR(dst, recv_r, ni, arg_base, _, _) => {
+            let du = dst.to_u32(); let pname = ch.names[ni.to_u64()]; let rs = cur.get_cloned(recv_r.to_u32())
+            let _ = cur.remove(du); let a0 = arg_base.to_u32()
+            if rs == .Some(.Str) && pname == "charCodeAt" { push_op(mut instrs, .LoadByteAt { dst: du, idx_reg: a0, deopt_pc: pc32 }) }
+            else if rs == .Some(.Str) && pname == "charAt" { push_op(mut instrs, .LoadCharAtByte { dst: du, idx_reg: a0 }) }
+            else if rs == .Some(.Math) && pname == "imul" { push_op(mut instrs, .MulI32Wrap { dst: du, lhs: a0, rhs: a0 + 1u32 }) }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn emit_charcode_op(
+    vm: web_js.Vm, rc: web_js.RegChunk, ch: web_js.Chunk, op: web_js.RegOp, header_pc: u64, pc_rel: u64, pc32: u32,
+    temps: LoopEmitTemps, st: CharCodeScan, mut cur: Map<u32, CcSlot>, mut instrs: Vec<RegInstr>,
+) -> bool {
+    if reg_op_is_noop_meta(op) || emit_i32_inc_dec_op(mut instrs, op, temps.tmp_imm0, pc32) { return true }
+    if emit_i32_alu_op(mut instrs, op, temps, pc32) is .Some(du) { clear_cc_core(mut cur, du); return true }
+    if emit_loop_branch_op(mut instrs, op, temps, header_pc, pc_rel, pc32) { return true }
+    match op {
+        .GetVarR(dst, ni, _) => {
+            let vname = ch.names[ni.to_u64()]; let du = dst.to_u32(); clear_cc_core(mut cur, du)
+            if vname == "Math" { cur.insert(du, .Math) }
+            else if !st.str_var_name.is_empty() && vname == st.str_var_name { cur.insert(du, .Str) }
+            else if st.env_i32_map.get_cloned(vname) is .Some(sreg) { push_op(mut instrs, .MoveI32 { dst: du, src: sreg }) }
+            true
+        }
+        .SetVarR(ni, src, _, _) => {
+            if st.env_i32_map.get_cloned(ch.names[ni.to_u64()]) is .Some(sreg) { push_op(mut instrs, .MoveI32 { dst: sreg, src: src.to_u32() }) }
+            true
+        }
+        .Move(d, s) => {
+            let du = d.to_u32(); let su = s.to_u32()
+            if !move_cc_core(du, su, mut cur) { push_op(mut instrs, .MoveI32 { dst: du, src: su }) }
+            true
+        }
+        .GetPropR(_, _, _, _) | .CallBoundR(_, _, _, _, _) | .CallMethodR(_, _, _, _, _, _) => emit_charcode_prop_or_call(ch, op, pc32, mut cur, mut instrs)
+        .LoadSmi(dst, iv) => { let du = dst.to_u32(); clear_cc_core(mut cur, du); push_op(mut instrs, .ConstI32 { dst: du, val: iv }); true }
+        .LoadConst(dst, ci) => {
+            let du = dst.to_u32(); let _ = cur.remove(du); let cv = rc.consts[ci.to_u64()]
+            let val = if cv.is_str() { let s = vm.heap.get_str(cv.as_str()); if s.len() == 1u64 { s.byte(0u64).to_i32() } else { -1i32 } } else { cv.as_smi() }
+            push_op(mut instrs, .ConstI32 { dst: du, val }); true
+        }
+        _ => false
+    }
+}
+
+priv fn try_lower_charcode_scan_loop(vm: web_js.Vm, sess: web_js.RegSession, cid: u64, header_pc: u64, backedge_pc: u64, exit_pc: u64) -> Option<LiveLoopPlan> {
+    let rc = vm.reg_chunks[cid]; let ch = vm.chunks[cid]; let orig_regs = rc.num_regs.to_u32()
+    let jump_targets = collect_loop_jump_targets(rc, header_pc, backedge_pc)
+    let st = CharCodeScan {
+        cold_deopt_end: Map.new(), str_local_reg: .None, str_var_name: "", tr: Map.new()
+        env_i32_map: Map.new(), env_i32_vars: [], next_reg: orig_regs + 6u32, reads: Set.new(), writes: Set.new(), saw_charcode_op: false
+    }
+    let (loop_reads, loop_writes) = collect_loop_io_sets(rc, header_pc, backedge_pc + 1u64)
+    for r in 0u32..orig_regs {
+        if !loop_reads.contains(r) || loop_writes.contains(r) { continue }
+        if sess.reg_opt(r.to_u64()) is .Some(v) && v.is_str() {
+            if st.str_local_reg.is_some() { return .None }
+            st.str_local_reg = .Some(r); st.tr.insert(r, .Str)
+        }
+    }
+    let pc = header_pc
+    while pc <= backedge_pc {
+        if detect_cold_side_exit(vm, rc, ch, pc, backedge_pc, jump_targets, true, true) is .Some(merge_pc) {
+            reg_op_io_regs(rc.ops[pc], mut st.reads, mut st.writes); st.cold_deopt_end.insert(pc + 1u64, merge_pc); pc = merge_pc; continue
+        }
+        if !scan_charcode_op(vm, sess, rc, ch, header_pc, exit_pc, rc.ops[pc], mut st) { return .None }
+        pc += 1u64
+    }
+    let total_regs = st.next_reg
+    if !st.saw_charcode_op || (st.str_local_reg.is_none() && st.str_var_name.is_empty()) || total_regs > MAX_REGS { return .None }
+    let temps = mk_temps(orig_regs); let ascii_flag_reg = orig_regs + 3u32
+    let skip_regs: Set<u32> = Set.new(); if st.str_local_reg is .Some(sr) { skip_regs.insert(sr) }
+    let skip_write_regs: Set<u32> = Set.new()
+    for r in st.tr.keys_view() { if st.tr.get_cloned(r) is .Some(s) && is_cc_core(s) { skip_write_regs.insert(r) } }
+    let h32 = header_pc.to_u32(); let live_in_regs: Vec<u32> = []; let live_out_regs: Vec<u32> = []
+    let ic_guards: Vec<IcGuard> = []; let instrs: Vec<RegInstr> = []
+    push_i32_guard(mut ic_guards, mut instrs, ascii_flag_reg, h32)
+    push_op(mut instrs, .GuardAscii { flag_reg: ascii_flag_reg, deopt_pc: h32 })
+    let local_lim = if rc.num_locals.to_u32() < orig_regs { rc.num_locals.to_u32() } else { orig_regs }
+    collect_i32_live_local_regs(sess, local_lim, header_pc, st.reads, st.writes, skip_regs, skip_write_regs, mut live_in_regs, mut live_out_regs, mut ic_guards, mut instrs)
+    emit_env_i32_guards(st.env_i32_vars, header_pc, mut ic_guards, mut instrs)
+    let cur: Map<u32, CcSlot> = Map.new()
+    if st.str_local_reg is .Some(r) { cur.insert(r, .Str) }
+    let span = (backedge_pc - header_pc) + 1u64
+    let orig_to_snap: Vec<u32> = Vec.with_capacity(span + 1u64); let pc_rel = 0u64
+    while pc_rel < span {
+        let cur_pc = header_pc + pc_rel
+        if st.cold_deopt_end.get_cloned(cur_pc) is .Some(merge_pc) {
+            push_cold_deopt_site(cur_pc, merge_pc, mut orig_to_snap, mut instrs); pc_rel = merge_pc - header_pc; continue
+        }
+        orig_to_snap.push(instrs.len().to_u32())
+        if !emit_charcode_op(vm, rc, ch, rc.ops[cur_pc], header_pc, pc_rel, cur_pc.to_u32(), temps, st, mut cur, mut instrs) { return .None }
+        pc_rel += 1u64
+    }
+    orig_to_snap.push(instrs.len().to_u32())
+    emit_loop_i32_writeback_and_return(live_out_regs, st.env_i32_vars, mut instrs)
+    let meta = LoopModuleMeta { fn_prefix: "ccloop_", mod_prefix: "osr_cc_", total_regs, ic_hash_salt: 0xCC5C_A401u64 }
+    let .Some(mspec) = finalize_single_fn_loop_module(rc, ch, cid, header_pc, backedge_pc, meta, orig_to_snap, move instrs, move ic_guards) else { return .None }
+    .Some(LiveLoopPlan {
+        mspec, cid, header_pc, backedge_pc, exit_pc, num_regs: orig_regs
+        kind: .CharCodeScanLoop { str_local_reg: st.str_local_reg, str_var_name: st.str_var_name, ascii_flag_reg, expected_proto_epoch: vm.heap.proto_epoch, env_i32_vars: st.env_i32_vars, live_in_regs, live_out_regs }
+    })
+}
+
+// Try 8: Native `std.bytes.Bytes` Loop-Local String Builder Loop Lowerer
+
+priv enum ScSlot { Buf { id: u32 }, ConstStr { s: str }, Method { code: u8 } }
+
+priv struct StrConcatScan {
+    local_buf_id: Map<u32, u32>, next_buf_id: u32, tr: Map<u32, ScSlot>, slice_dst_buf: Map<u64, u32>
+    env_i32_map: Map<str, u32>, env_i32_vars: Vec<(str, u32)>, next_reg: u32
+    reads: Set<u32>, writes: Set<u32>, saw_strbuf_op: bool
+}
+
+priv fn alloc_local_str_buf(du: u32, mut st: StrConcatScan) -> Option<u32> {
+    if st.local_buf_id.get_cloned(du) is .Some(existing) { return .Some(existing) }
+    if st.next_buf_id >= 4u32 { return .None }
+    let nb = st.next_buf_id; st.next_buf_id += 1u32; st.local_buf_id.insert(du, nb); .Some(nb)
+}
+
+priv fn str_concat_i32_clear_dst(op: web_js.RegOp) -> Option<u32> {
+    if op is .AddRR(_, _, _) || op is .MulAddI32RI(_, _, _, _) { return .None }
+    if reg_op_basic_bit_dst(op) is .Some(d) { return .Some(d) }
+    if reg_op_arith_dst(op) is .Some(d) { return .Some(d) }
+    match op { .LoadSmi(d, _) => .Some(d.to_u32()), _ => .None }
+}
+
+priv fn scan_str_concat_call(vm: web_js.Vm, rc: web_js.RegChunk, ch: web_js.Chunk, pc: u64, op: web_js.RegOp, mut st: StrConcatScan) -> bool {
+    let (du, r_is_buf, mc, argc) = match op {
+        .CallBoundR(dst, recv_r, callee_r, _, argc) => {
+            let mc: u8 = match st.tr.get_cloned(callee_r.to_u32()) { .Some(.Method { code }) => code, _ => 0u8 }
+            (dst.to_u32(), st.tr.get_cloned(recv_r.to_u32()) is .Some(.Buf { .. }), mc, argc)
+        }
+        .CallMethodR(dst, recv_r, ni, _, argc, ic_i) => {
+            let pname = ch.names[ni.to_u64()]
+            let mc: u8 = if pname == "slice" && verify_ic_builtin_method(vm, rc, ic_i, "String", "slice") is .Some(_) { 1u8 }
+                else if pname == "charCodeAt" && verify_ic_builtin_method(vm, rc, ic_i, "String", "charCodeAt") is .Some(_) { 2u8 }
+                else { 0u8 }
+            (dst.to_u32(), st.tr.get_cloned(recv_r.to_u32()) is .Some(.Buf { .. }), mc, argc)
+        }
+        _ => return false
+    }
+    let _ = st.tr.remove(du)
+    if !r_is_buf { return false }
+    if mc == 1u8 && argc == 2u8 {
+        if st.next_buf_id >= 4u32 { return false }
+        let db = st.next_buf_id; st.next_buf_id += 1u32
+        st.slice_dst_buf.insert(pc, db); st.tr.insert(du, .Buf { id: db }); st.saw_strbuf_op = true; true
+    } else if mc == 2u8 && argc == 1u8 { st.saw_strbuf_op = true; true }
+    else { false }
+}
+
+priv fn scan_str_concat_move(du: u32, su: u32, num_locals: u32, mut st: StrConcatScan) -> bool {
+    let sv = st.tr.get_cloned(su); let _ = st.tr.remove(du)
+    match sv {
+        .Some(.ConstStr { s: cs }) => {
+            if du < num_locals {
+                let .Some(bid) = alloc_local_str_buf(du, mut st) else { return false }
+                st.tr.insert(du, .Buf { id: bid }); st.saw_strbuf_op = true
+            } else { st.tr.insert(du, .ConstStr { s: cs }) }
+        }
+        .Some(.Buf { id: bid }) => {
+            if du < num_locals {
+                if st.local_buf_id.get_cloned(du) is .Some(prev_b) && prev_b != bid { return false }
+                st.local_buf_id.insert(du, bid)
+            }
+            st.tr.insert(du, .Buf { id: bid })
+        }
+        .Some(.Method { code }) => st.tr.insert(du, .Method { code })
+        .None => {}
+    }
+    true
+}
+
+priv fn scan_str_concat_load_const(vm: web_js.Vm, rc: web_js.RegChunk, du: u32, ci: u16, num_locals: u32, mut st: StrConcatScan) -> bool {
+    let _ = st.tr.remove(du); let cidx = ci.to_u64()
+    if cidx >= rc.consts.len() { return false }
+    let c = rc.consts[cidx]
+    if !c.is_str() { return c.is_smi() }
+    let s = vm.heap.get_str(c.as_str())
+    if !is_ascii_str(s) { return false }
+    if du < num_locals {
+        let .Some(bid) = alloc_local_str_buf(du, mut st) else { return false }
+        st.tr.insert(du, .Buf { id: bid }); st.saw_strbuf_op = true
+    } else { st.tr.insert(du, .ConstStr { s }) }
+    true
+}
+
+priv fn scan_str_concat_op(vm: web_js.Vm, sess: web_js.RegSession, rc: web_js.RegChunk, ch: web_js.Chunk, pc: u64, header_pc: u64, exit_pc: u64, mut st: StrConcatScan) -> bool {
+    let op = rc.ops[pc]; reg_op_io_regs(op, mut st.reads, mut st.writes)
+    if reg_op_is_noop_meta(op) || reg_op_is_inc_dec(op) { return true }
+    if str_concat_i32_clear_dst(op) is .Some(du) { let _ = st.tr.remove(du); return true }
+    if reg_op_branch_target(op, false, true) is .Some(tu) { return tu >= header_pc && tu <= exit_pc }
+    let num_locals = rc.num_locals.to_u32()
+    match op {
+        .GetVarR(dst, ni, _) => { let _ = st.tr.remove(dst.to_u32()); intern_env_i32_var(vm, sess, ch.names[ni.to_u64()], mut st.env_i32_map, mut st.env_i32_vars, mut st.next_reg) }
+        .SetVarR(ni, _, _, _) => intern_env_i32_var(vm, sess, ch.names[ni.to_u64()], mut st.env_i32_map, mut st.env_i32_vars, mut st.next_reg)
+        .LoadConst(d, ci) => scan_str_concat_load_const(vm, rc, d.to_u32(), ci, num_locals, mut st)
+        .Move(d, s) => scan_str_concat_move(d.to_u32(), s.to_u32(), num_locals, mut st)
+        .AddRR(d, a, b) => {
+            let du = d.to_u32(); let au = a.to_u32(); let a_sl = st.tr.get_cloned(au); let b_sl = st.tr.get_cloned(b.to_u32())
+            let _ = st.tr.remove(du)
+            if a_sl is .Some(.Buf { id: bid }) {
+                if b_sl is .Some(.Buf { .. }) { return false }
+                if au != du { let _ = st.tr.remove(au) }
+                st.tr.insert(du, .Buf { id: bid }); st.saw_strbuf_op = true; true
+            } else { !(b_sl is .Some(.Buf { .. }) || a_sl is .Some(.ConstStr { .. }) || b_sl is .Some(.ConstStr { .. })) }
+        }
+        .GetPropR(dst, obj_r, ni, ic_i) => {
+            let du = dst.to_u32(); let o_is_buf = st.tr.get_cloned(obj_r.to_u32()) is .Some(.Buf { .. }); let _ = st.tr.remove(du)
+            if !o_is_buf { return false }
+            let pname = ch.names[ni.to_u64()]
+            if pname == "length" { st.saw_strbuf_op = true; true }
+            else if (pname == "slice" || pname == "charCodeAt") && verify_ic_builtin_method(vm, rc, ic_i, "String", pname) is .Some(_) {
+                st.tr.insert(du, .Method { code: if pname == "slice" { 1u8 } else { 2u8 } }); true
+            } else { false }
+        }
+        .CallBoundR(_, _, _, _, _) | .CallMethodR(_, _, _, _, _, _) => scan_str_concat_call(vm, rc, ch, pc, op, mut st)
+        _ => false
+    }
+}
+
+priv fn emit_str_concat_init_buf(du: u32, lit: str, local_buf_id: Map<u32, u32>, mut cur: Map<u32, ScSlot>, mut instrs: Vec<RegInstr>) {
+    if local_buf_id.get_cloned(du) is .Some(bid) {
+        push_op(mut instrs, .StrBufClear { buf_id: bid })
+        if !lit.is_empty() { push_op(mut instrs, .StrBufPushLit { buf_id: bid, lit: lit.clone() }) }
+        cur.insert(du, .Buf { id: bid })
+    } else { cur.insert(du, .ConstStr { s: lit.clone() }) }
+}
+
+priv fn emit_str_concat_prop_or_call(ch: web_js.Chunk, cur_pc: u64, pc32: u32, op: web_js.RegOp, st: StrConcatScan, mut cur: Map<u32, ScSlot>, mut instrs: Vec<RegInstr>) -> bool {
+    match op {
+        .GetPropR(dst, obj_r, ni, _) => {
+            let du = dst.to_u32(); let pname = ch.names[ni.to_u64()]; let o_sl = cur.get_cloned(obj_r.to_u32()); let _ = cur.remove(du)
+            let .Some(.Buf { id: bid }) = o_sl else { return false }
+            if pname == "length" { push_op(mut instrs, .StrBufLen { dst: du, buf_id: bid }) }
+            else if pname == "slice" { cur.insert(du, .Method { code: 1u8 }) }
+            else if pname == "charCodeAt" { cur.insert(du, .Method { code: 2u8 }) }
+            true
+        }
+        .CallBoundR(dst, recv_r, callee_r, arg_base, _) => {
+            let du = dst.to_u32(); let r_sl = cur.get_cloned(recv_r.to_u32()); let c_sl = cur.get_cloned(callee_r.to_u32()); let _ = cur.remove(du)
+            let .Some(.Buf { id: sbid }) = r_sl else { return false }
+            let .Some(.Method { code: mc }) = c_sl else { return false }
+            let a0 = arg_base.to_u32()
+            if mc == 1u8 { let dbid = st.slice_dst_buf.get_cloned(cur_pc) ?? 0u32; push_op(mut instrs, .StrBufSlice { dst_buf_id: dbid, src_buf_id: sbid, start_reg: a0, end_reg: a0 + 1u32 }); cur.insert(du, .Buf { id: dbid }) }
+            else { push_op(mut instrs, .StrBufByteAt { dst: du, buf_id: sbid, idx_reg: a0, deopt_pc: pc32 }) }
+            true
+        }
+        .CallMethodR(dst, recv_r, ni, arg_base, _, _) => {
+            let du = dst.to_u32(); let r_sl = cur.get_cloned(recv_r.to_u32()); let _ = cur.remove(du)
+            let .Some(.Buf { id: sbid }) = r_sl else { return false }
+            let a0 = arg_base.to_u32()
+            if ch.names[ni.to_u64()] == "slice" { let dbid = st.slice_dst_buf.get_cloned(cur_pc) ?? 0u32; push_op(mut instrs, .StrBufSlice { dst_buf_id: dbid, src_buf_id: sbid, start_reg: a0, end_reg: a0 + 1u32 }); cur.insert(du, .Buf { id: dbid }) }
+            else { push_op(mut instrs, .StrBufByteAt { dst: du, buf_id: sbid, idx_reg: a0, deopt_pc: pc32 }) }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn emit_str_concat_op(
+    vm: web_js.Vm, rc: web_js.RegChunk, ch: web_js.Chunk, cur_pc: u64, header_pc: u64, rel: u64,
+    temps: LoopEmitTemps, st: StrConcatScan, mut cur: Map<u32, ScSlot>, mut instrs: Vec<RegInstr>,
+) -> bool {
+    let op = rc.ops[cur_pc]; let pc32 = cur_pc.to_u32()
+    if reg_op_is_noop_meta(op) || emit_i32_inc_dec_op(mut instrs, op, temps.tmp_imm0, pc32) { return true }
+    if op is .AddRR(d, a, b) {
+        let du = d.to_u32(); let au = a.to_u32(); let bu = b.to_u32()
+        let a_sl = cur.get_cloned(au); let b_sl = cur.get_cloned(bu); let _ = cur.remove(du)
+        if a_sl is .Some(.Buf { id: bid }) {
+            if b_sl is .Some(.ConstStr { s: lit }) { if !lit.is_empty() { push_op(mut instrs, .StrBufPushLit { buf_id: bid, lit }) } }
+            else { push_op(mut instrs, .StrBufPushI32 { buf_id: bid, val_reg: bu }) }
+            if au != du { let _ = cur.remove(au) }
+            cur.insert(du, .Buf { id: bid })
+        } else { push_op(mut instrs, .AddI32Ovf { dst: du, lhs: au, rhs: bu, deopt_pc: pc32 }) }
+        return true
+    }
+    if emit_i32_alu_op(mut instrs, op, temps, pc32) is .Some(du) { let _ = cur.remove(du); return true }
+    if emit_loop_branch_op(mut instrs, op, temps, header_pc, rel, pc32) { return true }
+    match op {
+        .GetVarR(dst, ni, _) => {
+            let du = dst.to_u32(); let _ = cur.remove(du)
+            if st.env_i32_map.get_cloned(ch.names[ni.to_u64()]) is .Some(sreg) { push_op(mut instrs, .MoveI32 { dst: du, src: sreg }) }
+            true
+        }
+        .SetVarR(ni, src, _, _) => {
+            if st.env_i32_map.get_cloned(ch.names[ni.to_u64()]) is .Some(sreg) { push_op(mut instrs, .MoveI32 { dst: sreg, src: src.to_u32() }) }
+            true
+        }
+        .LoadSmi(dst, iv) => { let du = dst.to_u32(); let _ = cur.remove(du); push_op(mut instrs, .ConstI32 { dst: du, val: iv }); true }
+        .LoadConst(d, ci) => {
+            let du = d.to_u32(); let _ = cur.remove(du); let c = rc.consts[ci.to_u64()]
+            if c.is_str() { emit_str_concat_init_buf(du, vm.heap.get_str(c.as_str()), st.local_buf_id, mut cur, mut instrs) }
+            else { push_op(mut instrs, .ConstI32 { dst: du, val: c.as_smi() }) }
+            true
+        }
+        .Move(d, s) => {
+            let du = d.to_u32(); let su = s.to_u32(); let sv = cur.get_cloned(su); let _ = cur.remove(du)
+            match sv {
+                .Some(.ConstStr { s: cs }) => emit_str_concat_init_buf(du, cs, st.local_buf_id, mut cur, mut instrs)
+                .Some(v) => cur.insert(du, v)
+                .None => push_op(mut instrs, .MoveI32 { dst: du, src: su })
+            }
+            true
+        }
+        .GetPropR(_, _, _, _) | .CallBoundR(_, _, _, _, _) | .CallMethodR(_, _, _, _, _, _) => emit_str_concat_prop_or_call(ch, cur_pc, pc32, op, st, mut cur, mut instrs)
+        _ => false
+    }
+}
+
+priv fn try_lower_str_concat_loop(vm: web_js.Vm, sess: web_js.RegSession, cid: u64, header_pc: u64, backedge_pc: u64, exit_pc: u64) -> Option<LiveLoopPlan> {
+    let rc = vm.reg_chunks[cid]; let ch = vm.chunks[cid]; let orig_regs = rc.num_regs.to_u32()
+    let st = StrConcatScan {
+        local_buf_id: Map.new(), next_buf_id: 0u32, tr: Map.new(), slice_dst_buf: Map.new()
+        env_i32_map: Map.new(), env_i32_vars: [], next_reg: orig_regs + 6u32, reads: Set.new(), writes: Set.new(), saw_strbuf_op: false
+    }
+    for pc in header_pc..(backedge_pc + 1u64) { if !scan_str_concat_op(vm, sess, rc, ch, pc, header_pc, exit_pc, mut st) { return .None } }
+    let total_regs = st.next_reg
+    if !st.saw_strbuf_op || st.local_buf_id.is_empty() || total_regs > MAX_REGS { return .None }
+    let post_reads = collect_read_before_write(rc, exit_pc, rc.ops.len())
+    for lr in st.local_buf_id.keys_view() { if post_reads.contains(lr) { return .None } }
+    let temps = mk_temps(orig_regs); let skip_regs: Set<u32> = Set.new()
+    for lr in st.local_buf_id.keys_view() { skip_regs.insert(lr) }
+    let (live_in_regs, live_out_regs, ic_guards, instrs) = init_i32_loop_guards(sess, rc, header_pc, st.reads, st.writes, skip_regs, skip_regs, st.env_i32_vars)
+    let cur: Map<u32, ScSlot> = Map.new(); let span = (backedge_pc - header_pc) + 1u64
+    let orig_to_snap: Vec<u32> = Vec.with_capacity(span + 1u64)
+    for rel in 0u64..span {
+        let cur_pc = header_pc + rel; orig_to_snap.push(instrs.len().to_u32())
+        if !emit_str_concat_op(vm, rc, ch, cur_pc, header_pc, rel, temps, st, mut cur, mut instrs) { return .None }
+    }
+    orig_to_snap.push(instrs.len().to_u32())
+    emit_loop_i32_writeback_and_return(live_out_regs, st.env_i32_vars, mut instrs)
+    let meta = LoopModuleMeta { fn_prefix: "strloop_", mod_prefix: "osr_str_", total_regs, ic_hash_salt: 0x5712_B0F1u64 }
+    let .Some(mspec) = finalize_single_fn_loop_module(rc, ch, cid, header_pc, backedge_pc, meta, orig_to_snap, move instrs, move ic_guards) else { return .None }
+    .Some(LiveLoopPlan {
+        mspec, cid, header_pc, backedge_pc, exit_pc, num_regs: orig_regs
+        kind: .StrConcatLoop { expected_proto_epoch: vm.heap.proto_epoch, env_i32_vars: st.env_i32_vars, live_in_regs, live_out_regs }
+    })
+}
+
+// General ASCII String-Transform Function Lowerer (e.g. `escHtml`)
+
+priv enum StSlot { Str, StrCtor, CaFn, CcFn, CaByte, Lit { s: str }, Buf }
+
+priv fn new_st_track() -> Map<u32, StSlot> { let m: Map<u32, StSlot> = Map.new(); m.insert(0u32, .Str); m }
+
+priv struct StrTransformScan {
+    tr: Map<u32, StSlot>, out_local_reg: Option<u32>
+    saw_char_read: bool, saw_strbuf_append: bool, uses_string_ctor: bool, uses_charat: bool, uses_charcode: bool
+}
+
+priv fn set_str_transform_out_local(du: u32, mut st: StrTransformScan) -> bool {
+    if st.out_local_reg is .Some(prev) && prev != du { return false }
+    st.out_local_reg = .Some(du); true
+}
+
+priv fn str_transform_simple_dst(op: web_js.RegOp) -> Option<u32> {
+    match op {
+        .LoadSmi(d, _) | .AddRI(d, _, _) | .SubRR(d, _, _) | .SubRI(d, _, _)
+        | .LtRR(d, _, _) | .LeRR(d, _, _) | .GtRR(d, _, _) | .GeRR(d, _, _) | .NotR(d, _) => .Some(d.to_u32())
+        _ => .None
+    }
+}
+
+priv fn scan_str_transform_call_or_prop(vm: web_js.Vm, rc: web_js.RegChunk, ch: web_js.Chunk, op: web_js.RegOp, mut st: StrTransformScan) -> bool {
+    match op {
+        .GetPropR(dst, obj_r, ni, ic_i) => {
+            let du = dst.to_u32(); let ok_str = st.tr.get_cloned(obj_r.to_u32()) is .Some(.Str); let _ = st.tr.remove(du)
+            if !ok_str || ni.to_u64() >= ch.names.len() { return false }
+            let pn = ch.names[ni.to_u64()]
+            if pn == "length" { true }
+            else if pn == "charAt" || pn == "charCodeAt" {
+                if verify_ic_builtin_method(vm, rc, ic_i, "String", pn) is .None { return false }
+                if pn == "charAt" { st.tr.insert(du, .CaFn); st.uses_charat = true } else { st.tr.insert(du, .CcFn); st.uses_charcode = true }
+                true
+            } else { false }
+        }
+        .CallMethodR(dst, recv_r, ni, _, argc, ic_i) => {
+            let du = dst.to_u32(); let ok_str = st.tr.get_cloned(recv_r.to_u32()) is .Some(.Str); let _ = st.tr.remove(du)
+            if !ok_str || argc != 1u8 || ni.to_u64() >= ch.names.len() { return false }
+            let pn = ch.names[ni.to_u64()]
+            if pn == "charAt" || pn == "charCodeAt" {
+                if verify_ic_builtin_method(vm, rc, ic_i, "String", pn) is .None { return false }
+                if pn == "charAt" { st.tr.insert(du, .CaByte); st.uses_charat = true } else { st.uses_charcode = true }
+                st.saw_char_read = true; true
+            } else { false }
+        }
+        .CallBoundR(dst, recv_r, callee_r, _, argc) => {
+            let du = dst.to_u32(); let ok_str = st.tr.get_cloned(recv_r.to_u32()) is .Some(.Str)
+            let cs = st.tr.get_cloned(callee_r.to_u32()); let _ = st.tr.remove(du)
+            if !ok_str || argc != 1u8 { return false }
+            if cs is .Some(.CaFn) { st.tr.insert(du, .CaByte); st.saw_char_read = true; true }
+            else if cs is .Some(.CcFn) { st.saw_char_read = true; true }
+            else { false }
+        }
+        _ => false
+    }
+}
+
+priv fn scan_str_transform_load_const(vm: web_js.Vm, rc: web_js.RegChunk, du: u32, ci: u16, num_locals: u32, mut st: StrTransformScan) -> bool {
+    let _ = st.tr.remove(du); let cidx = ci.to_u64()
+    if cidx >= rc.consts.len() { return false }
+    let cv = rc.consts[cidx]
+    if !cv.is_str() { return cv.is_smi() }
+    let s = vm.heap.get_str(cv.as_str())
+    if !is_ascii_str(s) { return false }
+    if s.is_empty() && du < num_locals { if !set_str_transform_out_local(du, mut st) { return false }; st.tr.insert(du, .Buf) }
+    else { st.tr.insert(du, .Lit { s }) }
+    true
+}
+
+priv fn scan_str_transform_move(du: u32, su: u32, num_locals: u32, mut st: StrTransformScan) -> bool {
+    let sv = st.tr.get_cloned(su); let _ = st.tr.remove(du)
+    match sv {
+        .Some(.Buf) => { if du < num_locals && !set_str_transform_out_local(du, mut st) { return false }; st.tr.insert(du, .Buf) }
+        .Some(.Lit { s: lit }) => {
+            if lit.is_empty() && du < num_locals { if !set_str_transform_out_local(du, mut st) { return false }; st.tr.insert(du, .Buf) }
+            else { st.tr.insert(du, .Lit { s: lit }) }
+        }
+        .Some(v) => st.tr.insert(du, v)
+        .None => {}
+    }
+    true
+}
+
+priv fn scan_str_transform_add_or_eq(op: web_js.RegOp, mut st: StrTransformScan) -> bool {
+    match op {
+        .AddRR(dst, a, b) => {
+            let du = dst.to_u32(); let a_sl = st.tr.get_cloned(a.to_u32()); let b_sl = st.tr.get_cloned(b.to_u32()); let _ = st.tr.remove(du)
+            if a_sl is .Some(.Buf) && (b_sl is .Some(.Lit { .. }) || b_sl is .Some(.CaByte)) { st.tr.insert(du, .Buf); st.saw_strbuf_append = true; true }
+            else { !(a_sl is .Some(.Buf) || b_sl is .Some(.Buf) || a_sl is .Some(.Lit { .. }) || b_sl is .Some(.Lit { .. }) || a_sl is .Some(.CaByte) || b_sl is .Some(.CaByte)) }
+        }
+        .StrictEqRR(dst, a, b) | .StrictNeRR(dst, a, b) => {
+            let a_sl = st.tr.get_cloned(a.to_u32()); let b_sl = st.tr.get_cloned(b.to_u32())
+            if a_sl is .Some(.Lit { s: la }) && la.len() > 1u64 { return false }
+            if b_sl is .Some(.Lit { s: lb }) && lb.len() > 1u64 { return false }
+            if a_sl is .Some(.Buf) || b_sl is .Some(.Buf) || a_sl is .Some(.Str) || b_sl is .Some(.Str) { return false }
+            let _ = st.tr.remove(dst.to_u32()); true
+        }
+        _ => false
+    }
+}
+
+priv fn scan_str_transform_op(vm: web_js.Vm, rc: web_js.RegChunk, ch: web_js.Chunk, pc: u64, n_ops: u64, mut st: StrTransformScan) -> bool {
+    let op = rc.ops[pc]
+    if reg_op_is_inc_dec(op) || reg_op_is_noop_meta(op) { return true }
+    if str_transform_simple_dst(op) is .Some(du) { let _ = st.tr.remove(du); return true }
+    if reg_op_branch_target(op, true, true) is .Some(tu) { return tu < n_ops }
+    let num_locals = rc.num_locals.to_u32()
+    match op {
+        .GetVarR(dst, ni, _) => {
+            let du = dst.to_u32(); let _ = st.tr.remove(du)
+            if ni.to_u64() >= ch.names.len() || ch.names[ni.to_u64()] != "String" { return false }
+            st.tr.insert(du, .StrCtor); st.uses_string_ctor = true; true
+        }
+        .CallR(dst, callee_r, arg_base, argc) => {
+            if argc != 1u8 || !(st.tr.get_cloned(callee_r.to_u32()) is .Some(.StrCtor)) || !(st.tr.get_cloned(arg_base.to_u32()) is .Some(.Str)) { return false }
+            st.tr.insert(dst.to_u32(), .Str); true
+        }
+        .CallVarR(dst, ni, arg_base, argc, _) => {
+            if argc != 1u8 || ni.to_u64() >= ch.names.len() || ch.names[ni.to_u64()] != "String" || !(st.tr.get_cloned(arg_base.to_u32()) is .Some(.Str)) { return false }
+            st.uses_string_ctor = true; st.tr.insert(dst.to_u32(), .Str); true
+        }
+        .LoadConst(dst, ci) => scan_str_transform_load_const(vm, rc, dst.to_u32(), ci, num_locals, mut st)
+        .Move(dst, src) => scan_str_transform_move(dst.to_u32(), src.to_u32(), num_locals, mut st)
+        .GetPropR(_, _, _, _) | .CallMethodR(_, _, _, _, _, _) | .CallBoundR(_, _, _, _, _) => scan_str_transform_call_or_prop(vm, rc, ch, op, mut st)
+        .AddRR(_, _, _) | .StrictEqRR(_, _, _) | .StrictNeRR(_, _, _) => scan_str_transform_add_or_eq(op, mut st)
+        .ReturnR(r) => st.tr.get_cloned(r.to_u32()) is .Some(.Buf)
+        .ReturnUndef => pc + 1u64 == n_ops
+        _ => false
+    }
+}
+
+priv fn resolve_st_cmp_op(r: u32, tmp_imm: u32, cur: Map<u32, StSlot>, mut instrs: Vec<RegInstr>) -> u32 {
+    if cur.get_view(r) is .Some(.Lit { s: lit }) {
+        push_op(mut instrs, .ConstI32 { dst: tmp_imm, val: if lit.len() == 1u64 { lit.byte(0u64).to_i32() } else { -1i32 } })
+        tmp_imm
+    } else { r }
+}
+
+priv fn emit_str_transform_lit(du: u32, s: str, out_local_reg: Option<u32>, mut cur: Map<u32, StSlot>, mut instrs: Vec<RegInstr>) {
+    if s.is_empty() && out_local_reg == .Some(du) { cur.insert(du, .Buf); push_op(mut instrs, .StrBufClear { buf_id: 0u32 }) }
+    else { cur.insert(du, .Lit { s: s.clone() }) }
+}
+
+priv fn emit_str_transform_move(du: u32, su: u32, out_local_reg: Option<u32>, mut cur: Map<u32, StSlot>, mut instrs: Vec<RegInstr>) {
+    let sv = cur.get_cloned(su); let _ = cur.remove(du)
+    match sv {
+        .Some(.CaByte) => { cur.insert(du, .CaByte); push_op(mut instrs, .MoveI32 { dst: du, src: su }) }
+        .Some(.Lit { s: lit }) => emit_str_transform_lit(du, lit, out_local_reg, mut cur, mut instrs)
+        .Some(v) => cur.insert(du, v)
+        .None => push_op(mut instrs, .MoveI32 { dst: du, src: su })
+    }
+}
+
+priv fn emit_str_transform_op(
+    vm: web_js.Vm, rc: web_js.RegChunk, ch: web_js.Chunk, pc: u64, out_local_reg: Option<u32>,
+    ascii_flag_reg: u32, temps: LoopEmitTemps, mut cur: Map<u32, StSlot>, mut instrs: Vec<RegInstr>,
+) {
+    let op = rc.ops[pc]; let pc32 = pc.to_u32()
+    if reg_op_is_noop_meta(op) || emit_i32_inc_dec_op(mut instrs, op, temps.tmp_imm0, pc32) || emit_loop_branch_op(mut instrs, op, temps, 0u64, pc, pc32) { return }
+    match op {
+        .GetVarR(dst, _, _) => cur.insert(dst.to_u32(), .StrCtor)
+        .CallR(dst, _, _, _) | .CallVarR(dst, _, _, _, _) => cur.insert(dst.to_u32(), .Str)
+        .LoadConst(dst, ci) => {
+            let du = dst.to_u32(); let _ = cur.remove(du); let cv = rc.consts[ci.to_u64()]
+            if cv.is_str() { emit_str_transform_lit(du, vm.heap.get_str(cv.as_str()), out_local_reg, mut cur, mut instrs) }
+            else { push_op(mut instrs, .ConstI32 { dst: du, val: cv.as_smi() }) }
+        }
+        .Move(dst, src) => emit_str_transform_move(dst.to_u32(), src.to_u32(), out_local_reg, mut cur, mut instrs)
+        .GetPropR(dst, _, ni, _) => {
+            let du = dst.to_u32(); let _ = cur.remove(du); let pn = ch.names[ni.to_u64()]
+            if pn == "length" { push_op(mut instrs, .BytesLen { dst: du }) }
+            else if pn == "charAt" { cur.insert(du, .CaFn) } else if pn == "charCodeAt" { cur.insert(du, .CcFn) }
+        }
+        .CallMethodR(dst, _, ni, arg_base, _, _) => {
+            let du = dst.to_u32(); let _ = cur.remove(du)
+            if ch.names[ni.to_u64()] == "charAt" { cur.insert(du, .CaByte); push_op(mut instrs, .LoadCharAtByte { dst: du, idx_reg: arg_base.to_u32() }) }
+            else { push_op(mut instrs, .LoadByteAt { dst: du, idx_reg: arg_base.to_u32(), deopt_pc: pc32 }) }
+        }
+        .CallBoundR(dst, _, callee_r, arg_base, _) => {
+            let du = dst.to_u32(); let is_ca = cur.get_cloned(callee_r.to_u32()) is .Some(.CaFn); let _ = cur.remove(du)
+            if is_ca { cur.insert(du, .CaByte); push_op(mut instrs, .LoadCharAtByte { dst: du, idx_reg: arg_base.to_u32() }) }
+            else { push_op(mut instrs, .LoadByteAt { dst: du, idx_reg: arg_base.to_u32(), deopt_pc: pc32 }) }
+        }
+        .AddRR(dst, a, b) => {
+            let du = dst.to_u32(); let au = a.to_u32(); let bu = b.to_u32()
+            let a_sl = cur.get_cloned(au); let b_sl = cur.get_cloned(bu); let _ = cur.remove(du)
+            if a_sl is .Some(.Buf) {
+                cur.insert(du, .Buf)
+                if b_sl is .Some(.Lit { s: lit }) { push_op(mut instrs, .StrBufPushLit { buf_id: 0u32, lit: lit.clone() }) }
+                else if b_sl is .Some(.CaByte) { push_op(mut instrs, .StrBufPushByte { buf_id: 0u32, byte_reg: bu }) }
+            } else { push_op(mut instrs, .AddI32Ovf { dst: du, lhs: au, rhs: bu, deopt_pc: pc32 }) }
+        }
+        .StrictEqRR(dst, a, b) | .StrictNeRR(dst, a, b) => {
+            let du = dst.to_u32()
+            let lhs = resolve_st_cmp_op(a.to_u32(), temps.tmp_imm0, cur, mut instrs)
+            let rhs = resolve_st_cmp_op(b.to_u32(), temps.tmp_imm0, cur, mut instrs)
+            let _ = cur.remove(du)
+            push_op(mut instrs, if op is .StrictNeRR(_, _, _) { .NeI32 { dst: du, lhs, rhs } } else { .EqI32 { dst: du, lhs, rhs } })
+        }
+        .LoadSmi(dst, iv) => { let du = dst.to_u32(); let _ = cur.remove(du); push_op(mut instrs, .ConstI32 { dst: du, val: iv }) }
+        .ReturnR(_) => {
+            push_op(mut instrs, .StrBufWriteBytesToSlots { buf_id: 0u32, base_offset: 0u32, deopt_pc: 0u32 })
+            instrs.push(.Return { reg: ascii_flag_reg, kind: .Int32 })
+        }
+        _ => { if emit_i32_alu_op(mut instrs, op, temps, pc32) is .Some(du) { let _ = cur.remove(du) } }
+    }
+}
+
+priv fn try_lower_str_transform_fn(vm: web_js.Vm, cid: u64, callee_env: web_js.EnvId, arg_samples: [web_js.NanVal]) -> Option<LiveFnPlan> {
+    if cid >= vm.reg_chunks.len() || cid >= vm.chunks.len() { return .None }
+    let rc = vm.reg_chunks[cid]; let ch = vm.chunks[cid]; let n_ops = rc.ops.len(); let orig_regs = rc.num_regs.to_u32()
+    if n_ops == 0u64 || !rc.is_fast_frame || rc.this_slot.is_some() || rc.num_params != 1u64 || arg_samples.is_empty() || !arg_samples[0].is_str() || orig_regs == 0u32 || orig_regs > 120u32 { return .None }
+    let temps = LoopEmitTemps { tmp_imm0: orig_regs, tmp_imm1: orig_regs + 3u32, tmp_cmp: orig_regs + 1u32 }
+    let ascii_flag_reg = orig_regs + 2u32; let total_regs = orig_regs + 4u32
+    if total_regs > MAX_REGS { return .None }
+    let st = StrTransformScan { tr: new_st_track(), out_local_reg: .None, saw_char_read: false, saw_strbuf_append: false, uses_string_ctor: false, uses_charat: false, uses_charcode: false }
+    for pc in 0u64..n_ops { if !scan_str_transform_op(vm, rc, ch, pc, n_ops, mut st) { return .None } }
+    if !st.saw_char_read || !st.saw_strbuf_append || st.out_local_reg.is_none() { return .None }
+    let builtin_method_guards: Vec<(str, str)> = []; let global_binding_guards: Vec<(str, u64)> = []
+    if st.uses_string_ctor {
+        let .Some(sraw) = is_native_global_fn(vm, callee_env, "String") else { return .None }
+        global_binding_guards.push(("String", sraw))
+    }
+    if st.uses_charat { builtin_method_guards.push(("String", "charAt")) }
+    if st.uses_charcode { builtin_method_guards.push(("String", "charCodeAt")) }
+    let ic_guards: Vec<IcGuard> = []; let instrs: Vec<RegInstr> = []
+    push_i32_guard(mut ic_guards, mut instrs, ascii_flag_reg, 0u32)
+    push_op(mut instrs, .GuardAscii { flag_reg: ascii_flag_reg, deopt_pc: 0u32 })
+    push_op(mut instrs, .StrBufClear { buf_id: 0u32 })
+    let cur = new_st_track(); let orig_to_snap: Vec<u32> = Vec.with_capacity(n_ops + 1u64)
+    for pc in 0u64..n_ops {
+        orig_to_snap.push(instrs.len().to_u32())
+        emit_str_transform_op(vm, rc, ch, pc, st.out_local_reg, ascii_flag_reg, temps, mut cur, mut instrs)
+    }
+    orig_to_snap.push(instrs.len().to_u32())
+    push_op(mut instrs, .StrBufWriteBytesToSlots { buf_id: 0u32, base_offset: 0u32, deopt_pc: 0u32 })
+    instrs.push(.Return { reg: ascii_flag_reg, kind: .Int32 })
+    patch_snapshot_jumps(mut instrs, orig_to_snap)
+    let (source_hash, ic_profile_hash) = hash_reg_chunk_code(rc, 0u64, n_ops)
+    let snap = RegChunkSnapshot {
+        name: sanitize_t2_ident("strxf_", ch.name, cid), reg_count: total_regs, arg_count: total_regs
+        instrs, ic_guards, source_hash, ic_profile_hash: ic_profile_hash ^ 0x57AF_C001u64
+    }
+    let spec_res = try lower_reg_chunk(snap)
+    let .Ok(spec) = move spec_res else { return .None }
+    if (try verify_fn(spec)).is_err() { return .None }
+    .Some(LiveFnPlan {
+        spec, cid, num_regs: orig_regs, num_params: 1u32, obj_param_regs: [], mutates_objects: false, is_self_recursive: false
+        has_this_param: false, returns_object: false, expected_proto_epoch: .Some(vm.heap.proto_epoch)
+        builtin_method_guards, global_binding_guards, str_transform_param: .Some(0u32), str_transform_ascii_flag: ascii_flag_reg
+    })
+}

@@ -1,0 +1,154 @@
+namespace web_js
+
+priv fn cb_eval_bundle(src: str, name: str) -> (bool, str) {
+    let b = match try compile_source_to_bundle(src, name) {
+        .Ok(b) => b,
+        .Err(e) => return (false, "COMPILE:${e.message}"),
+    }
+    let vm = Vm.new()
+    let res = provide { HostBridge.None } { try eval_chunk_bundle(mut vm, b.bytes) }
+    match move res {
+        .Ok(v) => (true, v.to_display(vm.heap))
+        .Err(.VmError(e)) => (false, "VM:${e.message()}"),
+        .Err(.JsThrow(t)) => (false, "THROW:${format_uncaught(vm.heap, t)}"),
+    }
+}
+
+priv fn cb_eval_parity(src: str, expected: str) {
+    let vm_a = Vm.new()
+    let a = match try vm_a.eval_standalone(src) {
+        .Ok(v) => v.to_display(vm_a.heap),
+        .Err(e) => "EVALERR:${e.message()}",
+    }
+    assert a == expected
+    let (ok, got) = cb_eval_bundle(src, "parity")
+    assert ok
+    assert got == expected
+    assert got == a
+}
+
+test "BJCB round-trip: primitives, strings, loops, closures, and nested calls" {
+    assert cb_eval_bundle("1 + 2 * 3;", "arith") == (true, "7")
+    let (ok, out) = cb_eval_bundle("let xs = ['a','b','c']; xs.join('-') + ':' + (10 % 3);", "strings")
+    assert ok && out == "a-b-c:1"
+    cb_eval_parity("let s = 0; for (let i = 0; i < 10; i++) s += i; s;", "45")
+    cb_eval_parity("function make(x) { return y => x + y; } const f = make(30); f(12);", "42")
+    cb_eval_parity("function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); } fib(10);", "55")
+    cb_eval_parity("function outer(x) { function mid(y) { return function(z) { return x + y + z; }; } return mid(2)(3); } outer(1);", "6")
+}
+
+test "BJCB round-trip: class and method calls" {
+    cb_eval_parity("class A { constructor(x) { this.x = x; } get(v) { return this.x + v; } } new A(4).get(5);", "9")
+}
+test "BJCB round-trip: class inheritance and super calls" {
+    cb_eval_parity("class Base { constructor(v) { this.v = v; } val() { return this.v; } } class Sub extends Base { constructor(v) { super(v * 2); } val() { return super.val() + 1; } } new Sub(4).val();", "9")
+}
+test "BJCB round-trip: exceptions and finally" {
+    cb_eval_parity("let log = ''; try { log += 't'; throw new Error('boom'); } catch (e) { log += 'c:' + e.message; } finally { log += 'f'; } log;", "tc:boomf")
+}
+test "BJCB round-trip: async and promises" {
+    cb_eval_parity("let out = 0; async function f() { out = (await Promise.resolve(41)) + 1; } f(); out;", "0")
+    let b = match try compile_source_to_bundle("let done = 0; async function f() { done = (await Promise.resolve(41)) + 1; } f(); Promise.resolve();", "async2") {
+        .Ok(b) => b, .Err(_) => { assert false; return }
+    }
+    let vm = Vm.new()
+    let first = provide { HostBridge.None } { try eval_chunk_bundle(mut vm, b.bytes) }
+    assert first.is_ok()
+    let after = vm.eval_standalone("done") ?? Value.Undefined
+    assert after.to_display(vm.heap) == "42"
+    let pval = vm.eval_standalone("new Promise(r => r(7)).constructor === Promise ? 7 : 0") ?? Value.Undefined
+    assert pval.to_display(vm.heap) == "7"
+}
+
+test "BJCB install: precompiled RegChunks run without re-lowering and remap into non-empty Vm" {
+    let b = match try compile_source_to_bundle("function add(a, b) { return a + b; } add(20, 22);", "install") {
+        .Ok(b) => b, .Err(_) => { assert false; return }
+    }
+    let vm = Vm.new()
+    // Seed the VM with unrelated chunks so remapped chunk ids are non-zero.
+    let _ = vm.eval_standalone("let seeded = 1;") ?? Value.Undefined
+    let seeded_chunks = vm.chunks.len()
+    let cid = match try install_chunk_bundle(mut vm, b.bytes) {
+        .Ok(c) => c, .Err(_) => { assert false; return }
+    }
+    assert cid >= seeded_chunks
+    assert vm.chunks.len() > seeded_chunks
+    assert !vm.reg_chunks[cid].ops.is_empty()
+    assert vm.reg_chunks[cid].op_tags.len() == vm.reg_chunks[cid].ops.len()
+    assert ensure_reg_chunk(mut vm, cid)
+    let gle = vm.global_lex_env
+    let ge = vm.global_env
+    let res = provide { HostBridge.None } { try run_chunk(mut vm, cid.to_u32(), gle, ge) }
+    let val = match move res { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert val.to_display(vm.heap) == "42"
+}
+
+test "BJCB corrupt header and payload errors are rejected cleanly" {
+    let b = match try compile_source_to_bundle("let x = 1; x + 2;", "corrupt") {
+        .Ok(b) => b, .Err(_) => { assert false; return }
+    }
+    assert b.bytes.len() > 32u64
+    assert b.source_hash != 0u64
+    let vm = Vm.new()
+    // wrong magic
+    let bad_magic = b.bytes.clone()
+    bad_magic[0] = 0u8
+    assert (try install_chunk_bundle(mut vm, bad_magic)).is_err()
+    // truncated header
+    assert (try install_chunk_bundle(mut vm, b.bytes[0u64..16u64])).is_err()
+    // truncated payload
+    assert (try install_chunk_bundle(mut vm, b.bytes[0u64..(b.bytes.len() - 1u64)])).is_err()
+    // trailing garbage
+    let trailing = b.bytes.clone()
+    trailing.push(0u8)
+    assert (try install_chunk_bundle(mut vm, trailing)).is_err()
+    // bad version
+    let bad_ver = b.bytes.clone()
+    bad_ver[4] = 2u8
+    assert (try install_chunk_bundle(mut vm, bad_ver)).is_err()
+    // checksum failure on payload mutation
+    let bad_payload = b.bytes.clone()
+    let last = bad_payload.len() - 1u64
+    bad_payload[last] = bad_payload[last] ^ 0xFFu8
+    assert (try install_chunk_bundle(mut vm, bad_payload)).is_err()
+    // failed installs left the VM untouched
+    assert vm.chunks.is_empty()
+}
+
+test "CompiledScriptCache: cache hit parity and bounded reuse" {
+    let src = "function sq(x) { return x * x; } sq(9);"
+    let cache = CompiledScriptCache.new()
+    let b1 = match try cache.compile_or_get(src, "sq") { .Ok(b) => b, .Err(_) => { assert false; return } }
+    let b2 = match try cache.compile_or_get(src, "sq") { .Ok(b) => b, .Err(_) => { assert false; return } }
+    assert b1.source_hash == b2.source_hash
+    assert b1.bytes.len() == b2.bytes.len()
+    let same = true
+    for i in 0u64..b1.bytes.len() { if b1.bytes[i] != b2.bytes[i] { same = false; break } }
+    assert same
+    let vm1 = Vm.new()
+    let r1 = provide { HostBridge.None } { try cache.eval_cached(mut vm1, src, "sq") }
+    let vm2 = Vm.new()
+    let r2 = provide { HostBridge.None } { try cache.eval_cached(mut vm2, src, "sq") }
+    let v1 = match move r1 { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let v2 = match move r2 { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert v1.to_display(vm1.heap) == "81"
+    assert v2.to_display(vm2.heap) == "81"
+    // Different source must not hit the old bytes.
+    let other = match try cache.compile_or_get("6 * 7;", "sq") { .Ok(b) => b, .Err(_) => { assert false; return } }
+    assert other.source_hash != b1.source_hash
+}
+
+test "BJCB round-trip: BigInt constants, repeated installs, and compile errors" {
+    cb_eval_parity("let b = 123456789012345678901234567890n; (b + 1n).toString();", "123456789012345678901234567891")
+    let b = match try compile_source_to_bundle("var n = 7; n * 6;", "twice") {
+        .Ok(b) => b, .Err(_) => { assert false; return }
+    }
+    let vm = Vm.new()
+    let r1 = provide { HostBridge.None } { try eval_chunk_bundle(mut vm, b.bytes) }
+    let v1 = match move r1 { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert v1.to_display(vm.heap) == "42"
+    let r2 = provide { HostBridge.None } { try eval_chunk_bundle(mut vm, b.bytes) }
+    let v2 = match move r2 { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert v2.to_display(vm.heap) == "42"
+    assert (try compile_source_to_bundle("let = ;", "bad")).is_err()
+}

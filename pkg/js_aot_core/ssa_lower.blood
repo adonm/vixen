@@ -1,0 +1,386 @@
+namespace js_aot_core
+
+// SSA `T2Fn` -> RegIR `FnSpec` Lowerer (Phi Elimination + VecPlan Materialization)
+
+priv fn deopt_pc_of(f: T2Fn, deopt_id: u32) -> u32 {
+    let du = deopt_id.to_u64()
+    if du < f.deopt_table.len() { f.deopt_table[du].pc } else { 0u32 }
+}
+
+priv fn val_reg_of(val_regs: [u32], vid: u32) -> u32 { if vid.to_u64() < val_regs.len { val_regs[vid.to_u64()] } else { 0u32 } }
+
+priv fn op_has_side_effect(op: T2Op) -> bool {
+    match op {
+        .Guard { .. } | .Unbox { .. } | .FloorF64ToI32 { .. } | .AddI32Ovf { .. } | .SubI32Ovf { .. }
+        | .MulI32Ovf { .. } | .NegI32Ovf { .. } | .RemI32Ovf { .. } | .AbsI32Ovf { .. }
+        | .AllocObj { .. } | .AllocArr { .. } | .MaterializeObj { .. } | .StoreSlot { .. } | .StoreElem { .. }
+        | .StoreTyped { .. } | .CallHostDirect { .. } | .WriteBack { .. } | .GenericDeopt { .. } | .SlpF64x4 { .. } => true
+        _ => false
+    }
+}
+
+priv fn mark_live_val(f: T2Fn, id: u32, mut live: Vec<bool>, mut work: Vec<u32>) {
+    let r = t2_resolve_copy(f, id)
+    if r.to_u64() < live.len() && !live[r.to_u64()] { live[r.to_u64()] = true; work.push(r) }
+}
+
+priv fn mark_deopt_recipe_live(f: T2Fn, deopt_id: u32, val_in_plan_body: [bool], mut live: Vec<bool>, mut work: Vec<u32>) {
+    let du = deopt_id.to_u64()
+    if du >= f.deopt_table.len() { return }
+    for rec in f.deopt_table[du].values {
+        let r = t2_resolve_copy(f, rec.val_id)
+        if r.to_u64() < live.len() && !f.values[r.to_u64()].dead && !val_in_plan_body[r.to_u64()] && !live[r.to_u64()] {
+            live[r.to_u64()] = true; work.push(r)
+        }
+    }
+}
+
+priv fn seed_live_vec_plans(f: T2Fn, mut plan_bodies: Set<u32>, mut live: Vec<bool>, mut work: Vec<u32>) {
+    for plan in f.vec_plans {
+        plan_bodies.insert(plan.body_block)
+        mark_live_val(f, plan.iv_reg, mut live, mut work); mark_live_val(f, plan.bound_reg, mut live, mut work)
+        for pn in plan.nodes { if pn is .SplatF64Reg { reg } | .SplatI32Reg { reg } { mark_live_val(f, reg, mut live, mut work) } }
+        for pr in plan.reductions { mark_live_val(f, pr.acc_reg, mut live, mut work) }
+    }
+}
+
+priv fn mark_entry_and_plan_vals(f: T2Fn, plan_bodies: Set<u32>) -> (Vec<bool>, Vec<bool>) {
+    let n = f.values.len()
+    let val_in_entry: Vec<bool> = []; let val_in_plan_body: Vec<bool> = []
+    for _ in 0u64..n { val_in_entry.push(false); val_in_plan_body.push(false) }
+    for b in f.blocks {
+        if b.id == f.entry { for oid in b.ops { if oid.to_u64() < n { val_in_entry[oid.to_u64()] = true } } }
+        if plan_bodies.contains(b.id) {
+            for pid in b.phis { if pid.to_u64() < n { val_in_plan_body[pid.to_u64()] = true } }
+            for oid in b.ops { if oid.to_u64() < n { val_in_plan_body[oid.to_u64()] = true } }
+        }
+    }
+    (val_in_entry, val_in_plan_body)
+}
+
+priv fn seed_live_block_roots(f: T2Fn, b: T2Block, include_deopt_recipes: bool, val_in_plan_body: [bool], mut live: Vec<bool>, mut work: Vec<u32>) {
+    for oid in b.ops {
+        let v = f.values[oid.to_u64()]
+        if !v.dead && op_has_side_effect(v.op) && !live[oid.to_u64()] { live[oid.to_u64()] = true; work.push(oid) }
+    }
+    match b.term {
+        .Branch { cond, .. } => mark_live_val(f, cond, mut live, mut work)
+        .Return { val, .. } => mark_live_val(f, val, mut live, mut work)
+        .Deopt { deopt_id } => if include_deopt_recipes { mark_deopt_recipe_live(f, deopt_id, val_in_plan_body, mut live, mut work) }
+        _ => {}
+    }
+}
+
+priv fn compute_live_t2_values(f: T2Fn, include_deopt_recipes: bool) -> Vec<bool> {
+    let live: Vec<bool> = []; for _ in 0u64..f.values.len() { live.push(false) }
+    let work: Vec<u32> = []; let plan_bodies: Set<u32> = Set.new()
+    seed_live_vec_plans(f, mut plan_bodies, mut live, mut work)
+    let (val_in_entry, val_in_plan_body) = mark_entry_and_plan_vals(f, plan_bodies)
+    for b in f.blocks { if !plan_bodies.contains(b.id) { seed_live_block_roots(f, b, include_deopt_recipes, val_in_plan_body, mut live, mut work) } }
+    while !work.is_empty() {
+        let cur = work.pop() catch { NotFound { .. } => break }
+        let cur_op = f.values[cur.to_u64()].op
+        for opnd in t2_op_operands(cur_op) { mark_live_val(f, opnd, mut live, mut work) }
+        if include_deopt_recipes {
+            if t2_live_deopt_id(cur_op, val_in_entry[cur.to_u64()]) is .Some(did) { mark_deopt_recipe_live(f, did, val_in_plan_body, mut live, mut work) }
+        }
+    }
+    live
+}
+
+priv fn t2_live_deopt_id(op: T2Op, is_entry: bool) -> Option<u32> {
+    if is_entry && (op is .Unbox { .. } || op is .Guard { .. }) { return .None }
+    match op {
+        .LoadTyped { bounds_checked: false, .. } | .StoreTyped { bounds_checked: false, .. } | .Guard { kind: .TypedF64Range { .. }, .. } => .None
+        _ => t2_op_deopt_id(op)
+    }
+}
+
+priv fn assign_t2_val_regs(f: T2Fn, live_vals: [bool]) -> Option<(Vec<u32>, u32)> {
+    let n_vals = f.values.len()
+    let val_regs: Vec<u32> = []; for _ in 0u64..n_vals { val_regs.push(0u32) }
+    let phi_set: Set<u32> = Set.new()
+    for b in f.blocks { for pid in b.phis { phi_set.insert(pid) } }
+    let next_reg = f.orig_reg_count
+    for vi in 0u64..n_vals {
+        let v = f.values[vi]
+        if v.op is .Param { idx, .. } { val_regs[vi] = idx }
+        else if !live_vals[vi] || v.dead { continue }
+        else if v.op is .Copy { src } {
+            let root = t2_resolve_copy(f, src)
+            val_regs[vi] = if root.to_u64() < vi { val_regs[root.to_u64()] } else { 0u32 }
+        } else if phi_set.contains(v.id) || produces_lane_val(v.op) {
+            if next_reg >= MAX_REGS { return .None }
+            val_regs[vi] = next_reg; next_reg += 1u32
+        }
+    }
+    if next_reg >= MAX_REGS { .None } else { .Some((val_regs, next_reg)) }
+}
+
+priv fn collect_phi_edge_copies(f: T2Fn, live_vals: [bool], val_regs: [u32], plan_by_hdr: Map<u32, VecPlan>) -> Vec<Vec<(u32, u32, u32, Repr)>> {
+    let n_blocks = f.blocks.len()
+    let edge_copies: Vec<Vec<(u32, u32, u32, Repr)>> = []; for _ in 0u64..n_blocks { edge_copies.push([]) }
+    for b in f.blocks {
+        let vec_body: Option<u32> = if plan_by_hdr.get_view(b.id) is .Some(vp) { .Some(vp.body_block) } else { .None }
+        for pid in b.phis {
+            let pv = f.values[pid.to_u64()]
+            if pv.dead || !live_vals[pid.to_u64()] { continue }
+            let .Phi { inputs } = pv.op else { continue }
+            let dst_r = val_reg_of(val_regs, pid)
+            for (pred_b, in_val) in inputs {
+                if vec_body is .Some(vb) && pred_b == vb { continue }
+                let src_r = val_reg_of(val_regs, t2_resolve_copy(f, in_val))
+                if pred_b.to_u64() < n_blocks && dst_r != src_r { edge_copies[pred_b.to_u64()].push((b.id, dst_r, src_r, pv.repr)) }
+            }
+        }
+    }
+    edge_copies
+}
+
+priv fn lower_t2_block_to_reg(f: T2Fn, tb: T2Block, live_vals: [bool], val_regs: [u32], edge_copies_bi: [(u32, u32, u32, Repr)], scratch_reg: u32) -> Block {
+    let ops: Vec<Op> = []
+    for oid in tb.ops {
+        let v = f.values[oid.to_u64()]
+        if v.dead || !live_vals[oid.to_u64()] { continue }
+        lower_t2_op_into(f, v, val_reg_of(val_regs, oid), val_regs, mut ops)
+    }
+    match tb.term {
+        .Jump { target } => { emit_phi_moves_for_edge(edge_copies_bi, target, scratch_reg, mut ops); Block { id: tb.id, ops, term: .Jump { target } } }
+        .Branch { cond, then_bb, else_bb } => {
+            let rcond = t2_resolve_copy(f, cond)
+            emit_phi_moves_for_edge(edge_copies_bi, then_bb, scratch_reg, mut ops)
+            if else_bb != then_bb { emit_phi_moves_for_edge(edge_copies_bi, else_bb, scratch_reg, mut ops) }
+            Block { id: tb.id, ops, term: .Branch { cond_reg: val_reg_of(val_regs, rcond), cond_is_i32: f.values[rcond.to_u64()].repr != .Tagged, then_bb, else_bb } }
+        }
+        .Return { val, repr } => {
+            let kind: ReturnKind = match repr { .I32 | .Bool => .Int32, .F64 => .Float64, _ => .Tagged }
+            Block { id: tb.id, ops, term: .Return { reg: val_reg_of(val_regs, t2_resolve_copy(f, val)), kind } }
+        }
+        .Deopt { deopt_id } => Block { id: tb.id, ops, term: .Deopt { pc: deopt_pc_of(f, deopt_id) } }
+    }
+}
+
+priv fn collect_fn_deopt_maps(f: T2Fn, live_vals: [bool], val_regs: [u32], plan_by_hdr: Map<u32, VecPlan>) -> Vec<DeoptSiteMap> {
+    let deopt_maps: Vec<DeoptSiteMap> = []; let seen_deopt_pcs: Set<u32> = Set.new()
+    for tb in f.blocks {
+        if plan_by_hdr.contains(tb.id) { continue }
+        for oid in tb.ops {
+            let v = f.values[oid.to_u64()]
+            if !v.dead && live_vals[oid.to_u64()] {
+                if t2_live_deopt_id(v.op, tb.id == f.entry) is .Some(did) { collect_deopt_site_map(f, did, live_vals, val_regs, mut seen_deopt_pcs, mut deopt_maps) }
+            }
+        }
+        if tb.term is .Deopt { deopt_id } { collect_deopt_site_map(f, deopt_id, live_vals, val_regs, mut seen_deopt_pcs, mut deopt_maps) }
+    }
+    deopt_maps
+}
+
+pub fn lower_t2fn_to_fn_spec(f: T2Fn, ic_guards: Vec<IcGuard>) -> Option<FnSpec> {
+    if f.blocks.is_empty() { return .None }
+    let emit_deopt_maps = !f.osr_sites.is_empty()
+    let live_vals = compute_live_t2_values(f, emit_deopt_maps)
+    let .Some((val_regs, scratch_reg)) = assign_t2_val_regs(f, live_vals) else { return .None }
+    let plan_by_hdr: Map<u32, VecPlan> = Map.new()
+    for plan in f.vec_plans {
+        let hdr = plan.loop_header
+        let .Some(bound_plan) = bind_vec_plan_regs(plan, val_regs) else { return .None }
+        plan_by_hdr.insert(hdr, bound_plan)
+    }
+    let edge_copies = collect_phi_edge_copies(f, live_vals, val_regs, plan_by_hdr)
+    let blocks: Vec<Block> = []
+    for bi in 0u64..f.blocks.len() {
+        let tb = f.blocks[bi]
+        if plan_by_hdr.get_cloned(tb.id) is .Some(vp) {
+            let exit_target = vp.exit_block
+            blocks.push(Block { id: tb.id, ops: [.VecPlanLoop { plan: move vp }], term: .Jump { target: exit_target } })
+        } else { blocks.push(lower_t2_block_to_reg(f, tb, live_vals, val_regs, edge_copies[bi], scratch_reg)) }
+    }
+    let deopt_maps = if emit_deopt_maps { collect_fn_deopt_maps(f, live_vals, val_regs, plan_by_hdr) } else { [] }
+    .Some(FnSpec { name: f.name.clone(), reg_count: scratch_reg + 1u32, arg_count: f.arg_count, blocks, ic_guards: ic_guards.clone(), source_hash: f.source_hash, ic_profile_hash: f.feedback_hash, deopt_maps })
+}
+
+priv fn collect_deopt_site_map(f: T2Fn, deopt_id: u32, live_vals: [bool], val_regs: [u32], mut seen_pcs: Set<u32>, mut out: Vec<DeoptSiteMap>) {
+    let du = deopt_id.to_u64()
+    if du >= f.deopt_table.len() { return }
+    let info = f.deopt_table[du]
+    if info.values.is_empty() || seen_pcs.contains(info.pc) { return }
+    seen_pcs.insert(info.pc)
+    let spills: Vec<DeoptRegSpill> = []; let seen_dst: Set<u32> = Set.new()
+    for rec in info.values {
+        if seen_dst.contains(rec.bytecode_reg) { continue }
+        let rv = t2_resolve_copy(f, rec.val_id)
+        if rv.to_u64() >= f.values.len() { continue }
+        let v = f.values[rv.to_u64()]
+        if v.dead || v.repr == .Undef || v.op is .ConstUndef || (!live_vals[rv.to_u64()] && !(v.op is .Param { .. })) { continue }
+        let kind: ReturnKind = match v.repr { .I32 | .Bool => .Int32, .F64 => .Float64, _ => .Tagged }
+        seen_dst.insert(rec.bytecode_reg)
+        spills.push(DeoptRegSpill { dst_reg: rec.bytecode_reg, src_reg: val_reg_of(val_regs, rv), kind })
+    }
+    if !spills.is_empty() { out.push(DeoptSiteMap { pc: info.pc, spills }) }
+}
+
+priv fn produces_lane_val(op: T2Op) -> bool {
+    match op { .StoreSlot { .. } | .StoreElem { .. } | .StoreTyped { .. } | .Guard { .. } | .WriteBack { .. } | .GenericDeopt { .. } | .SlpF64x4 { .. } => false, _ => true }
+}
+
+priv fn phi_copy_is_blocked(pending: [(u32, u32, Repr)], done: [bool], i: u64) -> bool {
+    let dst = pending[i].0
+    for j in 0u64..pending.len { if !done[j] && i != j && pending[j].1 == dst { return true } }
+    false
+}
+
+priv fn emit_unblocked_phi_copies(pending: [(u32, u32, Repr)], mut done: Vec<bool>, mut ops: Vec<Op>) -> u64 {
+    let emitted = 0u64
+    for i in 0u64..pending.len {
+        if done[i] || phi_copy_is_blocked(pending, done, i) { continue }
+        let (dst, src, repr) = pending[i]
+        push_lane_move(dst, src, repr, mut ops); done[i] = true; emitted += 1u64
+    }
+    emitted
+}
+
+priv fn break_phi_copy_cycle(mut pending: Vec<(u32, u32, Repr)>, mut done: Vec<bool>, scratch_reg: u32, mut ops: Vec<Op>) -> u64 {
+    for i in 0u64..pending.len() {
+        if done[i] { continue }
+        let (dst, src, repr) = pending[i]
+        push_lane_move(scratch_reg, dst, repr, mut ops); push_lane_move(dst, src, repr, mut ops); done[i] = true
+        for j in 0u64..pending.len() { if !done[j] && pending[j].1 == dst { pending[j] = (pending[j].0, scratch_reg, pending[j].2) } }
+        return 1u64
+    }
+    0u64
+}
+
+priv fn emit_phi_moves_for_edge(copies: [(u32, u32, u32, Repr)], target_bb: u32, scratch_reg: u32, mut ops: Vec<Op>) {
+    let pending: Vec<(u32, u32, Repr)> = []
+    for (tgt, dst, src, repr) in copies { if tgt == target_bb && dst != src { pending.push((dst, src, repr)) } }
+    if pending.is_empty() { return }
+    let done: Vec<bool> = []; for _ in 0u64..pending.len() { done.push(false) }
+    let remaining = pending.len()
+    while remaining > 0u64 {
+        let progressed = emit_unblocked_phi_copies(pending, mut done, mut ops)
+        if progressed > 0u64 { remaining -= progressed }
+        else { let broken = break_phi_copy_cycle(mut pending, mut done, scratch_reg, mut ops); if broken == 0u64 { break }; remaining -= broken }
+    }
+}
+
+priv fn push_lane_move(dst: u32, src: u32, repr: Repr, mut ops: Vec<Op>) {
+    match repr { .I32 | .Bool => ops.push(.MoveI32 { dst, src }), .F64 => ops.push(.MoveF64 { dst, src }), _ => ops.push(.Move { dst, src }) }
+}
+
+priv fn lower_t2_op_into(f: T2Fn, v: T2Value, dst: u32, val_regs: [u32], mut ops: Vec<Op>) {
+    match v.op {
+        .Param { .. } | .Phi { .. } | .Copy { .. } | .GenericDeopt { .. } => {}
+        .ConstI32 { val } => ops.push(.ConstI32 { dst, val })
+        .ConstF64 { bits } => ops.push(.ConstF64 { dst, bits })
+        .ConstTagged { bits } => ops.push(.ConstTagged { dst, bits })
+        .ConstBool { val } => ops.push(.ConstI32 { dst, val: if val { 1i32 } else { 0i32 } })
+        .ConstUndef => ops.push(.ConstTagged { dst, bits: VAL_UNDEFINED })
+        .Int32ToF64 { src } => ops.push(.Int32ToF64 { dst, src: val_reg_of(val_regs, src) })
+        .FloorF64ToI32 { src, deopt_id } => ops.push(.FloorF64ToI32 { dst, src: val_reg_of(val_regs, src), deopt_pc: deopt_pc_of(f, deopt_id) })
+        .Guard { kind, src, deopt_id, .. } => {
+            let sr = val_reg_of(val_regs, src); let dpc = deopt_pc_of(f, deopt_id)
+            match kind {
+                .IsInt32 => ops.push(.GuardInt32 { reg: sr, deopt_pc: dpc })
+                .IsFloat64 => ops.push(.GuardFloat64 { reg: sr, deopt_pc: dpc })
+                .Shape { expected_shape } => ops.push(.GuardShape { obj_reg: sr, expected_shape, deopt_pc: dpc })
+                .TypedF64Range { base_offset, len_val } => ops.push(.GuardTypedF64Range { len_reg: val_reg_of(val_regs, len_val), base_offset, deopt_pc: dpc })
+                .NonNaN | .NonNegZero => {}
+            }
+        }
+        .Unbox { src, to, deopt_id } => {
+            let sr = val_reg_of(val_regs, src); let dpc = deopt_pc_of(f, deopt_id)
+            if to == .F64 { ops.push(.UnboxFloat64 { dst, src: sr, deopt_pc: dpc }) } else { ops.push(.UnboxInt32 { dst, src: sr, deopt_pc: dpc }) }
+        }
+        .Box { src } => {
+            let sr = val_reg_of(val_regs, src)
+            if t2_val_is_f64(f, src) { ops.push(.BoxFloat64 { dst, src: sr }) } else { ops.push(.BoxInt32 { dst, src: sr }) }
+        }
+        .AddI32Ovf { lhs, rhs, deopt_id } => ops.push(.AddI32Ovf { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs), deopt_pc: deopt_pc_of(f, deopt_id) })
+        .SubI32Ovf { lhs, rhs, deopt_id } => ops.push(.SubI32Ovf { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs), deopt_pc: deopt_pc_of(f, deopt_id) })
+        .MulI32Ovf { lhs, rhs, deopt_id } => ops.push(.MulI32Ovf { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs), deopt_pc: deopt_pc_of(f, deopt_id) })
+        .NegI32Ovf { src, deopt_id } => ops.push(.NegI32Ovf { dst, src: val_reg_of(val_regs, src), deopt_pc: deopt_pc_of(f, deopt_id) })
+        .AddI32Wrap { lhs, rhs } => ops.push(.AddI32Wrap { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .SubI32Wrap { lhs, rhs } => ops.push(.SubI32Wrap { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .MulI32Wrap { lhs, rhs } => ops.push(.MulI32Wrap { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .AddF64 { lhs, rhs } => ops.push(.AddF64 { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .SubF64 { lhs, rhs } => ops.push(.SubF64 { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .MulF64 { lhs, rhs } => ops.push(.MulF64 { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .DivF64 { lhs, rhs } => ops.push(.DivF64 { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .BitAnd { lhs, rhs } => ops.push(.BitAnd { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .BitOr { lhs, rhs } => ops.push(.BitOr { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .BitXor { lhs, rhs } => ops.push(.BitXor { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .Shl { lhs, rhs } => ops.push(.Shl { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .Shr { lhs, rhs } => ops.push(.Shr { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .Ushr { lhs, rhs } => ops.push(.Ushr { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .BitNot { src } => ops.push(.BitNotI32 { dst, src: val_reg_of(val_regs, src) })
+        .LtI32 { lhs, rhs } => ops.push(.LtI32 { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .LeI32 { lhs, rhs } => ops.push(.LeI32 { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .EqI32 { lhs, rhs } => ops.push(.EqI32 { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .NeI32 { lhs, rhs } => ops.push(.NeI32 { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .LtF64 { lhs, rhs } => ops.push(.LtF64 { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .LeF64 { lhs, rhs } => ops.push(.LeF64 { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .EqF64 { lhs, rhs } => ops.push(.EqF64 { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .NeF64 { lhs, rhs } => ops.push(.NeF64 { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .NotI32 { src } => ops.push(.NotI32 { dst, src: val_reg_of(val_regs, src) })
+        .NotF64 { src } => ops.push(.NotF64 { dst, src: val_reg_of(val_regs, src) })
+        .RemI32Ovf { lhs, rhs, deopt_id } => ops.push(.RemI32Ovf { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs), deopt_pc: deopt_pc_of(f, deopt_id) })
+        .RemI32Unchecked { lhs, rhs } => ops.push(.RemI32Unchecked { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .RemF64 { lhs, rhs } => ops.push(.RemF64 { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .NegF64 { src } => ops.push(.NegF64 { dst, src: val_reg_of(val_regs, src) })
+        .AbsI32Ovf { src, deopt_id } => ops.push(.AbsI32Ovf { dst, src: val_reg_of(val_regs, src), deopt_pc: deopt_pc_of(f, deopt_id) })
+        .AbsF64 { src } => ops.push(.AbsF64 { dst, src: val_reg_of(val_regs, src) })
+        .FloorF64 { src } => ops.push(.FloorF64 { dst, src: val_reg_of(val_regs, src) })
+        .CeilF64 { src } => ops.push(.CeilF64 { dst, src: val_reg_of(val_regs, src) })
+        .TruncF64 { src } => ops.push(.TruncF64 { dst, src: val_reg_of(val_regs, src) })
+        .SqrtF64 { src } => ops.push(.SqrtF64 { dst, src: val_reg_of(val_regs, src) })
+        .MinI32 { lhs, rhs } => ops.push(.MinI32 { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .MaxI32 { lhs, rhs } => ops.push(.MaxI32 { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .MinF64 { lhs, rhs } => ops.push(.MinF64 { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .MaxF64 { lhs, rhs } => ops.push(.MaxF64 { dst, lhs: val_reg_of(val_regs, lhs), rhs: val_reg_of(val_regs, rhs) })
+        .Clz32 { src } => ops.push(.Clz32 { dst, src: val_reg_of(val_regs, src) })
+        .F64ToI32Wrap { src } => ops.push(.F64ToI32Wrap { dst, src: val_reg_of(val_regs, src) })
+        .AllocObj { shape, n_slots, deopt_id } => ops.push(.AllocObjSlots { dst, shape, n_slots, deopt_pc: deopt_pc_of(f, deopt_id) })
+        .AllocArr { n_slots, deopt_id, .. } => ops.push(.AllocObjSlots { dst, shape: 0x5A0A_0000u64, n_slots, deopt_pc: deopt_pc_of(f, deopt_id) })
+        .MaterializeObj { shape, n_slots, fields, deopt_id, .. } => {
+            let dpc = deopt_pc_of(f, deopt_id)
+            ops.push(.AllocObjSlots { dst, shape, n_slots, deopt_pc: dpc })
+            for (slot_off, fval) in fields { ops.push(.StoreSlot { obj_reg: dst, slot_offset: slot_off, src: val_reg_of(val_regs, fval), deopt_pc: dpc }) }
+        }
+        .LoadSlot { obj, shape, slot, deopt_id, shape_checked } => {
+            let obj_r = val_reg_of(val_regs, obj); let dpc = deopt_pc_of(f, deopt_id)
+            if shape_checked && shape != 0u64 { ops.push(.GuardShape { obj_reg: obj_r, expected_shape: shape, deopt_pc: dpc }) }
+            ops.push(.LoadSlot { dst, obj_reg: obj_r, slot_offset: slot, deopt_pc: dpc })
+        }
+        .StoreSlot { obj, shape, slot, val, deopt_id, shape_checked } => {
+            let obj_r = val_reg_of(val_regs, obj); let dpc = deopt_pc_of(f, deopt_id)
+            if shape_checked && shape != 0u64 { ops.push(.GuardShape { obj_reg: obj_r, expected_shape: shape, deopt_pc: dpc }) }
+            ops.push(.StoreSlot { obj_reg: obj_r, slot_offset: slot, src: val_reg_of(val_regs, val), deopt_pc: dpc })
+        }
+        .LoadElem { idx, base_offset, deopt_id, .. } => ops.push(.LoadSlotIndexed { dst, idx_reg: val_reg_of(val_regs, idx), base_offset, deopt_pc: deopt_pc_of(f, deopt_id) })
+        .StoreElem { idx, val, base_offset, deopt_id, .. } => ops.push(.StoreSlotIndexed { idx_reg: val_reg_of(val_regs, idx), base_offset, src: val_reg_of(val_regs, val), deopt_pc: deopt_pc_of(f, deopt_id) })
+        .LoadTyped { base_offset, idx, deopt_id, bounds_checked, .. } => {
+            let ir = val_reg_of(val_regs, idx)
+            if bounds_checked { ops.push(.LoadTypedF64 { dst, idx_reg: ir, base_offset, deopt_pc: deopt_pc_of(f, deopt_id) }) }
+            else { ops.push(.LoadTypedF64Unchecked { dst, idx_reg: ir, base_offset }) }
+        }
+        .StoreTyped { base_offset, idx, val, deopt_id, bounds_checked, .. } => {
+            let ir = val_reg_of(val_regs, idx); let sr = val_reg_of(val_regs, val)
+            if bounds_checked { ops.push(.StoreTypedF64 { idx_reg: ir, base_offset, src: sr, deopt_pc: deopt_pc_of(f, deopt_id) }) }
+            else { ops.push(.StoreTypedF64Unchecked { idx_reg: ir, base_offset, src: sr }) }
+        }
+        .CallHostDirect { receiver, args, native_id, member_name, brand_min, brand_max, inline_slot, deopt_id } => {
+            let arg_regs: Vec<u32> = []; for a in args { arg_regs.push(val_reg_of(val_regs, a)) }
+            ops.push(.CallHostDirect { dst, native_id, member_name: member_name.clone(), receiver_reg: val_reg_of(val_regs, receiver), arg_regs, brand_min, brand_max, inline_slot, deopt_pc: deopt_pc_of(f, deopt_id) })
+        }
+        .WriteBack { reg, val, kind } => {
+            let vr = val_reg_of(val_regs, val)
+            if vr != reg {
+                match kind { .Int32 => ops.push(.MoveI32 { dst: reg, src: vr }), .Float64 => ops.push(.MoveF64 { dst: reg, src: vr }), .Tagged => ops.push(.Move { dst: reg, src: vr }) }
+            }
+            ops.push(.WriteBackReg { reg, kind })
+        }
+        .SlpF64x4 { op_kind, dst_base, lhs_base, rhs_base, idx, deopt_id } => {
+            ops.push(.VecSlpF64x4 { op_kind, dst_base, lhs_base, rhs_base, idx_reg: val_reg_of(val_regs, idx), deopt_pc: deopt_pc_of(f, deopt_id) })
+        }
+    }
+}

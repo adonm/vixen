@@ -1,0 +1,733 @@
+namespace http_cache
+
+priv fn store_get(mut c: HttpCache, url: str, req: Vec<(str, str)>, resp: Vec<(str, str)>, body: str, now: u64) -> bool {
+    c.store("GET", url, 200u16, req, resp, std.bytes.of_str(body), now)
+}
+
+priv fn mk_entry(url: str, resp: Vec<(str, str)>, body: str, now: u64) -> CachedResponse {
+    build_cached_response(url, 200u16, [], resp, std.bytes.of_str(body), now, .None)
+}
+
+test "RFC 9111 HttpCache freshness, Cache-Control, Vary, conditional revalidation, and 304 merge" {
+    let cc = CacheControl.parse("public, max-age=60, s-maxage=300, must-revalidate, immutable, stale-while-revalidate=30")
+    assert cc.is_public && cc.max_age == .Some(60u64) && cc.s_maxage == .Some(300u64)
+    assert cc.must_revalidate && cc.immutable && cc.stale_while_revalidate == .Some(30u64) && !cc.no_cache && !cc.no_store
+
+    let cache = HttpCache.new()
+    let url = "https://cdn.example.com/app.js"
+    let gz: Vec<(str, str)> = [("Accept-Encoding", "gzip")]
+    let br: Vec<(str, str)> = [("Accept-Encoding", "br")]
+    assert store_get(mut cache, url, gz, [
+        ("Content-Type", "application/javascript"), ("Cache-Control", "max-age=60"),
+        ("ETag", "\"v1-abc\""), ("Last-Modified", "Sat, 26 Dec 2026 00:00:00 GMT"), ("Vary", "Accept-Encoding"),
+    ], "console.log('v1')", 1000u64)
+    assert cache.len() == 1u64
+
+    match cache.lookup("GET", url, gz, 1030u64) {
+        .Fresh(e) => assert e.status == 200u16 && e.body_text() == "console.log('v1')" && e.age_at(1030u64) == 30u64
+        _ => assert false
+    }
+    assert cache.lookup("GET", url, br, 1030u64) == .Miss
+
+    assert store_get(mut cache, url, br, [
+        ("Content-Type", "application/javascript"), ("Cache-Control", "max-age=60"), ("ETag", "\"v1-br\""), ("Vary", "Accept-Encoding"),
+    ], "console.log('v1-br')", 1030u64)
+    assert cache.len() == 2u64
+    match cache.lookup("GET", url, br, 1040u64) { .Fresh(e) => assert e.body_text() == "console.log('v1-br')", _ => assert false }
+
+    match cache.lookup("GET", url, gz, 1060u64) {
+        .Stale { entry, conditional } => {
+            assert entry.etag == .Some("\"v1-abc\"") && conditional.if_none_match == .Some("\"v1-abc\"")
+            assert conditional.if_modified_since == .Some("Sat, 26 Dec 2026 00:00:00 GMT") && conditional.to_header_pairs().len() == 2u64
+        }
+        _ => assert false
+    }
+
+    let .Some(merged) = cache.merge_not_modified(url, gz, [("Cache-Control", "max-age=120"), ("ETag", "\"v1-abc\""), ("X-Revalidated", "yes")], 1065u64) else { assert false; return }
+    assert merged.status == 200u16 && merged.body_text() == "console.log('v1')"
+    assert header_get(merged.headers, "content-type") == .Some("application/javascript") && header_get(merged.headers, "x-revalidated") == .Some("yes")
+    match cache.lookup("GET", url, gz, 1100u64) { .Fresh(e) => assert e.body_text() == "console.log('v1')", _ => assert false }
+
+    assert !store_get(mut cache, "https://example.com/secret", [], [("Cache-Control", "no-store, max-age=3600")], "secret", 1000u64)
+    assert cache.lookup("GET", "https://example.com/secret", [], 1001u64) == .Miss
+    assert store_get(mut cache, "https://example.com/reval", [], [("Cache-Control", "no-cache, max-age=3600"), ("ETag", "\"r1\"")], "data", 1000u64)
+    assert cache.lookup("GET", "https://example.com/reval", [], 1001u64) is .Stale { .. }
+    assert store_get(mut cache, "https://example.com/vary-star", [], [("Cache-Control", "max-age=3600"), ("Vary", "*")], "unmatchable", 1000u64)
+    assert cache.lookup("GET", "https://example.com/vary-star", [], 1001u64) == .Miss
+
+    let shared = HttpCache.shared()
+    assert !store_get(mut shared, "https://example.com/me", [], [("Cache-Control", "private, max-age=60")], "user", 1000u64)
+    assert store_get(mut shared, "https://example.com/feed", [], [("Cache-Control", "public, max-age=10, s-maxage=120")], "feed", 1000u64)
+    assert shared.lookup("GET", "https://example.com/feed", [], 1050u64) is .Fresh(_)
+
+    cache.invalidate_for_unsafe_method("POST", url)
+    assert cache.lookup("GET", url, gz, 1100u64) == .Miss
+}
+
+test "v8 RFC 5861 stale-while-revalidate window, deadlines, and must-revalidate guard" {
+    let entry = mk_entry("https://cdn.example.test/app.css", [("Cache-Control", "max-age=60, stale-while-revalidate=30"), ("ETag", "\"css-v1\"")], "body { color: #fff; }", 1_000u64)
+    assert entry.fresh_until_secs(false) == .Some(1_060u64) && entry.stale_while_revalidate_until_secs(false) == .Some(1_090u64)
+    assert entry.is_fresh(1_059u64, false) && !entry.can_serve_stale_while_revalidate(1_059u64, false)
+    assert !entry.is_fresh(1_060u64, false) && entry.can_serve_stale_while_revalidate(1_060u64, false)
+    assert entry.can_serve_stale_while_revalidate(1_089u64, false) && !entry.can_serve_stale_while_revalidate(1_090u64, false)
+
+    for cc in ["max-age=60, must-revalidate, stale-while-revalidate=30", "no-cache, max-age=60, stale-while-revalidate=30"] {
+        let e = mk_entry("https://cdn.example.test/strict.js", [("Cache-Control", cc.clone())], "x", 1_000u64)
+        assert e.stale_while_revalidate_until_secs(false) == .None && !e.can_serve_stale_while_revalidate(1_065u64, false)
+    }
+}
+
+test "v8 RFC 8246 immutable skips max-age=0 reload while honoring no-cache and expiry" {
+    let cache = HttpCache.new()
+    let url = "https://static.example.test/chunk.a1b2c3.js"
+    assert store_get(mut cache, url, [], [("Cache-Control", "public, max-age=3600, immutable"), ("ETag", "\"chunk1\"")], "export const v = 1;", 1_000u64)
+    match cache.lookup("GET", url, [("Cache-Control", "max-age=0")], 2_000u64) {
+        .Fresh(e) => assert e.is_immutable_fresh(2_000u64, false) && e.body_text() == "export const v = 1;"
+        _ => assert false
+    }
+    assert cache.lookup("GET", url, [("Cache-Control", "no-cache")], 2_000u64) is .Stale { .. }
+    assert cache.lookup("GET", url, [], 4_600u64) is .Stale { .. }
+}
+
+test "v8 RFC 9110 HTTP-date parsing and Expires header freshness" {
+    for raw in ["Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994"] {
+        assert parse_http_date_secs(raw) == .Some(784_111_777u64)
+    }
+    assert parse_http_date_secs("not-a-date") == .None
+
+    let cache = HttpCache.new()
+    let url = "https://legacy.example.test/banner.png"
+    assert store_get(mut cache, url, [], [("Expires", "Sun, 06 Nov 1994 08:49:37 GMT"), ("ETag", "\"b1\"")], "pngdata", 784_111_700u64)
+    assert cache.lookup("GET", url, [], 784_111_750u64) is .Fresh(_)
+    assert cache.lookup("GET", url, [], 784_111_777u64) is .Stale { .. }
+
+    let expired = mk_entry("https://legacy.example.test/zero", [("Expires", "0")], "z", 1_000u64)
+    assert expired.expires_secs == .Some(0u64) && !expired.is_fresh(1_000u64, false)
+}
+
+test "v8 canonical Vary sorting, s-maxage, and 304 Expires merge" {
+    let (star1, fields1) = parse_vary_headers([("Vary", "Accept-Language, Accept-Encoding")])
+    let (star2, fields2) = parse_vary_headers([("Vary", "accept-encoding"), ("Vary", "Accept-Language")])
+    assert !star1 && !star2 && fields1 == fields2 && fields1 == ["accept-encoding", "accept-language"]
+    let req_hdrs: Vec<(str, str)> = [("Accept-Encoding", "  gzip ,  br "), ("Accept-Language", "en-US")]
+    assert canonical_vary_pairs(fields1, req_hdrs) == canonical_vary_pairs(fields2, req_hdrs)
+    let (is_star, _) = parse_vary_headers([("Vary", "Accept-Encoding, *")])
+    assert is_star
+
+    let entry = mk_entry("https://api.example.test/items", [("Cache-Control", "max-age=10, s-maxage=120"), ("ETag", "W/\"e1\"")], "[]", 1_000u64)
+    assert etags_weak_match("W/\"e1\"", "\"e1\"")
+    assert evaluate_entry_freshness(entry, false, [], 1_015u64) is .Stale { .. }
+    assert evaluate_entry_freshness(entry, true, [], 1_015u64) is .Fresh(_)
+
+    let merged = merge_not_modified_entry(entry, [], [("Cache-Control", "max-age=60"), ("Expires", "Sun, 06 Nov 1994 08:49:37 GMT")], 1_020u64)
+    assert merged.stored_at_secs == 1_020u64 && merged.cache_control.max_age == .Some(60u64)
+    assert merged.expires_secs == .Some(784_111_777u64) && merged.body_text() == "[]"
+}
+
+test "verify RFC 9111 CacheControl freshness and no-store invariants" {
+    verify.property(verify.TrialOptions { name: "http_cache_freshness_invariants", trials: 64u64 }, { mut t =>
+        let max_age = t.uint_span(0u64, 3600u64); let swr = t.uint_span(0u64, 600u64)
+        let stored_at = t.uint_span(1_000u64, 10_000u64); let dt = t.uint_span(0u64, 4_500u64)
+        let no_store = t.bool(); let must_reval = t.bool()
+        let hdr = if no_store { "no-store, max-age=$max_age" }
+            else if must_reval { "max-age=$max_age, must-revalidate, stale-while-revalidate=$swr" }
+            else { "max-age=$max_age, stale-while-revalidate=$swr" }
+        let cache = HttpCache.new()
+        let stored = store_get(mut cache, "https://verify.example.test/res", [], [("Cache-Control", hdr), ("ETag", "\"v1\"")], "payload", stored_at)
+        if no_store { return !stored && cache.len() == 0u64 }
+        if !stored || cache.len() != 1u64 { return false }
+        let now = stored_at + dt
+        match cache.lookup("GET", "https://verify.example.test/res", [], now) {
+            .Fresh(_) => dt < max_age
+            .Stale { entry, .. } => dt >= max_age && entry.can_serve_stale_while_revalidate(now, false) == (!must_reval && dt >= max_age && dt < max_age + swr)
+            .Miss => false
+        }
+    })
+}
+// ---------------------------------------------------------------------------
+// Seeded property testing with a simple reference cache model
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct RefSpec {
+    no_store: bool = false
+    no_cache: bool = false
+    must_revalidate: bool = false
+    proxy_revalidate: bool = false
+    is_private: bool = false
+    is_public: bool = false
+    immutable: bool = false
+    max_age: Option<u64> = .None
+    s_maxage: Option<u64> = .None
+    swr: Option<u64> = .None
+}
+
+priv struct RefReq {
+    headers: Vec<(str, str)>
+    no_store: bool
+    no_cache: bool
+    max_age: Option<u64>
+    min_fresh: Option<u64>
+    max_stale: Option<u64>
+}
+
+priv struct RefEntry {
+    url: str
+    vary_star: bool
+    vary_values: Vec<(str, str)>
+    status: u16
+    body: str
+    spec: RefSpec
+    stored_at: u64
+    expires_secs: Option<u64>
+    response_age: u64
+    etag: Option<str>
+    last_modified: Option<str>
+}
+
+@derive(Copy)
+priv struct RefLookup {
+    kind: u8
+    idx: Option<u64>
+}
+
+priv fn ref_spec_to_cc(s: RefSpec) -> CacheControl {
+    CacheControl {
+        max_age: s.max_age, s_maxage: s.s_maxage, no_cache: s.no_cache, no_store: s.no_store,
+        must_revalidate: s.must_revalidate, proxy_revalidate: s.proxy_revalidate,
+        immutable: s.immutable, is_public: s.is_public, is_private: s.is_private,
+        stale_while_revalidate: s.swr, max_stale: .None, min_fresh: .None, only_if_cached: false,
+    }
+}
+
+priv fn ref_spec_header(s: RefSpec) -> str {
+    let parts: Vec<str> = []
+    if s.no_store { parts.push("no-store") }
+    if s.no_cache { parts.push("no-cache") }
+    if s.must_revalidate { parts.push("must-revalidate") }
+    if s.proxy_revalidate { parts.push("proxy-revalidate") }
+    if s.is_private { parts.push("private") }
+    if s.is_public { parts.push("public") }
+    if s.immutable { parts.push("immutable") }
+    match s.max_age { .Some(v) => parts.push("max-age=${v}"), .None => () }
+    match s.s_maxage { .Some(v) => parts.push("s-maxage=${v}"), .None => () }
+    match s.swr { .Some(v) => parts.push("stale-while-revalidate=${v}"), .None => () }
+    std.text.join(parts, ", ")
+}
+
+priv fn gen_spec(mut t: std.Tape) -> RefSpec {
+    let max_age = if t.pick(4u64) == 0u64 { Option<u64>.None } else { Option<u64>.Some(t.uint_span(0u64, 220u64)) }
+    let s_maxage = if t.pick(4u64) == 0u64 { Option<u64>.None } else { Option<u64>.Some(t.uint_span(0u64, 220u64)) }
+    let swr = if t.pick(2u64) == 0u64 { Option<u64>.None } else { Option<u64>.Some(t.uint_span(0u64, 120u64)) }
+    RefSpec {
+        no_store: t.pick(9u64) == 0u64, no_cache: t.pick(9u64) == 0u64,
+        must_revalidate: t.pick(6u64) == 0u64, proxy_revalidate: t.pick(8u64) == 0u64,
+        is_private: t.pick(6u64) == 0u64, is_public: t.pick(4u64) == 0u64,
+        immutable: t.pick(6u64) == 0u64, max_age, s_maxage, swr,
+    }
+}
+
+priv fn gen_req(mut t: std.Tape) -> RefReq {
+    let enc = if t.bool() { "gzip" } else { "br" }
+    let lang = if t.bool() { "en-US" } else { "fr" }
+    let headers: Vec<(str, str)> = [("Accept-Encoding", enc), ("Accept-Language", lang)]
+    let kind = t.pick(7u64)
+    let no_store = kind == 1u64
+    let no_cache = kind == 2u64
+    let max_age: Option<u64> = if kind == 3u64 { .Some(t.uint_span(0u64, 120u64)) } else { .None }
+    let min_fresh: Option<u64> = if kind == 4u64 { .Some(t.uint_span(0u64, 120u64)) } else { .None }
+    let max_stale: Option<u64> = if kind == 5u64 { .Some(t.uint_span(0u64, 120u64)) }
+        else if kind == 6u64 { .Some(std.u64.MAX) } else { .None }
+    let cc = if kind == 0u64 { "" }
+        else if kind == 1u64 { "no-store" }
+        else if kind == 2u64 { "no-cache" }
+        else if kind == 3u64 { match max_age { .Some(v) => "max-age=${v}", .None => "" } }
+        else if kind == 4u64 { match min_fresh { .Some(v) => "min-fresh=${v}", .None => "" } }
+        else if kind == 5u64 { match max_stale { .Some(v) => "max-stale=${v}", .None => "" } }
+        else { "max-stale" }
+    if !cc.is_empty() { headers.push(("Cache-Control", cc)) }
+    RefReq { headers, no_store, no_cache, max_age, min_fresh, max_stale }
+}
+
+priv fn ref_is_cacheable(method: str) -> bool {
+    std.text.eq_ignore_ascii_case(method, "GET") || std.text.eq_ignore_ascii_case(method, "HEAD")
+}
+
+priv fn ref_is_safe(method: str) -> bool {
+    ref_is_cacheable(method) || std.text.eq_ignore_ascii_case(method, "OPTIONS") || std.text.eq_ignore_ascii_case(method, "TRACE")
+}
+
+priv fn ref_heur_status(status: u16) -> bool {
+    match status {
+        200u16 | 203u16 | 204u16 | 206u16 | 300u16 | 301u16 | 404u16 | 405u16 | 410u16 | 414u16 | 501u16 => true,
+        _ => false,
+    }
+}
+
+priv fn ref_storable(
+    shared: bool, method: str, status: u16, req_no_store: bool, spec: RefSpec, expires_secs: Option<u64>,
+) -> bool {
+    if !ref_is_cacheable(method) || req_no_store { return false }
+    if spec.no_store || (shared && spec.is_private) { return false }
+    ref_heur_status(status) || spec.max_age is .Some(_) || (shared && spec.s_maxage is .Some(_))
+        || spec.is_public || expires_secs is .Some(_)
+}
+
+priv fn ref_norm_value(headers: Vec<(str, str)>, name: str) -> str {
+    for (k, v) in headers {
+        if std.text.eq_ignore_ascii_case(k, name) { return v.trim().clone() }
+    }
+    ""
+}
+
+priv fn ref_matches_vary(vary_star: bool, vary_values: Vec<(str, str)>, req_headers: Vec<(str, str)>) -> bool {
+    if vary_star { return false }
+    for (field, expected) in vary_values {
+        if ref_norm_value(req_headers, field) != expected { return false }
+    }
+    true
+}
+
+priv fn ref_age(response_age: u64, stored_at: u64, now: u64) -> u64 {
+    let delta = if now > stored_at { now - stored_at } else { 0u64 }
+    if response_age > std.u64.MAX - delta { std.u64.MAX } else { response_age + delta }
+}
+
+priv fn ref_fresh_lifetime(shared: bool, spec: RefSpec, expires_secs: Option<u64>, stored_at: u64) -> Option<u64> {
+    if shared {
+        if spec.s_maxage is .Some(sm) { return .Some(sm) }
+    }
+    if spec.max_age is .Some(ma) { return .Some(ma) }
+    if expires_secs is .Some(exp) {
+        return .Some(if exp > stored_at { exp - stored_at } else { 0u64 })
+    }
+    .None
+}
+
+priv fn ref_is_fresh_entry(shared: bool, spec: RefSpec, response_age: u64, stored_at: u64, expires_secs: Option<u64>, now: u64) -> bool {
+    if spec.no_cache { return false }
+    let lt = ref_fresh_lifetime(shared, spec, expires_secs, stored_at)
+    match lt {
+        .Some(l) => ref_age(response_age, stored_at, now) < l,
+        .None => false,
+    }
+}
+
+priv fn ref_eval_kind(
+    shared: bool, spec: RefSpec, response_age: u64, stored_at: u64,
+    expires_secs: Option<u64>, req: RefReq, now: u64,
+) -> u8 {
+    let age = ref_age(response_age, stored_at, now)
+    let lt_opt = ref_fresh_lifetime(shared, spec, expires_secs, stored_at)
+    if req.no_cache { return 2u8 }
+    let is_fresh = ref_is_fresh_entry(shared, spec, response_age, stored_at, expires_secs, now)
+    let immutable_fresh = spec.immutable && is_fresh
+    if !immutable_fresh {
+        if req.max_age is .Some(rm) && age >= rm { return 2u8 }
+    }
+    if req.min_fresh is .Some(mf) {
+        let ok = match lt_opt { .Some(lt) => lt > age && (lt - age) >= mf, .None => false }
+        if !ok { return 2u8 }
+    }
+    if is_fresh { return 1u8 }
+    let no_stale = spec.must_revalidate || (shared && spec.proxy_revalidate) || spec.no_cache
+    if !no_stale {
+        if req.max_stale is .Some(ms) {
+            if lt_opt is .Some(lt) {
+                let over = if age > lt { age - lt } else { 0u64 }
+                if over <= ms { return 1u8 }
+            }
+        }
+    }
+    2u8
+}
+
+priv fn ref_fresh_until(shared: bool, spec: RefSpec, response_age: u64, stored_at: u64, expires_secs: Option<u64>) -> Option<u64> {
+    if spec.no_cache { return .None }
+    let .Some(lt) = ref_fresh_lifetime(shared, spec, expires_secs, stored_at) else { return .None }
+    if lt <= response_age { .Some(stored_at) }
+    else { .Some(stored_at + (lt - response_age)) }
+}
+
+priv fn ref_expected_swr(shared: bool, spec: RefSpec, response_age: u64, stored_at: u64, expires_secs: Option<u64>, now: u64) -> bool {
+    if ref_is_fresh_entry(shared, spec, response_age, stored_at, expires_secs, now) { return false }
+    if spec.no_cache || spec.must_revalidate || (shared && spec.proxy_revalidate) { return false }
+    let .Some(swr) = spec.swr else { return false }
+    if swr == 0u64 { return false }
+    let .Some(fu) = ref_fresh_until(shared, spec, response_age, stored_at, expires_secs) else { return false }
+    let until = if fu > std.u64.MAX - swr { std.u64.MAX } else { fu + swr }
+    now < until
+}
+
+priv fn ref_weak_eq(a: str, b: str) -> bool {
+    let oa = if a.starts_with("W/") { a[2u64..a.len()].clone() } else { a.clone() }
+    let ob = if b.starts_with("W/") { b[2u64..b.len()].clone() } else { b.clone() }
+    !oa.is_empty() && oa == ob
+}
+
+priv fn ref_make_entry(
+    url: str, vary_star: bool, vary_values: Vec<(str, str)>, status: u16, body: str, spec: RefSpec,
+    stored_at: u64, expires_secs: Option<u64>, response_age: u64, etag: Option<str>, last_modified: Option<str>,
+) -> RefEntry {
+    RefEntry {
+        url: url.clone(), vary_star, vary_values: vary_values.clone(), status, body: body.clone(), spec,
+        stored_at, expires_secs, response_age, etag: etag.clone(), last_modified: last_modified.clone(),
+    }
+}
+
+priv fn ref_put(
+    mut entries: Vec<RefEntry>, url: str, vary_star: bool, vary_values: Vec<(str, str)>, status: u16,
+    body: str, spec: RefSpec, stored_at: u64, expires_secs: Option<u64>, response_age: u64,
+    etag: Option<str>, last_modified: Option<str>,
+) {
+    for i in 0..entries.len() {
+        if entries[i].url == url && entries[i].vary_values == vary_values && !entries[i].vary_star {
+            entries[i] = ref_make_entry(url, vary_star, vary_values, status, body, spec, stored_at, expires_secs, response_age, etag, last_modified)
+            return
+        }
+    }
+    entries.push(ref_make_entry(url, vary_star, vary_values, status, body, spec, stored_at, expires_secs, response_age, etag, last_modified))
+}
+
+priv fn ref_lookup(
+    entries: Vec<RefEntry>, shared: bool, method: str, url: str, req: RefReq, now: u64,
+) -> RefLookup {
+    if !ref_is_cacheable(method) || req.no_store { return RefLookup { kind: 0u8, idx: .None } }
+    let i = entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if entries[i].url != url { continue }
+        if ref_matches_vary(entries[i].vary_star, entries[i].vary_values, req.headers) {
+            let kind = ref_eval_kind(
+                shared, entries[i].spec, entries[i].response_age, entries[i].stored_at,
+                entries[i].expires_secs, req, now,
+            )
+            return RefLookup { kind, idx: .Some(i) }
+        }
+    }
+    RefLookup { kind: 0u8, idx: .None }
+}
+
+priv fn entry_matches_ref(entry: CachedResponse, r: RefEntry, now: u64) -> bool {
+    entry.url == r.url && entry.status == r.status && entry.body_text() == r.body
+        && entry.stored_at_secs == r.stored_at && entry.response_age_secs == r.response_age
+        && entry.cache_control == ref_spec_to_cc(r.spec)
+        && entry.etag == r.etag && entry.last_modified == r.last_modified
+        && entry.vary_star == r.vary_star && entry.vary_values == r.vary_values
+        && entry.expires_secs == r.expires_secs && entry.age_at(now) == ref_age(r.response_age, r.stored_at, now)
+}
+
+priv fn ref_find_merge_target(
+    entries: Vec<RefEntry>, url: str, req_headers: Vec<(str, str)>, etag304: Option<str>,
+) -> Option<u64> {
+    let i = entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if entries[i].url != url { continue }
+        if !ref_matches_vary(entries[i].vary_star, entries[i].vary_values, req_headers) { continue }
+        if etag304 is .Some(nt) {
+            match entries[i].etag {
+                .Some(ot) => if !ref_weak_eq(ot, nt) { continue }
+                .None => continue
+            }
+        }
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn ref_recompute_vary_values(old: Vec<(str, str)>, req_headers: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(old.len())
+    for (field, _) in old { out.push((field.clone(), ref_norm_value(req_headers, field))) }
+    out
+}
+
+priv fn build_resp_headers(spec: RefSpec, vary_header: str, etag: Option<str>, last_modified: Option<str>, age: u64) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = []
+    headers.push(("Cache-Control", ref_spec_header(spec)))
+    headers.push(("X-Old", "keep"))
+    if !vary_header.is_empty() { headers.push(("Vary", vary_header.clone())) }
+    match etag { .Some(e) => headers.push(("ETag", e.clone())), .None => () }
+    match last_modified { .Some(lm) => headers.push(("Last-Modified", lm.clone())), .None => () }
+    if age > 0u64 { headers.push(("Age", "${age}")) }
+    headers
+}
+
+priv fn vary_header_for(mode: u64) -> str {
+    if mode == 1u64 { "Accept-Encoding" }
+    else if mode == 2u64 { "Accept-Language, Accept-Encoding" }
+    else { "" }
+}
+
+priv fn vary_values_for(mode: u64, req_headers: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if mode == 1u64 {
+        out.push(("accept-encoding", ref_norm_value(req_headers, "accept-encoding")))
+    } else if mode == 2u64 {
+        out.push(("accept-encoding", ref_norm_value(req_headers, "accept-encoding")))
+        out.push(("accept-language", ref_norm_value(req_headers, "accept-language")))
+    }
+    out
+}
+
+priv fn url_choice(k: u64) -> str {
+    if k % 3u64 == 0u64 { "https://cache.test/a" }
+    else if k % 3u64 == 1u64 { "https://cache.test/b" }
+    else { "https://cdn.test/asset.js" }
+}
+
+priv fn method_choice(k: u64) -> str {
+    match k % 8u64 {
+        0u64 | 1u64 => "GET",
+        2u64 => "get",
+        3u64 => "HEAD",
+        4u64 => "POST",
+        5u64 => "OPTIONS",
+        6u64 => "PUT",
+        _ => "DELETE",
+    }
+}
+
+priv fn no_store_gate_mutant(mut t: std.Tape, skip_no_store: bool) -> bool {
+    let cache = HttpCache.new()
+    let max_age = t.uint_span(1u64, 300u64)
+    let header = if skip_no_store { "max-age=${max_age}" } else { "no-store, max-age=${max_age}" }
+    let stored = cache.store("GET", "https://mutant.test/no-store", 200u16, [], [("Cache-Control", header)], std.bytes.of_str("secret"), 1_000u64)
+    !stored && cache.len() == 0u64 && (cache.lookup("GET", "https://mutant.test/no-store", [], 1_001u64) is .Miss)
+}
+
+@tag("pbt")
+test "seeded property: generated HttpCache operation sequences match reference model" (seed: u64) {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "fresh")
+    rt.expect(.Sometimes, "stale")
+    rt.expect(.Sometimes, "miss")
+    rt.expect(.Sometimes, "stored")
+    rt.expect(.Sometimes, "not_stored")
+    rt.expect(.Sometimes, "merged")
+    rt.expect(.Sometimes, "merge_none")
+    rt.expect(.Sometimes, "merge_removed")
+    rt.expect(.Sometimes, "invalidated")
+    rt.expect(.Sometimes, "swr_stale")
+    rt.expect(.Sometimes, "cleared")
+
+    let base_time = 1_000_000u64
+    let statuses: Vec<u16> = [200u16, 203u16, 204u16, 301u16, 302u16, 404u16]
+
+    {
+        let c = HttpCache.new()
+        let hdrs: Vec<(str, str)> = [("Cache-Control", "max-age=60, stale-while-revalidate=30"), ("ETag", "\"fixed\"")]
+        let ok_store = c.store("GET", "https://fixed.test/a", 200u16, [], hdrs, std.bytes.of_str("body"), 1000u64)
+        assert ok_store
+        rt.sometimes("stored", true)
+        let bad_store = c.store("GET", "https://fixed.test/no", 200u16, [], [("Cache-Control", "no-store")], std.bytes.of_str("x"), 1000u64)
+        assert !bad_store
+        rt.sometimes("not_stored", true)
+        if c.lookup("GET", "https://fixed.test/a", [], 1030u64) is .Fresh(_) { rt.sometimes("fresh", true) } else { assert false }
+        if c.lookup("GET", "https://fixed.test/a", [], 1100u64) is .Stale { .. } { rt.sometimes("stale", true) } else { assert false }
+        if c.lookup("GET", "https://fixed.test/missing", [], 1030u64) is .Miss { rt.sometimes("miss", true) } else { assert false }
+        if c.lookup("GET", "https://fixed.test/a", [], 1070u64) is .Stale { entry, .. } {
+            if entry.can_serve_stale_while_revalidate(1070u64, false) { rt.sometimes("swr_stale", true) } else { assert false }
+        } else { assert false }
+        let _ = c.merge_not_modified("https://fixed.test/a", [], [("Cache-Control", "max-age=120")], 1080u64)
+        rt.sometimes("merged", true)
+        let _ = c.merge_not_modified("https://fixed.test/nope", [], [("Cache-Control", "max-age=120")], 1080u64)
+        rt.sometimes("merge_none", true)
+        let _ = c.merge_not_modified("https://fixed.test/a", [], [("Cache-Control", "no-store")], 1090u64)
+        assert c.lookup("GET", "https://fixed.test/a", [], 1090u64) is .Miss
+        rt.sometimes("merge_removed", true)
+        c.invalidate("https://fixed.test/a")
+        rt.sometimes("invalidated", true)
+        c.clear()
+        rt.sometimes("cleared", true)
+    }
+
+    verify.property(verify.TrialOptions { name: "http_cache_seeded_ops", seed, trials: 80u64, shrink_replays: 256u64 }, { mut t =>
+        let shared = t.bool()
+        let cache = if shared { HttpCache.shared() } else { HttpCache.new() }
+        let entries: Vec<RefEntry> = []
+        let steps = t.uint_span(1u64, 8u64)
+        for _ in 0..steps {
+            let op = t.pick(7u64)
+            if op == 0u64 {
+                let url = url_choice(t.uint_span(0u64, 2u64))
+                let method = method_choice(t.uint_span(0u64, 7u64))
+                let status = statuses[t.uint_span(0u64, 5u64)]
+                let req = gen_req(mut t)
+                let vary_mode = t.uint_span(0u64, 2u64)
+                let vary_hdr = vary_header_for(vary_mode)
+                let vary_values = vary_values_for(vary_mode, req.headers)
+                let spec = gen_spec(mut t)
+                let etag: Option<str> = if t.pick(4u64) == 0u64 { .None } else { .Some("\"e${t.uint_span(0u64, 9u64)}\"" ) }
+                let last_modified: Option<str> = if t.pick(3u64) == 0u64 { .None } else { .Some("Wed, 30 Dec 2026 00:00:00 GMT") }
+                let expires_secs: Option<u64> = if t.pick(4u64) == 0u64 { .None } else { .Some(base_time + t.uint_span(0u64, 500u64)) }
+                let response_age = if t.pick(4u64) == 0u64 { 0u64 } else { t.uint_span(0u64, 60u64) }
+                let now = base_time + t.uint_span(0u64, 400u64)
+                let body = "body-${t.uint_span(0u64, 99999u64)}"
+                let resp = build_resp_headers(spec, vary_hdr, etag, last_modified, response_age)
+                let stored = cache.store_with_expires(
+                    method, url, status, req.headers, resp,
+                    std.bytes.of_str(body), now, expires_secs,
+                )
+                let expected = ref_storable(shared, method, status, req.no_store, spec, expires_secs)
+                if stored != expected { return false }
+                if stored { rt.sometimes("stored", true) } else { rt.sometimes("not_stored", true) }
+                if !ref_is_cacheable(method) {
+                    if !ref_is_safe(method) { entries.retain { e => e.url != url } }
+                } else if expected {
+                    ref_put(mut entries, url, false, vary_values, status, body, spec, now, expires_secs, response_age, etag, last_modified)
+                }
+            } else if op == 1u64 {
+                let url = url_choice(t.uint_span(0u64, 2u64))
+                let method = method_choice(t.uint_span(0u64, 7u64))
+                let req = gen_req(mut t)
+                let now = base_time + t.uint_span(0u64, 1000u64)
+                let expected = ref_lookup(entries, shared, method, url, req, now)
+                let look = cache.lookup(method, url, req.headers, now)
+                if expected.kind == 0u8 {
+                    if look is .Miss {
+                        rt.sometimes("miss", true)
+                        continue
+                    }
+                    return false
+                }
+                let .Some(ei) = expected.idx else { return false }
+                if expected.kind == 1u8 {
+                    match look {
+                        .Fresh(entry) => {
+                            if !entry_matches_ref(entry, entries[ei], now) { return false }
+                            rt.sometimes("fresh", true)
+                        }
+                        _ => return false,
+                    }
+                } else {
+                    match look {
+                        .Stale { entry, conditional } => {
+                            if !entry_matches_ref(entry, entries[ei], now) { return false }
+                            if conditional.if_none_match != entry.etag || conditional.if_modified_since != entry.last_modified { return false }
+                            let swr = ref_expected_swr(shared, entries[ei].spec, entries[ei].response_age, entries[ei].stored_at, entries[ei].expires_secs, now)
+                            if entry.can_serve_stale_while_revalidate(now, shared) != swr { return false }
+                            if swr { rt.sometimes("swr_stale", true) }
+                            rt.sometimes("stale", true)
+                        }
+                        _ => return false,
+                    }
+                }
+            } else if op == 2u64 {
+                let url = url_choice(t.uint_span(0u64, 2u64))
+                let req = gen_req(mut t)
+                let now = base_time + t.uint_span(0u64, 1200u64)
+                let etag304: Option<str> = if t.pick(4u64) == 0u64 {
+                    Option<str>.None
+                } else if entries.len() > 0u64 && t.pick(2u64) == 0u64 {
+                    let pick_idx = t.uint_span(0u64, entries.len() - 1u64)
+                    match entries[pick_idx].etag {
+                        .Some(tag) => .Some(if t.bool() { "W/${tag}" } else { tag.clone() }),
+                        .None => .Some("\"m${t.uint_span(0u64, 9u64)}\"".clone()),
+                    }
+                } else {
+                    .Some("\"m${t.uint_span(0u64, 9u64)}\"".clone())
+                }
+                let spec304 = gen_spec(mut t)
+                let lm304: Option<str> = if t.bool() { .Some("Thu, 31 Dec 2026 00:00:00 GMT") } else { .None }
+                let resp304: Vec<(str, str)> = [("Cache-Control", ref_spec_header(spec304)), ("X-Step", "yes")]
+                if etag304 is .Some(e) { resp304.push(("ETag", e.clone())) }
+                if lm304 is .Some(lm) { resp304.push(("Last-Modified", lm.clone())) }
+                let target = ref_find_merge_target(entries, url, req.headers, etag304)
+                let merged_opt = cache.merge_not_modified(url, req.headers, resp304, now)
+                let .Some(ti) = target else {
+                    if merged_opt is .None {
+                        rt.sometimes("merge_none", true)
+                        continue
+                    }
+                    return false
+                }
+                let old_url = entries[ti].url.clone()
+                let old_vary_values = entries[ti].vary_values.clone()
+                let old_status = entries[ti].status
+                let old_body = entries[ti].body.clone()
+                let old_expires = entries[ti].expires_secs
+                let old_age = entries[ti].response_age
+                let old_etag = entries[ti].etag.clone()
+                let old_lm = entries[ti].last_modified.clone()
+                let old_star = entries[ti].vary_star
+                let new_etag = match etag304 { .Some(e) => Option<str>.Some(e), .None => old_etag }
+                let new_lm = match lm304 { .Some(lm) => Option<str>.Some(lm), .None => old_lm }
+                let new_vary_values = ref_recompute_vary_values(old_vary_values, req.headers)
+                let updated_ref = ref_make_entry(
+                    old_url, old_star, new_vary_values, old_status, old_body, spec304,
+                    now, old_expires, old_age, new_etag, new_lm,
+                )
+                let removed = spec304.no_store || (shared && spec304.is_private)
+                match merged_opt {
+                    .Some(merged) => {
+                        if !entry_matches_ref(merged, updated_ref, now) { return false }
+                        if header_get(merged.headers, "x-step") != .Some("yes") || header_get(merged.headers, "x-old") != .Some("keep") { return false }
+                        if removed {
+                            let _ = entries.try_remove(ti)
+                            rt.sometimes("merge_removed", true)
+                        } else {
+                            entries[ti] = updated_ref
+                            rt.sometimes("merged", true)
+                        }
+                    }
+                    .None => return false,
+                }
+            } else if op == 3u64 {
+                let url = url_choice(t.uint_span(0u64, 2u64))
+                cache.invalidate(url)
+                entries.retain { e => e.url != url }
+                rt.sometimes("invalidated", true)
+            } else if op == 4u64 {
+                let url = url_choice(t.uint_span(0u64, 2u64))
+                let method = method_choice(t.uint_span(0u64, 7u64))
+                cache.invalidate_for_unsafe_method(method, url)
+                if !ref_is_safe(method) { entries.retain { e => e.url != url } }
+                rt.sometimes("invalidated", true)
+            } else if op == 5u64 {
+                cache.clear()
+                entries.clear()
+                rt.sometimes("cleared", true)
+            } else {
+                let url = url_choice(t.uint_span(0u64, 2u64))
+                let req = gen_req(mut t)
+                let now = base_time + t.uint_span(0u64, 1200u64)
+                let expected = ref_lookup(entries, shared, "GET", url, req, now)
+                let look = cache.lookup("GET", url, req.headers, now)
+                if expected.kind == 0u8 {
+                    if !(look is .Miss) { return false }
+                    rt.sometimes("miss", true)
+                } else {
+                    let .Some(ei) = expected.idx else { return false }
+                    if expected.kind == 1u8 {
+                        match look {
+                            .Fresh(entry) => {
+                                if !entry_matches_ref(entry, entries[ei], now) { return false }
+                                rt.sometimes("fresh", true)
+                            }
+                            _ => return false,
+                        }
+                    } else {
+                        match look {
+                            .Stale { entry, .. } => {
+                                if !entry_matches_ref(entry, entries[ei], now) { return false }
+                                rt.sometimes("stale", true)
+                            }
+                            _ => return false,
+                        }
+                    }
+                }
+            }
+        }
+        true
+    })
+    rt.assert_all()
+
+    verify.check(name: "http_cache_no_store_control", seed: 1u64, trials: 8u64) { mut t =>
+        no_store_gate_mutant(mut t, false)
+    }.assert_ok()
+    let mutant_proof = verify.check(name: "http_cache_no_store_mutant", seed: 1u64, trials: 8u64, shrink_replays: 16u64) { mut t =>
+        no_store_gate_mutant(mut t, true)
+    }
+    verify.assert_all_break([verify.breaks("skip_no_store", mutant_proof, .{})])
+}

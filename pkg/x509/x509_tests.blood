@@ -1,0 +1,216 @@
+namespace x509
+
+test "p256 ecdsa sign and verify self-check" {
+    let rng = Rng64.new(777u64)
+    let priv_key = rng.next_bytes(32u64)
+    priv_key[0u64] = 0u8
+    priv_key[31u64] = priv_key[31u64] | 1u8
+    let pub_key = p256_public_key_uncompressed(priv_key)
+    assert pub_key.len() == 65u64
+    assert pub_key[0u64] == 0x04u8
+    let msg = std.bytes.of_str("blood-crypto X.509v3 TBSCertificate verification payload")
+    let sig = p256_ecdsa_sign_der(priv_key, msg)
+    assert !sig.is_empty()
+    assert p256_ecdsa_verify_der(pub_key, msg, sig)
+    let bad_msg = std.bytes.of_str("blood-crypto X.509v3 TBSCertificate verification payloaX")
+    assert !p256_ecdsa_verify_der(pub_key, bad_msg, sig)
+}
+
+test "x509 bundle, PEM, PKCS8, parse cert/key, match, and PBES2 export" {
+    let rng = Rng64.new(3099u64)
+    let bundle = generate_cert_bundle(mut rng, "imported.example.com", ["imported.example.com", "api.imported.example.com"], "EC_prime256v1", 1_767_052_800i64)?
+    assert bundle.leaf_pem.contains("-----BEGIN CERTIFICATE-----")
+    assert bundle.ca_pem.contains("-----BEGIN CERTIFICATE-----")
+    assert bundle.leaf_key_pem.contains("-----BEGIN PRIVATE KEY-----")
+
+    let .Some(leaf) = parse_x509_cert_pem(bundle.leaf_pem) else { assert false; return }
+    assert leaf.domain_name == "imported.example.com"
+    assert leaf.key_algorithm == "EC_prime256v1"
+    assert leaf.sans.contains("api.imported.example.com")
+
+    let .Some(ca) = parse_x509_cert_pem(bundle.ca_pem) else { assert false; return }
+    assert ca.domain_name == "Blood Issuing CA"
+
+    let .Some(key) = parse_private_key_pem(bundle.leaf_key_pem) else { assert false; return }
+    assert cert_and_key_match(leaf, key)
+
+    let other = generate_cert_bundle(mut rng, "other.example.com", ["other.example.com"], "EC_prime256v1", 1_767_052_800i64)?
+    let .Some(other_key) = parse_private_key_pem(other.leaf_key_pem) else { assert false; return }
+    assert !cert_and_key_match(leaf, other_key)
+
+    let .Some((_, der)) = pem_decode_first(bundle.leaf_key_pem) else { assert false; return }
+    let .Some(enc_pem) = encrypt_pkcs8_pem(mut rng, der, std.bytes.of_str("test-passphrase")) else { assert false; return }
+    assert enc_pem.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----")
+    assert pem_decode_first(enc_pem) is .Some(_)
+}
+
+
+priv fn test_time_rejects(tag: u8, text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    let .Ok(_) = try Asn1Time.parse_der(tag, bytes) else { return true }
+    false
+}
+
+priv fn test_corrupt_first_utctime(der: [u8]) -> Option<Vec<u8>> {
+    if der.len() < 17u64 { return .None }
+    let out = web_crypto.wc_slice_vec(der, 0u64, der.len())
+    let i: u64 = 0u64
+    while i + 15u64 <= out.len() {
+        if out[i] == 0x17u8 && out[i + 1u64] == 13u8 && out[i + 14u64] == 'Z' {
+            out[i + 4u64] = '9'
+            out[i + 5u64] = '9'
+            return .Some(out)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn test_cert(family: str, fp: Vec<u8>) -> ParsedX509Cert {
+    ParsedX509Cert {
+        domain_name: "x.example", sans: ["x.example"], serial_hex: "01", subject: "CN=x.example",
+        issuer: "CN=CA", not_before: 0i64, not_after: 1i64, key_algorithm: "EC_prime256v1",
+        key_family: family.clone(), key_fingerprint: fp.clone(),
+    }
+}
+
+priv fn test_key(family: str, fp: Vec<u8>) -> ParsedPrivateKey {
+    ParsedPrivateKey { key_family: family.clone(), key_fingerprint: fp.clone(), pkcs8_der: [] }
+}
+
+test "cert_and_key_match fails closed on unknown, empty, and mismatched material" {
+    let base_key = test_key("EC", [])
+    let ec_key = test_key("EC", [0x01u8, 0x02u8])
+    let other_key = test_key("OTHER", [])
+
+    // Unknown cert family never matches anything.
+    assert !cert_and_key_match(test_cert("UNKNOWN", []), ec_key)
+
+    // OTHER key material never matches anything.
+    let ec_cert = test_cert("EC", [0x01u8, 0x02u8])
+    assert !cert_and_key_match(ec_cert, other_key)
+
+    // Empty fingerprints on either side fail closed even when families agree.
+    assert !cert_and_key_match(test_cert("EC", [0x01u8, 0x02u8]), base_key)
+    let ec_key_fp = test_key("EC", [0x01u8, 0x02u8])
+    assert !cert_and_key_match(test_cert("EC", []), ec_key_fp)
+
+    // Family mismatch rejects even with identical fingerprints.
+    assert !cert_and_key_match(test_cert("RSA", [0x01u8, 0x02u8]), ec_key_fp)
+
+    // Matching family + non-empty fingerprint is the only accepted case.
+    assert cert_and_key_match(test_cert("EC", [0x01u8, 0x02u8]), ec_key_fp)
+    let other_ec_key = test_key("EC", [0x01u8, 0x03u8])
+    assert !cert_and_key_match(test_cert("EC", [0x01u8, 0x02u8]), other_ec_key)
+}
+
+test "strict ASN.1 time parsing validates fields and rejects malformed encodings" {
+    let utc = Asn1Time.parse_der(0x17u8, std.bytes.of_str("250101000000Z"))?
+    assert utc.year() == 2025 && utc.month() == 1u8 && utc.day() == 1u8
+    assert utc.hour() == 0u8 && utc.minute() == 0u8 && utc.second() == 0u8
+    let y49 = Asn1Time.parse_der(0x17u8, std.bytes.of_str("491231235959Z"))?
+    assert y49.year() == 2049 && y49.month() == 12u8 && y49.day() == 31u8
+    let y50 = Asn1Time.parse_der(0x17u8, std.bytes.of_str("500101000000Z"))?
+    assert y50.year() == 1950
+    let leap = Asn1Time.parse_der(0x17u8, std.bytes.of_str("240229120000Z"))?
+    assert leap.year() == 2024 && leap.month() == 2u8 && leap.day() == 29u8
+    let gen = Asn1Time.parse_der(0x18u8, std.bytes.of_str("20500228123456Z"))?
+    assert gen.year() == 2050 && gen.month() == 2u8 && gen.day() == 28u8
+    assert gen.epoch_secs() > utc.epoch_secs()
+
+    let bad_times: [str; 12] = [
+        "250001010000Z", "251301010000Z", "250100010000Z", "250132010000Z",
+        "250431000000Z", "230229000000Z", "250101240000Z", "250101006000Z",
+        "250101000060Z", "25O101000000Z", "250101000000X", "2501010000Z",
+    ]
+    for bad in bad_times { assert test_time_rejects(0x17u8, bad) }
+    assert test_time_rejects(0x17u8, "250101000000Z0")
+    assert test_time_rejects(0x16u8, "250101000000Z")
+    assert test_time_rejects(0x18u8, "2050010100000Z")
+    // Ordering invariant: not_before <= not_after.
+    let later = Asn1Time.parse_der(0x17u8, std.bytes.of_str("260101000000Z"))?
+    let .Err(order_err) = try Validity.parse_der(later, utc) else { assert false; return }
+    assert order_err is .InvalidTimeRange
+    let valid = Validity.parse_der(utc, later)?
+    assert valid.not_before().year() == 2025 && valid.not_after().year() == 2026
+
+    // A certificate carrying a malformed UTCTime is rejected, never silently defaulted.
+    let rng = Rng64.new(8181u64)
+    let bundle = generate_cert_bundle(mut rng, "time.example", [], "EC_prime256v1", 1_767_052_800i64)?
+    let .Some((_, der)) = pem_decode_first(bundle.leaf_pem) else { assert false; return }
+    let .Some(bad_der) = test_corrupt_first_utctime(der) else { assert false; return }
+    let bad_pem = pem_encode("CERTIFICATE", bad_der)
+    assert parse_x509_cert_pem(bad_pem) is .None
+    let .Err(time_err) = try parse_x509_cert(bad_pem) else { assert false; return }
+    assert time_err is .MalformedAsn1Time
+}
+
+test "cert bundle RSA key matches certificate and issuer reflects requested DN" {
+    let rng = Rng64.new(4242u64)
+    let bundle = generate_cert_bundle(
+        mut rng, "rsa.example.com", ["rsa.example.com", "www.rsa.example.com"], "RSA_2048",
+        1_767_052_800i64, "Test Issuing CA", "Test Org",
+    )?
+    assert bundle.key_algorithm is .Rsa2048
+    assert bundle.issuer == "O=Test Org,CN=Test Issuing CA"
+    let .Some(leaf) = parse_x509_cert_pem(bundle.leaf_pem) else { assert false; return }
+    assert leaf.domain_name == "rsa.example.com"
+    assert leaf.key_algorithm == "RSA_2048"
+    assert leaf.key_family == "RSA"
+    assert leaf.issuer == "CN=Test Issuing CA"
+    assert leaf.subject == "CN=rsa.example.com"
+    assert leaf.sans.contains("www.rsa.example.com")
+    let .Some(key) = parse_private_key_pem(bundle.leaf_key_pem) else { assert false; return }
+    assert key.key_family == "RSA"
+    assert !key.key_fingerprint.is_empty()
+    assert cert_and_key_match(leaf, key)
+    let .Some(ca) = parse_x509_cert_pem(bundle.ca_pem) else { assert false; return }
+    assert ca.subject == "CN=Test Issuing CA"
+    assert !cert_and_key_match(leaf, key) == false
+
+    let rng2 = Rng64.new(4343u64)
+    let p384 = generate_cert_bundle(mut rng2, "p384.example.com", [], "EC_secp384r1", 1_767_052_800i64)?
+    let .Some(leaf384) = parse_x509_cert_pem(p384.leaf_pem) else { assert false; return }
+    assert leaf384.key_algorithm == "EC_secp384r1"
+    let .Some(key384) = parse_private_key_pem(p384.leaf_key_pem) else { assert false; return }
+    assert cert_and_key_match(leaf384, key384)
+
+    let rng_bad = Rng64.new(99u64)
+    let .Err(bad_alg_err) = try generate_cert_bundle(mut rng_bad, "bad.example", [], "DES", 1_767_052_800i64) else { assert false; return }
+    assert bad_alg_err is .InvalidKeyAlgorithm
+    let .Err(bad_alg_err2) = try generate_cert_bundle(mut rng_bad, "bad.example", [], "RSA_0", 1_767_052_800i64) else { assert false; return }
+    assert bad_alg_err2 is .InvalidKeyAlgorithm
+}
+
+test "typed X509Name, SubjectPublicKey, CertChain parse and reject malformed input" {
+    let name = X509Name.from_cn("leaf.example", .Some("Example Org"))?
+    assert name.common_name() == "leaf.example"
+    assert name.organization() == "Example Org"
+    assert !name.der().is_empty()
+    let .Err(name_err) = try X509Name.parse_der(std.bytes.of_str("not-der")) else { assert false; return }
+    assert name_err is .InvalidName || name_err is .MalformedDer
+
+    let rng = Rng64.new(5151u64)
+    let scalar = rng.next_bytes(32u64)
+    scalar[0u64] = 0u8
+    scalar[31u64] = scalar[31u64] | 1u8
+    let pub_raw = p256_public_key_uncompressed(scalar)
+    let spki = web_crypto.der_encode_ec_spki("P-256", pub_raw)?
+    let parsed = SubjectPublicKey.parse_der(spki)?
+    assert parsed.family() is .Ec
+    assert parsed.algorithm() is .EcPrime256v1
+    assert parsed.curve() is .Some(.P256)
+    assert parsed.fingerprint() == pub_raw
+    let bad_spki = web_crypto.der_encode_ec_spki("P-256", [0x04u8, 0x01u8, 0x02u8])?
+    let .Err(spki_err) = try SubjectPublicKey.parse_der(bad_spki) else { assert false; return }
+    assert spki_err is .InvalidPublicKey || spki_err is .UnsupportedCurve || spki_err is .MalformedDer
+    let garbage_spki = [0x30u8, 0x03u8, 0x05u8, 0x00u8]
+    let .Err(garbage_err) = try SubjectPublicKey.parse_der(garbage_spki) else { assert false; return }
+    assert garbage_err is .MalformedDer || garbage_err is .TrailingData || garbage_err is .UnexpectedTag
+    let bundle = generate_cert_bundle(mut rng, "chain.example", [], "EC_prime256v1", 1_767_052_800i64)?
+    let chain = CertChain.parse_pem("${bundle.leaf_pem}${bundle.ca_pem}")?
+    assert chain.len() == 2u64
+    assert chain.leaf().domain_name == "chain.example"
+    let .Err(chain_err) = try CertChain.parse_pem("no pem here") else { assert false; return }
+    assert chain_err is .InvalidPem || chain_err is .EmptyChain
+}

@@ -1,0 +1,470 @@
+namespace http_cache
+
+priv fn gen_etag_content(mut t: std.Tape) -> str {
+    let alpha = "abcXYZ0129-_.!#%&'*+^|~"
+    let alphabet: [u8] = alpha
+    let n = t.uint_span(1u64, 16u64)
+    let out = std.bytes.Bytes.with_capacity(n)
+    let an = alphabet.len()
+    for _ in 0..n {
+        let b = alphabet[t.uint_span(0u64, an - 1u64)]
+        out.push_byte(b)
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn gen_cc_header(mut t: std.Tape) -> str {
+    let parts: Vec<str> = []
+    if t.bool() { parts.push("public") }
+    if t.bool() { parts.push("no-store") }
+    if t.bool() { parts.push("no-cache") }
+    if t.bool() { parts.push("must-revalidate") }
+    let ma = t.uint_span(0u64, 100_000u64)
+    if t.bool() { parts.push("max-age=$ma") }
+    let sm = t.uint_span(0u64, 100_000u64)
+    if t.bool() { parts.push("s-maxage=$sm") }
+    let sw = t.uint_span(0u64, 1_000u64)
+    if t.bool() { parts.push("stale-while-revalidate=$sw") }
+    if t.bool() { parts.push("max-stale") }
+    match t.pick(4u64) {
+        0u64 => parts.push("unknown-directive=foo")
+        1u64 => parts.push("max-age=abc")
+        2u64 => parts.push("max-age=\"42\"")
+        _ => ()
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn entity_tag_probe(mut t: std.Tape, broken: bool) -> bool {
+    let content = gen_etag_content(mut t)
+    let strong_raw = "\"$content\""
+    let weak_raw = "W/\"$content\""
+    let s = match try EntityTag.parse(strong_raw) { .Ok(v) => v, .Err(_) => return false }
+    let w = match try EntityTag.parse(weak_raw) { .Ok(v) => v, .Err(_) => return false }
+    if s.to_header() != strong_raw || w.to_header() != weak_raw { return false }
+    let weak_ok = if broken { EntityTag.strong_eq(s, w) } else { EntityTag.weak_eq(s, w) }
+    weak_ok && !EntityTag.strong_eq(s, w)
+}
+
+priv fn http_date_strict_probe(mut t: std.Tape, lenient: bool) -> bool {
+    let choices: Vec<str> = [
+        "Mon, 06 Nov 1994 08:49:37 GMT",
+        "Sun, 06 Nov 1994 08:49:60 GMT",
+        "Sun, 31 Feb 1994 08:49:37 GMT",
+        "Sun, 06 Nov 1994 08:49:37 UTC",
+        "Sun, 06 Nov 1994 08:49:37 GMT extra",
+    ]
+    let bad = choices[t.pick(5u64)].clone()
+    let parsed_ok = match try HttpDate.parse(bad) { .Ok(_) => true, .Err(_) => false }
+    if lenient { parsed_ok } else { !parsed_ok }
+}
+
+priv fn cache_control_probe(mut t: std.Tape, drop_no_store: bool) -> bool {
+    let max_age = t.uint_span(1u64, 1_000u64)
+    let header = "no-store, max-age=$max_age"
+    let expected_no_store = !drop_no_store
+    let cc = CacheControl.parse(header)
+    cc.no_store == expected_no_store && cc.max_age == .Some(max_age)
+}
+
+priv fn vary_spec_probe(mut t: std.Tape, ignore_values: bool) -> bool {
+    let val = if t.bool() { "gzip" } else { "br" }
+    let req_a: Vec<(str, str)> = [("Accept-Encoding", val), ("Accept-Language", "en-US")]
+    let req_b: Vec<(str, str)> = [("Accept-Encoding", "identity"), ("Accept-Language", "en-US")]
+    let spec = match try VarySpec.parse([("Vary", "Accept-Encoding, Accept-Language")]) {
+        .Ok(s) => s
+        .Err(_) => return false
+    }
+    let ka = spec.key(req_a)
+    let kb = spec.key(req_b)
+    let different = ka != kb
+    let matches_a = ka.matches_request(req_a)
+    let rejects_b = !ka.matches_request(req_b)
+    if ignore_values { return !different && matches_a && rejects_b }
+    different && matches_a && rejects_b
+}
+
+priv fn merge_vary_probe(mut t: std.Tape, ignore_vary: bool) -> bool {
+    let cache = HttpCache.new()
+    let url = "https://mutant.test/vary"
+    let n = t.uint_span(0u64, 99_999u64)
+    let gz: Vec<(str, str)> = [("Accept-Encoding", "gzip")]
+    let br: Vec<(str, str)> = [("Accept-Encoding", "br")]
+    let etag_gz = "\"gz-$n\""
+    let etag_br = "\"br-$n\""
+    let body_gz = std.bytes.of_str("gzip-body-$n")
+    let body_br = std.bytes.of_str("br-body-$n")
+    let ok1 = cache.store("GET", url, 200u16, gz, [("Cache-Control", "max-age=10"), ("Vary", "Accept-Encoding"), ("ETag", etag_gz.clone())], body_gz, 1_000u64)
+    let ok2 = cache.store("GET", url, 200u16, br, [("Cache-Control", "max-age=10"), ("Vary", "Accept-Encoding"), ("ETag", etag_br.clone())], body_br, 1_000u64)
+    if !ok1 || !ok2 || cache.len() != 2u64 { return false }
+    let req = if ignore_vary { gz } else { br }
+    let merged = cache.merge_not_modified(url, req, [("Cache-Control", "max-age=99"), ("ETag", etag_gz)], 2_000u64)
+    merged.is_none() && cache.len() == 2u64
+}
+
+test "typed EntityTag parse, weak/strong comparison, and canonical header roundtrip" {
+    let strong = EntityTag.parse("\"abc\"")?
+    assert !strong.is_weak() && strong.opaque() == "abc" && strong.to_header() == "\"abc\""
+    let weak = EntityTag.parse(" W/\"abc\" ")?
+    assert weak.is_weak() && weak.opaque() == "abc" && weak.to_header() == "W/\"abc\""
+    assert strong.weak_eq(weak) && !strong.strong_eq(weak)
+    let other = EntityTag.parse("\"abc\"")?
+    assert other.strong_eq(strong) && !other.strong_eq(weak)
+    assert EntityTag.try_parse("") is .None
+    assert EntityTag.try_parse("abc") is .None
+    assert EntityTag.try_parse("\"abc") is .None
+    assert EntityTag.try_parse("W/abc") is .None
+    assert EntityTag.try_parse("\"a b\"") is .None
+    assert EntityTag.try_parse("\"a\"x") is .None
+    assert EntityTag.try_parse("w/\"a\"") is .None
+    assert EntityTag.try_parse("\"a\tb\"") is .None
+    assert EntityTag.try_parse("\"é\"") is .Some(_)
+    match try EntityTag.parse("bad") {
+        .Ok(_) => assert false
+        .Err(e) => assert !e.message().is_empty()
+    }
+}
+
+test "typed HttpDate strict formats, roundtrip formatting, and invalid rejects" {
+    for raw in ["Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994"] {
+        let d = HttpDate.parse(raw)?
+        assert d.unix_secs() == 784_111_777u64
+        assert d.to_imf_fixdate() == "Sun, 06 Nov 1994 08:49:37 GMT"
+        assert d.format() == "Sun, 06 Nov 1994 08:49:37 GMT"
+    }
+    let epoch = HttpDate.from_unix_secs(0u64)
+    assert epoch.to_imf_fixdate() == "Thu, 01 Jan 1970 00:00:00 GMT"
+    assert HttpDate.parse(epoch.to_imf_fixdate())? == epoch
+    let leap = HttpDate.parse("Thu, 29 Feb 2024 12:34:56 GMT")?
+    assert leap.to_imf_fixdate() == "Thu, 29 Feb 2024 12:34:56 GMT"
+    for bad in [
+        "", "not-a-date", "Mon, 06 Nov 1994 08:49:37 GMT", "Sun, 06 Nov 1994 08:49:60 GMT",
+        "Sun, 31 Feb 1994 08:49:37 GMT", "Sun, 06 Nov 1994 08:49:37 UTC",
+        "Sun, 06 Nov 1994 08:49:37 GMT extra", "Sun, 06 Nov 10000 08:49:37 GMT",
+        "Mon, 01 Jan 0001 00:00:00 GMT",
+    ] {
+        assert EntityTag.try_parse("x") is .None
+        assert (try HttpDate.parse(bad)).is_err()
+        assert HttpDate.try_parse(bad) is .None
+    }
+    match try HttpDate.parse("Mon, 06 Nov 1994 08:49:37 GMT") {
+        .Ok(_) => assert false
+        .Err(e) => assert e is .WeekdayMismatch && !e.message().is_empty()
+    }
+}
+
+test "typed VarySpec and VaryKey canonicalization and matching" {
+    let s1 = VarySpec.parse([("Vary", "Accept-Language, Accept-Encoding"), ("Vary", "accept-language")])?
+    let s2 = VarySpec.parse([("Vary", "accept-encoding"), ("Vary", "Accept-Language")])?
+    assert s1 == s2 && !s1.is_star()
+    assert s1.fields() == ["accept-encoding", "accept-language"]
+    assert s1.to_header() == "accept-encoding, accept-language"
+    assert VarySpec.parse([("Vary", s1.to_header())])? == s1
+    let star = VarySpec.parse([("Vary", "Accept-Encoding, *")])?
+    assert star.is_star() && star.fields().is_empty() && star.to_header() == "*"
+    let req1: Vec<(str, str)> = [("Accept-Encoding", "  gzip ,  br "), ("Accept-Language", "en-US")]
+    let req2: Vec<(str, str)> = [("accept-language", "en-US"), ("ACCEPT-ENCODING", "gzip , br")]
+    let k1 = s1.key(req1)
+    let k2 = s1.key(req2)
+    assert k1 == k2 && !k1.is_star() && k1.matches_request(req1)
+    assert k1.pairs() == [("accept-encoding", "gzip , br"), ("accept-language", "en-US")]
+    assert k1.fields() == ["accept-encoding", "accept-language"]
+    assert VaryKey.from_pairs([("Accept-Language", "en-US"), ("Accept-Encoding", "gzip , br")])? == k1
+    assert star.key(req1).is_star() && !star.key(req1).matches_request(req1)
+    let req3: Vec<(str, str)> = [("Accept-Encoding", "br"), ("Accept-Language", "en-US")]
+    assert k1 != s1.key(req3) && !k1.matches_request(req3)
+    let vk = VaryKey.from_pairs([("X-Test", "a")])?
+    assert !vk.matches_request(req1)
+    assert VarySpec.parse([("Vary", "")])? == VarySpec.from_fields([])?
+    assert (try VarySpec.parse([("Vary", "Accept Encoding")])).is_err()
+    assert (try VaryKey.from_pairs([("", "x")])).is_err()
+    match try VarySpec.parse([("Vary", "bad field")]) {
+        .Ok(_) => assert false
+        .Err(e) => assert !e.message().is_empty()
+    }
+}
+
+test "typed CacheRequest parse validates method and URL and pre-parses Cache-Control" {
+    let headers: Vec<(str, str)> = [("Cache-Control", "no-store, max-age=30"), ("Accept-Encoding", "gzip")]
+    let req = CacheRequest.parse("GET", "https://request.test/a", headers)?
+    assert req.method() == "GET" && req.url() == "https://request.test/a"
+    assert req.headers().len() == 2u64 && req.no_store() && req.cache_control().max_age == .Some(30u64)
+    assert req.is_cacheable() && req.is_safe()
+    let head = CacheRequest.parse("HEAD", "https://request.test/a", [])?
+    assert head.is_cacheable()
+    let post = CacheRequest.parse("POST", "https://request.test/a", [])?
+    assert !post.is_cacheable() && !post.is_safe()
+    let options = CacheRequest.parse("OPTIONS", "https://request.test/a", [])?
+    assert !options.is_cacheable() && options.is_safe()
+    assert CacheRequest.try_parse("", "https://request.test/a", []) is .None
+    assert CacheRequest.try_parse("G ET", "https://request.test/a", []) is .None
+    assert CacheRequest.try_parse("GET", "", []) is .None
+    assert CacheRequest.try_parse("GET", "https://request.test/a\nX: y", []) is .None
+    match try CacheRequest.parse("", "https://request.test/a", []) {
+        .Ok(_) => assert false
+        .Err(e) => assert e is .EmptyMethod && !e.message().is_empty()
+    }
+    let cache = HttpCache.new()
+    assert cache.store("GET", "https://request.test/cached", 200u16, [], [("Cache-Control", "max-age=60")], std.bytes.of_str("ok"), 1_000u64)
+    let get_req = CacheRequest.parse("GET", "https://request.test/cached", [])?
+    match cache.lookup_request(get_req, 1_010u64) {
+        .Fresh(e) => assert e.body_text() == "ok"
+        _ => assert false
+    }
+    assert evaluate_request_freshness(CachedResponse { url: "https://request.test/x", status: 200u16, headers: [], body: [], stored_at_secs: 0u64 }, false, CacheRequest.parse("GET", "https://request.test/x", [("Cache-Control", "no-store")])?, 1_000u64) is .Miss
+}
+
+test "CacheControl typed directives parse once and canonical header roundtrip" {
+    let header = "Public, max-age=60, s-maxage=300, must-revalidate, stale-while-revalidate=30"
+    let cc = CacheControl.parse(header)
+    assert cc.is_public && cc.max_age == .Some(60u64) && cc.s_maxage == .Some(300u64)
+    assert cc.must_revalidate && cc.stale_while_revalidate == .Some(30u64)
+    let ds = parse_cache_directives(header)
+    assert ds == [
+        CacheDirective.Public, CacheDirective.MaxAge(60u64), CacheDirective.SMaxAge(300u64),
+        CacheDirective.MustRevalidate, CacheDirective.StaleWhileRevalidate(30u64),
+    ]
+    assert CacheControl.parse_directives(header) == ds
+    let tricky = CacheControl.parse("NO-STORE, max-age=\"42\", max-stale, min-fresh=7, bogus=xx, max-age=bad, no-store")
+    assert tricky.no_store && tricky.max_age == .Some(42u64) && tricky.max_stale == .Some(std.u64.MAX)
+    assert tricky.min_fresh == .Some(7u64)
+    let canonical = tricky.to_header()
+    let reparsed = CacheControl.parse(canonical)
+    assert reparsed == tricky && reparsed.to_header() == canonical
+    let multi = parse_cache_control_headers([("Cache-Control", "max-age=10"), ("cache-control", "no-cache, s-maxage=20")])
+    assert multi.max_age == .Some(10u64) && multi.no_cache && multi.s_maxage == .Some(20u64)
+    assert multi == CacheControl.parse("max-age=10, no-cache, s-maxage=20")
+    assert parse_cache_control_headers([]) == CacheControl {}
+    assert CacheControl.parse("").to_header() == ""
+    let only = CacheControl.parse("immutable, private, proxy-revalidate, only-if-cached")
+    assert only.immutable && only.is_private && only.proxy_revalidate && only.only_if_cached
+    assert CacheControl.parse(only.to_header()) == only
+}
+
+@tag("pbt")
+test "seeded property: EntityTag roundtrip, comparison laws, and totality" (seed: u64) {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "parse_ok")
+    rt.expect(.Sometimes, "parse_err")
+    verify.property(verify.TrialOptions { name: "entity_tag_roundtrip", seed, trials: 120u64, shrink_replays: 128u64 }, { mut t =>
+        let content = gen_etag_content(mut t)
+        let weak = t.bool()
+        let raw = if weak { "W/\"$content\"" } else { "\"$content\"" }
+        let parsed = match try EntityTag.parse(raw) {
+            .Ok(v) => v
+            .Err(_) => return false
+        }
+        if parsed.opaque() != content || parsed.is_weak() != weak { return false }
+        let rendered = parsed.to_header()
+        let reparsed = match try EntityTag.parse(rendered) {
+            .Ok(v) => v
+            .Err(_) => return false
+        }
+        if reparsed.opaque() != content || reparsed.is_weak() != weak { return false }
+        if !parsed.weak_eq(reparsed) { return false }
+        if weak && parsed.strong_eq(reparsed) { return false }
+        rt.sometimes("parse_ok", true)
+        let s = t.utf8(48u64)
+        let ok = match try EntityTag.parse(s) { .Ok(_) => true, .Err(_) => false }
+        if ok { rt.sometimes("parse_ok", true) } else { rt.sometimes("parse_err", true) }
+        true
+    })
+    rt.assert_all()
+    verify.check(name: "entity_tag_control", seed: 2u64, trials: 8u64) { mut t =>
+        entity_tag_probe(mut t, false)
+    }.assert_ok()
+    let mutant = verify.check(name: "entity_tag_mutant", seed: 2u64, trials: 8u64, shrink_replays: 16u64) { mut t =>
+        entity_tag_probe(mut t, true)
+    }
+    verify.assert_all_break([verify.breaks("weak_eq_uses_strong", mutant, .{})])
+}
+
+@tag("pbt")
+test "seeded property: HttpDate roundtrip, strict rejection, and totality" (seed: u64) {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "roundtrip")
+    rt.expect(.Sometimes, "parse_ok")
+    rt.expect(.Sometimes, "parse_err")
+    verify.property(verify.TrialOptions { name: "http_date_roundtrip", seed, trials: 120u64, shrink_replays: 128u64 }, { mut t =>
+        let secs = t.uint_span(0u64, 200_000_000_000u64)
+        let d = HttpDate.from_unix_secs(secs)
+        let raw = d.to_imf_fixdate()
+        let parsed = match try HttpDate.parse(raw) {
+            .Ok(v) => v
+            .Err(_) => return false
+        }
+        if parsed.unix_secs() != secs || parsed.to_imf_fixdate() != raw { return false }
+        rt.sometimes("roundtrip", true)
+        let good = HttpDate.try_parse("Thu, 01 Jan 1970 00:00:00 GMT")
+        if good is .None { return false }
+        rt.sometimes("parse_ok", true)
+        let junk = t.utf8(48u64)
+        let ok = match try HttpDate.parse(junk) { .Ok(_) => true, .Err(_) => false }
+        if ok { rt.sometimes("parse_ok", true) } else { rt.sometimes("parse_err", true) }
+        true
+    })
+    rt.assert_all()
+    verify.check(name: "http_date_control", seed: 3u64, trials: 8u64) { mut t =>
+        http_date_strict_probe(mut t, false)
+    }.assert_ok()
+    let mutant = verify.check(name: "http_date_mutant", seed: 3u64, trials: 8u64, shrink_replays: 16u64) { mut t =>
+        http_date_strict_probe(mut t, true)
+    }
+    verify.assert_all_break([verify.breaks("accepts_invalid_date", mutant, .{})])
+}
+
+@tag("pbt")
+test "seeded property: CacheControl directives, canonicalization, and totality" (seed: u64) {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "roundtrip")
+    rt.expect(.Sometimes, "canonical_idempotent")
+    verify.property(verify.TrialOptions { name: "cache_control_directives", seed, trials: 120u64, shrink_replays: 128u64 }, { mut t =>
+        let header = gen_cc_header(mut t)
+        let cc = CacheControl.parse(header)
+        let cc2 = parse_cache_control_headers([("Cache-Control", header.clone())])
+        if cc != cc2 { return false }
+        let canonical = cc.to_header()
+        let reparsed = CacheControl.parse(canonical)
+        if reparsed != cc { return false }
+        if reparsed.to_header() != canonical { return false }
+        if parse_cache_directives(header) != CacheControl.parse_directives(header) { return false }
+        rt.sometimes("roundtrip", true)
+        rt.sometimes("canonical_idempotent", true)
+        let junk = t.utf8(64u64)
+        let jcc = CacheControl.parse(junk)
+        let _ = jcc.to_header()
+        true
+    })
+    rt.assert_all()
+    verify.check(name: "cache_control_control", seed: 4u64, trials: 8u64) { mut t =>
+        cache_control_probe(mut t, false)
+    }.assert_ok()
+    let mutant = verify.check(name: "cache_control_mutant", seed: 4u64, trials: 8u64, shrink_replays: 16u64) { mut t =>
+        cache_control_probe(mut t, true)
+    }
+    verify.assert_all_break([verify.breaks("drops_no_store", mutant, .{})])
+}
+
+@tag("pbt")
+test "seeded property: VarySpec and VaryKey canonicalization, matching, and totality" (seed: u64) {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "canonical")
+    rt.expect(.Sometimes, "mismatch")
+    rt.expect(.Sometimes, "parse_err")
+    verify.property(verify.TrialOptions { name: "vary_spec_key", seed, trials: 120u64, shrink_replays: 128u64 }, { mut t =>
+        let fields: Vec<str> = []
+        if t.bool() { fields.push("Accept-Encoding") }
+        if t.bool() { fields.push("Accept-Language") }
+        if t.bool() { fields.push("X-Test") }
+        if fields.is_empty() { fields.push("Accept-Encoding") }
+        let header = std.text.join(fields, ", ")
+        let spec = match try VarySpec.parse([("Vary", header)]) {
+            .Ok(s) => s
+            .Err(_) => return false
+        }
+        let round = match try VarySpec.parse([("Vary", spec.to_header())]) {
+            .Ok(s) => s
+            .Err(_) => return false
+        }
+        if round != spec { return false }
+        let ae = if t.bool() { "gzip" } else { "br" }
+        let req: Vec<(str, str)> = [("accept-encoding", ae), ("Accept-Language", "en-US"), ("X-Test", "v1")]
+        let key = spec.key(req)
+        if key.is_star() || !key.matches_request(req) { return false }
+        let rebuilt = match try VaryKey.from_pairs(key.pairs()) {
+            .Ok(k) => k
+            .Err(_) => return false
+        }
+        if rebuilt != key { return false }
+        let other: Vec<(str, str)> = [("accept-encoding", "identity"), ("Accept-Language", "fr"), ("X-Test", "v2")]
+        if key == spec.key(other) { return false }
+        let star = match try VarySpec.parse([("Vary", "*")]) {
+            .Ok(s) => s
+            .Err(_) => return false
+        }
+        if !star.is_star() || !star.key(req).is_star() || star.key(req).matches_request(req) { return false }
+        rt.sometimes("canonical", true)
+        rt.sometimes("mismatch", true)
+        let junk = t.utf8(40u64)
+        let ok = match try VarySpec.parse([("Vary", junk)]) { .Ok(_) => true, .Err(_) => false }
+        if !ok { rt.sometimes("parse_err", true) }
+        true
+    })
+    rt.assert_all()
+    verify.check(name: "vary_spec_control", seed: 5u64, trials: 8u64) { mut t =>
+        vary_spec_probe(mut t, false)
+    }.assert_ok()
+    let mutant = verify.check(name: "vary_spec_mutant", seed: 5u64, trials: 8u64, shrink_replays: 16u64) { mut t =>
+        vary_spec_probe(mut t, true)
+    }
+    verify.assert_all_break([verify.breaks("ignores_vary_values", mutant, .{})])
+}
+
+@tag("pbt")
+test "seeded property: 304 fourth merge requires matching VaryKey and refuses Vary: *" (seed: u64) {
+    verify.check(name: "merge_vary_control", seed: 6u64, trials: 8u64) { mut t =>
+        merge_vary_probe(mut t, false)
+    }.assert_ok()
+    let mutant = verify.check(name: "merge_vary_mutant", seed: 6u64, trials: 8u64, shrink_replays: 16u64) { mut t =>
+        merge_vary_probe(mut t, true)
+    }
+    verify.assert_all_break([verify.breaks("ignores_vary_on_304", mutant, .{})])
+}
+
+test "304 Not Modified requires matching VaryKey and refuses Vary: *" {
+    let cache = HttpCache.new()
+    let url = "https://vary304.test/page"
+    let gz: Vec<(str, str)> = [("Accept-Encoding", "gzip")]
+    let br: Vec<(str, str)> = [("Accept-Encoding", "br")]
+    let body_gz = std.bytes.of_str("gzip-payload")
+    let body_br = std.bytes.of_str("br-payload")
+    assert cache.store("GET", url, 200u16, gz, [("Cache-Control", "max-age=10"), ("Vary", "Accept-Encoding"), ("ETag", "\"gz\"")], body_gz, 1_000u64)
+    assert cache.store("GET", url, 200u16, br, [("Cache-Control", "max-age=10"), ("Vary", "Accept-Encoding"), ("ETag", "\"br\"")], body_br, 1_000u64)
+    assert cache.len() == 2u64
+
+    assert cache.merge_not_modified(url, br, [("Cache-Control", "max-age=99"), ("ETag", "\"gz\"")], 1_050u64) is .None
+    assert cache.merge_not_modified(url, gz, [("Cache-Control", "max-age=99"), ("ETag", "\"br\"")], 1_050u64) is .None
+    assert cache.merge_not_modified(url, gz, [("Cache-Control", "max-age=99"), ("ETag", "\"gz\""), ("Vary", "*")], 1_050u64) is .None
+    assert cache.merge_not_modified(url, gz, [("Cache-Control", "max-age=99"), ("ETag", "\"gz\""), ("Vary", "Accept Language")], 1_050u64) is .None
+    match cache.lookup("GET", url, gz, 1_006u64) {
+        .Fresh(e) => assert e.body_text() == "gzip-payload" && e.cache_control.max_age == .Some(10u64)
+        _ => assert false
+    }
+    match cache.lookup("GET", url, br, 1_006u64) {
+        .Fresh(e) => assert e.body_text() == "br-payload" && e.cache_control.max_age == .Some(10u64)
+        _ => assert false
+    }
+
+    let merged = cache.merge_not_modified(url, gz, [("Cache-Control", "max-age=120"), ("ETag", "W/\"gz\""), ("X-Reval", "yes")], 1_060u64)
+    let .Some(m) = merged else { assert false; return }
+    assert m.body_text() == "gzip-payload" && header_get(m.headers, "x-reval") == .Some("yes")
+    match cache.lookup("GET", url, gz, 1_070u64) {
+        .Fresh(e) => assert e.body_text() == "gzip-payload" && header_get(e.headers, "x-reval") == .Some("yes")
+        _ => assert false
+    }
+    match cache.lookup("GET", url, br, 1_070u64) {
+        .Stale { entry, .. } => assert entry.body_text() == "br-payload" && entry.etag == .Some("\"br\"")
+        _ => assert false
+    }
+
+    let star_url = "https://vary304.test/star"
+    assert cache.store("GET", star_url, 200u16, [], [("Cache-Control", "max-age=10"), ("Vary", "*"), ("ETag", "\"star\"")], std.bytes.of_str("star"), 1_000u64)
+    assert cache.merge_not_modified(star_url, [], [("Cache-Control", "max-age=120"), ("ETag", "\"star\"")], 1_050u64) is .None
+    let unchanged = merge_not_modified_entry(m, [], [("Vary", "*")], 1_060u64)
+    assert unchanged.body_text() == "gzip-payload" && !unchanged.vary_star
+}
+
+@tag("pbt")
+test "seeded compare: HttpDate IMF-fixdate formatting and parsing round-trip Unix seconds" (seed: u64) {
+    verify.compare<u64, u64>(
+        verify.TrialOptions { name: "http_date_format_parse_compare", seed, trials: 120u64, shrink_replays: 128u64 },
+        { mut t: std.Tape => t.uint_span(0u64, 200_000_000_000u64) },
+        { secs: u64 => secs },
+        { secs: u64 =>
+            match HttpDate.try_parse(HttpDate.from_unix_secs(secs).to_imf_fixdate()) {
+                .Some(d) => d.unix_secs()
+                .None => std.u64.MAX
+            }
+        },
+    )
+}

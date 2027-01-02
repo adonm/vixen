@@ -1,0 +1,825 @@
+namespace layout
+
+priv fn trim_newlines(s: str) -> str {
+    let (start, end): (u64, u64) = (0, s.len())
+    while start < end && (s.byte(start) == '\n' || s.byte(start) == '\r') { start += 1 }
+    while end > start && (s.byte(end - 1) == '\n' || s.byte(end - 1) == '\r') { end -= 1 }
+    let sv: view str = s[start..end]
+    sv.to_owned()
+}
+
+priv fn single_interactive_inline_node(dom: web_html.Arena, nodes: Vec<web_html.NodeId>) -> Option<web_html.NodeId> {
+    let found: Option<web_html.NodeId> = .None
+    for nid in nodes {
+        if nid.index() >= dom.nodes.len() { continue }
+        match dom.nodes[nid.index()].kind {
+            .Comment(_) => {}
+            .Text(t) => { if !t.trim().is_empty() { return .None } }
+            .Element(_) => { if found.is_some() { return .None }; found = .Some(nid) }
+            .Document => return .None
+        }
+    }
+    let .Some(id) = found else { return .None }
+    if is_interactive_dom_node(dom, id) { .Some(id) } else { .None }
+}
+
+priv fn make_anon_inline_style(parent_st: css.ComputedStyle, disp: css.Display) -> css.ComputedStyle {
+    let st = css.ComputedStyle.inherit_from(parent_st)
+    st.display = disp
+    if is_bidi_override(parent_st.unicode_bidi) { st.unicode_bidi = parent_st.unicode_bidi }
+    st
+}
+
+priv fn flush_inline_as_inline_text(
+    dom: web_html.Arena, styles: css.Tree, mut b: BuilderState, parent: web_html.NodeId, nodes: Vec<web_html.NodeId>,
+) -> Option<BlockId> {
+    let anon_st = make_anon_inline_style(styles.styles[parent.index()], .Inline)
+    flush_inline_for_block(dom, styles, mut b, parent, "__inline_text", .None, anon_st, nodes, .None, false, false)
+}
+
+priv fn split_pending_at_last_br(dom: web_html.Arena, nodes: Vec<web_html.NodeId>) -> (Vec<web_html.NodeId>, Vec<web_html.NodeId>) {
+    let last_br: Option<u64> = .None
+    for i in 0..nodes.len() {
+        if dom.nodes[nodes[i].index()].kind is .Element(el) && el.tag == "br" { last_br = .Some(i) }
+    }
+    let .Some(br_i) = last_br else { return ([], nodes.clone()) }
+    let before: Vec<web_html.NodeId> = Vec.with_capacity(br_i)
+    for i in 0..br_i { before.push(nodes[i]) }
+    let after: Vec<web_html.NodeId> = Vec.with_capacity(nodes.len() - br_i - 1)
+    for i in (br_i + 1)..nodes.len() { after.push(nodes[i]) }
+    (before, after)
+}
+
+priv fn flush_inline(
+    dom: web_html.Arena, styles: css.Tree, mut b: BuilderState, parent: web_html.NodeId,
+    nodes: Vec<web_html.NodeId>, move list_marker: Option<str>,
+) -> Option<BlockId> {
+    let anon_st = make_anon_inline_style(styles.styles[parent.index()], .Block)
+    if single_interactive_inline_node(dom, nodes) is .Some(el_id) {
+        return flush_inline_for_block(dom, styles, mut b, el_id, dom.tag_of(el_id) ?? "p", dom.get_element_attr(el_id, "id"), anon_st, nodes, move list_marker, false, true)
+    }
+    flush_inline_for_block(dom, styles, mut b, parent, "p", .None, anon_st, nodes, move list_marker, false, false)
+}
+
+priv fn is_bidi_override(bidi: css.UnicodeBidi) -> bool { bidi == .BidiOverride || bidi == .IsolateOverride }
+
+priv fn next_rtl_override(st: css.ComputedStyle, parent_rtl: bool) -> bool {
+    if is_bidi_override(st.unicode_bidi) { st.direction == .Rtl } else { parent_rtl }
+}
+
+priv fn reverse_utf8_str(s: str) -> str {
+    let cps: Vec<u32> = []
+    for c: u32 in s.chars() { cps.push(c) }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    loop (i: u64 = cps.len()) {
+        if i == 0 { break }
+        let idx = i - 1
+        let _ = out.push_scalar(cps[idx])
+        continue(idx)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn reverse_utf8_lines(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let (n, seg_start): (u64, u64) = (s.len(), 0)
+    while seg_start <= n {
+        let seg_end = seg_start
+        while seg_end < n && s.byte(seg_end) != '\n' { seg_end += 1 }
+        if seg_end > seg_start && s.is_char_boundary(seg_start) && s.is_char_boundary(seg_end) {
+            let sv: view str = s[seg_start..seg_end]
+            out.push_str(reverse_utf8_str(sv.to_owned()))
+        }
+        if seg_end >= n { break }
+        out.push_byte('\n')
+        seg_start = seg_end + 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn reverse_utf8_segment(mut out_text: std.bytes.Bytes, seg_start: u64, seg_end: u64) {
+    if seg_start >= seg_end || seg_end > out_text.len() { return }
+    let seg_str = (try out_text.to_str_range(seg_start, seg_end)).ok() ?? ""
+    if seg_str.len() != seg_end - seg_start { return }
+    let rev = reverse_utf8_str(seg_str)
+    if rev.len() == seg_end - seg_start { out_text.copy_from_str(seg_start, rev, 0, rev.len()) }
+}
+
+priv fn mirror_bidi_span(old_s: u64, old_e: u64, seg_start: u64, seg_end: u64) -> (u64, u64) {
+    (seg_start + (seg_end - old_e), seg_start + (seg_end - old_s))
+}
+
+priv fn reverse_bidi_runs_segment(mut runs: Vec<TextRun>, runs_start: u64, seg_start: u64, seg_end: u64) {
+    let rs = runs_start
+    while rs < runs.len() && runs[rs].end <= seg_start { rs += 1 }
+    let re = rs
+    while re < runs.len() && runs[re].start >= seg_start && runs[re].end <= seg_end {
+        let (ns, ne) = mirror_bidi_span(runs[re].start, runs[re].end, seg_start, seg_end)
+        runs[re].start = ns; runs[re].end = ne; re += 1
+    }
+    if re <= rs + 1 { return }
+    let (lo, hi) = (rs, re - 1)
+    while lo < hi { let tmp = runs[lo].clone(); runs[lo] = runs[hi].clone(); runs[hi] = tmp; lo += 1; hi -= 1 }
+}
+
+priv fn reverse_bidi_links_segment(mut links: Vec<InlineLink>, links_start: u64, seg_start: u64, seg_end: u64) {
+    let ls = links_start
+    while ls < links.len() && links[ls].end <= seg_start { ls += 1 }
+    let le = ls
+    while le < links.len() && links[le].start >= seg_start && links[le].end <= seg_end {
+        let (ns, ne) = mirror_bidi_span(links[le].start, links[le].end, seg_start, seg_end)
+        links[le].start = ns; links[le].end = ne; le += 1
+    }
+    if le <= ls + 1 { return }
+    let (lo, hi) = (ls, le - 1)
+    while lo < hi { let tmp = links[lo].clone(); links[lo] = links[hi].clone(); links[hi] = move tmp; lo += 1; hi -= 1 }
+}
+
+priv fn reverse_bidi_range(
+    mut out_text: std.bytes.Bytes, mut runs: Vec<TextRun>, mut links: Vec<InlineLink>, range_start: u64,
+    range_end: u64, runs_start: u64, links_start: u64,
+) {
+    if range_start >= range_end || range_end > out_text.len() { return }
+    let seg_start = range_start
+    while seg_start < range_end {
+        let seg_end = seg_start
+        while seg_end < range_end && out_text.byte(seg_end) != '\n' { seg_end += 1 }
+        if seg_end > seg_start {
+            reverse_utf8_segment(mut out_text, seg_start, seg_end)
+            reverse_bidi_runs_segment(mut runs, runs_start, seg_start, seg_end)
+            reverse_bidi_links_segment(mut links, links_start, seg_start, seg_end)
+        }
+        seg_start = seg_end + 1
+    }
+}
+
+priv fn is_word_continue_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '\'' || b >= 0x80
+}
+
+priv fn transform_inline_text(seg: str, tf: css.TextTransform, out_text: std.bytes.Bytes) -> str {
+    if tf == .Capitalize && !out_text.is_empty() && is_word_continue_byte(out_text.view_of()[out_text.len() - 1]) {
+        let res = css.apply_text_transform("a$seg", tf)
+        let tail: view str = res[1..res.len()]
+        return tail.to_owned()
+    }
+    css.apply_text_transform(seg, tf)
+}
+
+priv fn emit_pseudo_text(raw: str, st: css.ComputedStyle, mut out_text: std.bytes.Bytes, mut runs: Vec<TextRun>) {
+    if raw.is_empty() { return }
+    let start = out_text.len()
+    out_text.push_str(transform_inline_text(raw, st.text_transform, out_text))
+    runs.push(TextRun {
+        start, end: out_text.len(), color: st.color, bold: st.font_weight == .Bold, italic: st.italic,
+        underline: st.underline, monospace: st.monospace, ahem: st.ahem, background: st.background,
+        font_size: st.font_size, font_family: st.font_family.clone(),
+    })
+}
+
+priv struct TrimmedInlineContent { text: str, runs: Vec<TextRun>, links: Vec<InlineLink> }
+
+priv fn shift_inline_runs(move runs: Vec<TextRun>, leading: u64, max_len: u64, fast: bool) -> Vec<TextRun> {
+    if fast { return move runs }
+    let ar: Vec<TextRun> = Vec.with_capacity(runs.len())
+    for r in runs {
+        let (s, e) = (std.num.min(if r.start > leading { r.start - leading } else { 0 }, max_len), std.num.min(if r.end > leading { r.end - leading } else { 0 }, max_len))
+        if s < e { ar.push(TextRun { start: s, end: e, ..r.clone() }) }
+    }
+    ar
+}
+
+priv fn shift_inline_links(move links: Vec<InlineLink>, leading: u64, max_len: u64, fast: bool) -> Vec<InlineLink> {
+    if fast { return move links }
+    let al: Vec<InlineLink> = Vec.with_capacity(links.len())
+    for l in links {
+        let (s, e) = (std.num.min(if l.start > leading { l.start - leading } else { 0 }, max_len), std.num.min(if l.end > leading { l.end - leading } else { 0 }, max_len))
+        if s < e { al.push(InlineLink { start: s, end: e, href: l.href.clone() }) }
+    }
+    al
+}
+
+priv fn trim_inline_text_and_ranges(
+    move text_buf: std.bytes.Bytes, move runs: Vec<TextRun>, move links: Vec<InlineLink>,
+) -> Option<TrimmedInlineContent> {
+    let raw_text = text_buf.to_str() ?? ""
+    let rb: [u8] = raw_text
+    let n = rb.len()
+    if n == 0 { return .None }
+    let leading: u64 = 0
+    while leading < n && is_ws_byte(rb[leading]) { leading += 1 }
+    if leading == n { return .None }
+    let trailing_end = n
+    while trailing_end > leading && is_ws_byte(rb[trailing_end - 1]) { trailing_end -= 1 }
+    let fast_no_trim = leading == 0 && trailing_end == n && rb[0] < 0x80 && rb[n - 1] < 0x80
+    let trimmed = if fast_no_trim { move raw_text } else {
+        let t = raw_text.trim()
+        if t.is_empty() { return .None }
+        move t
+    }
+    let max_len = trimmed.len()
+    let adj_runs = shift_inline_runs(move runs, leading, max_len, fast_no_trim)
+    let adj_links = shift_inline_links(move links, leading, max_len, fast_no_trim)
+    .Some(TrimmedInlineContent { text: move trimmed, runs: move adj_runs, links: move adj_links })
+}
+
+priv fn finalize_inline_block(
+    mut b: BuilderState, dom_id: web_html.NodeId, tag: str, element_id: Option<str>, style: css.ComputedStyle,
+    move list_marker: Option<str>, interactive: bool, block_rtl: bool, move text_buf: std.bytes.Bytes,
+    move runs: Vec<TextRun>, move links: Vec<InlineLink>, move inline_anchors: Vec<str>,
+) -> Option<BlockId> {
+    if block_rtl { reverse_bidi_range(mut text_buf, mut runs, mut links, 0, text_buf.len(), 0, 0) }
+    let .Some(tc) = trim_inline_text_and_ranges(move text_buf, move runs, move links) else { return .None }
+    let next_bid = BlockId { raw: b.blocks.len().to_u32() }
+    for l in tc.links {
+        if !tc.text.is_char_boundary(l.start) || !tc.text.is_char_boundary(l.end) { continue }
+        let lv: view str = tc.text[l.start..l.end]
+        let label = lv.to_owned().trim()
+        if !label.is_empty() { b.links.push(LinkSummary { index: b.links.len() + 1, text: move label, href: l.href.clone(), block: next_bid }) }
+    }
+    let bid = alloc_block(mut b, BlockNode {
+        id: BlockId { raw: 0 }, dom_id, tag: tag.clone(), element_id: element_id.clone(), style: style.clone(), interactive,
+        kind: .Paragraph { text: move tc.text, runs: move tc.runs, links: move tc.links, list_marker: move list_marker },
+    })
+    for aname in inline_anchors {
+        if element_id != .Some(aname.clone()) { b.anchors.push(AnchorEntry { name: aname.clone(), block: bid }) }
+    }
+    .Some(bid)
+}
+
+priv fn flush_inline_core(
+    dom: web_html.Arena, styles: css.Tree, mut b: BuilderState, dom_id: web_html.NodeId, tag: str,
+    element_id: Option<str>, style: css.ComputedStyle, parent_opt: Option<web_html.NodeId>,
+    nodes: Vec<web_html.NodeId>, move list_marker: Option<str>, include_host_pseudo: bool,
+    interactive: bool, use_fast: bool, host_pre_line: bool,
+) -> Option<BlockId> {
+    let text_buf = std.bytes.Bytes.new()
+    let runs: Vec<TextRun> = []
+    let links: Vec<InlineLink> = []
+    let inline_anchors: Vec<str> = []
+    let block_rtl = is_bidi_override(style.unicode_bidi) && style.direction == .Rtl
+    if include_host_pseudo && style.before_content is .Some(bc) { emit_pseudo_text(bc, style, mut text_buf, mut runs) }
+    if parent_opt is .Some(pid) {
+        let cur = dom.nodes[pid.index()].first_child
+        while cur is .Some(nid) {
+            collect_inline(dom, styles, b.base_url, b.viewport_width, use_fast, nid, .None, .None, block_rtl, 0, mut text_buf, mut runs, mut links, mut b.images, mut inline_anchors, host_pre_line)
+            cur = dom.nodes[nid.index()].next_sibling
+        }
+    } else {
+        for nid in nodes {
+            collect_inline(dom, styles, b.base_url, b.viewport_width, use_fast, nid, .None, .None, block_rtl, 0, mut text_buf, mut runs, mut links, mut b.images, mut inline_anchors, host_pre_line)
+        }
+    }
+    if include_host_pseudo && style.after_content is .Some(ac) { emit_pseudo_text(ac, style, mut text_buf, mut runs) }
+    finalize_inline_block(mut b, dom_id, tag, element_id, style, move list_marker, interactive, block_rtl, move text_buf, move runs, move links, move inline_anchors)
+}
+
+priv fn flush_inline_children_of(
+    dom: web_html.Arena, styles: css.Tree, mut b: BuilderState, dom_id: web_html.NodeId, tag: str,
+    element_id: Option<str>, style: css.ComputedStyle, parent_id: web_html.NodeId,
+    move list_marker: Option<str>, include_host_pseudo: bool, interactive: bool,
+) -> Option<BlockId> {
+    flush_inline_core(dom, styles, mut b, dom_id, tag, element_id, style, .Some(parent_id), [], move list_marker, include_host_pseudo, interactive, true, get_layout_extra(b.extras, dom_id).white_space_pre_line)
+}
+
+priv fn flush_inline_single(
+    dom: web_html.Arena, styles: css.Tree, mut b: BuilderState, dom_id: web_html.NodeId, tag: str,
+    element_id: Option<str>, style: css.ComputedStyle, node_id: web_html.NodeId, move list_marker: Option<str>,
+    include_host_pseudo: bool, interactive: bool,
+) -> Option<BlockId> {
+    flush_inline_core(dom, styles, mut b, dom_id, tag, element_id, style, .None, [node_id], move list_marker, include_host_pseudo, interactive, !b.extras.has_any_shadow_or_slot, false)
+}
+
+priv fn flush_inline_for_block(
+    dom: web_html.Arena, styles: css.Tree, mut b: BuilderState, dom_id: web_html.NodeId, tag: str,
+    element_id: Option<str>, style: css.ComputedStyle, nodes: Vec<web_html.NodeId>,
+    move list_marker: Option<str>, include_host_pseudo: bool, interactive: bool,
+) -> Option<BlockId> {
+    flush_inline_core(dom, styles, mut b, dom_id, tag, element_id, style, .None, nodes, move list_marker, include_host_pseudo, interactive, !b.extras.has_any_shadow_or_slot, get_layout_extra(b.extras, dom_id).white_space_pre_line)
+}
+
+priv fn push_collapsed_inline_segment(raw: str, trim_leading: bool, mut out: std.bytes.Bytes, pre_line: bool = false) -> bool {
+    let rb: [u8] = raw
+    let n = rb.len()
+    if n == 0 { return false }
+    let (start_len, prev_ws, i) = (out.len(), trim_leading, 0u64)
+    while i < n {
+        if pre_line && (rb[i] == '\n' || rb[i] == '\r') {
+            if rb[i] == '\r' && i + 1 < n && rb[i + 1] == '\n' { i += 1 }
+            if out.len() > start_len && out.view_of()[out.len() - 1] == ' ' {
+                let kept_len = out.len() - 1
+                let trimmed_buf = std.bytes.Bytes.with_capacity(kept_len)
+                trimmed_buf.push_bytes(out.view_of()[0..kept_len])
+                out = move trimmed_buf
+            }
+            out.push_byte('\n'); prev_ws = true; i += 1
+        } else if is_ws_byte(rb[i]) {
+            if !prev_ws { out.push_byte(' '); prev_ws = true }
+            i += 1
+        } else {
+            let run_start = i
+            while i < n && !is_ws_byte(rb[i]) { i += 1 }
+            out.push_bytes(rb[run_start..i]); prev_ws = false
+        }
+    }
+    out.len() > start_len
+}
+
+priv fn collect_inline_text_node(
+    dom: web_html.Arena, id: web_html.NodeId, raw: str, st: css.ComputedStyle, active_href: Option<str>,
+    active_bg: Option<css.Rgba>, pre_line: bool, mut out_text: std.bytes.Bytes, mut runs: Vec<TextRun>,
+    mut links: Vec<InlineLink>,
+) {
+    let ends_sp = out_text.is_empty() || out_text.view_of()[out_text.len() - 1] == ' ' || out_text.view_of()[out_text.len() - 1] == '\n'
+    let start = out_text.len()
+    if st.text_transform == .None {
+        if !push_collapsed_inline_segment(raw, ends_sp, mut out_text, pre_line) { return }
+    } else {
+        let seg = collapse_inline_segment(raw, ends_sp)
+        if seg.is_empty() { return }
+        out_text.push_str(transform_inline_text(seg, st.text_transform, out_text))
+    }
+    let end = out_text.len()
+    runs.push(TextRun {
+        start, end, color: st.color, bold: st.font_weight == .Bold, italic: st.italic, underline: st.underline,
+        monospace: st.monospace, ahem: st.ahem, background: if active_bg.is_some() { active_bg } else { st.background },
+        font_size: st.font_size, font_family: st.font_family.clone(), dom_id: dom.nodes[id.index()].parent,
+    })
+    if !st.visibility_hidden && active_href is .Some(href) { links.push(InlineLink { start, end, href: href.clone() }) }
+}
+
+priv fn collect_inline_img_element(
+    base_url: std.url.Url, el: web_html.ElementData, st: css.ComputedStyle, viewport_width: f32,
+    active_href: Option<str>, mut out_text: std.bytes.Bytes, mut runs: Vec<TextRun>, mut links: Vec<InlineLink>,
+    mut images: Vec<ImageMeta>,
+) {
+    if build_image_meta(base_url, el, st, viewport_width) is .Some(meta) { images.push(move meta) }
+    let .Some(raw_alt) = el.attr("alt") else { return }
+    let alt = raw_alt.trim()
+    if alt.is_empty() { return }
+    let start = out_text.len()
+    out_text.push_str("[image: $alt]")
+    let end = out_text.len()
+    runs.push(TextRun {
+        start, end, color: st.color, bold: false, italic: true, underline: false, monospace: false,
+        background: .None, font_size: st.font_size, font_family: st.font_family.clone(),
+    })
+    if !st.visibility_hidden && active_href is .Some(href) { links.push(InlineLink { start, end, href: href.clone() }) }
+}
+
+priv fn collect_inline_element_node(
+    dom: web_html.Arena, styles: css.Tree, base_url: std.url.Url, viewport_width: f32, use_fast: bool,
+    id: web_html.NodeId, el: web_html.ElementData, st: css.ComputedStyle, active_href: Option<str>,
+    active_bg: Option<css.Rgba>, parent_rtl: bool, depth: u32, mut out_text: std.bytes.Bytes,
+    mut runs: Vec<TextRun>, mut links: Vec<InlineLink>, mut images: Vec<ImageMeta>,
+    mut inline_anchors: Vec<str>, pre_line: bool,
+) {
+    if !st.display_contents && (st.position == .Absolute || st.position == .Fixed) { return }
+    let pad_h = if st.display_contents { 0.0 } else { f32_max(st.padding.left, 0.0) + f32_max(st.padding.right, 0.0) }
+    if st.display == .Inline && pad_h > 0.0 && is_inline_only_oof(dom, styles, id) {
+        let pos_p = out_text.len()
+        runs.push(TextRun {
+            start: pos_p, end: pos_p, color: st.color, bold: false, italic: false, underline: false, monospace: false,
+            ahem: st.ahem, background: .None, font_size: st.font_size, font_family: st.font_family.clone(), extra_w: pad_h,
+        })
+        return
+    }
+    if el.id() is .Some(el_id) { if !el_id.is_empty() { inline_anchors.push(move el_id) } }
+    else if el.tag == "a" && el.attr("name") is .Some(aname) && !aname.is_empty() { inline_anchors.push(move aname) }
+    if el.tag == "br" { out_text.push_byte('\n'); return }
+    if el.tag == "img" {
+        collect_inline_img_element(base_url, el, st, viewport_width, active_href, mut out_text, mut runs, mut links, mut images)
+        return
+    }
+    let next_href: Option<str> = if el.tag == "a" && el.attr("href") is .Some(rh) {
+        match (try base_url.resolve(rh)).ok() { .Some(u) => .Some(u.href()), .None => active_href.clone() }
+    } else { active_href.clone() }
+    let next_bg: Option<css.Rgba> = if st.display_contents { active_bg } else { match st.background { .Some(bg) if bg.a > 0 => .Some(bg), _ => active_bg } }
+    let child_rtl = next_rtl_override(st, parent_rtl)
+    let (bidi_text_start, bidi_runs_start, bidi_links_start) = (out_text.len(), runs.len(), links.len())
+    if st.before_content is .Some(bc) { emit_pseudo_text(bc, st, mut out_text, mut runs) }
+    if use_fast {
+        let cur = dom.nodes[id.index()].first_child
+        while cur is .Some(child) {
+            collect_inline(dom, styles, base_url, viewport_width, true, child, next_href, next_bg, child_rtl, depth + 1, mut out_text, mut runs, mut links, mut images, mut inline_anchors, pre_line)
+            cur = dom.nodes[child.index()].next_sibling
+        }
+    } else {
+        for child in flattened_children_ids(dom, styles, id) {
+            collect_inline(dom, styles, base_url, viewport_width, false, child, next_href, next_bg, child_rtl, depth + 1, mut out_text, mut runs, mut links, mut images, mut inline_anchors, pre_line)
+        }
+    }
+    if st.after_content is .Some(ac) { emit_pseudo_text(ac, st, mut out_text, mut runs) }
+    if child_rtl != parent_rtl { reverse_bidi_range(mut out_text, mut runs, mut links, bidi_text_start, out_text.len(), bidi_runs_start, bidi_links_start) }
+}
+
+priv fn collect_inline(
+    dom: web_html.Arena, styles: css.Tree, base_url: std.url.Url, viewport_width: f32, use_fast: bool,
+    id: web_html.NodeId, active_href: Option<str>, active_bg: Option<css.Rgba>, parent_rtl: bool, depth: u32,
+    mut out_text: std.bytes.Bytes, mut runs: Vec<TextRun>, mut links: Vec<InlineLink>,
+    mut images: Vec<ImageMeta>, mut inline_anchors: Vec<str>, pre_line: bool = false,
+) {
+    if depth >= 128 || is_hidden_node(dom, styles, id) { return }
+    let st = styles.styles[id.index()]
+    match dom.nodes[id.index()].kind {
+        .Text(raw) => collect_inline_text_node(dom, id, raw, st, active_href, active_bg, pre_line, mut out_text, mut runs, mut links)
+        .Element(el) => collect_inline_element_node(dom, styles, base_url, viewport_width, use_fast, id, el, st, active_href, active_bg, parent_rtl, depth, mut out_text, mut runs, mut links, mut images, mut inline_anchors, pre_line)
+        .Document | .Comment(_) => {}
+    }
+}
+
+priv fn is_ws_byte(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+priv fn collapse_inline_segment(raw: str, trim_leading: bool) -> str {
+    if raw.is_empty() { return "" }
+    let (had_leading, had_trailing) = (is_ws_byte(raw.byte(0)), is_ws_byte(raw.byte(raw.len() - 1)))
+    let collapsed = web_html.collapse_ws(raw)
+    if collapsed.is_empty() { return if !trim_leading && (had_leading || had_trailing) { " " } else { "" } }
+    let out = std.bytes.Bytes.with_capacity(collapsed.len() + 2)
+    if had_leading && !trim_leading { out.push_byte(' ') }
+    out.push_str(collapsed)
+    if had_trailing { out.push_byte(' ') }
+    out.to_str() ?? collapsed
+}
+
+priv struct ParagraphLayout { lines: Vec<LineBox>, link_boxes: Vec<LinkHitBox>, inline_bg_boxes: Vec<InlineBgBox>, height: f32 }
+
+priv fn resolved_line_height(font_size: f32, line_height_mult: f32, metrics: FontMetricsSpec, author_lh: bool = false) -> f32 {
+    if author_lh { return f32_max(font_size * line_height_mult, 0.0) }
+    let metric_mult = f32_max(metrics.ascent_ratio + metrics.descent_ratio + metrics.leading_ratio, 0.0)
+    if line_height_mult > 0.0 {
+        return font_size * (if metric_mult > 1.16 { f32_max(line_height_mult, metric_mult) } else { line_height_mult })
+    }
+    font_size * metric_mult
+}
+
+priv fn is_bold_tag(tag: str) -> bool {
+    tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6" || tag == "th"
+}
+
+priv fn is_wide_cjk_cp(cp: u32) -> bool {
+    (cp >= 0x1100 && cp <= 0x11FF) || (cp >= 0x2E80 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7AF)
+        || (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFE10 && cp <= 0xFE6F)
+        || (cp >= 0xFF00 && cp <= 0xFF60) || (cp >= 0x1F300 && cp <= 0x1FAFF)
+}
+
+/// Calibrated advance/em ratios for ASCII 32..=126 (Inter/AdwaitaSans-Regular & LiberationSans-Bold).
+priv const SANS_ASCII_EM: [f32; 95] = [
+    0.2812, 0.2876, 0.4658, 0.6333, 0.6416, 0.9819, 0.6440, 0.2998, 0.3647, 0.3647,
+    0.5010, 0.6616, 0.2881, 0.4600, 0.2881, 0.3604, 0.6309, 0.4067, 0.6099, 0.6177,
+    0.6460, 0.5933, 0.6201, 0.5659, 0.6187, 0.6201, 0.2881, 0.3018, 0.6616, 0.6616,
+    0.6616, 0.5112, 0.9658, 0.6899, 0.6543, 0.7305, 0.7217, 0.6011, 0.5903, 0.7461,
+    0.7432, 0.2686, 0.5708, 0.6719, 0.5654, 0.9033, 0.7534, 0.7646, 0.6387, 0.7646,
+    0.6436, 0.6416, 0.6455, 0.7441, 0.6899, 0.9854, 0.6821, 0.6787, 0.6289, 0.3647,
+    0.3604, 0.3647, 0.4712, 0.4561, 0.3228, 0.5615, 0.6123, 0.5713, 0.6123, 0.5830,
+    0.3701, 0.6133, 0.5913, 0.2422, 0.2422, 0.5488, 0.2754, 0.8760, 0.5908, 0.5996,
+    0.6123, 0.6123, 0.3765, 0.5278, 0.3271, 0.5913, 0.5620, 0.8184, 0.5459, 0.5620,
+    0.5522, 0.4263, 0.3325, 0.4263, 0.6616
+]
+priv const BOLD_ASCII_EM: [f32; 95] = [
+    0.2778, 0.3330, 0.4741, 0.5562, 0.5562, 0.8892, 0.7222, 0.2378, 0.3330, 0.3330,
+    0.3892, 0.5840, 0.2778, 0.3330, 0.2778, 0.2778, 0.5562, 0.5562, 0.5562, 0.5562,
+    0.5562, 0.5562, 0.5562, 0.5562, 0.5562, 0.5562, 0.3330, 0.3330, 0.5840, 0.5840,
+    0.5840, 0.6108, 0.9751, 0.7222, 0.7222, 0.7222, 0.7222, 0.6670, 0.6108, 0.7778,
+    0.7222, 0.2778, 0.5562, 0.7222, 0.6108, 0.8330, 0.7222, 0.7778, 0.6670, 0.7778,
+    0.7222, 0.6670, 0.6108, 0.7222, 0.6670, 0.9438, 0.6670, 0.6670, 0.6108, 0.3330,
+    0.2778, 0.3330, 0.5840, 0.5562, 0.3330, 0.5562, 0.6108, 0.5562, 0.6108, 0.5562,
+    0.3330, 0.6108, 0.6108, 0.2778, 0.2778, 0.5562, 0.2778, 0.8892, 0.6108, 0.6108,
+    0.6108, 0.6108, 0.3892, 0.5562, 0.3330, 0.6108, 0.5562, 0.7778, 0.5562, 0.5562,
+    0.5000, 0.3892, 0.2798, 0.3892, 0.5840
+]
+
+priv fn unicode_em(cp: u32, bold: bool) -> f32 {
+    if cp == 0x00A0 { return if bold { 0.2778 } else { 0.2812 } }
+    if cp == 0x00B7 { return 0.2881 }
+    if cp == 0x2018 || cp == 0x2019 { return 0.2607 }
+    if cp == 0x201C || cp == 0x201D { return 0.4404 }
+    if cp == 0x2013 { return 0.5000 }
+    if cp == 0x2014 { return 1.0000 }
+    if cp == 0x2022 { return 0.5625 }
+    if cp == 0x2026 { return 0.8643 }
+    if cp >= 0x2190 && cp <= 0x21FF { return 0.9541 }
+    if cp >= 0x00C0 && cp <= 0x024F { return if bold { 0.5900 } else { 0.5830 } }
+    if is_wide_cjk_cp(cp) { return 1.0000 }
+    if bold { 0.6000 } else { 0.5800 }
+}
+
+@inline
+priv fn prop_ascii_em(cp: u32, bold: bool) -> f32 {
+    let idx = if cp >= 32 && cp <= 126 { cp - 32 } else if cp == 9 { 0 } else { return if bold { 0.6000 } else { 0.5800 } }
+    if bold { BOLD_ASCII_EM[idx.to_u64()] } else { SANS_ASCII_EM[idx.to_u64()] }
+}
+
+priv fn measure_ahem_range_width(text: str, bytes: [u8], start: u64, limit: u64, fs: f32) -> f32 {
+    let (ahem_adv, pos, total) = (f32_max(fs, 1.0), start, 0.0f32)
+    while pos < limit {
+        if bytes[pos] < 128 { total += ahem_adv; pos += 1 }
+        else {
+            if !text.is_char_boundary(pos) { break }
+            let dec = std.text.decode_char(text, pos)
+            if dec.len == 0 { break }
+            total += ahem_adv; pos += dec.len
+        }
+    }
+    total
+}
+
+priv fn measure_mono_range_width(text: str, bytes: [u8], start: u64, limit: u64, fs: f32, metrics: FontMetricsSpec) -> f32 {
+    let mono_r = if metrics.mono_width_ratio > 0.0 { metrics.mono_width_ratio } else { 0.60 }
+    let (ascii_adv, wide_adv, pos, total) = (f32_max(fs * mono_r, 1.0), f32_max(fs * mono_r * 1.82, 1.0), start, 0.0f32)
+    while pos < limit {
+        if bytes[pos] < 128 { total += ascii_adv; pos += 1 }
+        else {
+            if !text.is_char_boundary(pos) { break }
+            let dec = std.text.decode_char(text, pos)
+            if dec.len == 0 { break }
+            total += if is_wide_cjk_cp(dec.c) { wide_adv } else { ascii_adv }; pos += dec.len
+        }
+    }
+    total
+}
+
+priv fn measure_prop_range_width(text: str, bytes: [u8], start: u64, limit: u64, fs: f32, bold: bool, metrics: FontMetricsSpec) -> f32 {
+    let scale = (if metrics.char_width_ratio > 0.0 { metrics.char_width_ratio } else { 0.52 }) / 0.576
+    let (pos, total) = (start, 0.0f32)
+    while pos < limit {
+        let b = bytes[pos]
+        if b < 128 { total += f32_max(fs * prop_ascii_em(b.to_u32(), bold) * scale, 1.0); pos += 1 }
+        else {
+            if !text.is_char_boundary(pos) { break }
+            let dec = std.text.decode_char(text, pos)
+            if dec.len == 0 { break }
+            total += f32_max(fs * unicode_em(dec.c, bold) * scale, 1.0); pos += dec.len
+        }
+    }
+    total
+}
+
+/// Zero-allocation calibrated glyph-accurate text width measurement for byte range (heuristic fallback).
+pub fn measure_text_range_width_fallback(text: str, start: u64, end: u64, style: TextMeasureStyle, metrics: FontMetricsSpec) -> f32 {
+    let bytes: [u8] = text
+    let limit = std.num.min(end, bytes.len())
+    if start >= limit || style.font_size <= 0.0 { return 0.0 }
+    if style.ahem { return measure_ahem_range_width(text, bytes, start, limit, style.font_size) }
+    if style.monospace { return measure_mono_range_width(text, bytes, start, limit, style.font_size, metrics) }
+    measure_prop_range_width(text, bytes, start, limit, style.font_size, style.bold, metrics)
+}
+
+/// Backwards-compatible heuristic range measurement (used by paint and unit tests).
+pub fn measure_text_range_width(text: str, start: u64, end: u64, style: TextMeasureStyle, metrics: FontMetricsSpec) -> f32 {
+    measure_text_range_width_fallback(text, start, end, style, metrics)
+}
+
+/// Exact range measurement through the host TextMeasurer when faces are loaded.
+pub fn measure_text_range_width_with(
+    mut measurer: TextMeasurer, text: str, start: u64, end: u64, style: TextMeasureStyle, metrics: FontMetricsSpec,
+) -> f32 {
+    if measurer.enabled && !style.ahem { return measurer.measure_range(text, start, end, style) }
+    measure_text_range_width_fallback(text, start, end, style, metrics)
+}
+
+/// Zero-allocation calibrated proportional/monospace text width measurement shared by pkg/layout and pkg/paint.
+pub fn measure_text_width(text: str, style: TextMeasureStyle, metrics: FontMetricsSpec) -> f32 {
+    measure_text_range_width(text, 0, text.len(), style, metrics)
+}
+
+/// Exact text width through the host TextMeasurer (fallback when empty/Ahem).
+pub fn measure_text_width_with(mut measurer: TextMeasurer, text: str, style: TextMeasureStyle, metrics: FontMetricsSpec) -> f32 {
+    measure_text_range_width_with(mut measurer, text, 0, text.len(), style, metrics)
+}
+
+priv fn merge_run_measure_style(r: TextRun, base: TextMeasureStyle) -> TextMeasureStyle {
+    TextMeasureStyle {
+        font_size: if r.font_size > 0.0 { r.font_size } else { base.font_size },
+        bold: base.bold || r.bold, italic: base.italic || r.italic, monospace: base.monospace || r.monospace,
+        ahem: base.ahem || r.ahem, font_family: if r.font_family.is_empty() { base.font_family.clone() } else { r.font_family.clone() },
+    }
+}
+
+priv fn runs_share_base_style(runs: Vec<TextRun>, base: TextMeasureStyle) -> bool {
+    for r in runs {
+        if (r.start == r.end && r.extra_w > 0.0) || (r.font_size > 0.0 && r.font_size != base.font_size)
+            || (r.bold && !base.bold) || (r.italic && !base.italic) || (r.monospace && !base.monospace)
+            || (r.ahem && !base.ahem) || (!r.font_family.is_empty() && r.font_family != base.font_family) { return false }
+    }
+    true
+}
+
+/// Measure byte range [start..end] across inline runs using heuristic metrics.
+pub fn measure_runs_range_width(text: str, runs: Vec<TextRun>, start: u64, end: u64, base: TextMeasureStyle, metrics: FontMetricsSpec) -> f32 {
+    let m = TextMeasurer.new()
+    measure_runs_range_width_with(mut m, text, runs, start, end, base, metrics)
+}
+
+/// Measure byte range across inline runs using exact host TextMeasurer when available.
+pub fn measure_runs_range_width_with(
+    mut measurer: TextMeasurer, text: str, runs: Vec<TextRun>, start: u64, end: u64, base: TextMeasureStyle, metrics: FontMetricsSpec,
+) -> f32 {
+    let limit = std.num.min(end, text.len())
+    if start >= limit { return 0.0 }
+    if runs.is_empty() || runs_share_base_style(runs, base) {
+        return measure_text_range_width_with(mut measurer, text, start, limit, base, metrics)
+    }
+    let (total, cursor) = (0.0f32, start)
+    for r in runs {
+        if r.start == r.end && r.extra_w > 0.0 { if r.start >= start && r.start <= limit { total += r.extra_w }; continue }
+        if r.end <= cursor { continue }
+        if r.start >= limit { break }
+        if r.start > cursor {
+            let gap_end = std.num.min(r.start, limit)
+            total += measure_text_range_width_with(mut measurer, text, cursor, gap_end, base, metrics)
+            cursor = gap_end
+        }
+        let seg_end = std.num.min(r.end, limit)
+        if seg_end > cursor {
+            total += measure_text_range_width_with(mut measurer, text, cursor, seg_end, merge_run_measure_style(r, base), metrics)
+            cursor = seg_end
+        }
+        if cursor >= limit { break }
+    }
+    if cursor < limit { total += measure_text_range_width_with(mut measurer, text, cursor, limit, base, metrics) }
+    total
+}
+
+priv struct InlineWrapCtx {
+    max_width: f32, line_h: f32, marker_prefix_w: f32, base_scale: f32, mono_r: f32,
+    has_runs: bool, content_x: f32, text_align: css.TextAlign, base_style: TextMeasureStyle, metrics: FontMetricsSpec,
+}
+
+priv fn resolve_run_style_at_pos(runs: Vec<TextRun>, has_runs: bool, pos: u64, mut run_idx: u64, base: TextMeasureStyle) -> TextMeasureStyle {
+    if !has_runs { return base.clone() }
+    while run_idx < runs.len() && runs[run_idx].end <= pos { run_idx += 1 }
+    if run_idx < runs.len() && runs[run_idx].start <= pos && pos < runs[run_idx].end { merge_run_measure_style(runs[run_idx], base) }
+    else { base.clone() }
+}
+
+priv fn measure_glyph_fallback(cp: u32, is_ascii: bool, eff: TextMeasureStyle, base_scale: f32, mono_r: f32) -> f32 {
+    if eff.font_size <= 0.0 { return 0.0 }
+    if eff.ahem { return f32_max(eff.font_size, 1.0) }
+    if eff.monospace { return f32_max(eff.font_size * mono_r * (if !is_ascii && is_wide_cjk_cp(cp) { 1.82 } else { 1.0 }), 1.0) }
+    f32_max(eff.font_size * (if is_ascii { prop_ascii_em(cp, eff.bold) } else { unicode_em(cp, eff.bold) }) * base_scale, 1.0)
+}
+
+priv fn decode_paragraph_glyph(
+    mut measurer: TextMeasurer, text: str, text_bytes: [u8], pos: u64, eff: TextMeasureStyle, base_scale: f32, mono_r: f32,
+) -> (u64, bool, f32, bool) {
+    let b = text_bytes[pos]
+    if b < 128 {
+        let cp = b.to_u32()
+        let cw = if measurer.enabled && !eff.ahem { measurer.measure_range(text, pos, pos + 1, eff) }
+        else { measure_glyph_fallback(cp, true, eff, base_scale, mono_r) }
+        return (pos + 1, cp == 32 || cp == 9, cw, true)
+    }
+    if !text.is_char_boundary(pos) { return (pos, false, 0.0, false) }
+    let dec = std.text.decode_char(text, pos)
+    if dec.len == 0 { return (pos, false, 0.0, false) }
+    let cw = if measurer.enabled && !eff.ahem { measurer.measure_range(text, pos, pos + dec.len, eff) }
+    else { measure_glyph_fallback(dec.c, false, eff, base_scale, mono_r) }
+    (pos + dec.len, false, cw, true)
+}
+
+priv fn wrap_one_paragraph_line(
+    text: str, text_bytes: [u8], runs: Vec<TextRun>, seg_end: u64, ctx: InlineWrapCtx,
+    mut measurer: TextMeasurer, mut lines: Vec<LineBox>, mut cur_y: f32, mut cursor: u64, mut emitted_any: bool,
+) {
+    let lead_w = if lines.is_empty() { ctx.marker_prefix_w } else { 0.0 }
+    let (line_start, pos, line_w) = (cursor, cursor, lead_w)
+    let (last_break_end, last_break_next, has_break, prev_was_space, run_idx) = (line_start, line_start, false, false, 0u64)
+    if ctx.has_runs { while run_idx < runs.len() && runs[run_idx].end <= pos { run_idx += 1 } }
+    while pos < seg_end {
+        let eff = resolve_run_style_at_pos(runs, ctx.has_runs, pos, mut run_idx, ctx.base_style)
+        let (next_pos, is_space, cw, ok) = decode_paragraph_glyph(mut measurer, text, text_bytes, pos, eff, ctx.base_scale, ctx.mono_r)
+        if !ok { break }
+        if is_space {
+            if pos > line_start && !prev_was_space { last_break_end = pos; has_break = true }
+            line_w += cw; pos = next_pos
+            if has_break { last_break_next = pos }
+            prev_was_space = true; continue
+        }
+        if line_w + cw > ctx.max_width && pos > line_start {
+            let emit_end = if has_break { last_break_end } else { pos }
+            let emit_w = lead_w + measure_runs_range_width_with(mut measurer, text, runs, line_start, emit_end, ctx.base_style, ctx.metrics)
+            lines.push(LineBox { y: cur_y, height: ctx.line_h, width: emit_w, start: line_start, end: emit_end })
+            cur_y += ctx.line_h; cursor = if has_break { last_break_next } else { pos }; emitted_any = true
+            return
+        }
+        line_w += cw; pos = next_pos; prev_was_space = false
+    }
+    let final_end = pos
+    while final_end > line_start && (text_bytes[final_end - 1] == ' ' || text_bytes[final_end - 1] == '\t') { final_end -= 1 }
+    if final_end > line_start || !emitted_any {
+        let final_w = if final_end > line_start { lead_w + measure_runs_range_width_with(mut measurer, text, runs, line_start, final_end, ctx.base_style, ctx.metrics) } else { lead_w }
+        lines.push(LineBox { y: cur_y, height: ctx.line_h, width: final_w, start: line_start, end: final_end })
+        cur_y += ctx.line_h; emitted_any = true
+    }
+    cursor = seg_end
+}
+
+priv fn compute_line_range_rect(
+    text: str, runs: Vec<TextRun>, line: LineBox, li: u64, range_start: u64, range_end: u64,
+    ctx: InlineWrapCtx, mut measurer: TextMeasurer,
+) -> Option<Rect> {
+    let ov_start = std.num.max(line.start, range_start)
+    let ov_end = std.num.min(line.end, range_end)
+    if ov_start >= ov_end || !text.is_char_boundary(ov_start) || !text.is_char_boundary(ov_end) { return .None }
+    let line_x = match ctx.text_align {
+        .Left => ctx.content_x
+        .Center => ctx.content_x + f32_max((ctx.max_width - line.width) * 0.5, 0.0)
+        .Right => ctx.content_x + f32_max(ctx.max_width - line.width, 0.0)
+    }
+    let lead_w = if li == 0 { ctx.marker_prefix_w } else { 0.0 }
+    let prefix_w = lead_w + measure_runs_range_width_with(mut measurer, text, runs, line.start, ov_start, ctx.base_style, ctx.metrics)
+    let seg_w = measure_runs_range_width_with(mut measurer, text, runs, ov_start, ov_end, ctx.base_style, ctx.metrics)
+    if seg_w <= 0.0 { return .None }
+    .Some(Rect { x: line_x + prefix_w, y: line.y, width: seg_w, height: line.height })
+}
+
+priv fn wrap_paragraph_segment(
+    text: str, text_bytes: [u8], runs: Vec<TextRun>, seg_start: u64, seg_end: u64,
+    ctx: InlineWrapCtx, mut measurer: TextMeasurer, mut lines: Vec<LineBox>, mut cur_y: f32,
+) {
+    if seg_start == seg_end {
+        lines.push(LineBox { y: cur_y, height: ctx.line_h, width: if lines.is_empty() { ctx.marker_prefix_w } else { 0.0 }, start: seg_start, end: seg_end })
+        cur_y += ctx.line_h; return
+    }
+    let (cursor, emitted_any) = (seg_start, false)
+    while cursor < seg_end {
+        while cursor < seg_end && (text_bytes[cursor] == ' ' || text_bytes[cursor] == '\t') { cursor += 1 }
+        if cursor >= seg_end {
+            if !emitted_any {
+                lines.push(LineBox { y: cur_y, height: ctx.line_h, width: if lines.is_empty() { ctx.marker_prefix_w } else { 0.0 }, start: seg_start, end: seg_start })
+                cur_y += ctx.line_h
+            }
+            break
+        }
+        wrap_one_paragraph_line(text, text_bytes, runs, seg_end, ctx, mut measurer, mut lines, mut cur_y, mut cursor, mut emitted_any)
+    }
+}
+
+priv fn build_paragraph_boxes(
+    text: str, runs: Vec<TextRun>, links: Vec<InlineLink>, lines: Vec<LineBox>, ctx: InlineWrapCtx, mut measurer: TextMeasurer,
+) -> (Vec<LinkHitBox>, Vec<InlineBgBox>) {
+    let link_boxes: Vec<LinkHitBox> = []
+    for link in links {
+        for li in 0..lines.len() {
+            if compute_line_range_rect(text, runs, lines[li], li, link.start, link.end, ctx, mut measurer) is .Some(rect) {
+                link_boxes.push(LinkHitBox { href: link.href.clone(), rect })
+            }
+        }
+    }
+    let inline_bg_boxes: Vec<InlineBgBox> = []
+    for run in runs {
+        let .Some(bg) = run.background else { continue }
+        if bg.a == 0 { continue }
+        for li in 0..lines.len() {
+            if compute_line_range_rect(text, runs, lines[li], li, run.start, run.end, ctx, mut measurer) is .Some(rect) {
+                inline_bg_boxes.push(InlineBgBox { rect, color: bg })
+            }
+        }
+    }
+    (move link_boxes, move inline_bg_boxes)
+}
+
+priv fn layout_paragraph_lines(
+    text: str, runs: Vec<TextRun>, links: Vec<InlineLink>, list_marker: Option<str>, content_x: f32,
+    content_y: f32, max_width: f32, font_size: f32, line_height_mult: f32, base_bold: bool, base_italic: bool,
+    monospace: bool, ahem: bool, font_family: str, text_align: css.TextAlign, metrics: FontMetricsSpec,
+    mut measurer: TextMeasurer, author_lh: bool = false,
+) -> ParagraphLayout {
+    let line_h = resolved_line_height(font_size, line_height_mult, metrics, author_lh)
+    let lines: Vec<LineBox> = []
+    let cur_y = content_y
+    let text_bytes: [u8] = text
+    let n = text_bytes.len()
+    let base_style = TextMeasureStyle { font_size, bold: base_bold, italic: base_italic, monospace, ahem, font_family: font_family.clone() }
+    let marker_prefix_w: f32 = match list_marker {
+        .Some(marker) if !marker.is_empty() => measure_text_width_with(mut measurer, "$marker ", base_style, metrics)
+        _ => 0.0
+    }
+    if n == 0 {
+        lines.push(LineBox { y: cur_y, height: line_h, width: marker_prefix_w, start: 0, end: 0 })
+        return ParagraphLayout { lines: move lines, link_boxes: [], inline_bg_boxes: [], height: line_h }
+    }
+    let ctx = InlineWrapCtx {
+        max_width, line_h, marker_prefix_w,
+        base_scale: (if metrics.char_width_ratio > 0.0 { metrics.char_width_ratio } else { 0.52 }) / 0.576,
+        mono_r: if metrics.mono_width_ratio > 0.0 { metrics.mono_width_ratio } else { 0.60 },
+        has_runs: !runs.is_empty(), content_x, text_align, base_style, metrics,
+    }
+    let seg_start: u64 = 0
+    while seg_start <= n {
+        let seg_end = seg_start
+        while seg_end < n && text_bytes[seg_end] != '\n' { seg_end += 1 }
+        wrap_paragraph_segment(text, text_bytes, runs, seg_start, seg_end, ctx, mut measurer, mut lines, mut cur_y)
+        if seg_end >= n { break }
+        seg_start = seg_end + 1
+    }
+    if lines.is_empty() {
+        lines.push(LineBox { y: content_y, height: line_h, width: marker_prefix_w, start: 0, end: 0 })
+    } else {
+        let (cy64, lh64) = (content_y.to_f64(), line_h.to_f64())
+        for li in 0..lines.len() { lines[li].y = (cy64 + li.to_f64() * lh64).to_f32() }
+    }
+    let (link_boxes, inline_bg_boxes) = build_paragraph_boxes(text, runs, links, lines, ctx, mut measurer)
+    ParagraphLayout { height: lines.len().to_f32() * line_h, lines: move lines, link_boxes: move link_boxes, inline_bg_boxes: move inline_bg_boxes }
+}

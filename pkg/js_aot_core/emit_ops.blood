@@ -1,0 +1,724 @@
+namespace js_aot_core
+
+// ============================================================================
+// Emission Context & Code Generation Helpers
+// ============================================================================
+
+@derive(Copy)
+priv enum EmitTarget { CdylibEntry, AotStatic, SelfI32Kernel, SelfTaggedKernel }
+
+@derive(Copy)
+priv struct ModuleFnSig {
+    i32_fast: bool, uses_slots_read: bool, uses_slots_write: bool
+    uses_f64_read: bool, uses_f64_write: bool, uses_bytes_read: bool, uses_regs_write: bool
+}
+
+priv struct EmitCtx {
+    spec: FnSpec, cfg: CfgInfo, usage: UsageInfo, target: EmitTarget
+    tmp_id: u32, structured_loops: u32, struct_steps: u32 = 0u32
+    live_lane: Map<u32, u8>, self_fn_name: str = "js_self", module_sigs: Vec<ModuleFnSig> = []
+    immut_known_i32: Set<u32> = Set.new(), immut_known_obj: Set<u32> = Set.new()
+    hoisted_obj_base: Map<u32, (str, u64)> = Map.new()
+}
+
+priv fn next_tid(mut ctx: EmitCtx) -> u32 { let t = ctx.tmp_id; ctx.tmp_id += 1u32; t }
+priv fn push_indent(mut out: std.bytes.Bytes, depth: u32) { for _ in 0u32..depth { out.push_str("    ") } }
+priv fn emit_line(mut out: std.bytes.Bytes, depth: u32, line: str) { push_indent(mut out, depth); out.push_str(line); out.push_byte(10u8) }
+priv fn emit_lines(mut out: std.bytes.Bytes, depth: u32, lines: [str]) { for l in lines { emit_line(mut out, depth, l) } }
+
+priv fn emit_deopt_if(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, cond: str, deopt_pc: u32) {
+    emit_line(mut out, depth, "if $cond {"); emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc); emit_line(mut out, depth, "}")
+}
+
+priv fn format_u64_hex(v: u64) -> str {
+    let hex_chars: [u8] = "0123456789ABCDEF"
+    let buf = std.bytes.Bytes.with_capacity(20u64)
+    buf.push_str("0x")
+    let shift = 60u64
+    loop {
+        buf.push_byte(hex_chars[(v >> shift) & 0xFu64])
+        if shift == 0u64 { break }
+        shift -= 4u64
+    }
+    buf.push_str("u64"); buf.into_str_lossy()
+}
+
+priv fn emit_deopt_reg_spills(ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, pc: u32, bounds_check: bool) {
+    for dm in ctx.spec.deopt_maps {
+        if dm.pc == pc {
+            for sp in dm.spills {
+                let assign = match sp.kind { .Tagged => "regs[${sp.dst_reg}] = r${sp.src_reg}", .Int32 => "regs[${sp.dst_reg}] = box_i32(i${sp.src_reg})", .Float64 => "regs[${sp.dst_reg}] = box_f64(f${sp.src_reg})" }
+                let mark = "mark_t2_written(mut reg_written_mask, ${sp.dst_reg}u64)"
+                if bounds_check {
+                    emit_line(mut out, depth, "if ${sp.dst_reg}u64 < regs.len { $assign; $mark }")
+                } else {
+                    emit_line(mut out, depth, assign)
+                    emit_line(mut out, depth, mark)
+                }
+            }
+            return
+        }
+    }
+    for k in 0u32..ctx.spec.reg_count {
+        if ctx.live_lane.get_cloned(k) is .Some(lane) {
+            let assign = if lane == 1u8 { "regs[$k] = r$k" } else if lane == 2u8 { "regs[$k] = box_i32(i$k)" } else if lane == 3u8 { "regs[$k] = box_f64(f$k)" } else { "" }
+            if !assign.is_empty() {
+                let mark = "mark_t2_written(mut reg_written_mask, ${k}u64)"
+                if bounds_check {
+                    emit_line(mut out, depth, "if ${k}u64 < regs.len { $assign; $mark }")
+                } else {
+                    emit_line(mut out, depth, assign)
+                    emit_line(mut out, depth, mark)
+                }
+            }
+        }
+    }
+}
+
+priv fn emit_deopt_return(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, pc: u32) {
+    let code = encode_deopt_pc(pc)
+    match ctx.target {
+        .CdylibEntry | .AotStatic => { emit_deopt_reg_spills(ctx, mut out, depth, pc, false); emit_line(mut out, depth, "return ${code}i64") }
+        .SelfI32Kernel => { if ctx.usage.uses_regs_write { emit_deopt_reg_spills(ctx, mut out, depth, pc, true) }; emit_line(mut out, depth, "return ${code}i64") }
+        .SelfTaggedKernel => {
+            if ctx.usage.uses_regs_write { emit_deopt_reg_spills(ctx, mut out, depth, pc, true) }
+            if ctx.usage.vec_i32_ids.contains(0u32) && ctx.usage.uses_slots_write {
+                let dvid = next_tid(mut ctx)
+                emit_lines(mut out, depth, ["if va0.len() + 1u64 <= slots.len {", "    slots[0] = box_i32(va0.len().to_i32())", "    for vdi_$dvid in 0u64..va0.len() { slots[1u64 + vdi_$dvid] = box_i32(va0[vdi_$dvid]) }", "}"])
+            }
+            if (!ctx.usage.map_writebacks.is_empty() || !ctx.usage.set_writebacks.is_empty()) && ctx.usage.uses_slots_write {
+                emit_line(mut out, depth, "if slots.len > 0u64 && slots[0] == 1u64 {")
+                for (mid, mbase, mcap) in ctx.usage.map_writebacks { emit_line(mut out, depth + 1u32, "let _ = js_map_write(hm$mid, mut slots, ${mbase}u64, ${mcap}u64)") }
+                for (sid, sbase, scap) in ctx.usage.set_writebacks { emit_line(mut out, depth + 1u32, "let _ = js_set_write(hs$sid, mut slots, ${sbase}u64, ${scap}u64)") }
+                emit_line(mut out, depth, "}")
+            }
+            emit_line(mut out, depth, "return (${code}i64, 0u64)")
+        }
+    }
+}
+
+priv fn emit_value_return(ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, reg: u32, kind: ReturnKind) {
+    if ctx.target is .SelfI32Kernel {
+        let expr = match kind { .Int32 => "i$reg", .Tagged => "unbox_i32(r$reg)", .Float64 => "f$reg.to_i32()" }
+        emit_line(mut out, depth, "return ($expr).cast_unsigned().to_u64().cast_signed()"); return
+    }
+    let expr = match kind { .Tagged => "r$reg", .Int32 => "box_i32(i$reg)", .Float64 => "box_f64(f$reg)" }
+    match ctx.target {
+        .SelfTaggedKernel => emit_line(mut out, depth, "return (0i64, $expr)")
+        .CdylibEntry => emit_lines(mut out, depth, ["out_val[0] = $expr", "return 0i64"])
+        .AotStatic => emit_lines(mut out, depth, ["regs[0] = $expr", "return 0i64"])
+        .SelfI32Kernel => {}
+    }
+}
+
+priv fn emit_idx_expr(base: u32, var_name: str, extra: u64) -> str {
+    if base == 0u32 { if extra == 0u64 { var_name.clone() } else { "$var_name + ${extra}u64" } }
+    else { if extra == 0u64 { "${base}u64 + $var_name" } else { "${base}u64 + $var_name + ${extra}u64" } }
+}
+
+priv fn emit_op(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, op: Op) {
+    emit_op_body(mut ctx, mut out, depth, op)
+    if op is .VecPlanLoop { plan } {
+        ctx.live_lane.insert(plan.iv_reg, 2u8)
+        for r in plan.reductions { ctx.live_lane.insert(r.acc_reg, if r.kind == .SumF64 { 3u8 } else { 2u8 }) }
+        return
+    }
+    match op_write_dst_lane(op) {
+        .Tagged { dst } => ctx.live_lane.insert(dst, 1u8)
+        .I32 { dst } => ctx.live_lane.insert(dst, 2u8)
+        .F64 { dst } => ctx.live_lane.insert(dst, 3u8)
+        .None => {}
+    }
+}
+
+priv fn emit_i32_ovf_binop(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, dst: u32, lhs: u32, rhs: u32, sym: str, deopt_pc: u32) {
+    let tid = next_tid(mut ctx)
+    emit_line(mut out, depth, "let ovf_$tid = i$lhs.to_i64() $sym i$rhs.to_i64()")
+    let extra = if sym == "*" { " || (ovf_$tid == 0i64 && (i$lhs < 0i32 || i$rhs < 0i32))" } else { "" }
+    emit_deopt_if(mut ctx, mut out, depth, "ovf_$tid < -2147483648i64 || ovf_$tid > 2147483647i64$extra", deopt_pc)
+    emit_line(mut out, depth, "i$dst = ovf_$tid.to_i32()")
+}
+
+priv fn emit_obj_slot_access(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, obj_reg: u32, slot_offset: u32, val_reg: u32, is_store: bool, deopt_pc: u32) {
+    let off = slot_offset.to_u64() + 1u64
+    let idx_expr = if ctx.hoisted_obj_base.get_cloned(obj_reg) is .Some(hb) {
+        if off <= hb.1 { "${hb.0} + ${off}u64" } else {
+            let tid = next_tid(mut ctx)
+            emit_line(mut out, depth, "let si_$tid = ${hb.0} + ${off}u64")
+            emit_deopt_if(mut ctx, mut out, depth, "si_$tid >= slots.len", deopt_pc)
+            "si_$tid"
+        }
+    } else {
+        let tid = next_tid(mut ctx)
+        if !ctx.immut_known_obj.contains(obj_reg) { emit_deopt_if(mut ctx, mut out, depth, "!is_obj(r$obj_reg)", deopt_pc) }
+        emit_line(mut out, depth, "let si_$tid = obj_base(r$obj_reg) + ${off}u64")
+        emit_deopt_if(mut ctx, mut out, depth, "si_$tid >= slots.len", deopt_pc)
+        "si_$tid"
+    }
+    emit_line(mut out, depth, if is_store { "slots[$idx_expr] = r$val_reg" } else { "r$val_reg = slots[$idx_expr]" })
+    if is_store { emit_line(mut out, depth, "mark_t2_written(mut slot_written_mask, $idx_expr)") }
+}
+
+priv fn emit_indexed_buf_access(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, idx_reg: u32, base_offset: u32, idx_prefix: str, len_expr: str, deopt_pc: u32) -> str {
+    let idx_var = "${idx_prefix}_${next_tid(mut ctx)}"
+    emit_deopt_if(mut ctx, mut out, depth, "i$idx_reg < 0i32", deopt_pc)
+    emit_line(mut out, depth, if base_offset == 0u32 { "let $idx_var = i$idx_reg.to_u64()" } else { "let $idx_var = i$idx_reg.to_u64() + ${base_offset}u64" })
+    emit_deopt_if(mut ctx, mut out, depth, "$idx_var >= $len_expr", deopt_pc)
+    idx_var
+}
+
+priv fn push_comma_item(mut out: std.bytes.Bytes, mut first: bool, item: str) {
+    if !first { out.push_str(", ") }
+    first = false; out.push_str(item)
+}
+
+priv fn emit_extra_buf_args(mut out: std.bytes.Bytes, mut first: bool, regs_w: bool, slots_r: bool, slots_w: bool, f64_r: bool, f64_w: bool, bytes_r: bool) {
+    if regs_w { push_comma_item(mut out, mut first, "mut regs") }
+    if slots_w { push_comma_item(mut out, mut first, "mut slots") } else if slots_r { push_comma_item(mut out, mut first, "slots") }
+    if f64_w { push_comma_item(mut out, mut first, "mut f64_buf") } else if f64_r { push_comma_item(mut out, mut first, "f64_buf") }
+    if bytes_r { push_comma_item(mut out, mut first, "bytes") }
+    push_comma_item(mut out, mut first, "mut reg_written_mask")
+    push_comma_item(mut out, mut first, "mut slot_written_mask")
+}
+
+priv fn emit_call_self_op(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, dst: u32, arg_regs: [u32], i32_fast: bool) {
+    let tid = next_tid(mut ctx)
+    push_indent(mut out, depth); out.push_str("let cr_$tid = ${ctx.self_fn_name}(")
+    let first = true
+    for a in arg_regs { push_comma_item(mut out, mut first, if i32_fast { "i$a" } else { "r$a" }) }
+    if !i32_fast { emit_extra_buf_args(mut out, mut first, false, ctx.usage.uses_slots_read, ctx.usage.uses_slots_write, ctx.usage.uses_f64_read, ctx.usage.uses_f64_write, false) }
+    else {
+        push_comma_item(mut out, mut first, "mut reg_written_mask")
+        push_comma_item(mut out, mut first, "mut slot_written_mask")
+    }
+    out.push_str(")\n")
+    if i32_fast { emit_lines(mut out, depth, ["if cr_$tid < 0i64 { return cr_$tid }", "i$dst = cr_$tid.cast_unsigned().to_u32().cast_signed()"]) }
+    else { emit_lines(mut out, depth, ["if cr_$tid.0 != 0i64 { return (cr_$tid.0, 0u64) }", "r$dst = cr_$tid.1"]) }
+}
+
+priv fn emit_call_fn_op(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, dst: u32, fn_idx: u32, arg_regs: [u32], i32_fast: bool, deopt_pc: u32) {
+    let tid = next_tid(mut ctx)
+    let sig = ctx.module_sigs[fn_idx.to_u64()]
+    push_indent(mut out, depth); out.push_str("let cf_$tid = js_mfn_$fn_idx(")
+    let first = true
+    for a in arg_regs {
+        let arg = if sig.i32_fast { if i32_fast { "i$a" } else { "unbox_i32(r$a)" } } else { if i32_fast { "box_i32(i$a)" } else { "r$a" } }
+        push_comma_item(mut out, mut first, arg)
+    }
+    emit_extra_buf_args(mut out, mut first, sig.uses_regs_write, sig.uses_slots_read, sig.uses_slots_write, sig.uses_f64_read, sig.uses_f64_write, sig.uses_bytes_read)
+    out.push_str(")\n")
+    let (cond_e, stat_e) = if sig.i32_fast { ("cf_$tid < 0i64", "cf_$tid") } else { ("cf_$tid.0 != 0i64", "cf_$tid.0") }
+    if ctx.usage.uses_regs_write { emit_deopt_if(mut ctx, mut out, depth, cond_e, deopt_pc) }
+    else {
+        let ret_e = if ctx.target is .SelfTaggedKernel { "($stat_e, 0u64)" } else { stat_e }
+        emit_line(mut out, depth, "if $cond_e { return $ret_e }")
+    }
+    let assign = if sig.i32_fast {
+        if i32_fast { "i$dst = cf_$tid.cast_unsigned().to_u32().cast_signed()" } else { "r$dst = box_i32(cf_$tid.cast_unsigned().to_u32().cast_signed())" }
+    } else {
+        if i32_fast { "i$dst = unbox_i32(cf_$tid.1)" } else { "r$dst = cf_$tid.1" }
+    }
+    emit_line(mut out, depth, assign)
+}
+
+priv fn emit_call_host_direct_op(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, dst: u32, receiver_reg: u32, brand_min: u32, brand_max: u32, inline_slot: Option<u32>, deopt_pc: u32) {
+    let tid = next_tid(mut ctx)
+    emit_deopt_if(mut ctx, mut out, depth, "!is_obj(r$receiver_reg)", deopt_pc)
+    emit_line(mut out, depth, "let hb_$tid = obj_base(r$receiver_reg)")
+    emit_deopt_if(mut ctx, mut out, depth, "hb_$tid >= slots.len", deopt_pc)
+    emit_line(mut out, depth, "let hcid_$tid = slots[hb_$tid]")
+    emit_deopt_if(mut ctx, mut out, depth, "hcid_$tid < ${brand_min}u64 || hcid_$tid > ${brand_max}u64", deopt_pc)
+    match inline_slot {
+        .Some(slot_off) => {
+            emit_line(mut out, depth, "let hsi_$tid = hb_$tid + ${slot_off.to_u64() + 1u64}u64")
+            emit_deopt_if(mut ctx, mut out, depth, "hsi_$tid >= slots.len", deopt_pc)
+            emit_line(mut out, depth, "r$dst = slots[hsi_$tid]")
+        }
+        .None => emit_deopt_return(mut ctx, mut out, depth, deopt_pc)
+    }
+}
+
+priv fn emit_vec_f64_pair_preamble(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, tid: u32, len_reg: u32, x_base: u32, y_base: u32, init_sum: bool, alias_guard: bool, deopt_pc: u32) -> u32 {
+    let xb_end = if x_base == 0u32 { "vlen_$tid" } else { "${x_base}u64 + vlen_$tid" }
+    let yb_end = if y_base == 0u32 { "vlen_$tid" } else { "${y_base}u64 + vlen_$tid" }
+    emit_line(mut out, depth, "let vn_$tid = i$len_reg")
+    if init_sum { emit_line(mut out, depth, "let vsum_$tid = 0.0") }
+    emit_lines(mut out, depth, ["if vn_$tid > 0i32 {", "    let vlen_$tid = vn_$tid.to_u64()"])
+    emit_deopt_if(mut ctx, mut out, depth + 1u32, "$xb_end > f64_buf.len || $yb_end > f64_buf.len", deopt_pc)
+    if alias_guard {
+        emit_line(mut out, depth + 1u32, "let vi_$tid = 0u64")
+        if x_base != y_base {
+            let dist = if x_base < y_base { y_base - x_base } else { x_base - y_base }
+            emit_line(mut out, depth + 1u32, "if vlen_$tid <= ${dist}u64 {")
+            return depth + 2u32
+        }
+    }
+    depth + 1u32
+}
+
+priv fn emit_op_vec_f64_dot(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, dst: u32, len_reg: u32, x_base: u32, y_base: u32, deopt_pc: u32) {
+    let tid = next_tid(mut ctx); ctx.structured_loops += 1u32
+    let iv = "vi_$tid"
+    let (x0, y0, x4, y4) = (emit_idx_expr(x_base, iv, 0u64), emit_idx_expr(y_base, iv, 0u64), emit_idx_expr(x_base, iv, 4u64), emit_idx_expr(y_base, iv, 4u64))
+    let _ = emit_vec_f64_pair_preamble(mut ctx, mut out, depth, tid, len_reg, x_base, y_base, true, false, deopt_pc)
+    emit_lines(mut out, depth + 1u32, [
+        "let vacc0_$tid = std.simd.f64x4.splat(0.0)", "let vacc1_$tid = std.simd.f64x4.splat(0.0)", "let $iv = 0u64"
+        "while $iv + 8u64 <= vlen_$tid {"
+        "    let va0_$tid = std.simd.f64x4.load_slice(f64_buf, $x0); let vb0_$tid = std.simd.f64x4.load_slice(f64_buf, $y0)"
+        "    vacc0_$tid = std.simd.f64x4.fma(va0_$tid, vb0_$tid, vacc0_$tid)"
+        "    let va1_$tid = std.simd.f64x4.load_slice(f64_buf, $x4); let vb1_$tid = std.simd.f64x4.load_slice(f64_buf, $y4)"
+        "    vacc1_$tid = std.simd.f64x4.fma(va1_$tid, vb1_$tid, vacc1_$tid); $iv += 8u64"
+        "}"
+        "while $iv + 4u64 <= vlen_$tid {"
+        "    let va_$tid = std.simd.f64x4.load_slice(f64_buf, $x0); let vb_$tid = std.simd.f64x4.load_slice(f64_buf, $y0)"
+        "    vacc0_$tid = std.simd.f64x4.fma(va_$tid, vb_$tid, vacc0_$tid); $iv += 4u64"
+        "}"
+        "vsum_$tid = std.simd.f64x4.reduce_add(std.simd.f64x4.add(vacc0_$tid, vacc1_$tid))"
+        "while $iv < vlen_$tid { vsum_$tid = vsum_$tid + f64_buf[$x0] * f64_buf[$y0]; $iv += 1u64 }"
+    ])
+    emit_lines(mut out, depth, ["}", "f$dst = vsum_$tid"])
+}
+
+priv fn emit_op_vec_f64_saxpy(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, dst: u32, len_reg: u32, alpha_reg: u32, x_base: u32, y_base: u32, deopt_pc: u32) {
+    let tid = next_tid(mut ctx); ctx.structured_loops += 1u32
+    let iv = "vi_$tid"
+    let (x0, y0, x4, y4) = (emit_idx_expr(x_base, iv, 0u64), emit_idx_expr(y_base, iv, 0u64), emit_idx_expr(x_base, iv, 4u64), emit_idx_expr(y_base, iv, 4u64))
+    let simd_d = emit_vec_f64_pair_preamble(mut ctx, mut out, depth, tid, len_reg, x_base, y_base, false, true, deopt_pc)
+    emit_lines(mut out, simd_d, [
+        "let valpha_$tid = std.simd.f64x4.splat(f$alpha_reg)"
+        "while $iv + 8u64 <= vlen_$tid {"
+        "    let vx0_$tid = std.simd.f64x4.load_slice(f64_buf, $x0); let vy0_$tid = std.simd.f64x4.load_slice(f64_buf, $y0)"
+        "    std.simd.f64x4.store_slice(std.simd.f64x4.fma(valpha_$tid, vx0_$tid, vy0_$tid), mut f64_buf, $y0)"
+        "    let vx1_$tid = std.simd.f64x4.load_slice(f64_buf, $x4); let vy1_$tid = std.simd.f64x4.load_slice(f64_buf, $y4)"
+        "    std.simd.f64x4.store_slice(std.simd.f64x4.fma(valpha_$tid, vx1_$tid, vy1_$tid), mut f64_buf, $y4); $iv += 8u64"
+        "}"
+        "while $iv + 4u64 <= vlen_$tid {"
+        "    let vx_$tid = std.simd.f64x4.load_slice(f64_buf, $x0); let vy_$tid = std.simd.f64x4.load_slice(f64_buf, $y0)"
+        "    std.simd.f64x4.store_slice(std.simd.f64x4.fma(valpha_$tid, vx_$tid, vy_$tid), mut f64_buf, $y0); $iv += 4u64"
+        "}"
+    ])
+    if x_base != y_base { emit_line(mut out, depth + 1u32, "}") }
+    emit_line(mut out, depth + 1u32, "while $iv < vlen_$tid { f64_buf[$y0] = f$alpha_reg * f64_buf[$x0] + f64_buf[$y0]; $iv += 1u64 }")
+    emit_lines(mut out, depth, ["}", "i$dst = if vn_$tid > 0i32 { vn_$tid } else { 0i32 }"])
+}
+
+priv fn emit_op_vec_f64_dot_add(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, dst: u32, len_reg: u32, delta_reg: u32, x_base: u32, y_base: u32, deopt_pc: u32) {
+    let tid = next_tid(mut ctx); ctx.structured_loops += 1u32
+    let iv = "vi_$tid"
+    let (x0, y0) = (emit_idx_expr(x_base, iv, 0u64), emit_idx_expr(y_base, iv, 0u64))
+    let simd_d = emit_vec_f64_pair_preamble(mut ctx, mut out, depth, tid, len_reg, x_base, y_base, true, true, deopt_pc)
+    emit_lines(mut out, simd_d, [
+        "let vacc_$tid = std.simd.f64x4.splat(0.0); let vdel_$tid = std.simd.f64x4.splat(f$delta_reg)"
+        "while $iv + 4u64 <= vlen_$tid {"
+        "    let vx_$tid = std.simd.f64x4.load_slice(f64_buf, $x0); let vy_$tid = std.simd.f64x4.load_slice(f64_buf, $y0)"
+        "    vacc_$tid = std.simd.f64x4.fma(vx_$tid, vy_$tid, vacc_$tid)"
+        "    std.simd.f64x4.store_slice(std.simd.f64x4.add(vx_$tid, vdel_$tid), mut f64_buf, $x0); $iv += 4u64"
+        "}"
+        "vsum_$tid = std.simd.f64x4.reduce_add(vacc_$tid)"
+    ])
+    if x_base != y_base { emit_line(mut out, depth + 1u32, "}") }
+    emit_line(mut out, depth + 1u32, "while $iv < vlen_$tid { let xv_$tid = f64_buf[$x0]; vsum_$tid = vsum_$tid + xv_$tid * f64_buf[$y0]; f64_buf[$x0] = xv_$tid + f$delta_reg; $iv += 1u64 }")
+    emit_lines(mut out, depth, ["}", "f$dst = vsum_$tid"])
+}
+
+priv fn emit_op_vec_i32_sum(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, dst: u32, len_reg: u32, base_offset: u32, deopt_pc: u32) {
+    let tid = next_tid(mut ctx); ctx.structured_loops += 1u32
+    let iv = "vi_$tid"
+    let (s0, s1, s2, s3) = (emit_idx_expr(base_offset, iv, 0u64), emit_idx_expr(base_offset, iv, 1u64), emit_idx_expr(base_offset, iv, 2u64), emit_idx_expr(base_offset, iv, 3u64))
+    let sb_end = if base_offset == 0u32 { "vlen_$tid" } else { "${base_offset}u64 + vlen_$tid" }
+    emit_lines(mut out, depth, ["let vn_$tid = i$len_reg", "let vsum_$tid = 0i32", "if vn_$tid > 0i32 {", "    let vlen_$tid = vn_$tid.to_u64()"])
+    emit_deopt_if(mut ctx, mut out, depth + 1u32, "$sb_end > slots.len", deopt_pc)
+    emit_lines(mut out, depth + 1u32, [
+        "let vacc_$tid = std.simd.i32x4.splat(0i32); let $iv = 0u64"
+        "while $iv + 4u64 <= vlen_$tid {"
+        "    let vs0_$tid = slots[$s0]; let vs1_$tid = slots[$s1]; let vs2_$tid = slots[$s2]; let vs3_$tid = slots[$s3]"
+    ])
+    emit_deopt_if(mut ctx, mut out, depth + 2u32, "!is_i32(vs0_$tid) || !is_i32(vs1_$tid) || !is_i32(vs2_$tid) || !is_i32(vs3_$tid)", deopt_pc)
+    emit_lines(mut out, depth + 1u32, [
+        "    let vv_$tid = std.simd.i32x4.from_array([unbox_i32(vs0_$tid), unbox_i32(vs1_$tid), unbox_i32(vs2_$tid), unbox_i32(vs3_$tid)])"
+        "    vacc_$tid = std.simd.i32x4.wrapping_add(vacc_$tid, vv_$tid); $iv += 4u64"
+        "}"
+        "vsum_$tid = std.simd.i32x4.reduce_add(vacc_$tid)"
+        "while $iv < vlen_$tid {"
+        "    let vst_$tid = slots[$s0]"
+    ])
+    emit_deopt_if(mut ctx, mut out, depth + 2u32, "!is_i32(vst_$tid)", deopt_pc)
+    emit_lines(mut out, depth + 1u32, ["    vsum_$tid = js_add_wrap(vsum_$tid, unbox_i32(vst_$tid)); $iv += 1u64", "}"])
+    emit_lines(mut out, depth, ["}", "i$dst = vsum_$tid"])
+}
+
+priv fn emit_op_body(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, op: Op) {
+    match op {
+        .ConstI32 { dst, val } => emit_line(mut out, depth, "i$dst = ${val}i32")
+        .ConstF64 { dst, bits } => emit_line(mut out, depth, "f$dst = std.f64.from_bits(${format_u64_hex(bits)})")
+        .ConstTagged { dst, bits } => emit_line(mut out, depth, "r$dst = ${format_u64_hex(bits)}")
+        .Move { dst, src } => if dst != src { emit_line(mut out, depth, "r$dst = r$src") }
+        .MoveI32 { dst, src } => if dst != src { emit_line(mut out, depth, "i$dst = i$src") }
+        .MoveF64 { dst, src } => if dst != src { emit_line(mut out, depth, "f$dst = f$src") }
+        .Int32ToF64 { dst, src } => emit_line(mut out, depth, "f$dst = i$src.to_f64()")
+        .GuardInt32 { reg, deopt_pc } => if !(ctx.target is .SelfI32Kernel) { emit_deopt_if(mut ctx, mut out, depth, "!is_i32(r$reg)", deopt_pc) }
+        .GuardFloat64 { reg, deopt_pc } => emit_deopt_if(mut ctx, mut out, depth, "!is_f64(r$reg)", deopt_pc)
+        .GuardShape { obj_reg, expected_shape, deopt_pc } => {
+            let tid = next_tid(mut ctx)
+            emit_deopt_if(mut ctx, mut out, depth, "!is_obj(r$obj_reg)", deopt_pc)
+            emit_line(mut out, depth, "let sb_$tid = obj_base(r$obj_reg)")
+            emit_deopt_if(mut ctx, mut out, depth, "sb_$tid >= slots.len || slots[sb_$tid] != ${expected_shape}u64", deopt_pc)
+        }
+        .BoxInt32 { dst, src } => emit_line(mut out, depth, "r$dst = box_i32(i$src)")
+        .UnboxInt32 { dst, src, deopt_pc } => {
+            if ctx.target is .SelfI32Kernel && src < ctx.spec.arg_count { if dst != src { emit_line(mut out, depth, "i$dst = i$src") } }
+            else {
+                if !ctx.immut_known_i32.contains(src) { emit_deopt_if(mut ctx, mut out, depth, "!is_i32(r$src)", deopt_pc) }
+                emit_line(mut out, depth, "i$dst = unbox_i32(r$src)")
+            }
+        }
+        .BoxFloat64 { dst, src } => emit_line(mut out, depth, "r$dst = box_f64(f$src)")
+        .UnboxFloat64 { dst, src, deopt_pc } => { emit_deopt_if(mut ctx, mut out, depth, "!is_f64(r$src)", deopt_pc); emit_line(mut out, depth, "f$dst = std.f64.from_bits(r$src)") }
+        .AddI32Ovf { dst, lhs, rhs, deopt_pc } => emit_i32_ovf_binop(mut ctx, mut out, depth, dst, lhs, rhs, "+", deopt_pc)
+        .SubI32Ovf { dst, lhs, rhs, deopt_pc } => emit_i32_ovf_binop(mut ctx, mut out, depth, dst, lhs, rhs, "-", deopt_pc)
+        .MulI32Ovf { dst, lhs, rhs, deopt_pc } => emit_i32_ovf_binop(mut ctx, mut out, depth, dst, lhs, rhs, "*", deopt_pc)
+        .AddF64 { dst, lhs, rhs } => emit_line(mut out, depth, "f$dst = f$lhs + f$rhs")
+        .SubF64 { dst, lhs, rhs } => emit_line(mut out, depth, "f$dst = f$lhs - f$rhs")
+        .MulF64 { dst, lhs, rhs } => emit_line(mut out, depth, "f$dst = f$lhs * f$rhs")
+        .DivF64 { dst, lhs, rhs } => emit_line(mut out, depth, "f$dst = f$lhs / f$rhs")
+        .BitAnd { dst, lhs, rhs } => emit_line(mut out, depth, "i$dst = js_bit_and(i$lhs, i$rhs)")
+        .BitOr { dst, lhs, rhs } => emit_line(mut out, depth, "i$dst = js_bit_or(i$lhs, i$rhs)")
+        .BitXor { dst, lhs, rhs } => emit_line(mut out, depth, "i$dst = js_bit_xor(i$lhs, i$rhs)")
+        .Shl { dst, lhs, rhs } => emit_line(mut out, depth, "i$dst = js_shl(i$lhs, i$rhs)")
+        .Shr { dst, lhs, rhs } => emit_line(mut out, depth, "i$dst = js_shr(i$lhs, i$rhs)")
+        .Ushr { dst, lhs, rhs } => emit_line(mut out, depth, "i$dst = js_ushr(i$lhs, i$rhs)")
+        .AddI32Wrap { dst, lhs, rhs } => emit_line(mut out, depth, "i$dst = js_add_wrap(i$lhs, i$rhs)")
+        .SubI32Wrap { dst, lhs, rhs } => emit_line(mut out, depth, "i$dst = js_sub_wrap(i$lhs, i$rhs)")
+        .MulI32Wrap { dst, lhs, rhs } => emit_line(mut out, depth, "i$dst = js_mul_wrap(i$lhs, i$rhs)")
+        .LtI32 { dst, lhs, rhs } => emit_line(mut out, depth, "i$dst = if i$lhs < i$rhs { 1i32 } else { 0i32 }")
+        .LeI32 { dst, lhs, rhs } => emit_line(mut out, depth, "i$dst = if i$lhs <= i$rhs { 1i32 } else { 0i32 }")
+        .EqI32 { dst, lhs, rhs } => emit_line(mut out, depth, "i$dst = if i$lhs == i$rhs { 1i32 } else { 0i32 }")
+        .LtF64 { dst, lhs, rhs } => emit_line(mut out, depth, "i$dst = if f$lhs < f$rhs { 1i32 } else { 0i32 }")
+        .LoadSlot { dst, obj_reg, slot_offset, deopt_pc } => emit_obj_slot_access(mut ctx, mut out, depth, obj_reg, slot_offset, dst, false, deopt_pc)
+        .StoreSlot { obj_reg, slot_offset, src, deopt_pc } => emit_obj_slot_access(mut ctx, mut out, depth, obj_reg, slot_offset, src, true, deopt_pc)
+        .LoadTypedF64 { dst, idx_reg, base_offset, deopt_pc } => { let v = emit_indexed_buf_access(mut ctx, mut out, depth, idx_reg, base_offset, "fi", "f64_buf.len", deopt_pc); emit_line(mut out, depth, "f$dst = f64_buf[$v]") }
+        .StoreTypedF64 { idx_reg, base_offset, src, deopt_pc } => { let v = emit_indexed_buf_access(mut ctx, mut out, depth, idx_reg, base_offset, "fi", "f64_buf.len", deopt_pc); emit_line(mut out, depth, "f64_buf[$v] = f$src") }
+        .LoadSlotIndexed { dst, idx_reg, base_offset, deopt_pc } => { let v = emit_indexed_buf_access(mut ctx, mut out, depth, idx_reg, base_offset, "lsi", "slots.len", deopt_pc); emit_line(mut out, depth, "r$dst = slots[$v]") }
+        .StoreSlotIndexed { idx_reg, base_offset, src, deopt_pc } => { let v = emit_indexed_buf_access(mut ctx, mut out, depth, idx_reg, base_offset, "ssi", "slots.len", deopt_pc); emit_line(mut out, depth, "slots[$v] = r$src"); emit_line(mut out, depth, "mark_t2_written(mut slot_written_mask, $v)") }
+        .CallSelf { dst, arg_regs, i32_fast, .. } => emit_call_self_op(mut ctx, mut out, depth, dst, arg_regs, i32_fast)
+        .CallFn { dst, fn_idx, arg_regs, i32_fast, deopt_pc } => emit_call_fn_op(mut ctx, mut out, depth, dst, fn_idx, arg_regs, i32_fast, deopt_pc)
+        .CallHostDirect { dst, receiver_reg, brand_min, brand_max, inline_slot, deopt_pc, .. } => emit_call_host_direct_op(mut ctx, mut out, depth, dst, receiver_reg, brand_min, brand_max, inline_slot, deopt_pc)
+        .CheckShape { dst, obj_reg, expected_shape, deopt_pc } => {
+            let tid = next_tid(mut ctx)
+            emit_deopt_if(mut ctx, mut out, depth, "!is_obj(r$obj_reg)", deopt_pc)
+            emit_line(mut out, depth, "let csb_$tid = obj_base(r$obj_reg)")
+            emit_deopt_if(mut ctx, mut out, depth, "csb_$tid >= slots.len", deopt_pc)
+            emit_line(mut out, depth, "i$dst = if slots[csb_$tid] == ${expected_shape}u64 { 1i32 } else { 0i32 }")
+        }
+        .VecF64Dot { dst, len_reg, x_base, y_base, deopt_pc } => emit_op_vec_f64_dot(mut ctx, mut out, depth, dst, len_reg, x_base, y_base, deopt_pc)
+        .VecF64Saxpy { dst, len_reg, alpha_reg, x_base, y_base, deopt_pc } => emit_op_vec_f64_saxpy(mut ctx, mut out, depth, dst, len_reg, alpha_reg, x_base, y_base, deopt_pc)
+        .VecF64DotAdd { dst, len_reg, delta_reg, x_base, y_base, deopt_pc } => emit_op_vec_f64_dot_add(mut ctx, mut out, depth, dst, len_reg, delta_reg, x_base, y_base, deopt_pc)
+        .VecI32Sum { dst, len_reg, base_offset, deopt_pc } => emit_op_vec_i32_sum(mut ctx, mut out, depth, dst, len_reg, base_offset, deopt_pc)
+        .WriteBackReg { reg, kind } => {
+            let expr = match kind { .Tagged => "r$reg", .Int32 => "box_i32(i$reg)", .Float64 => "box_f64(f$reg)" }
+            emit_line(mut out, depth, "if ${reg}u64 < regs.len { regs[$reg] = $expr; mark_t2_written(mut reg_written_mask, ${reg}u64) }")
+        }
+        .FloorF64ToI32 { dst, src, deopt_pc } => {
+            let tid = next_tid(mut ctx)
+            emit_line(mut out, depth, "let fl_$tid = std.f64.floor(f$src)")
+            emit_deopt_if(mut ctx, mut out, depth, "std.f64.is_nan(fl_$tid) || fl_$tid < -9007199254740991.0 || fl_$tid > 9007199254740991.0", deopt_pc)
+            emit_line(mut out, depth, "i$dst = fl_$tid.to_i64().to_i32()")
+        }
+        _ => emit_op_ext(mut ctx, mut out, depth, op)
+    }
+}
+
+priv fn emit_op_vec_f64_strided_dot(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, dst: u32, len_reg: u32, x_off_reg: u32, x_stride_reg: u32, x_base: u32, y_off_reg: u32, y_stride_reg: u32, y_base: u32, deopt_pc: u32) {
+    let tid = next_tid(mut ctx); ctx.structured_loops += 1u32
+    emit_lines(mut out, depth, ["let vdn_$tid = i$len_reg", "let vdsum_$tid = 0.0"])
+    emit_deopt_if(mut ctx, mut out, depth, "vdn_$tid < 0i32", deopt_pc)
+    emit_line(mut out, depth, "if vdn_$tid > 0i32 {")
+    emit_deopt_if(mut ctx, mut out, depth + 1u32, "i$x_off_reg < 0i32 || i$y_off_reg < 0i32 || i$x_stride_reg < 0i32 || i$y_stride_reg < 0i32", deopt_pc)
+    emit_lines(mut out, depth + 1u32, [
+        "let vdlen_$tid = vdn_$tid.to_u64()"
+        "let vdxo_$tid = ${x_base}u64 + i$x_off_reg.to_u64(); let vdyo_$tid = ${y_base}u64 + i$y_off_reg.to_u64()"
+        "let vdxs_$tid = i$x_stride_reg.to_u64(); let vdys_$tid = i$y_stride_reg.to_u64()"
+    ])
+    emit_deopt_if(mut ctx, mut out, depth + 1u32, "vdxo_$tid + (vdlen_$tid - 1u64) * vdxs_$tid >= f64_buf.len || vdyo_$tid + (vdlen_$tid - 1u64) * vdys_$tid >= f64_buf.len", deopt_pc)
+    emit_lines(mut out, depth + 1u32, [
+        "let vdi_$tid = 0u64; let vdacc_$tid = std.simd.f64x4.splat(0.0)"
+        "if vdxs_$tid == 1u64 && vdys_$tid == 1u64 {"
+        "    while vdi_$tid + 4u64 <= vdlen_$tid {"
+        "        let vda_$tid = std.simd.f64x4.load_slice(f64_buf, vdxo_$tid + vdi_$tid); let vdb_$tid = std.simd.f64x4.load_slice(f64_buf, vdyo_$tid + vdi_$tid)"
+        "        vdacc_$tid = std.simd.f64x4.fma(vda_$tid, vdb_$tid, vdacc_$tid); vdi_$tid += 4u64"
+        "    }"
+        "} else if vdxs_$tid == 1u64 {"
+        "    let vdyp_$tid = vdyo_$tid; let vdys2_$tid = vdys_$tid + vdys_$tid; let vdys3_$tid = vdys2_$tid + vdys_$tid; let vdys4_$tid = vdys2_$tid + vdys2_$tid"
+        "    while vdi_$tid + 4u64 <= vdlen_$tid {"
+        "        let vda2_$tid = std.simd.f64x4.load_slice(f64_buf, vdxo_$tid + vdi_$tid)"
+        "        let vdb2_$tid = std.simd.f64x4.from_array([f64_buf[vdyp_$tid], f64_buf[vdyp_$tid + vdys_$tid], f64_buf[vdyp_$tid + vdys2_$tid], f64_buf[vdyp_$tid + vdys3_$tid]])"
+        "        vdacc_$tid = std.simd.f64x4.fma(vda2_$tid, vdb2_$tid, vdacc_$tid); vdi_$tid += 4u64; vdyp_$tid += vdys4_$tid"
+        "    }"
+        "} else if vdys_$tid == 1u64 {"
+        "    let vdxp_$tid = vdxo_$tid; let vdxs2_$tid = vdxs_$tid + vdxs_$tid; let vdxs3_$tid = vdxs2_$tid + vdxs_$tid; let vdxs4_$tid = vdxs2_$tid + vdxs2_$tid"
+        "    while vdi_$tid + 4u64 <= vdlen_$tid {"
+        "        let vda3_$tid = std.simd.f64x4.from_array([f64_buf[vdxp_$tid], f64_buf[vdxp_$tid + vdxs_$tid], f64_buf[vdxp_$tid + vdxs2_$tid], f64_buf[vdxp_$tid + vdxs3_$tid]])"
+        "        let vdb3_$tid = std.simd.f64x4.load_slice(f64_buf, vdyo_$tid + vdi_$tid)"
+        "        vdacc_$tid = std.simd.f64x4.fma(vda3_$tid, vdb3_$tid, vdacc_$tid); vdi_$tid += 4u64; vdxp_$tid += vdxs4_$tid"
+        "    }"
+        "}"
+        "vdsum_$tid = std.simd.f64x4.reduce_add(vdacc_$tid)"
+        "while vdi_$tid < vdlen_$tid { vdsum_$tid = vdsum_$tid + f64_buf[vdxo_$tid + vdi_$tid * vdxs_$tid] * f64_buf[vdyo_$tid + vdi_$tid * vdys_$tid]; vdi_$tid += 1u64 }"
+    ])
+    emit_lines(mut out, depth, ["}", "f$dst = vdsum_$tid"])
+}
+
+priv fn emit_op_ext(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, op: Op) {
+    match op {
+        .NegI32Ovf { dst, src, deopt_pc } => { emit_deopt_if(mut ctx, mut out, depth, "i$src == -2147483648i32 || i$src == 0i32", deopt_pc); emit_line(mut out, depth, "i$dst = 0i32 - i$src") }
+        .VecF64StridedDot { dst, len_reg, x_off_reg, x_stride_reg, x_base, y_off_reg, y_stride_reg, y_base, deopt_pc } => emit_op_vec_f64_strided_dot(mut ctx, mut out, depth, dst, len_reg, x_off_reg, x_stride_reg, x_base, y_off_reg, y_stride_reg, y_base, deopt_pc)
+        .VecU8AddMask { len_reg, mask_val, base_offset, deopt_pc } => {
+            let tid = next_tid(mut ctx); ctx.structured_loops += 1u32
+            let sb_end = if base_offset == 0u32 { "vulen_$tid" } else { "${base_offset}u64 + vulen_$tid" }
+            let idx_e = emit_idx_expr(base_offset, "vui_$tid", 0u64)
+            emit_lines(mut out, depth, ["let vun_$tid = i$len_reg", "if vun_$tid > 0i32 {", "    let vulen_$tid = vun_$tid.to_u64()"])
+            emit_deopt_if(mut ctx, mut out, depth + 1u32, "$sb_end > slots.len", deopt_pc)
+            emit_lines(mut out, depth + 1u32, ["let vui_$tid = 0u64", "while vui_$tid < vulen_$tid {", "    let vur_$tid = slots[$idx_e]"])
+            emit_deopt_if(mut ctx, mut out, depth + 2u32, "!is_i32(vur_$tid)", deopt_pc)
+            emit_lines(mut out, depth + 1u32, ["    let vuv_$tid = unbox_i32(vur_$tid) + js_bit_and(vui_$tid.to_i32(), ${mask_val}i32)", "    slots[$idx_e] = box_i32(js_bit_and(vuv_$tid, 255i32)); vui_$tid += 1u64", "}"])
+            emit_line(mut out, depth, "}")
+        }
+        .VecI32Reset { arr_id } => emit_line(mut out, depth, "va$arr_id.clear()")
+        .VecI32Push { dst, arr_id, val_reg } => emit_lines(mut out, depth, ["va$arr_id.push(i$val_reg)", "i$dst = va$arr_id.len().to_i32()"])
+        .VecI32Len { dst, arr_id } => emit_line(mut out, depth, "i$dst = va$arr_id.len().to_i32()")
+        .VecI32Get { dst, arr_id, idx_reg, deopt_pc } => { let v = emit_indexed_buf_access(mut ctx, mut out, depth, idx_reg, 0u32, "vgi", "va$arr_id.len()", deopt_pc); emit_line(mut out, depth, "i$dst = va$arr_id[$v]") }
+        .VecI32Set { arr_id, idx_reg, val_reg, deopt_pc } => { let v = emit_indexed_buf_access(mut ctx, mut out, depth, idx_reg, 0u32, "vsi", "va$arr_id.len()", deopt_pc); emit_line(mut out, depth, "va$arr_id[$v] = i$val_reg") }
+        .VecI32LoadFromSlots { arr_id, len_reg, base_offset, deopt_pc } => {
+            let tid = next_tid(mut ctx)
+            let sb_end = if base_offset == 0u32 { "vln_$tid" } else { "${base_offset}u64 + vln_$tid" }
+            let idx_e = emit_idx_expr(base_offset, "vli_$tid", 0u64)
+            emit_deopt_if(mut ctx, mut out, depth, "i$len_reg < 0i32", deopt_pc)
+            emit_line(mut out, depth, "let vln_$tid = i$len_reg.to_u64()")
+            emit_deopt_if(mut ctx, mut out, depth, "$sb_end > slots.len", deopt_pc)
+            emit_lines(mut out, depth, ["va$arr_id.clear()", "for vli_$tid in 0u64..vln_$tid {", "    let vlv_$tid = slots[$idx_e]"])
+            emit_deopt_if(mut ctx, mut out, depth + 1u32, "!is_i32(vlv_$tid)", deopt_pc)
+            emit_lines(mut out, depth, ["    va$arr_id.push(unbox_i32(vlv_$tid))", "}"])
+        }
+        .VecI32WriteToSlots { arr_id, base_offset, deopt_pc } => {
+            let tid = next_tid(mut ctx)
+            let sb_end = if base_offset == 0u32 { "va$arr_id.len() + 1u64" } else { "${base_offset}u64 + va$arr_id.len() + 1u64" }
+            let idx_e = emit_idx_expr(base_offset, "vwi_$tid", 1u64)
+            emit_deopt_if(mut ctx, mut out, depth, "$sb_end > slots.len", deopt_pc)
+            emit_lines(mut out, depth, ["slots[${base_offset}u64] = box_i32(va$arr_id.len().to_i32())", "for vwi_$tid in 0u64..va$arr_id.len() { slots[$idx_e] = box_i32(va$arr_id[vwi_$tid]) }"])
+        }
+        .NeI32 { dst, lhs, rhs } => emit_line(mut out, depth, "i$dst = if i$lhs != i$rhs { 1i32 } else { 0i32 }")
+        .NotI32 { dst, src } => emit_line(mut out, depth, "i$dst = if i$src == 0i32 { 1i32 } else { 0i32 }")
+        .BitNotI32 { dst, src } => emit_line(mut out, depth, "i$dst = js_bit_xor(i$src, -1i32)")
+        .GuardAscii { flag_reg, deopt_pc } => emit_deopt_if(mut ctx, mut out, depth, "i$flag_reg == 0i32", deopt_pc)
+        .BytesLen { dst } => emit_line(mut out, depth, "i$dst = bytes.len.to_i32()")
+        .LoadByteAt { dst, idx_reg, deopt_pc } => { let v = emit_indexed_buf_access(mut ctx, mut out, depth, idx_reg, 0u32, "bi", "bytes.len", deopt_pc); emit_line(mut out, depth, "i$dst = bytes[$v].to_i32()") }
+        .MapLoadFromSlots { map_id, base_offset, cap_entries, deopt_pc } => { emit_deopt_if(mut ctx, mut out, depth, "!js_map_load(mut hm$map_id, slots, ${base_offset}u64, ${cap_entries}u64)", deopt_pc); emit_line(mut out, depth, "if slots.len > 0u64 { slots[0] = 1u64 }") }
+        .MapWriteToSlots { map_id, base_offset, cap_entries, deopt_pc } => emit_deopt_if(mut ctx, mut out, depth, "!js_map_write(hm$map_id, mut slots, ${base_offset}u64, ${cap_entries}u64)", deopt_pc)
+        .MapSetI32 { map_id, key_reg, key_tag, val_reg } => emit_line(mut out, depth, "js_map_set(mut hm$map_id, js_map_key(${key_tag}u32, i$key_reg), i$val_reg)")
+        .MapGetI32 { dst, map_id, key_reg, key_tag, deopt_pc } => {
+            let tid = next_tid(mut ctx)
+            emit_line(mut out, depth, "let mg_$tid = js_map_get(hm$map_id, js_map_key(${key_tag}u32, i$key_reg))")
+            emit_deopt_if(mut ctx, mut out, depth, "!mg_$tid.0", deopt_pc)
+            emit_line(mut out, depth, "i$dst = mg_$tid.1")
+        }
+        .MapHasI32 { dst, map_id, key_reg, key_tag } => emit_line(mut out, depth, "i$dst = js_map_has(hm$map_id, js_map_key(${key_tag}u32, i$key_reg))")
+        .MapDeleteI32 { dst, map_id, key_reg, key_tag } => emit_line(mut out, depth, "i$dst = js_map_del(mut hm$map_id, js_map_key(${key_tag}u32, i$key_reg))")
+        .MapSizeI32 { dst, map_id } => emit_line(mut out, depth, "i$dst = hm$map_id.live.to_i32()")
+        .SetLoadFromSlots { set_id, base_offset, cap_entries, deopt_pc } => { emit_deopt_if(mut ctx, mut out, depth, "!js_set_load(mut hs$set_id, slots, ${base_offset}u64, ${cap_entries}u64)", deopt_pc); emit_line(mut out, depth, "if slots.len > 0u64 { slots[0] = 1u64 }") }
+        .SetWriteToSlots { set_id, base_offset, cap_entries, deopt_pc } => emit_deopt_if(mut ctx, mut out, depth, "!js_set_write(hs$set_id, mut slots, ${base_offset}u64, ${cap_entries}u64)", deopt_pc)
+        .SetAddI32 { set_id, key_reg, key_tag } => emit_line(mut out, depth, "js_set_add(mut hs$set_id, js_map_key(${key_tag}u32, i$key_reg))")
+        .SetHasI32 { dst, set_id, key_reg, key_tag } => emit_line(mut out, depth, "i$dst = js_set_has(hs$set_id, js_map_key(${key_tag}u32, i$key_reg))")
+        .SetDeleteI32 { dst, set_id, key_reg, key_tag } => emit_line(mut out, depth, "i$dst = js_set_del(mut hs$set_id, js_map_key(${key_tag}u32, i$key_reg))")
+        .SetSizeI32 { dst, set_id } => emit_line(mut out, depth, "i$dst = hs$set_id.live.to_i32()")
+        .StrBufClear { buf_id } => emit_line(mut out, depth, "sb$buf_id.clear()")
+        .StrBufPushLit { buf_id, lit } => emit_line(mut out, depth, "sb$buf_id.push_str(\"${escape_blood_str(lit)}\")")
+        .StrBufPushI32 { buf_id, val_reg } => emit_line(mut out, depth, "sb$buf_id.push_i64(i$val_reg.to_i64())")
+        .StrBufSlice { dst_buf_id, src_buf_id, start_reg, end_reg } => {
+            if dst_buf_id == src_buf_id {
+                let tid = next_tid(mut ctx)
+                emit_lines(mut out, depth, ["let sbt_$tid = std.bytes.Bytes.with_capacity(sb$src_buf_id.len())", "js_strbuf_slice(mut sbt_$tid, sb$src_buf_id, i$start_reg, i$end_reg)", "sb$dst_buf_id = move sbt_$tid"])
+            } else { emit_line(mut out, depth, "js_strbuf_slice(mut sb$dst_buf_id, sb$src_buf_id, i$start_reg, i$end_reg)") }
+        }
+        .StrBufLen { dst, buf_id } => emit_line(mut out, depth, "i$dst = sb$buf_id.len().to_i32()")
+        .StrBufByteAt { dst, buf_id, idx_reg, deopt_pc } => { let v = emit_indexed_buf_access(mut ctx, mut out, depth, idx_reg, 0u32, "sbi", "sb$buf_id.len()", deopt_pc); emit_line(mut out, depth, "i$dst = sb$buf_id.view_of()[$v].to_i32()") }
+        .GuardTypedF64Range { len_reg, base_offset, deopt_pc } => {
+            let _ = next_tid(mut ctx)
+            let end_e = if base_offset == 0u32 { "i$len_reg.to_u64()" } else { "${base_offset}u64 + i$len_reg.to_u64()" }
+            emit_deopt_if(mut ctx, mut out, depth, "i$len_reg < 0i32 || ($end_e) > f64_buf.len", deopt_pc)
+        }
+        .LoadTypedF64Unchecked { dst, idx_reg, base_offset } => emit_line(mut out, depth, "f$dst = f64_buf[${emit_idx_expr(base_offset, "i$idx_reg.to_u64()", 0u64)}]")
+        .StoreTypedF64Unchecked { idx_reg, base_offset, src } => emit_line(mut out, depth, "f64_buf[${emit_idx_expr(base_offset, "i$idx_reg.to_u64()", 0u64)}] = f$src")
+        .AllocObjSlots { dst, shape, n_slots, deopt_pc } => {
+            let tid = next_tid(mut ctx); let need = n_slots.to_u64() + 1u64
+            emit_deopt_if(mut ctx, mut out, depth, "alloc_top < ${need}u64", deopt_pc)
+            emit_lines(mut out, depth, ["alloc_top -= ${need}u64", "slots[alloc_top] = ${shape}u64", "for ai_$tid in 1u64..${need}u64 { slots[alloc_top + ai_$tid] = 0xFFFC_0000_0000_0000u64 }", "r$dst = box_obj(alloc_top)"])
+        }
+        .VecPlanLoop { plan } => emit_vec_plan_loop(mut ctx, mut out, depth, plan)
+        .VecSlpF64x4 { op_kind, dst_base, lhs_base, rhs_base, idx_reg, deopt_pc } => emit_vec_slp_f64x4(mut ctx, mut out, depth, op_kind, dst_base, lhs_base, rhs_base, idx_reg, deopt_pc)
+        _ => emit_op_wave3(mut ctx, mut out, depth, op)
+    }
+}
+
+priv fn emit_op_wave3(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, op: Op) {
+    match op {
+        .RemI32Ovf { dst, lhs, rhs, deopt_pc } => {
+            let tid = next_tid(mut ctx)
+            emit_deopt_if(mut ctx, mut out, depth, "i$rhs == 0i32 || (i$lhs == -2147483648i32 && i$rhs == -1i32)", deopt_pc)
+            emit_line(mut out, depth, "let rem_$tid = i$lhs % i$rhs")
+            emit_deopt_if(mut ctx, mut out, depth, "rem_$tid == 0i32 && i$lhs < 0i32", deopt_pc)
+            emit_line(mut out, depth, "i$dst = rem_$tid")
+        }
+        .RemI32Unchecked { dst, lhs, rhs } => emit_line(mut out, depth, "i$dst = i$lhs % i$rhs")
+        .RemF64 { dst, lhs, rhs } => emit_line(mut out, depth, "f$dst = f$lhs % f$rhs")
+        .NegF64 { dst, src } => emit_line(mut out, depth, "f$dst = std.f64.from_bits(std.f64.to_bits(f$src) ^ 0x8000_0000_0000_0000u64)")
+        .NotF64 { dst, src } => emit_line(mut out, depth, "i$dst = if f$src == 0.0 || std.f64.is_nan(f$src) { 1i32 } else { 0i32 }")
+        .LeF64 { dst, lhs, rhs } => emit_line(mut out, depth, "i$dst = if f$lhs <= f$rhs { 1i32 } else { 0i32 }")
+        .EqF64 { dst, lhs, rhs } => emit_line(mut out, depth, "i$dst = if f$lhs == f$rhs { 1i32 } else { 0i32 }")
+        .NeF64 { dst, lhs, rhs } => emit_line(mut out, depth, "i$dst = if f$lhs != f$rhs { 1i32 } else { 0i32 }")
+        .AbsI32Ovf { dst, src, deopt_pc } => { emit_deopt_if(mut ctx, mut out, depth, "i$src == -2147483648i32", deopt_pc); emit_line(mut out, depth, "i$dst = if i$src < 0i32 { 0i32 - i$src } else { i$src }") }
+        .AbsF64 { dst, src } => emit_line(mut out, depth, "f$dst = std.f64.abs(f$src)")
+        .FloorF64 { dst, src } => emit_line(mut out, depth, "f$dst = std.f64.floor(f$src)")
+        .CeilF64 { dst, src } => emit_line(mut out, depth, "f$dst = std.f64.ceil(f$src)")
+        .TruncF64 { dst, src } => emit_line(mut out, depth, "f$dst = std.f64.trunc(f$src)")
+        .SqrtF64 { dst, src } => emit_line(mut out, depth, "f$dst = std.f64.sqrt(f$src)")
+        .MinI32 { dst, lhs, rhs } => emit_line(mut out, depth, "i$dst = if i$lhs < i$rhs { i$lhs } else { i$rhs }")
+        .MaxI32 { dst, lhs, rhs } => emit_line(mut out, depth, "i$dst = if i$lhs > i$rhs { i$lhs } else { i$rhs }")
+        .MinF64 { dst, lhs, rhs } => emit_line(mut out, depth, "f$dst = js_min_f64(f$lhs, f$rhs)")
+        .MaxF64 { dst, lhs, rhs } => emit_line(mut out, depth, "f$dst = js_max_f64(f$lhs, f$rhs)")
+        .Clz32 { dst, src } => emit_line(mut out, depth, "i$dst = std.u32.leading_zeros(i$src.cast_unsigned()).to_i32()")
+        .F64ToI32Wrap { dst, src } => emit_line(mut out, depth, "i$dst = js_f64_to_i32(f$src)")
+        .LoadCharAtByte { dst, idx_reg } => {
+            let tid = next_tid(mut ctx)
+            emit_lines(mut out, depth, ["let cab_$tid = i$idx_reg", "i$dst = if cab_$tid >= 0i32 && cab_$tid.to_u64() < bytes.len { bytes[cab_$tid.to_u64()].to_i32() } else { -1i32 }"])
+        }
+        .StrBufPushByte { buf_id, byte_reg } => emit_line(mut out, depth, "if i$byte_reg >= 0i32 && i$byte_reg < 128i32 { sb$buf_id.push_byte(i$byte_reg.to_u8()) }")
+        .StrBufWriteBytesToSlots { buf_id, base_offset, deopt_pc } => emit_deopt_if(mut ctx, mut out, depth, "!js_strbuf_write_slots(sb$buf_id, mut slots, ${base_offset}u64)", deopt_pc)
+        _ => {}
+    }
+}
+
+priv fn emit_vec_slp_f64x4(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, op_kind: u8, dst_base: u32, lhs_base: u32, rhs_base: u32, idx_reg: u32, deopt_pc: u32) {
+    let tid = next_tid(mut ctx); let iv = "si_$tid"
+    let (le, re, de) = (emit_idx_expr(lhs_base, iv, 0u64), emit_idx_expr(rhs_base, iv, 0u64), emit_idx_expr(dst_base, iv, 0u64))
+    let fn_op = if op_kind == 0u8 { "add" } else if op_kind == 1u8 { "sub" } else if op_kind == 2u8 { "mul" } else { "div" }
+    emit_deopt_if(mut ctx, mut out, depth, "i$idx_reg < 0i32", deopt_pc)
+    emit_line(mut out, depth, "let $iv = i$idx_reg.to_u64()")
+    emit_deopt_if(mut ctx, mut out, depth, "($le) + 4u64 > f64_buf.len || ($re) + 4u64 > f64_buf.len || ($de) + 4u64 > f64_buf.len", deopt_pc)
+    emit_lines(mut out, depth, ["let sl_$tid = std.simd.f64x4.load_slice(f64_buf, $le)", "let sr_$tid = std.simd.f64x4.load_slice(f64_buf, $re)", "std.simd.f64x4.store_slice(std.simd.f64x4.$fn_op(sl_$tid, sr_$tid), mut f64_buf, $de)"])
+}
+
+priv fn emit_vec_plan_simd_node(mut out: std.bytes.Bytes, d: u32, tid: u32, iv: str, ni: u64, node: VecExprNode) {
+    match node {
+        .LoadF64 { base_offset } => emit_line(mut out, d, "let vn_${tid}_$ni = std.simd.f64x4.load_slice(f64_buf, ${emit_idx_expr(base_offset, iv, 0u64)})")
+        .LoadI32Boxed { base_offset } => {
+            let (e0, e1, e2, e3) = (emit_idx_expr(base_offset, iv, 0u64), emit_idx_expr(base_offset, iv, 1u64), emit_idx_expr(base_offset, iv, 2u64), emit_idx_expr(base_offset, iv, 3u64))
+            emit_lines(mut out, d, [
+                "let vb0_${tid}_$ni = slots[$e0]; let vb1_${tid}_$ni = slots[$e1]; let vb2_${tid}_$ni = slots[$e2]; let vb3_${tid}_$ni = slots[$e3]"
+                "if !is_i32(vb0_${tid}_$ni) || !is_i32(vb1_${tid}_$ni) || !is_i32(vb2_${tid}_$ni) || !is_i32(vb3_${tid}_$ni) { break }"
+                "let vn_${tid}_$ni = std.simd.i32x4.from_array([unbox_i32(vb0_${tid}_$ni), unbox_i32(vb1_${tid}_$ni), unbox_i32(vb2_${tid}_$ni), unbox_i32(vb3_${tid}_$ni)])"
+            ])
+        }
+        .AddF64 { lhs, rhs } => emit_line(mut out, d, "let vn_${tid}_$ni = std.simd.f64x4.add(vn_${tid}_$lhs, vn_${tid}_$rhs)")
+        .SubF64 { lhs, rhs } => emit_line(mut out, d, "let vn_${tid}_$ni = std.simd.f64x4.sub(vn_${tid}_$lhs, vn_${tid}_$rhs)")
+        .MulF64 { lhs, rhs } => emit_line(mut out, d, "let vn_${tid}_$ni = std.simd.f64x4.mul(vn_${tid}_$lhs, vn_${tid}_$rhs)")
+        .DivF64 { lhs, rhs } => emit_line(mut out, d, "let vn_${tid}_$ni = std.simd.f64x4.div(vn_${tid}_$lhs, vn_${tid}_$rhs)")
+        .WrapAddI32 { lhs, rhs } => emit_line(mut out, d, "let vn_${tid}_$ni = std.simd.i32x4.wrapping_add(vn_${tid}_$lhs, vn_${tid}_$rhs)")
+        .WrapSubI32 { lhs, rhs } => emit_line(mut out, d, "let vn_${tid}_$ni = std.simd.i32x4.wrapping_sub(vn_${tid}_$lhs, vn_${tid}_$rhs)")
+        _ => {}
+    }
+}
+
+priv fn emit_vec_plan_scalar_node(mut ctx: EmitCtx, mut out: std.bytes.Bytes, d: u32, tid: u32, iv: str, ni: u64, node: VecExprNode, deopt_pc: u32) {
+    match node {
+        .SplatF64Const { bits } => emit_line(mut out, d, "let sn_${tid}_$ni = std.f64.from_bits(${bits}u64)")
+        .SplatF64Reg { reg } => emit_line(mut out, d, "let sn_${tid}_$ni = f$reg")
+        .SplatI32Const { val } => emit_line(mut out, d, "let sn_${tid}_$ni = ${val}i32")
+        .SplatI32Reg { reg } => emit_line(mut out, d, "let sn_${tid}_$ni = i$reg")
+        .LoadF64 { base_offset } => emit_line(mut out, d, "let sn_${tid}_$ni = f64_buf[${emit_idx_expr(base_offset, iv, 0u64)}]")
+        .LoadI32Boxed { base_offset } => {
+            emit_line(mut out, d, "let sb_${tid}_$ni = slots[${emit_idx_expr(base_offset, iv, 0u64)}]")
+            emit_deopt_if(mut ctx, mut out, d, "!is_i32(sb_${tid}_$ni)", deopt_pc)
+            emit_line(mut out, d, "let sn_${tid}_$ni = unbox_i32(sb_${tid}_$ni)")
+        }
+        .AddF64 { lhs, rhs } => emit_line(mut out, d, "let sn_${tid}_$ni = sn_${tid}_$lhs + sn_${tid}_$rhs")
+        .SubF64 { lhs, rhs } => emit_line(mut out, d, "let sn_${tid}_$ni = sn_${tid}_$lhs - sn_${tid}_$rhs")
+        .MulF64 { lhs, rhs } => emit_line(mut out, d, "let sn_${tid}_$ni = sn_${tid}_$lhs * sn_${tid}_$rhs")
+        .DivF64 { lhs, rhs } => emit_line(mut out, d, "let sn_${tid}_$ni = sn_${tid}_$lhs / sn_${tid}_$rhs")
+        .WrapAddI32 { lhs, rhs } => emit_line(mut out, d, "let sn_${tid}_$ni = js_add_wrap(sn_${tid}_$lhs, sn_${tid}_$rhs)")
+        .WrapSubI32 { lhs, rhs } => emit_line(mut out, d, "let sn_${tid}_$ni = js_sub_wrap(sn_${tid}_$lhs, sn_${tid}_$rhs)")
+    }
+}
+
+priv fn emit_vec_plan_simd_body(mut out: std.bytes.Bytes, vd: u32, tid: u32, iv: str, plan: VecPlan) {
+    for ni in 0u64..plan.nodes.len() {
+        match plan.nodes[ni] {
+            .SplatF64Const { bits } => emit_line(mut out, vd, "let vn_${tid}_$ni = std.simd.f64x4.splat(std.f64.from_bits(${bits}u64))")
+            .SplatF64Reg { reg } => emit_line(mut out, vd, "let vn_${tid}_$ni = std.simd.f64x4.splat(f$reg)")
+            .SplatI32Const { val } => emit_line(mut out, vd, "let vn_${tid}_$ni = std.simd.i32x4.splat(${val}i32)")
+            .SplatI32Reg { reg } => emit_line(mut out, vd, "let vn_${tid}_$ni = std.simd.i32x4.splat(i$reg)")
+            _ => {}
+        }
+    }
+    for ri in 0u64..plan.reductions.len() {
+        emit_line(mut out, vd, if plan.reductions[ri].kind == .SumF64 { "let vr_${tid}_$ri = std.simd.f64x4.splat(0.0)" } else { "let vr_${tid}_$ri = std.simd.i32x4.splat(0i32)" })
+    }
+    emit_line(mut out, vd, "while $iv + 4u64 <= vlen_$tid {")
+    for ni in 0u64..plan.nodes.len() { emit_vec_plan_simd_node(mut out, vd + 1u32, tid, iv, ni, plan.nodes[ni]) }
+    for si in 0u64..plan.stores.len() {
+        let st = plan.stores[si]
+        if plan.lane_kind == .F64 { emit_line(mut out, vd + 1u32, "std.simd.f64x4.store_slice(vn_${tid}_${st.val_node}, mut f64_buf, ${emit_idx_expr(st.dst_base, iv, 0u64)})") }
+        else {
+            emit_line(mut out, vd + 1u32, "let va_${tid}_$si = std.simd.i32x4.to_array(vn_${tid}_${st.val_node})")
+            for lane in 0u64..4u64 { emit_line(mut out, vd + 1u32, "slots[${emit_idx_expr(st.dst_base, iv, lane)}] = box_i32(va_${tid}_$si[$lane])") }
+        }
+    }
+    for ri in 0u64..plan.reductions.len() {
+        let r = plan.reductions[ri]
+        emit_line(mut out, vd + 1u32, if r.kind == .SumF64 { "vr_${tid}_$ri = std.simd.f64x4.add(vr_${tid}_$ri, vn_${tid}_${r.val_node})" } else { "vr_${tid}_$ri = std.simd.i32x4.wrapping_add(vr_${tid}_$ri, vn_${tid}_${r.val_node})" })
+    }
+    emit_lines(mut out, vd, ["    $iv += 4u64", "}"])
+    for ri in 0u64..plan.reductions.len() {
+        let r = plan.reductions[ri]
+        emit_line(mut out, vd, if r.kind == .SumF64 { "f${r.acc_reg} = f${r.acc_reg} + std.simd.f64x4.reduce_add(vr_${tid}_$ri)" } else { "i${r.acc_reg} = js_add_wrap(i${r.acc_reg}, std.simd.i32x4.reduce_add(vr_${tid}_$ri))" })
+    }
+}
+
+priv fn emit_vec_plan_loop(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, plan: VecPlan) {
+    let tid = next_tid(mut ctx); ctx.structured_loops += 1u32
+    let (iv, buf_name) = ("vi_$tid", if plan.lane_kind == .F64 { "f64_buf" } else { "slots" })
+    let (bases, seen_b): (Vec<u32>, Set<u32>) = ([], Set.new())
+    for n in plan.nodes { if n is .LoadF64 { base_offset } | .LoadI32Boxed { base_offset } && !seen_b.contains(base_offset) { seen_b.insert(base_offset); bases.push(base_offset) } }
+    for st in plan.stores { if !seen_b.contains(st.dst_base) { seen_b.insert(st.dst_base); bases.push(st.dst_base) } }
+    emit_lines(mut out, depth, ["let vstart_$tid = i${plan.iv_reg}", "let vn_$tid = i${plan.bound_reg}"])
+    emit_deopt_if(mut ctx, mut out, depth, "vstart_$tid < 0i32", plan.deopt_pc)
+    emit_lines(mut out, depth, ["if vn_$tid > vstart_$tid {", "    let vlen_$tid = vn_$tid.to_u64()"])
+    for b_off in bases {
+        let end_e = if b_off == 0u32 { "vlen_$tid" } else { "${b_off}u64 + vlen_$tid" }
+        emit_deopt_if(mut ctx, mut out, depth + 1u32, "$end_e > $buf_name.len", plan.deopt_pc)
+    }
+    emit_line(mut out, depth + 1u32, "let $iv = vstart_$tid.to_u64()")
+    let has_alias = !plan.alias_checks.is_empty()
+    if has_alias {
+        push_indent(mut out, depth + 1u32); out.push_str("let valias_$tid = ")
+        let first_ap = true
+        for ap in plan.alias_checks {
+            if !first_ap { out.push_str(" && ") }
+            first_ap = false
+            out.push_str("(${ap.base_a}u64 + vlen_$tid <= ${ap.base_b}u64 || ${ap.base_b}u64 + vlen_$tid <= ${ap.base_a}u64)")
+        }
+        out.push_str("\n"); emit_line(mut out, depth + 1u32, "if valias_$tid {")
+    }
+    emit_vec_plan_simd_body(mut out, if has_alias { depth + 2u32 } else { depth + 1u32 }, tid, iv, plan)
+    if has_alias { emit_line(mut out, depth + 1u32, "}") }
+    emit_line(mut out, depth + 1u32, "while $iv < vlen_$tid {")
+    for ni in 0u64..plan.nodes.len() { emit_vec_plan_scalar_node(mut ctx, mut out, depth + 2u32, tid, iv, ni, plan.nodes[ni], plan.deopt_pc) }
+    for st in plan.stores {
+        let dst_e = emit_idx_expr(st.dst_base, iv, 0u64)
+        emit_line(mut out, depth + 2u32, if plan.lane_kind == .F64 { "f64_buf[$dst_e] = sn_${tid}_${st.val_node}" } else { "slots[$dst_e] = box_i32(sn_${tid}_${st.val_node})" })
+    }
+    for r in plan.reductions {
+        emit_line(mut out, depth + 2u32, if r.kind == .SumF64 { "f${r.acc_reg} = f${r.acc_reg} + sn_${tid}_${r.val_node}" } else { "i${r.acc_reg} = js_add_wrap(i${r.acc_reg}, sn_${tid}_${r.val_node})" })
+    }
+    emit_lines(mut out, depth + 1u32, ["    $iv += 1u64", "}", "i${plan.iv_reg} = vn_$tid"])
+    emit_line(mut out, depth, "}")
+}

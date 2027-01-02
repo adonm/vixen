@@ -1,0 +1,308 @@
+namespace web_js
+
+// --- Statement Bytecode Emission Helpers ---
+
+priv fn compile_module_stmt(mut comp: Compiler, sid: StmtId, ast: AstArena, mut chunks: Vec<Chunk>, mut heap: Heap) -> () fails { Error } {
+    match ast.stmts[sid.raw.to_u64()].clone() {
+        .ImportDecl { specs, specifier, .. } => {
+            c_em(mut comp, .LoadModule(comp.chunk.add_name(specifier)))
+            if specs.is_empty() { c_em(mut comp, .Pop) }
+            else {
+                let seq = comp.temp_seq; comp.temp_seq += 1
+                let mni = comp.chunk.add_name("\0mod_$seq"); c_em(mut comp, .DefineLet(mni))
+                for sp in specs {
+                    let lni = comp.chunk.add_name(sp.local); c_em(mut comp, .LoadVar(mni))
+                    if sp.imported != "*" { c_em(mut comp, .GetProp(comp.chunk.add_name(sp.imported))) }
+                    c_em(mut comp, .DefineConst(lni))
+                }
+            }
+        }
+        .ExportDecl { stmt: inner_sid, names } => {
+            compile_stmt(mut comp, inner_sid, ast, mut chunks, mut heap)?
+            for nm in names { let ni = comp.chunk.add_name(nm); c_em(mut comp, .LoadVar(ni)); c_em(mut comp, .ExportBinding(ni)) }
+        }
+        .ExportDefault { expr, stmt: inner_opt, local_name, .. } => {
+            let def_ni = comp.chunk.add_name("default")
+            if inner_opt is .Some(inner_sid) { compile_stmt(mut comp, inner_sid, ast, mut chunks, mut heap)?; c_em(mut comp, .LoadVar(comp.chunk.add_name(local_name))); c_em(mut comp, .ExportBinding(def_ni)) }
+            else if expr is .Some(eid) { compile_expr(mut comp, eid, ast, mut chunks, mut heap)?; c_em(mut comp, .ExportBinding(def_ni)) }
+        }
+        .ExportNamed { specs, from_specifier, .. } => {
+            if from_specifier is .Some(fspec) {
+                c_em(mut comp, .LoadModule(comp.chunk.add_name(fspec)))
+                let seq = comp.temp_seq; comp.temp_seq += 1
+                let mni = comp.chunk.add_name("\0remod_$seq"); c_em(mut comp, .DefineLet(mni))
+                for sp in specs { c_em(mut comp, .LoadVar(mni)); c_em(mut comp, .GetProp(comp.chunk.add_name(sp.local))); c_em(mut comp, .ExportBinding(comp.chunk.add_name(sp.exported))) }
+            } else {
+                for sp in specs { c_em(mut comp, .LoadVar(comp.chunk.add_name(sp.local))); c_em(mut comp, .ExportBinding(comp.chunk.add_name(sp.exported))) }
+            }
+        }
+        .ExportAll { alias, specifier, .. } => {
+            c_em(mut comp, .LoadModule(comp.chunk.add_name(specifier)))
+            if alias is .Some(aname) { c_em(mut comp, .ExportBinding(comp.chunk.add_name(aname))) } else { c_em(mut comp, .ExportStar) }
+        }
+        _ => {}
+    }
+}
+
+priv fn compile_var_decl_stmt(mut comp: Compiler, kind: VarKind, decls: Vec<VarInit>, ast: AstArena, mut chunks: Vec<Chunk>, mut heap: Heap) -> () fails { Error } {
+    let is_using = kind == .Using || kind == .AwaitUsing
+    let base_mode: BindMode = if kind == .Var { .Var } else if is_const_var_kind(kind) { .Const } else { .Let }
+    for d in decls {
+        if kind == .Var && d.init.is_none() && ast.pats[d.pat.raw.to_u64()] is .Ident(_) { continue }
+        let mode: BindMode = if kind == .Var && d.init.is_some() && comp.with_depth > 0 { .Assign } else { base_mode }
+        if mode == .Assign && ast.pats[d.pat.raw.to_u64()] is .Ident(vname) { c_em(mut comp, .ResolveWithRef(comp.chunk.add_name(vname))) }
+        match d.init {
+            .Some(eid) => if ast.pats[d.pat.raw.to_u64()] is .Ident(vname) { compile_named_rhs_expr(mut comp, eid, vname, true, ast, mut chunks, mut heap)? } else { compile_expr(mut comp, eid, ast, mut chunks, mut heap)? }
+            .None => c_em(mut comp, .Undefined)
+        }
+        if is_using && !comp.dispose_scope_stack.is_empty() {
+            c_em(mut comp, .LoadVar(comp.dispose_scope_stack[comp.dispose_scope_stack.len() - 1])); c_em(mut comp, .AddDisposable(kind == .AwaitUsing))
+        }
+        if mode == .Assign && ast.pats[d.pat.raw.to_u64()] is .Ident(vname) { c_em(mut comp, .PutWithRef(comp.chunk.add_name(vname))); c_em(mut comp, .Pop) }
+        else { compile_pattern_bind(mut comp, d.pat, mode, ast, mut chunks, mut heap)? }
+    }
+}
+
+priv fn compile_return_stmt(mut comp: Compiler, opt_e: Option<ExprId>, ast: AstArena, mut chunks: Vec<Chunk>, mut heap: Heap) -> () fails { Error } {
+    if opt_e is .Some(eid) && comp.chunk.is_strict && !comp.chunk.is_async && !comp.chunk.is_generator && comp.finally_stack.is_empty() && comp.try_depth == 0 {
+        compile_tail_expr(mut comp, eid, ast, mut chunks, mut heap)?; return
+    }
+    match opt_e {
+        .Some(eid) => { compile_expr(mut comp, eid, ast, mut chunks, mut heap)?; if comp.chunk.is_async && comp.chunk.is_generator { c_em(mut comp, .Await) } }
+        .None => c_em(mut comp, .Undefined)
+    }
+    if !comp.finally_stack.is_empty() {
+        let ret_slot = comp.chunk.num_locals; comp.chunk.num_locals += 1
+        c_em(mut comp, .InitLocal(ret_slot)); emit_unwind_with_finally(mut comp, 0, 0, ast, mut chunks, mut heap)?; c_em(mut comp, .LoadLocalFast(ret_slot))
+    } else if comp.try_depth > 0 { emit_unwind_pops(mut comp, 0, comp.env_depth) }
+    c_em(mut comp, .Return)
+}
+
+priv fn compile_break_stmt(mut comp: Compiler, opt_label: Option<str>, ast: AstArena, mut chunks: Vec<Chunk>, mut heap: Heap) -> () fails { Error } {
+    if comp.loops.is_empty() { fail Error.parse_plain("illegal break statement") }
+    let li: u64 = if opt_label is .Some(lbl) {
+        let found: Option<u64> = loop (idx: u64 = comp.loops.len()) { if idx == 0 { break .None }; let k = idx - 1; if comp.loops[k].labels.contains(lbl) { break .Some(k) }; continue(k) }
+        let .Some(idx) = found else { fail Error.parse_plain("undefined label '$lbl'") }
+        idx
+    } else { comp.loops.len() - 1 }
+    emit_unwind_with_finally(mut comp, comp.loops[li].try_depth, comp.loops[li].break_env_depth, ast, mut chunks, mut heap)?
+    comp.loops[li].break_patches.push(comp.chunk.emit(.Jump(0)))
+}
+
+priv fn compile_continue_stmt(mut comp: Compiler, opt_label: Option<str>, ast: AstArena, mut chunks: Vec<Chunk>, mut heap: Heap) -> () fails { Error } {
+    let found: Option<u64> = loop (idx: u64 = comp.loops.len()) {
+        if idx == 0 { break .None }
+        let k = idx - 1
+        if !comp.loops[k].is_switch && (opt_label is .None || (opt_label is .Some(lbl) && comp.loops[k].labels.contains(lbl))) { break .Some(k) }
+        continue(k)
+    }
+    let .Some(li) = found else { fail Error.parse_plain("illegal continue statement") }
+    emit_unwind_with_finally(mut comp, comp.loops[li].continue_try_depth ?? comp.loops[li].try_depth, comp.loops[li].continue_env_depth, ast, mut chunks, mut heap)?
+    comp.loops[li].continue_patches.push(comp.chunk.emit(.Jump(0)))
+}
+
+priv fn compile_block_stmt(mut comp: Compiler, stmts: Vec<StmtId>, ast: AstArena, mut chunks: Vec<Chunk>, mut heap: Heap) -> () fails { Error } {
+    validate_scope_decls(ast, stmts, comp.chunk.is_strict, false, [], false)?
+    if !block_needs_env(ast, stmts) { compile_stmt_list(mut comp, stmts, ast, mut chunks, mut heap)?; return }
+    let use_flat = comp.is_fast_frame || (comp.with_depth == 0 && !comp.chunk.is_async && !comp.chunk.is_generator && block_can_use_flat_locals(ast, stmts))
+    if use_flat { comp.local_scopes.push(LocalScope {}); compile_stmt_list_with_flat(mut comp, stmts, true, ast, mut chunks, mut heap)?; let _ = comp.local_scopes.try_pop() }
+    else { c_push_env(mut comp); compile_stmt_list(mut comp, stmts, ast, mut chunks, mut heap)?; c_pop_env(mut comp) }
+}
+
+priv fn compile_if_stmt(mut comp: Compiler, cond: ExprId, then_branch: StmtId, else_branch: Option<StmtId>, ast: AstArena, mut chunks: Vec<Chunk>, mut heap: Heap) -> () fails { Error } {
+    compile_expr(mut comp, cond, ast, mut chunks, mut heap)?
+    let else_jump = if comp.is_script { c_em(mut comp, .Undefined); c_em(mut comp, .StoreResult); comp.chunk.emit(.JumpIfFalse(0)) } else { emit_jump_if_false(mut comp, ast, cond) }
+    compile_stmt(mut comp, then_branch, ast, mut chunks, mut heap)?
+    if else_branch is .Some(eb) {
+        let end_jump = comp.chunk.emit(.Jump(0)); c_patch(mut comp, else_jump)
+        compile_stmt(mut comp, eb, ast, mut chunks, mut heap)?; c_patch(mut comp, end_jump); return
+    }
+    c_patch(mut comp, else_jump)
+}
+
+priv fn prebind_switch_decls(mut comp: Compiler, all_case_stmts: Vec<StmtId>, ast: AstArena, mut chunks: Vec<Chunk>, mut heap: Heap) -> () fails { Error } {
+    for cs in all_case_stmts {
+        match ast.stmts[cs.raw.to_u64()] {
+            .VarDecl { kind, decls } if is_lex_var_kind(kind) => {
+                let names: Vec<str> = []; for d in decls { collect_pat_names(ast, d.pat, mut names) }
+                for nm in names { c_em(mut comp, .DefineLetUninit(comp.chunk.add_name(nm))) }
+            }
+            .ClassDecl { name, .. } => c_em(mut comp, .DefineLetUninit(comp.chunk.add_name(name)))
+            _ => {}
+        }
+    }
+    for cs in all_case_stmts { if ast.stmts[cs.raw.to_u64()] is .FnDecl { .. } { compile_stmt(mut comp, cs, ast, mut chunks, mut heap)? } }
+}
+
+priv fn compile_switch_stmt(mut comp: Compiler, disc: ExprId, cases: Vec<SwitchCase>, labels: Vec<str>, ast: AstArena, mut chunks: Vec<Chunk>, mut heap: Heap) -> () fails { Error } {
+    let all_case_stmts: Vec<StmtId> = []
+    for c in cases { for cs in c.stmts { all_case_stmts.push(cs) } }
+    validate_scope_decls(ast, all_case_stmts, comp.chunk.is_strict, false, [], false)?
+    if comp.is_script { c_em(mut comp, .Undefined); c_em(mut comp, .StoreResult) }
+    compile_expr(mut comp, disc, ast, mut chunks, mut heap)?
+    c_push_env(mut comp); let sw_ni = comp.chunk.add_name("\0switch"); c_em(mut comp, .DefineLet(sw_ni))
+    prebind_switch_decls(mut comp, all_case_stmts, ast, mut chunks, mut heap)?
+    let case_jumps: Vec<Option<u32>> = []
+    for i in 0..cases.len() {
+        if cases[i].match_expr is .Some(te) {
+            c_em(mut comp, .LoadVar(sw_ni)); compile_expr(mut comp, te, ast, mut chunks, mut heap)?; c_em(mut comp, .StrictEq)
+            case_jumps.push(.Some(comp.chunk.emit(.JumpIfTrue(0))))
+        } else { case_jumps.push(.None) }
+    }
+    let default_jump = comp.chunk.emit(.Jump(0)); let has_default = false
+    comp.loops.push(LoopContext { break_env_depth: comp.env_depth - 1, continue_env_depth: 0, try_depth: comp.try_depth, is_switch: true, labels: labels.clone() })
+    for i in 0..cases.len() {
+        if case_jumps[i] is .Some(jp) { c_patch(mut comp, jp) } else { has_default = true; c_patch(mut comp, default_jump) }
+        for s in cases[i].stmts {
+            if ast.stmts[s.raw.to_u64()] is .FnDecl { name, .. } { if comp.annex_b_eligible_sids.contains(s.raw) { c_em(mut comp, .AnnexBUpdateFn(comp.chunk.add_name(name))) } }
+            else { compile_stmt(mut comp, s, ast, mut chunks, mut heap)? }
+        }
+    }
+    let ctx = comp.loops.try_pop() ?? LoopContext { break_env_depth: 0, continue_env_depth: 0, try_depth: 0, is_switch: true }
+    if !has_default { c_patch(mut comp, default_jump) }
+    c_pop_env(mut comp)
+    for bp in ctx.break_patches { c_patch(mut comp, bp) }
+}
+
+priv fn compile_while_stmt(mut comp: Compiler, cond: ExprId, body: StmtId, labels: Vec<str>, ast: AstArena, mut chunks: Vec<Chunk>, mut heap: Heap) -> () fails { Error } {
+    if comp.is_script { c_em(mut comp, .Undefined); c_em(mut comp, .StoreResult) }
+    let cond_pc = c_pc(comp); compile_expr(mut comp, cond, ast, mut chunks, mut heap)?
+    let exit_jump = emit_jump_if_false(mut comp, ast, cond)
+    comp.loops.push(LoopContext { break_env_depth: comp.env_depth, continue_env_depth: comp.env_depth, try_depth: comp.try_depth, labels: labels.clone() })
+    compile_stmt(mut comp, body, ast, mut chunks, mut heap)?
+    let ctx = comp.loops.try_pop() ?? LoopContext { break_env_depth: 0, continue_env_depth: 0, try_depth: 0 }
+    for cp in ctx.continue_patches { comp.chunk.patch_jump(cp, cond_pc) }
+    c_em(mut comp, .Jump(cond_pc)); c_patch(mut comp, exit_jump)
+    for bp in ctx.break_patches { c_patch(mut comp, bp) }
+}
+
+priv fn compile_do_while_stmt(mut comp: Compiler, body: StmtId, cond: ExprId, labels: Vec<str>, ast: AstArena, mut chunks: Vec<Chunk>, mut heap: Heap) -> () fails { Error } {
+    if comp.is_script { c_em(mut comp, .Undefined); c_em(mut comp, .StoreResult) }
+    let body_pc = c_pc(comp)
+    comp.loops.push(LoopContext { break_env_depth: comp.env_depth, continue_env_depth: comp.env_depth, try_depth: comp.try_depth, labels: labels.clone() })
+    compile_stmt(mut comp, body, ast, mut chunks, mut heap)?
+    let ctx = comp.loops.try_pop() ?? LoopContext { break_env_depth: 0, continue_env_depth: 0, try_depth: 0 }
+    for cp in ctx.continue_patches { c_patch(mut comp, cp) }
+    compile_expr(mut comp, cond, ast, mut chunks, mut heap)?; c_em(mut comp, .JumpIfTrue(body_pc))
+    for bp in ctx.break_patches { c_patch(mut comp, bp) }
+}
+
+priv fn emit_for_per_iter_copy(mut comp: Compiler, let_names: Vec<str>, let_is_const: bool, pop_prev: bool) {
+    for nm in let_names { c_em(mut comp, .LoadVar(comp.chunk.add_name(nm))) }
+    if pop_prev { c_em(mut comp, .PopEnv) }
+    c_em(mut comp, .PushEnv); if !pop_prev { comp.env_depth += 1 }
+    loop (i: u64 = let_names.len()) {
+        if i == 0 { break }; let idx = i - 1; let ni = comp.chunk.add_name(let_names[idx])
+        c_em(mut comp, if let_is_const { .DefineConst(ni) } else { .DefineLet(ni) }); continue(idx)
+    }
+}
+
+priv fn setup_for_let_scope(mut comp: Compiler, let_names: Vec<str>, let_is_const: bool, head_using: bool, use_flat_for_let: bool, body: StmtId, ast: AstArena) -> () fails { Error } {
+    validate_no_dup_names(let_names)?
+    let body_vars: Vec<str> = []; collect_var_decls_stmt(ast, body, mut body_vars)
+    for bv in body_vars { if let_names.contains(bv) { fail Error.parse_plain("Identifier '$bv' has already been declared") } }
+    if use_flat_for_let {
+        let fscope = LocalScope {}
+        for nm in let_names { let slot = alloc_local_slot(mut comp); fscope.bindings.insert(nm.clone(), .Slot(slot, let_is_const, false)); c_em(mut comp, .InitLocalUninit(slot)) }
+        comp.local_scopes.push(move fscope)
+    } else {
+        c_push_env(mut comp)
+        if head_using { for nm in let_names { c_em(mut comp, .DefineLetUninit(comp.chunk.add_name(nm))) } }
+    }
+}
+
+priv fn emit_for_update_jump(mut comp: Compiler, update: Option<ExprId>, cond_pc: u32, ast: AstArena, mut chunks: Vec<Chunk>, mut heap: Heap) -> () fails { Error } {
+    if update is .Some(ue) { compile_expr(mut comp, ue, ast, mut chunks, mut heap)?; emit_discard_last_expr(mut comp) }
+    c_em(mut comp, .Jump(cond_pc))
+}
+
+priv fn compile_for_stmt(mut comp: Compiler, init: Option<StmtId>, cond: Option<ExprId>, update: Option<ExprId>, body: StmtId, labels: Vec<str>, ast: AstArena, mut chunks: Vec<Chunk>, mut heap: Heap) -> () fails { Error } {
+    let let_names: Vec<str> = []; let let_is_const = false; let head_using = false; let head_await_using = false
+    if init is .Some(init_sid) && ast.stmts[init_sid.raw.to_u64()] is .VarDecl { kind, decls } && is_lex_var_kind(kind) {
+        let_is_const = is_const_var_kind(kind); head_using = kind == .Using || kind == .AwaitUsing; head_await_using = kind == .AwaitUsing
+        for d in decls { collect_pat_names(ast, d.pat, mut let_names) }
+    }
+    let has_let = !let_names.is_empty()
+    let needs_per_iter = has_let && !head_using && !comp.is_fast_frame && for_let_needs_per_iter_env(ast, init, cond, update, body)
+    let use_flat = has_let && !head_using && !needs_per_iter && comp.with_depth == 0 && !comp.chunk.is_async && !comp.chunk.is_generator && (comp.is_fast_frame || for_let_can_use_flat_locals(ast, init, cond, update, body))
+    if has_let { setup_for_let_scope(mut comp, let_names, let_is_const, head_using, use_flat, body, ast)? }
+    let for_disp_ni: u32 = 0; let for_disp_try: u32 = 0; let for_disp_seq: u32 = 0; let for_outer_try = comp.try_depth
+    if head_using { for_disp_seq = comp.temp_seq; comp.temp_seq += 1; let (fni, ftry) = emit_enter_dispose_scope(mut comp, "\0fds_$for_disp_seq", head_await_using, true); for_disp_ni = fni; for_disp_try = ftry }
+    if init is .Some(init_sid) { compile_stmt(mut comp, init_sid, ast, mut chunks, mut heap)? }
+    if use_flat && !comp.local_scopes.is_empty() {
+        let top_i = comp.local_scopes.len() - 1
+        for nm in let_names { if comp.local_scopes[top_i].bindings.lookup(nm) is .Some(.Slot(slot, is_c, _)) { comp.local_scopes[top_i].bindings.insert(nm.clone(), .Slot(slot, is_c, true)) } }
+    }
+    if head_using { let _ = comp.dispose_scope_stack.try_pop() }
+    if comp.is_script { c_em(mut comp, .Undefined); c_em(mut comp, .StoreResult) }
+    if needs_per_iter { emit_for_per_iter_copy(mut comp, let_names, let_is_const, false) }
+    let cond_pc = c_pc(comp)
+    let exit_jump: Option<u32> = if cond is .Some(ce) { compile_expr(mut comp, ce, ast, mut chunks, mut heap)?; .Some(emit_jump_if_false(mut comp, ast, ce)) } else { .None }
+    let break_depth = if needs_per_iter { comp.env_depth - 2 } else if has_let && !use_flat { comp.env_depth - 1 } else { comp.env_depth }
+    comp.loops.push(LoopContext { break_env_depth: break_depth, continue_env_depth: comp.env_depth, try_depth: for_outer_try, continue_try_depth: if head_using { .Some(comp.try_depth) } else { .None }, labels: labels.clone() })
+    compile_stmt(mut comp, body, ast, mut chunks, mut heap)?
+    let ctx = comp.loops.try_pop() ?? LoopContext { break_env_depth: 0, continue_env_depth: 0, try_depth: 0 }
+    for cp in ctx.continue_patches { c_patch(mut comp, cp) }
+    if needs_per_iter { emit_for_per_iter_copy(mut comp, let_names, let_is_const, true) }
+    emit_for_update_jump(mut comp, update, cond_pc, ast, mut chunks, mut heap)?
+    if exit_jump is .Some(ej) { c_patch(mut comp, ej) }
+    if head_using { emit_exit_dispose_scope(mut comp, for_disp_ni, for_disp_try, "\0fdse_$for_disp_seq", head_await_using, false) }
+    if needs_per_iter { c_pop_env(mut comp); c_pop_env(mut comp) } else if use_flat { let _ = comp.local_scopes.try_pop() } else if has_let { c_pop_env(mut comp) }
+    for bp in ctx.break_patches { c_patch(mut comp, bp) }
+}
+
+priv fn compile_try_catch_pair(mut comp: Compiler, try_body: Vec<StmtId>, catch_param: Option<PatId>, c_stmts: Vec<StmtId>, ast: AstArena, mut chunks: Vec<Chunk>, mut heap: Heap) -> () fails { Error } {
+    let try_patch = comp.chunk.emit(.PushTry(0)); comp.try_depth += 1
+    c_push_env(mut comp); compile_stmt_list(mut comp, try_body, ast, mut chunks, mut heap)?; c_pop_env(mut comp)
+    c_em(mut comp, .PopTry); comp.try_depth -= 1
+    let end_jump = comp.chunk.emit(.Jump(0)); c_patch(mut comp, try_patch)
+    compile_catch_block(mut comp, catch_param, c_stmts, ast, mut chunks, mut heap)?; c_patch(mut comp, end_jump)
+}
+
+priv fn compile_try_stmt(mut comp: Compiler, try_body: Vec<StmtId>, catch_param: Option<PatId>, catch_body: Option<Vec<StmtId>>, finally_body: Option<Vec<StmtId>>, ast: AstArena, mut chunks: Vec<Chunk>, mut heap: Heap) -> () fails { Error } {
+    validate_scope_decls(ast, try_body, comp.chunk.is_strict, false, [], false)?
+    if catch_body is .Some(cb) {
+        let cnames: Vec<str> = []; let forbid_var = false
+        if catch_param is .Some(cpat) { collect_pat_names(ast, cpat, mut cnames); validate_no_dup_names(cnames)?; if !(ast.pats[cpat.raw.to_u64()] is .Ident(_)) { forbid_var = true } }
+        validate_scope_decls(ast, cb, comp.chunk.is_strict, false, cnames, forbid_var)?
+    }
+    if finally_body is .Some(fb) { validate_scope_decls(ast, fb, comp.chunk.is_strict, false, [], false)? }
+    if comp.is_script { c_em(mut comp, .Undefined); c_em(mut comp, .StoreResult) }
+    let .Some(fin_stmts) = finally_body else { if catch_body is .Some(c_stmts) { compile_try_catch_pair(mut comp, try_body, catch_param, c_stmts, ast, mut chunks, mut heap)? }; return }
+    let outer_try = comp.chunk.emit(.PushFinally(0)); comp.try_depth += 1
+    comp.finally_stack.push(FinallyContext { fin_stmts: fin_stmts.clone(), outer_try_depth: comp.try_depth - 1, outer_env_depth: comp.env_depth })
+    if catch_body is .Some(c_stmts) { compile_try_catch_pair(mut comp, try_body, catch_param, c_stmts, ast, mut chunks, mut heap)? }
+    else { c_push_env(mut comp); compile_stmt_list(mut comp, try_body, ast, mut chunks, mut heap)?; c_pop_env(mut comp) }
+    let _ = comp.finally_stack.try_pop(); c_em(mut comp, .PopTry); comp.try_depth -= 1
+    let fin_res_slot: u32 = 0
+    if comp.is_script { fin_res_slot = comp.chunk.num_locals; comp.chunk.num_locals += 1; c_em(mut comp, .LoadResult); c_em(mut comp, .InitLocal(fin_res_slot)); c_em(mut comp, .Undefined); c_em(mut comp, .StoreResult) }
+    c_push_env(mut comp); compile_stmt_list(mut comp, fin_stmts, ast, mut chunks, mut heap)?; c_pop_env(mut comp)
+    if comp.is_script { c_em(mut comp, .LoadLocalFast(fin_res_slot)); c_em(mut comp, .StoreResult) }
+    let skip_rethrow = comp.chunk.emit(.Jump(0)); c_patch(mut comp, outer_try)
+    let fin_err_slot = comp.chunk.num_locals; comp.chunk.num_locals += 1; c_em(mut comp, .InitLocal(fin_err_slot))
+    if comp.is_script { c_em(mut comp, .Undefined); c_em(mut comp, .StoreResult) }
+    c_push_env(mut comp); compile_stmt_list(mut comp, fin_stmts, ast, mut chunks, mut heap)?; c_pop_env(mut comp)
+    c_em(mut comp, .LoadLocalFast(fin_err_slot)); c_em(mut comp, .Throw); c_patch(mut comp, skip_rethrow)
+}
+
+priv fn try_fuse_add_assign_local(mut comp: Compiler, ast: AstArena, eid: ExprId, store_res: bool) -> bool {
+    let n = comp.chunk.ops.len()
+    if n < 4 { return false }
+    let .Assign { op: .Add, target: atgt, value: aval, .. } = ast.exprs[eid.raw.to_u64()] else { return false }
+    if !(ast.exprs[atgt.raw.to_u64()] is .Ident(_)) || !(ast.exprs[aval.raw.to_u64()] is .Ident(_)) { return false }
+    if comp.chunk.ops[n - 4] is .LoadLocalFast(d) && comp.chunk.ops[n - 3] is .LoadLocalFast(s)
+        && comp.chunk.ops[n - 2] is .Add && comp.chunk.ops[n - 1] is .StoreLocal(d2, false) && d == d2 {
+        comp.chunk.pop_op(); comp.chunk.pop_op(); comp.chunk.pop_op()
+        comp.chunk.ops[n - 4] = .AddAssignLocal(d, s, store_res); return true
+    }
+    false
+}
+
+priv fn compile_expr_stmt(mut comp: Compiler, eid: ExprId, ast: AstArena, mut chunks: Vec<Chunk>, mut heap: Heap) -> () fails { Error } {
+    compile_expr(mut comp, eid, ast, mut chunks, mut heap)?
+    let store_res = comp.is_script
+    if try_fuse_add_assign_local(mut comp, ast, eid, store_res) { return }
+    let n = comp.chunk.ops.len()
+    if store_res { if n >= 1 && comp.chunk.ops[n - 1] is .StoreVar(ni) { comp.chunk.ops[n - 1] = .StoreVarResult(ni) } else { c_em(mut comp, .StoreResult) } }
+    else { emit_discard_last_expr(mut comp) }
+}

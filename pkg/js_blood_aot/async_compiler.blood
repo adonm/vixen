@@ -1,0 +1,295 @@
+namespace js_blood_aot
+
+pub enum AsyncCompileJob {
+    FnSnapshot { job_id: u64, cid: u64, had_loop: bool, snap: js_aot_core.ChunkCompileSnapshot, config: CacheConfig }
+    LoopSnapshot { job_id: u64, loop_cache_key: u64, snap: js_aot_core.ChunkCompileSnapshot, config: CacheConfig }
+    PreloweredLoop { job_id: u64, loop_cache_key: u64, plan: js_aot_core.LiveLoopPlan, config: CacheConfig }
+}
+
+pub enum AsyncCompileResult {
+    FnReady { job_id: u64, cid: u64, plan: js_aot_core.LiveFnPlan, cache_key: str, so_path: str, cache_hit: bool }
+    FnFailed { job_id: u64, cid: u64, had_loop: bool }
+    LoopReady { job_id: u64, loop_cache_key: u64, plan: js_aot_core.LiveLoopPlan, cache_key: str, so_path: str, cache_hit: bool }
+    LoopFailed { job_id: u64, loop_cache_key: u64 }
+}
+
+priv fn clamp_workers(w: u32) -> u32 { if w == 0u32 { 1u32 } else if w > 4u32 { 4u32 } else { w } }
+
+priv fn run_async_loop_compile_job(
+    worker_slot: u32, job_id: u64, loop_cache_key: u64, move plan: js_aot_core.LiveLoopPlan, config: CacheConfig,
+) -> AsyncCompileResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let cfg = config
+    cfg.worker_slot = worker_slot
+    cfg.build_seq = job_id
+    match try compile_or_load_module_cached(plan.mspec, cfg) {
+        .Ok(art) => .LoopReady { job_id, loop_cache_key, plan: move plan, cache_key: art.key, so_path: art.so_path, cache_hit: art.cache_hit }
+        .Err(_) => .LoopFailed { job_id, loop_cache_key }
+    }
+}
+
+pub fn run_async_compile_job(move job: AsyncCompileJob, worker_slot: u32) -> AsyncCompileResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    match move job {
+        .FnSnapshot { job_id, cid, had_loop, snap, config } => {
+            let .Some(plan) = js_aot_core.lower_from_feedback_snapshot(snap) else { return .FnFailed { job_id, cid, had_loop } }
+            let cfg = config
+            cfg.worker_slot = worker_slot
+            cfg.build_seq = job_id
+            match try compile_or_load_cached(plan.spec, cfg) {
+                .Ok(art) => .FnReady { job_id, cid, plan: move plan, cache_key: art.key, so_path: art.so_path, cache_hit: art.cache_hit }
+                .Err(_) => .FnFailed { job_id, cid, had_loop }
+            }
+        }
+        .LoopSnapshot { job_id, loop_cache_key, snap, config } => {
+            let .Some(plan) = js_aot_core.lower_osr_from_snapshot(snap) else { return .LoopFailed { job_id, loop_cache_key } }
+            run_async_loop_compile_job(worker_slot, job_id, loop_cache_key, move plan, config)
+        }
+        .PreloweredLoop { job_id, loop_cache_key, plan, config } => run_async_loop_compile_job(worker_slot, job_id, loop_cache_key, move plan, config)
+    }
+}
+
+priv fn async_compile_worker_loop(
+    worker_slot: u32,
+    req_ch: std.sync.Channel<AsyncCompileJob>,
+    res_ch: std.sync.Channel<AsyncCompileResult>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    loop {
+        if stop_flag.load(.Acquire) { break }
+        let .Ok(job) = try req_ch.recv() else { break }
+        if stop_flag.load(.Acquire) { break }
+        let _ = res_ch.try_send(run_async_compile_job(move job, worker_slot))
+    }
+}
+
+pub fn compile_snapshots_parallel(
+    snaps: [js_aot_core.ChunkCompileSnapshot], config: CacheConfig, max_workers: u32,
+) -> Vec<AsyncCompileResult> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    let n_snaps = snaps.len
+    if n_snaps == 0u64 { return [] }
+    let nw = clamp_workers(max_workers)
+    let eff = if nw.to_u64() > n_snaps { n_snaps.to_u32() } else { nw }
+    let req_ch = std.sync.Channel.new<AsyncCompileJob>(n_snaps + 4u64)
+    let res_ch = std.sync.Channel.new<AsyncCompileResult>(n_snaps + 4u64)
+    let stop_flag = std.sync.Atomic.new(false)
+    for i in 0u64..n_snaps {
+        let s = snaps[i].clone()
+        let job: AsyncCompileJob = if s.osr_loop.is_some() {
+            .LoopSnapshot { job_id: i + 1u64, loop_cache_key: s.snapshot_hash, snap: move s, config: config.clone() }
+        } else {
+            .FnSnapshot { job_id: i + 1u64, cid: s.cid, had_loop: false, snap: move s, config: config.clone() }
+        }
+        let _ = req_ch.try_send(move job)
+    }
+    std.sync.Channel.close(req_ch)
+    let env_snap = std.sys.Env.snapshot()
+    provide { std.sys.Env.Fixed(move env_snap) } {
+        scope {
+            let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for wi in 0u32..eff {
+                let slot = wi
+                workers.push(fork { async_compile_worker_loop(slot, req_ch, res_ch, stop_flag) })
+            }
+            for w in move workers { std.tasks.Task.join_ok(move w) }
+        }
+    }
+    let results: Vec<AsyncCompileResult> = []
+    let _ = res_ch.drain(mut results)
+    std.sync.Channel.release(move req_ch)
+    std.sync.Channel.release(move res_ch)
+    let _ = std.sync.Atomic.into_inner(move stop_flag)
+    results
+}
+
+priv fn Tier2Engine.install_async_result(mut eng: Tier2Engine, mut vm: web_js.Vm, move res: AsyncCompileResult) needs { js_aot_dl.Tier2Loader } {
+    match move res {
+        .FnReady { cid, plan, cache_key, so_path, cache_hit, .. } => {
+            let _ = eng.pending_fns.remove(cid)
+            if eng_register_artifact(mut eng, cache_key, so_path, cache_hit) is .Some((mod_idx, ck)) {
+                let idx = eng.fn_entries.len()
+                eng.fn_entries.push(CompiledFnEntry { plan: move plan, mod_idx, cache_key: ck })
+                vm.set_chunk_tier2_id(cid, idx.to_i32())
+                eng.async_completed += 1u64
+            } else {
+                vm.set_chunk_tier2_id(cid, web_js.TIER2_INELIGIBLE)
+            }
+        }
+        .FnFailed { cid, had_loop, .. } => {
+            let _ = eng.pending_fns.remove(cid)
+            vm.set_chunk_tier2_id(cid, if had_loop { web_js.TIER2_LOOP_ONLY_FN_INELIGIBLE } else { web_js.TIER2_INELIGIBLE })
+        }
+        .LoopReady { loop_cache_key, plan, cache_key, so_path, cache_hit, .. } => {
+            let _ = eng.pending_loops.remove(loop_cache_key)
+            if eng_register_artifact(mut eng, cache_key, so_path, cache_hit) is .Some((mod_idx, ck)) {
+                eng.loop_entries.insert(loop_cache_key, CompiledLoopEntry { plan: move plan, mod_idx, cache_key: ck })
+                eng.async_completed += 1u64
+            } else {
+                let _ = eng.ineligible_loops.insert(loop_cache_key)
+            }
+        }
+        .LoopFailed { loop_cache_key, .. } => {
+            let _ = eng.pending_loops.remove(loop_cache_key)
+            let _ = eng.ineligible_loops.insert(loop_cache_key)
+        }
+    }
+}
+
+priv fn Tier2Engine.drain_async_results(mut eng: Tier2Engine, mut vm: web_js.Vm, res_ch: std.sync.Channel<AsyncCompileResult>) needs { js_aot_dl.Tier2Loader } {
+    let ready: Vec<AsyncCompileResult> = []
+    if res_ch.drain(mut ready) == 0u64 { return }
+    for item in move ready { eng.install_async_result(mut vm, move item) }
+}
+
+priv fn Tier2Engine.enqueue_async_job(mut eng: Tier2Engine, req_ch: std.sync.Channel<AsyncCompileJob>, move job: AsyncCompileJob) -> bool {
+    match req_ch.try_send(move job) {
+        .Ok(_) => { eng.async_enqueued += 1u64; true }
+        .Err(_) => { eng.async_dropped += 1u64; false }
+    }
+}
+
+priv fn Tier2Engine.handle_tier2_call_async(
+    mut eng: Tier2Engine, mut vm: web_js.Vm, mut sess: web_js.RegSession,
+    caller_cid: u64, resume_pc: u64, callee_cid: u64, dst_reg: u16, arg_base: u16, argc: u8,
+    recv_nan: Option<web_js.NanVal>, inline_arg0: Option<web_js.NanVal>, callee_env: web_js.EnvId,
+    req_ch: std.sync.Channel<AsyncCompileJob>, res_ch: std.sync.Channel<AsyncCompileResult>,
+) needs { js_aot_dl.Tier2Loader } {
+    eng.drain_async_results(mut vm, res_ch)
+    let t2_id = vm.chunk_tier2_id(callee_cid)
+    if t2_id >= 0i32 && t2_id.to_u64() < eng.fn_entries.len() {
+        eng_exec_compiled_fn_call(mut eng, mut vm, mut sess, t2_id.to_u64(), callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
+        return
+    }
+    if eng.pending_fns.contains(callee_cid) {
+        eng.async_poll_hits += 1u64
+        vm.fallback_tier2_call(mut sess, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
+        return
+    }
+    if t2_id == web_js.TIER2_NONE || t2_id == web_js.TIER2_LOOP_ONLY {
+        let had_loop = t2_id == web_js.TIER2_LOOP_ONLY
+        if !eng_should_defer_call_to_outer_loop(mut eng, mut vm, mut sess, caller_cid, resume_pc, callee_cid) {
+            let samples = collect_call_arg_samples(sess, arg_base, argc, inline_arg0)
+            if js_aot_core.capture_fn_compile_snapshot(vm, callee_cid, callee_env, samples) is .Some(snap) {
+                let jid = eng.next_async_job_id
+                eng.next_async_job_id += 1u64
+                if eng.enqueue_async_job(req_ch, .FnSnapshot { job_id: jid, cid: callee_cid, had_loop, snap: move snap, config: eng.config.clone() }) {
+                    eng.pending_fns.insert(callee_cid)
+                }
+            } else {
+                vm.set_chunk_tier2_id(callee_cid, if had_loop { web_js.TIER2_LOOP_ONLY_FN_INELIGIBLE } else { web_js.TIER2_INELIGIBLE })
+            }
+        }
+    }
+    vm.fallback_tier2_call(mut sess, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
+}
+
+priv fn Tier2Engine.build_async_loop_job(
+    mut eng: Tier2Engine, vm: web_js.Vm, sess: web_js.RegSession,
+    cid: u64, header_pc: u64, backedge_pc: u64, exit_pc: u64, loop_cache_key: u64,
+) -> Option<AsyncCompileJob> {
+    let jid = eng.next_async_job_id
+    eng.next_async_job_id += 1u64
+    if !eng.async_prefer_snapshot {
+        if js_aot_core.lower_specialized_reg_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(plan) {
+            return .Some(.PreloweredLoop { job_id: jid, loop_cache_key, plan: move plan, config: eng.config.clone() })
+        }
+    }
+    if js_aot_core.capture_osr_compile_snapshot(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(snap) {
+        return .Some(.LoopSnapshot { job_id: jid, loop_cache_key, snap: move snap, config: eng.config.clone() })
+    }
+    .None
+}
+
+priv fn Tier2Engine.handle_tier2_loop_async(
+    mut eng: Tier2Engine, mut vm: web_js.Vm, mut sess: web_js.RegSession,
+    cid: u64, header_pc: u64, raw_be: u64, raw_exit: u64,
+    req_ch: std.sync.Channel<AsyncCompileJob>, res_ch: std.sync.Channel<AsyncCompileResult>,
+) needs { js_aot_dl.Tier2Loader } {
+    eng.drain_async_results(mut vm, res_ch)
+    let .Some((be, ex, sess_key, cache_key)) = eng_prepare_loop_osr(mut eng, vm, mut sess, cid, header_pc, raw_be, raw_exit) else { return }
+    if eng.loop_entries.contains(cache_key) {
+        mark_chunk_loop_only(mut vm, cid)
+        if eng_exec_compiled_loop(mut eng, mut vm, mut sess, cid, cache_key, sess_key) { eng.async_osr_entries += 1u64 } else { sess.set_skip_osr_key(sess_key) }
+        return
+    }
+    if eng.pending_loops.contains(cache_key) {
+        eng.async_poll_hits += 1u64
+        sess.set_loop_backedge_hits(0u32)
+        return
+    }
+    if eng.build_async_loop_job(vm, sess, cid, header_pc, be, ex, cache_key) is .Some(job) {
+        if eng.enqueue_async_job(req_ch, move job) { eng.pending_loops.insert(cache_key) }
+    } else {
+        eng.ineligible_loops.insert(cache_key)
+        sess.set_skip_osr_key(sess_key)
+    }
+    sess.set_loop_backedge_hits(0u32)
+}
+
+priv fn Tier2Engine.run_session_loop_async(
+    mut eng: Tier2Engine, mut vm: web_js.Vm, mut sess: web_js.RegSession,
+    req_ch: std.sync.Channel<AsyncCompileJob>, res_ch: std.sync.Channel<AsyncCompileResult>,
+) -> web_js.Value needs { js_aot_dl.Tier2Loader } fails { web_js.Error } {
+    loop {
+        match vm.step_reg_session(mut sess)? {
+            .Done(val) => return val
+            .NeedTier2Call { caller_cid, resume_pc, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env, .. } => {
+                eng.handle_tier2_call_async(mut vm, mut sess, caller_cid, resume_pc, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env, req_ch, res_ch)
+            }
+            .NeedTier2Loop { cid, header_pc, backedge_pc, exit_pc, .. } => {
+                eng.handle_tier2_loop_async(mut vm, mut sess, cid, header_pc, backedge_pc, exit_pc, req_ch, res_ch)
+            }
+        }
+    }
+}
+
+priv fn Tier2Engine.run_session_async(
+    mut eng: Tier2Engine, mut vm: web_js.Vm, move sess_in: web_js.RegSession,
+) -> web_js.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env, js_aot_dl.Tier2Loader, std.tasks.Tasks } fails { web_js.Error } {
+    let sess = move sess_in
+    defer { vm.finish_reg_session(move sess) }
+    eng_ensure_prewarmed(mut eng)
+    let n_workers = clamp_workers(eng.async_workers)
+    let req_ch = std.sync.Channel.new<AsyncCompileJob>(32u64)
+    let res_ch = std.sync.Channel.unbounded<AsyncCompileResult>()
+    let stop_flag = std.sync.Atomic.new(false)
+    let parallel = std.tasks.Tasks.width() > 1u64
+    let env_snap = std.sys.Env.snapshot()
+    let run_res = provide { std.sys.Env.Fixed(move env_snap) } {
+        scope {
+            let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            if parallel {
+                for wi in 0u32..n_workers {
+                    let slot = wi
+                    workers.push(fork { async_compile_worker_loop(slot, req_ch, res_ch, stop_flag) })
+                }
+            }
+            let out = try eng.run_session_loop_async(mut vm, mut sess, req_ch, res_ch)
+            if !eng.async_wait_on_exit { stop_flag.store(true, .Release) }
+            std.sync.Channel.close(req_ch)
+            if !parallel { workers.push(fork { async_compile_worker_loop(0u32, req_ch, res_ch, stop_flag) }) }
+            for w in move workers { std.tasks.Task.join_ok(move w) }
+            out
+        }
+    }
+    eng.drain_async_results(mut vm, res_ch)
+    eng.pending_fns.clear()
+    eng.pending_loops.clear()
+    std.sync.Channel.release(move req_ch)
+    std.sync.Channel.release(move res_ch)
+    let _ = std.sync.Atomic.into_inner(move stop_flag)
+    match move run_res { .Ok(val) => val, .Err(err) => fail err }
+}
+
+pub fn Tier2Engine.eval_js_async(mut eng: Tier2Engine, mut vm: web_js.Vm, source: str) -> web_js.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env, js_aot_dl.Tier2Loader, std.tasks.Tasks } fails { web_js.Error } {
+    let chunk_id = vm.compile_script_for_tier2(source)?
+    eng.eval_chunk_async(mut vm, chunk_id)?
+}
+
+pub fn Tier2Engine.eval_chunk_async(mut eng: Tier2Engine, mut vm: web_js.Vm, chunk_id: u32) -> web_js.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env, js_aot_dl.Tier2Loader, std.tasks.Tasks } fails { web_js.Error } {
+    let sess = start_chunk_session(eng, mut vm, chunk_id)?
+    eng.run_session_async(mut vm, move sess)?
+}
+
+pub fn Tier2Engine.call_hot_async(mut eng: Tier2Engine, mut vm: web_js.Vm, fn_val: web_js.Value, args: Vec<web_js.Value>) -> web_js.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env, js_aot_dl.Tier2Loader, std.tasks.Tasks } fails { web_js.Error } {
+    let sess = start_fn_session(eng, mut vm, fn_val, args)?
+    eng.run_session_async(mut vm, move sess)?
+}

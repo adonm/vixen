@@ -1,0 +1,431 @@
+namespace dev
+
+priv struct BenchBrowserConfig {
+    samples: u64, dom_nodes: u64, mode: str, bin_override: str, no_build: bool
+    only: Vec<str>, json_out: str, md_out: str, diff_baseline: str
+    fail_on_regression: bool, max_regression_pct: f64, help: bool
+}
+
+@derive(Copy)
+priv struct LatencyStats { p50_ms: f64, p95_ms: f64, p99_ms: f64, min_ms: f64, max_ms: f64, mean_ms: f64 }
+
+@derive(Copy)
+priv struct StageWaterfall { parse_ms: f64, style_ms: f64, layout_ms: f64, paint_ms: f64, total_ms: f64 }
+
+priv struct BrowserBenchEntry {
+    workload: str, name: str, samples: u64, p50_ms: f64, p95_ms: f64, p99_ms: f64, min_ms: f64, max_ms: f64, mean_ms: f64, detail: str
+}
+
+priv struct BrowserBenchDiffRow { name: str, base_p50_ms: f64, delta_pct: f64, speedup: f64, regressed: bool }
+
+priv struct BrowserBenchDiff {
+    compared: u64, improved: u64, regressed: u64, unchanged: u64
+    geomean_speedup: f64, geomean_delta_pct: f64, max_regression_pct: f64, passed_gate: bool, rows: Vec<BrowserBenchDiffRow>
+}
+
+priv struct BrowserBenchReport {
+    mode: str, bin_path: str, samples: u64, dom_nodes: u64, elapsed_s: f64, waterfall: Option<StageWaterfall>, entries: Vec<BrowserBenchEntry>
+}
+
+priv fn bench_browser_usage_text() -> str {
+    r#"Usage: dev bench-browser [options]
+
+Offline whole-browser performance benchmark suite measuring:
+  - spa      Speedometer-style TodoMVC SPA workload (DOM/JS/style/layout cycle)
+  - dom10k   10k-DOM parse -> style -> layout -> paint stage waterfall
+  - scroll   Scroll & class/theme restyle frame latency (p50 / p95 / p99)
+
+Options:
+  --samples N                Samples per benchmark (default: 5)
+  --dom-nodes N              Target element count for dom10k waterfall (default: 10000)
+  --only W1,W2               Comma-separated workload filter (spa, dom10k, scroll)
+  --dev|--fast|--release|--pgo|--single|--single-pgo
+                             Build profile for wpt-runner binary (default: dev)
+  --bin PATH                 Explicit path to wpt-runner binary
+  --no-build                 Do not auto-build wpt-runner if missing/stale
+  --out, --json PATH         Write structured JSON report to PATH
+  --md PATH                  Write Markdown scorecard to PATH
+  --diff BASELINE.JSON       Compare p50 latencies against a baseline JSON report
+  --fail-on-regression       Exit non-zero if any benchmark regresses past threshold
+  --max-regression-pct PCT   Regression threshold percent (default: 10.0)
+  -h, --help                 Show this help text"#
+}
+
+priv fn default_bench_browser_config() -> BenchBrowserConfig {
+    BenchBrowserConfig {
+        samples: 5u64, dom_nodes: 10_000u64, mode: "dev", bin_override: "", no_build: false,
+        only: [], json_out: "", md_out: "", diff_baseline: "", fail_on_regression: false, max_regression_pct: 10.0, help: false,
+    }
+}
+
+priv fn push_browser_workloads(raw: str, mut out: Vec<str>) -> Result<(), str> {
+    for part in raw.split(",") {
+        let w = std.text.ascii_lower_str(part.trim())
+        if w.is_empty() { continue }
+        if w != "spa" && w != "dom10k" && w != "scroll" { return .Err("bench-browser: unknown workload '$w' (expected spa, dom10k, or scroll)") }
+        if !out.contains(w) { out.push(w) }
+    }
+    if out.is_empty() { .Err("bench-browser: --only cannot be empty") } else { .Ok(()) }
+}
+
+priv fn parse_bench_browser_flag_val(args: Vec<str>, mut i: u64, mut cfg: BenchBrowserConfig) -> Result<bool, str> {
+    let a = args[i]
+    if match_opt(a, "--samples") {
+        let val = consume_opt_value(args, mut i, "--samples")?
+        let n = (try std.num.parse_u64(val)).ok() ?? return .Err("bench-browser: invalid --samples: $val")
+        if n == 0u64 { return .Err("bench-browser: --samples must be >= 1") }
+        cfg.samples = n; return .Ok(true)
+    }
+    if match_opt(a, "--dom-nodes") {
+        let val = consume_opt_value(args, mut i, "--dom-nodes")?
+        let n = (try std.num.parse_u64(val)).ok() ?? return .Err("bench-browser: invalid --dom-nodes: $val")
+        if n < 100u64 { return .Err("bench-browser: --dom-nodes must be >= 100") }
+        cfg.dom_nodes = n; return .Ok(true)
+    }
+    if match_opt(a, "--only") { push_browser_workloads(consume_opt_value(args, mut i, "--only")?, mut cfg.only)?; return .Ok(true) }
+    if match_opt(a, "--bin") { cfg.bin_override = consume_nonempty_opt(args, mut i, "--bin", "bench-browser: --bin path cannot be empty")?; return .Ok(true) }
+    if match_opt(a, "--out") || match_opt(a, "--json") {
+        cfg.json_out = consume_nonempty_opt(args, mut i, if match_opt(a, "--out") { "--out" } else { "--json" }, "bench-browser: output JSON path cannot be empty")?; return .Ok(true)
+    }
+    if match_opt(a, "--md") { cfg.md_out = consume_nonempty_opt(args, mut i, "--md", "bench-browser: --md path cannot be empty")?; return .Ok(true) }
+    if match_opt(a, "--diff") { cfg.diff_baseline = consume_nonempty_opt(args, mut i, "--diff", "bench-browser: --diff path cannot be empty")?; return .Ok(true) }
+    if match_opt(a, "--max-regression-pct") {
+        let val = consume_opt_value(args, mut i, "--max-regression-pct")?
+        let pct = (try std.num.parse_f64(val)).ok() ?? return .Err("bench-browser: invalid --max-regression-pct: $val")
+        if pct < 0.0 { return .Err("bench-browser: --max-regression-pct must be >= 0") }
+        cfg.max_regression_pct = pct; return .Ok(true)
+    }
+    .Ok(false)
+}
+
+priv fn parse_bench_browser_args(args: Vec<str>) -> Result<BenchBrowserConfig, str> {
+    let cfg = default_bench_browser_config()
+    let (mode_set, i) = (false, 0u64)
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" { cfg.help = true; return .Ok(move cfg) }
+        if a == "--no-build" { cfg.no_build = true; i += 1; continue }
+        if a == "--fail-on-regression" { cfg.fail_on_regression = true; i += 1; continue }
+        if is_wpt_mode_flag(a) {
+            if mode_set { return .Err("bench-browser: build mode flags are mutually exclusive") }
+            mode_set = true; cfg.mode = str_slice(a, 2u64, a.len()); i += 1; continue
+        }
+        if !parse_bench_browser_flag_val(args, mut i, mut cfg)? { return .Err("bench-browser: unknown option: $a") }
+    }
+    .Ok(move cfg)
+}
+
+priv fn summarize_latency_samples(samples: Vec<f64>) -> LatencyStats {
+    if samples.is_empty() { return LatencyStats { p50_ms: 0.0, p95_ms: 0.0, p99_ms: 0.0, min_ms: 0.0, max_ms: 0.0, mean_ms: 0.0 } }
+    let sorted = samples.clone()
+    std.perf.stats.sort_f64(mut sorted)
+    let (min_v, max_v, sum) = (samples[0], samples[0], 0.0f64)
+    for s in samples {
+        if std.f64.min(min_v, s) < min_v { min_v = s }
+        if std.f64.max(max_v, s) > max_v { max_v = s }
+        sum += s
+    }
+    LatencyStats {
+        p50_ms: std.perf.stats.quantile_sorted(sorted.view_of(), 0.5),
+        p95_ms: std.perf.stats.quantile_sorted(sorted.view_of(), 0.95),
+        p99_ms: std.perf.stats.quantile_sorted(sorted.view_of(), 0.99),
+        min_ms: min_v, max_ms: max_v, mean_ms: sum / samples.len().to_f64(),
+    }
+}
+
+priv fn clamp_nonneg_f64(v: f64) -> f64 { if v < 0.0 { 0.0 } else { v } }
+
+priv fn compute_stage_waterfall(parse_ms: f64, style_cum_ms: f64, layout_cum_ms: f64, paint_cum_ms: f64) -> StageWaterfall {
+    let (p, st, ly, pt) = (clamp_nonneg_f64(parse_ms), clamp_nonneg_f64(style_cum_ms - clamp_nonneg_f64(parse_ms)), clamp_nonneg_f64(layout_cum_ms - style_cum_ms), clamp_nonneg_f64(paint_cum_ms - layout_cum_ms))
+    StageWaterfall { parse_ms: p, style_ms: st, layout_ms: ly, paint_ms: pt, total_ms: if paint_cum_ms > p + st + ly + pt { paint_cum_ms } else { p + st + ly + pt } }
+}
+
+priv fn compute_browser_bench_diff(baseline: Vec<BrowserBenchEntry>, current: Vec<BrowserBenchEntry>, max_regression_pct: f64) -> BrowserBenchDiff {
+    let base_map: Map<str, f64> = Map.new()
+    for b in baseline { base_map.insert(b.name.clone(), b.p50_ms) }
+    let rows: Vec<BrowserBenchDiffRow> = []
+    let (compared, improved, regressed, unchanged, geomean_n): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    let ln_sum = 0.0
+    for c in current {
+        let .Some(base_p50) = base_map.lookup(c.name) else { continue }
+        compared += 1u64
+        let delta_pct = if base_p50 > 0.0 { ((c.p50_ms - base_p50) / base_p50) * 100.0 } else { 0.0 }
+        let speedup = if base_p50 > 0.0 && c.p50_ms > 0.0 { base_p50 / c.p50_ms } else { 1.0 }
+        let is_reg = delta_pct > max_regression_pct
+        if is_reg { regressed += 1u64 } else if delta_pct <= -1.0 { improved += 1u64 } else { unchanged += 1u64 }
+        if speedup > 0.0 { ln_sum += std.f64.ln(speedup); geomean_n += 1u64 }
+        rows.push(BrowserBenchDiffRow { name: c.name.clone(), base_p50_ms: base_p50, delta_pct, speedup, regressed: is_reg })
+    }
+    let geomean_speedup = if geomean_n > 0u64 { std.f64.exp(ln_sum / geomean_n.to_f64()) } else { 1.0 }
+    let geomean_delta_pct = if geomean_speedup > 0.0 { ((1.0 / geomean_speedup) - 1.0) * 100.0 } else { 0.0 }
+    BrowserBenchDiff { compared, improved, regressed, unchanged, geomean_speedup, geomean_delta_pct, max_regression_pct, passed_gate: regressed == 0u64, rows }
+}
+
+priv fn build_spa_todomvc_html() -> str {
+    r##"<!doctype html><html><head><meta charset="utf-8"><title>Vixen Offline TodoMVC SPA Bench</title><style>
+body { font-family: sans-serif; margin: 0; padding: 16px; background: #f5f5f5; color: #222; }
+.todoapp { max-width: 640px; margin: 0 auto; background: #fff; border: 1px solid #ddd; }
+.header { padding: 12px 16px; border-bottom: 1px solid #eee; }
+#todo-list { list-style: none; margin: 0; padding: 0; }
+#todo-list li { display: flex; align-items: center; padding: 8px 12px; border-bottom: 1px solid #eee; }
+#todo-list li.completed label { color: #888; } #todo-list li.editing { background: #fffbe6; } #todo-list li.hidden { display: none; }
+.badge { padding: 2px 6px; margin-left: auto; font-size: 12px; background: #eef; }
+.footer { display: flex; justify-content: space-between; padding: 8px 12px; font-size: 13px; }
+.filters button.selected { font-weight: bold; border: 1px solid #369; }
+</style></head><body><section class="todoapp"><header class="header"><h1>todos</h1></header><ul id="todo-list"></ul>
+<footer class="footer"><span id="todo-count">0 items left</span><div class="filters"><button id="f-all" class="selected">All</button><button id="f-active">Active</button><button id="f-completed">Completed</button></div></footer></section><pre id="bench-status"></pre><script>
+(function() {
+  var list = document.getElementById("todo-list"), countEl = document.getElementById("todo-count"), statusEl = document.getElementById("bench-status"), ops = 0, sink = 0;
+  function renderCount() { var active = 0, items = list.children; for (var i = 0; i < items.length; i++) if (!items[i].classList.contains("completed")) active++; countEl.textContent = active + " items left"; }
+  function applyFilter(mode) { var items = list.children; for (var i = 0; i < items.length; i++) { var done = items[i].classList.contains("completed"); items[i].classList.toggle("hidden", (mode === "active" && done) || (mode === "completed" && !done)); } sink += list.offsetHeight; ops++; }
+  for (var i = 0; i < 100; i++) { var li = document.createElement("li"); li.setAttribute("data-id", String(i)); var lbl = document.createElement("label"); lbl.textContent = "Task #" + i + " — deterministic workload"; var badge = document.createElement("span"); badge.className = "badge"; badge.textContent = (i % 3 === 0) ? "P1" : "P2"; li.appendChild(lbl); li.appendChild(badge); list.appendChild(li); ops++; if (i % 20 === 19) sink += list.offsetHeight; }
+  renderCount();
+  for (var j = 0; j < 50; j++) { list.children[j * 2].classList.add("completed"); ops++; }
+  renderCount(); applyFilter("active"); applyFilter("completed"); applyFilter("all");
+  for (var k = 0; k < 25; k++) { var row = list.children[k]; row.classList.add("editing"); row.firstChild.textContent = "Edited task #" + k; sink += getComputedStyle(row).backgroundColor.length; row.classList.remove("editing"); ops++; }
+  while (list.firstChild) { list.removeChild(list.firstChild); ops++; }
+  renderCount();
+  statusEl.textContent = "SPA_OK:items=" + list.children.length + ":ops=" + ops + ":sink=" + (sink >= 0 ? 1 : 0);
+})();
+</script></body></html>
+"##
+}
+
+priv fn build_dom10k_html(target_nodes: u64) -> str {
+    let cards = if target_nodes < 10u64 { 10u64 } else { target_nodes / 5u64 }
+    let out = std.bytes.Bytes.with_capacity(cards * 160u64 + 2048u64)
+    out.push_str(r##"<!doctype html><html><head><meta charset="utf-8"><title>Vixen 10k-DOM Waterfall Fixture</title><style>
+* { box-sizing: border-box; } body { margin: 0; padding: 12px; font-family: sans-serif; color: #1a1a1a; background: #fafafa; }
+header.topbar { display: flex; justify-content: space-between; padding: 8px 12px; background: #223; color: #fff; }
+main.grid { display: block; margin-top: 10px; }
+article.card { display: block; padding: 6px 10px; margin-bottom: 4px; border: 1px solid #ddd; background: #fff; }
+article.card.hi { border-left: 4px solid #369; background: #f4f8fc; }
+article.card h3 { margin: 0 0 2px 0; font-size: 14px; color: #223; } article.card p { margin: 0; font-size: 12px; color: #555; }
+article.card span.tag { display: inline-block; padding: 1px 4px; font-size: 11px; background: #e8eef5; color: #124; }
+article.card.hi span.tag { background: #369; color: #fff; }
+</style></head><body><header class="topbar"><h1>Waterfall</h1><span>10k DOM</span></header><main class="grid">
+"##)
+    for i in 0..cards {
+        let cls = if (i % 4u64) == 0u64 { "card hi" } else { "card" }
+        let tag = if (i % 3u64) == 0u64 { "hot" } else { "std" }
+        out.push_str("<article class=\"$cls\" data-i=\"$i\"><h3>Item #$i</h3><p>Row summary for deterministic stage benchmark <span class=\"tag\">$tag</span></p></article>\n")
+    }
+    out.push_str("</main></body></html>\n")
+    out.into_str_lossy()
+}
+
+priv fn build_scroll_restyle_html(card_count: u64) -> str {
+    let n = if card_count < 20u64 { 20u64 } else { card_count }
+    let out = std.bytes.Bytes.with_capacity(n * 110u64 + 2560u64)
+    out.push_str(r##"<!doctype html><html><head><meta charset="utf-8"><title>Vixen Scroll + Restyle Latency Fixture</title><style>
+body { margin: 0; padding: 8px; font-family: sans-serif; background: #fff; color: #111; }
+body.dark { background: #181a1f; color: #e8eaed; } .feed { max-width: 760px; margin: 0 auto; }
+.row { display: flex; justify-content: space-between; padding: 10px 12px; margin-bottom: 6px; border: 1px solid #ccc; }
+body.dark .row { border-color: #333; background: #22252b; }
+.row.active { border-color: #2563eb; background: #eff6ff; padding-left: 18px; }
+body.dark .row.active { background: #1e3a5f; border-color: #60a5fa; } .row.pinned .title { font-weight: bold; }
+</style></head><body><div id="feed" class="feed">
+"##)
+    for i in 0..n { out.push_str("<div class=\"row\" id=\"r-$i\"><span class=\"title\">Card #$i</span><span class=\"meta\">sec-${i % 8u64}</span></div>\n") }
+    out.push_str(r##"</div><pre id="scroll-status"></pre><script>
+(function() {
+  var rows = document.querySelectorAll(".row"), total = rows.length, acc = 0, frames = 12;
+  for (var f = 0; f < frames; f++) {
+    document.body.classList.toggle("dark", (f % 2) === 1);
+    var focusIdx = (f * 13) % total, prevIdx = ((f + frames - 1) * 13) % total;
+    rows[prevIdx].classList.remove("active"); rows[focusIdx].classList.add("active");
+    rows[(focusIdx + 1) % total].classList.toggle("pinned");
+    if (typeof window.scrollTo === "function") window.scrollTo(0, f * 120);
+    var r = rows[focusIdx].getBoundingClientRect(), cs = getComputedStyle(rows[focusIdx]);
+    acc += Math.round(r.height) + cs.backgroundColor.length;
+  }
+  document.getElementById("scroll-status").textContent = "SCROLL_RESTYLE_OK:frames=" + frames + ":rows=" + total + ":acc=" + acc;
+})();
+</script></body></html>
+"##)
+    out.into_str_lossy()
+}
+
+priv fn run_timed_cmd_ms(bin_path: str, cmd_args: Vec<str>, expected_substr: str) -> Result<f64, str> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.Command { program: bin_path.clone(), args: cmd_args.clone(), cwd: "", env: .None, stdout: .Capture, stderr: .Capture, timeout_ns: 60_000_000_000u64 }
+    let t0 = std.sys.Clock.now()
+    let out = match try std.sys.Process.run_status(cmd) { .Ok(o) => o, .Err(e) => return .Err("bench-browser: spawn failed: ${e.kind.message()}") }
+    let elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+    if out.timed_out { return .Err("bench-browser: timed out after 60s") }
+    let rc = exit_to_u8(out.status)
+    if rc != 0u8 { return .Err("bench-browser: runner exited $rc: ${str_slice(out.stderr.trim(), 0u64, 160u64)}") }
+    if !expected_substr.is_empty() && !out.stdout.contains(expected_substr) { return .Err("bench-browser: missing expected marker '$expected_substr' in output") }
+    .Ok(elapsed_ms)
+}
+
+priv fn make_entry_from_samples(workload: str, name: str, samples_ms: Vec<f64>, detail: str) -> BrowserBenchEntry {
+    let st = summarize_latency_samples(samples_ms)
+    BrowserBenchEntry { workload: workload.clone(), name: name.clone(), samples: samples_ms.len(), p50_ms: st.p50_ms, p95_ms: st.p95_ms, p99_ms: st.p99_ms, min_ms: st.min_ms, max_ms: st.max_ms, mean_ms: st.mean_ms, detail: detail.clone() }
+}
+
+priv fn run_dump_workload(bin_path: str, tmp_path: str, html: str, expected_marker: str, samples: u64, workload: str, name: str, detail: str) -> Result<BrowserBenchEntry, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    try { std.sys.write_text(tmp_path, html)? } catch { std.sys.IoError { .. } => return .Err("bench-browser: failed to write fixture $tmp_path") }
+    defer { let _ = try std.sys.Fs.remove(tmp_path) }
+    let _ = run_timed_cmd_ms(bin_path, ["--dump", "json", tmp_path.clone()], expected_marker)?
+    let times: Vec<f64> = []
+    for _ in 0..samples { times.push(run_timed_cmd_ms(bin_path, ["--dump", "json", tmp_path.clone()], expected_marker)?) }
+    .Ok(make_entry_from_samples(workload, name, times, detail))
+}
+
+priv fn sample_stage_ms(bin_path: str, stage: str, tmp_path: str, samples: u64) -> Result<Vec<f64>, str> needs { std.sys.Process, std.sys.Clock } {
+    let times: Vec<f64> = []
+    for _ in 0..samples { times.push(run_timed_cmd_ms(bin_path, ["--stage", stage.clone(), tmp_path.clone()], "\"stage\":\"$stage\"")?) }
+    .Ok(times)
+}
+
+priv fn run_dom10k_waterfall_workload(bin_path: str, tmp_path: str, dom_nodes: u64, samples: u64, mut entries: Vec<BrowserBenchEntry>) -> Result<StageWaterfall, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    try { std.sys.write_text(tmp_path, build_dom10k_html(dom_nodes))? } catch { std.sys.IoError { .. } => return .Err("bench-browser: failed to write fixture $tmp_path") }
+    defer { let _ = try std.sys.Fs.remove(tmp_path) }
+    let _ = run_timed_cmd_ms(bin_path, ["--stage", "paint", tmp_path.clone()], "\"stage\":\"paint\"")?
+    let e_parse = make_entry_from_samples("dom10k", "dom10k_parse", sample_stage_ms(bin_path, "parse", tmp_path, samples)?, "~$dom_nodes DOM nodes")
+    let e_style = make_entry_from_samples("dom10k", "dom10k_parse_style", sample_stage_ms(bin_path, "style", tmp_path, samples)?, "cumulative parse+style")
+    let e_layout = make_entry_from_samples("dom10k", "dom10k_parse_style_layout", sample_stage_ms(bin_path, "layout", tmp_path, samples)?, "cumulative parse+style+layout")
+    let e_paint = make_entry_from_samples("dom10k", "dom10k_full_paint", sample_stage_ms(bin_path, "paint", tmp_path, samples)?, "cumulative parse+style+layout+paint")
+    let wf = compute_stage_waterfall(e_parse.p50_ms, e_style.p50_ms, e_layout.p50_ms, e_paint.p50_ms)
+    entries.push(move e_parse); entries.push(move e_style); entries.push(move e_layout); entries.push(move e_paint)
+    .Ok(wf)
+}
+
+priv fn browser_bench_report_to_json(report: BrowserBenchReport, diff_opt: Option<BrowserBenchDiff>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("mode", report.mode); w.field_str("bin_path", report.bin_path); w.field_u64("samples", report.samples); w.field_u64("dom_nodes", report.dom_nodes)
+    write_json_num_raw(mut w, "elapsed_s", format_fixed_2(report.elapsed_s))
+    if report.waterfall is .Some(wf) {
+        w.key("waterfall"); w.begin_object()
+        write_json_num_raw(mut w, "parse_ms", format_fixed_2(wf.parse_ms)); write_json_num_raw(mut w, "style_ms", format_fixed_2(wf.style_ms))
+        write_json_num_raw(mut w, "layout_ms", format_fixed_2(wf.layout_ms)); write_json_num_raw(mut w, "paint_ms", format_fixed_2(wf.paint_ms))
+        write_json_num_raw(mut w, "total_ms", format_fixed_2(wf.total_ms)); w.end_object()
+    }
+    if diff_opt is .Some(d) {
+        w.key("diff"); w.begin_object()
+        w.field_u64("compared", d.compared); w.field_u64("improved", d.improved); w.field_u64("regressed", d.regressed); w.field_u64("unchanged", d.unchanged)
+        write_json_num_raw(mut w, "geomean_speedup", format_fixed_2(d.geomean_speedup)); write_json_num_raw(mut w, "geomean_delta_pct", format_fixed_1(d.geomean_delta_pct))
+        write_json_num_raw(mut w, "max_regression_pct", format_fixed_1(d.max_regression_pct)); w.field_bool("passed_gate", d.passed_gate); w.end_object()
+    }
+    w.key("benchmarks"); w.begin_array()
+    for e in report.entries {
+        w.begin_object(); w.field_str("workload", e.workload); w.field_str("name", e.name); w.field_u64("samples", e.samples)
+        write_json_num_raw(mut w, "p50_ms", format_fixed_2(e.p50_ms)); write_json_num_raw(mut w, "p95_ms", format_fixed_2(e.p95_ms)); write_json_num_raw(mut w, "p99_ms", format_fixed_2(e.p99_ms))
+        write_json_num_raw(mut w, "min_ms", format_fixed_2(e.min_ms)); write_json_num_raw(mut w, "max_ms", format_fixed_2(e.max_ms)); write_json_num_raw(mut w, "mean_ms", format_fixed_2(e.mean_ms))
+        w.field_str("detail", e.detail); w.end_object()
+    }
+    w.end_array(); w.end_object()
+    let compact = w.finish()
+    (try std.json.format_pretty(compact)).ok() ?? compact
+}
+
+priv fn parse_browser_bench_report_json(raw: str) -> Result<Vec<BrowserBenchEntry>, str> {
+    let val = (try std.json.Value.parse(raw)).ok() ?? return .Err("bench-browser: invalid baseline JSON")
+    let .Some(benches) = val.get_view("benchmarks") else { return .Err("bench-browser: baseline JSON missing 'benchmarks' array") }
+    let out: Vec<BrowserBenchEntry> = []
+    for i in 0..benches.len() {
+        if benches.at_view(i) is .Some(item) {
+            let name = json_field_str(item, "name")
+            if name.is_empty() { continue }
+            out.push(BrowserBenchEntry {
+                workload: json_field_str(item, "workload"), name, samples: json_field_u64(item, "samples"),
+                p50_ms: json_field_f64(item, "p50_ms"), p95_ms: json_field_f64(item, "p95_ms"), p99_ms: json_field_f64(item, "p99_ms"),
+                min_ms: json_field_f64(item, "min_ms"), max_ms: json_field_f64(item, "max_ms"), mean_ms: json_field_f64(item, "mean_ms"),
+                detail: json_field_str(item, "detail"),
+            })
+        }
+    }
+    .Ok(out)
+}
+
+priv fn find_browser_diff_row(diff: BrowserBenchDiff, name: str) -> Option<BrowserBenchDiffRow> {
+    for r in diff.rows { if r.name == name { return .Some(r.clone()) } }
+    .None
+}
+
+priv fn format_browser_bench_md(report: BrowserBenchReport, diff_opt: Option<BrowserBenchDiff>) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("# Vixen Offline Whole-Browser Benchmark Scorecard\n\n- **Mode:** `${report.mode}` | **Samples:** `${report.samples}` | **DOM Nodes:** `${report.dom_nodes}` | **Wall Time:** `${format_fixed_2(report.elapsed_s)}s`\n")
+    if diff_opt is .Some(d) {
+        out.push_str("- **Diff:** `${d.compared}` compared (`${d.improved}` faster, `${d.regressed}` regressed >+${format_fixed_1(d.max_regression_pct)}%, `${d.unchanged}` steady) | **Geomean:** `${format_fixed_2(d.geomean_speedup)}x` (${format_signed_pct_1(d.geomean_delta_pct)}) | **Gate:** `${if d.passed_gate { "PASS" } else { "FAIL" }}`\n")
+    }
+    out.push_str(if diff_opt is .Some(_) {
+        "\n| Benchmark                 |   p50 ms |   p95 ms |   p99 ms |  Base p50 |   Delta | Speedup |\n| ------------------------- | -------: | -------: | -------: | --------: | ------: | ------: |\n"
+    } else {
+        "\n| Benchmark                 |   p50 ms |   p95 ms |   p99 ms |   min ms |   max ms |\n| ------------------------- | -------: | -------: | -------: | -------: | -------: |\n"
+    })
+    for e in report.entries {
+        let (nm, p50, p95, p99) = (pad_right(e.name, 25u64), pad_left(format_fixed_2(e.p50_ms), 8u64), pad_left(format_fixed_2(e.p95_ms), 8u64), pad_left(format_fixed_2(e.p99_ms), 8u64))
+        if diff_opt is .Some(d) {
+            let (bs, ds, ss) = match find_browser_diff_row(d, e.name) {
+                .Some(r) => (format_fixed_2(r.base_p50_ms), format_signed_pct_1(r.delta_pct), "${format_fixed_2(r.speedup)}x")
+                .None => ("-", "-", "-")
+            }
+            out.push_str("| $nm | $p50 | $p95 | $p99 | ${pad_left(bs, 9u64)} | ${pad_left(ds, 7u64)} | ${pad_left(ss, 7u64)} |\n")
+        } else {
+            out.push_str("| $nm | $p50 | $p95 | $p99 | ${pad_left(format_fixed_2(e.min_ms), 8u64)} | ${pad_left(format_fixed_2(e.max_ms), 8u64)} |\n")
+        }
+    }
+    if report.waterfall is .Some(wf) {
+        out.push_str("\n## 10k-DOM Stage Waterfall (p50 delta)\n\n| Stage  |  Delta ms |\n| ------ | --------: |\n")
+        out.push_str("| parse  | ${pad_left(format_fixed_2(wf.parse_ms), 9u64)} |\n| style  | ${pad_left(format_fixed_2(wf.style_ms), 9u64)} |\n| layout | ${pad_left(format_fixed_2(wf.layout_ms), 9u64)} |\n| paint  | ${pad_left(format_fixed_2(wf.paint_ms), 9u64)} |\n| total  | ${pad_left(format_fixed_2(wf.total_ms), 9u64)} |\n")
+    }
+    out.into_str_lossy()
+}
+
+priv fn load_browser_bench_baseline(root: str, diff_baseline: str) -> Result<Option<Vec<BrowserBenchEntry>>, str> needs { std.sys.Fs } {
+    if diff_baseline.is_empty() { return .Ok(.None) }
+    let base_path = resolve_artifact_path(root, diff_baseline)
+    let raw = read_text_lossy(base_path) ?? return .Err("bench-browser: failed to read baseline JSON: $base_path")
+    .Ok(.Some(parse_browser_bench_report_json(raw)?))
+}
+
+priv fn workload_selected(only: Vec<str>, name: str) -> bool { only.is_empty() || only.contains(name) }
+
+priv fn cmd_bench_browser(root: str, env_map: Map<str, str>, env_list: Vec<str>, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Dns } {
+    let cfg = match parse_bench_browser_args(args) { .Ok(c) => c, .Err(e) => { write_err(e); return 2u8 } }
+    if cfg.help { write_out("${bench_browser_usage_text()}\n"); return 0u8 }
+    let bin_path = match resolve_runner_binary(root, env_map, env_list, cfg.bin_override, cfg.mode, cfg.no_build, "bench-browser") { .Ok(p) => p, .Err(rc) => return rc }
+    let baseline_opt = match load_browser_bench_baseline(root, cfg.diff_baseline) { .Ok(b) => b, .Err(e) => { write_err(e); return 1u8 } }
+    let (tmp_dir, pid, t0) = (env_map.lookup("TMPDIR") ?? "/tmp", std.sys.Process.pid(), std.sys.Clock.now())
+    let entries: Vec<BrowserBenchEntry> = []
+    let waterfall_opt: Option<StageWaterfall> = .None
+    if workload_selected(cfg.only, "spa") {
+        write_err("[bench-browser] running spa_todomvc_offline (--samples ${cfg.samples})...")
+        match run_dump_workload(bin_path, std.path.join(tmp_dir, "vixen_bench_spa_$pid.html"), build_spa_todomvc_html(), "SPA_OK:items=0:ops=", cfg.samples, "spa", "spa_todomvc_offline", "100 add / 50 toggle / filter / 25 edit / 100 delete") {
+            .Ok(e) => entries.push(e.clone()), .Err(err) => { write_err(err); return 1u8 }
+        }
+    }
+    if workload_selected(cfg.only, "dom10k") {
+        write_err("[bench-browser] running dom10k_waterfall (${cfg.dom_nodes} nodes, --samples ${cfg.samples})...")
+        match run_dom10k_waterfall_workload(bin_path, std.path.join(tmp_dir, "vixen_bench_dom10k_$pid.html"), cfg.dom_nodes, cfg.samples, mut entries) {
+            .Ok(wf) => waterfall_opt = .Some(wf), .Err(err) => { write_err(err); return 1u8 }
+        }
+    }
+    if workload_selected(cfg.only, "scroll") {
+        write_err("[bench-browser] running scroll_restyle_latency (--samples ${cfg.samples})...")
+        match run_dump_workload(bin_path, std.path.join(tmp_dir, "vixen_bench_scroll_$pid.html"), build_scroll_restyle_html(300u64), "SCROLL_RESTYLE_OK:frames=12", cfg.samples, "scroll", "scroll_restyle_latency", "300 cards x 12 scroll+restyle frames") {
+            .Ok(e) => entries.push(e.clone()), .Err(err) => { write_err(err); return 1u8 }
+        }
+    }
+    let report = BrowserBenchReport { mode: cfg.mode, bin_path, samples: cfg.samples, dom_nodes: cfg.dom_nodes, elapsed_s: elapsed_secs(t0, std.sys.Clock.now()), waterfall: waterfall_opt, entries }
+    let diff_opt: Option<BrowserBenchDiff> = match baseline_opt { .Some(base_e) => .Some(compute_browser_bench_diff(base_e, report.entries, cfg.max_regression_pct)), .None => .None }
+    let md = format_browser_bench_md(report, diff_opt)
+    write_out(md)
+    if !cfg.json_out.is_empty() {
+        match write_artifact_file(resolve_artifact_path(root, cfg.json_out), "${browser_bench_report_to_json(report, diff_opt)}\n") {
+            .Ok(p) => write_out("[bench-browser] wrote JSON scorecard -> $p\n"), .Err(e) => { write_err(e); return 1u8 }
+        }
+    }
+    if !cfg.md_out.is_empty() {
+        match write_artifact_file(resolve_artifact_path(root, cfg.md_out), md) {
+            .Ok(p) => write_out("[bench-browser] wrote Markdown scorecard -> $p\n"), .Err(e) => { write_err(e); return 1u8 }
+        }
+    }
+    if cfg.fail_on_regression && (diff_opt is .Some(d) && !d.passed_gate) {
+        write_err("[bench-browser] REGRESSION GATE FAILED: ${d.regressed} benchmark(s) exceeded +${format_fixed_1(cfg.max_regression_pct)}%")
+        return 1u8
+    }
+    0u8
+}

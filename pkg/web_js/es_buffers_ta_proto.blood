@@ -1,0 +1,315 @@
+namespace web_js
+
+priv fn ta_require_mutable(mut vm: Vm, uid: Uint8ArrayId, msg: str) fails { ExecError } {
+    let bidx = vm.heap.uint8_arrays[uid.raw.to_u64()].buffer.raw.to_u64()
+    if bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx].immutable { fail es_type_err(mut vm.heap, msg) }
+}
+
+priv fn ta_alloc_copy(mut heap: Heap, kind: TypedArrayKind, bpe: u64, len: u64) -> Uint8ArrayId {
+    let buf = heap.alloc_array_buffer(len * bpe)
+    heap.alloc_typed_array(buf, 0, len, kind, false)
+}
+
+priv fn ta_proto_subarray(mut vm: Vm, uid: Uint8ArrayId, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let ta = vm.heap.uint8_arrays[uid.raw.to_u64()]; let src_len = typed_array_effective_len(vm.heap, uid) ?? 0u64
+    let end_given = args.len() >= 2 && !(args[1] is .Undefined)
+    let (start, end) = es_slice_bounds(mut vm, src_len, args, 0, 1)?
+    let new_len = if end > start { end - start } else { 0u64 }
+    let begin_off = ta.byte_offset + start * ta.kind.byte_size()
+    let ctor_args: Vec<Value> = if ta.is_auto_length && !end_given {
+        [.ArrayBuffer(ta.buffer), .Number(begin_off.to_f64())]
+    } else {
+        [.ArrayBuffer(ta.buffer), .Number(begin_off.to_f64()), .Number(new_len.to_f64())]
+    }
+    .Uint8Array(typed_array_species_create(mut vm, uid, ctor_args, .None)?)
+}
+
+priv fn ta_proto_at(mut vm: Vm, uid: Uint8ArrayId, ilen: i64, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let k = resolve_relative_index(if args.is_empty() { 0.0 } else { to_number_vm(mut vm, args[0])? }, ilen)
+    if k < 0 || k >= ilen { .Undefined } else { typed_array_read_elem(mut vm.heap, uid, k.to_u64()) }
+}
+
+priv fn ta_proto_slice(mut vm: Vm, uid: Uint8ArrayId, len: u64, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let (start, end) = es_slice_bounds(mut vm, len, args, 0, 1)?
+    let count = if end > start { end - start } else { 0u64 }
+    let dst = typed_array_species_create(mut vm, uid, [.Number(count.to_f64())], .Some(count))?
+    ta_require_mutable(mut vm, dst, "Cannot write to immutable TypedArray")?
+    if count > 0 {
+        let cur_len = typed_array_validate_len(mut vm, uid)?
+        let eff_end = std.num.min(end, cur_len)
+        for i in 0..(if eff_end > start { eff_end - start } else { 0u64 }) {
+            let v = typed_array_read_elem(mut vm.heap, uid, start + i)
+            let _ = typed_array_write_elem(mut vm, dst, i, v)?
+        }
+    }
+    .Uint8Array(dst)
+}
+
+priv fn ta_proto_set(mut vm: Vm, uid: Uint8ArrayId, kind: TypedArrayKind, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    ta_require_mutable(mut vm, uid, "Cannot modify immutable TypedArray")?
+    if args.is_empty() { return .Undefined }
+    let raw_off = if args.len() < 2 || args[1] is .Undefined { 0.0 } else { to_number_vm(mut vm, args[1])? }
+    let off_t = if std.f64.is_nan(raw_off) || raw_off == 0.0 { 0.0 } else { std.f64.trunc(raw_off) }
+    if off_t < 0.0 { fail es_range_err(mut vm.heap, "Offset is out of bounds") }
+    let target_len = typed_array_validate_len(mut vm, uid)?
+    if std.f64.is_infinite(off_t) || off_t > target_len.to_f64() { fail es_range_err(mut vm.heap, "Offset is out of bounds") }
+    let target_offset = off_t.to_u64()
+    if args[0] is .Uint8Array(src_uid) {
+        let src_len = typed_array_validate_len(mut vm, src_uid)?
+        if vm.heap.uint8_arrays[src_uid.raw.to_u64()].kind.is_bigint() != kind.is_bigint() { fail es_type_err(mut vm.heap, "Cannot mix BigInt and Number TypedArrays in set()") }
+        if target_offset + src_len > target_len { fail es_range_err(mut vm.heap, "Source is too large") }
+        let snap: Vec<Value> = Vec.with_capacity(src_len)
+        for i in 0..src_len { snap.push(typed_array_read_elem(mut vm.heap, src_uid, i)) }
+        for i in 0..src_len { let _ = typed_array_write_elem(mut vm, uid, target_offset + i, snap[i])? }
+        return .Undefined
+    }
+    require_object_coercible(mut vm, args[0], "TypedArray.prototype.set")?
+    let src_len = to_length_vm(mut vm, get_member(mut vm, args[0], "length")?)?
+    if target_offset + src_len > target_len { fail es_range_err(mut vm.heap, "Source is too large") }
+    for i in 0..src_len { let v = get_index(mut vm, args[0], .Number(i.to_f64()))?; let _ = typed_array_write_elem(mut vm, uid, target_offset + i, v)? }
+    .Undefined
+}
+
+priv fn ta_proto_fill(mut vm: Vm, uid: Uint8ArrayId, receiver: Value, len: u64, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    ta_require_mutable(mut vm, uid, "Cannot modify immutable TypedArray")?
+    let ta = vm.heap.uint8_arrays[uid.raw.to_u64()]; let kind = ta.kind; let bpe = kind.byte_size()
+    let (fill_num, fill_bi) = coerce_elem_value(mut vm, kind, es_arg(args, 0))?
+    let (start, end) = es_slice_bounds(mut vm, len, args, 1, 2)?
+    let eff_end = std.num.min(end, typed_array_validate_len(mut vm, uid)?)
+    for k in start..eff_end { write_raw_element_converted(mut vm.heap, ta.buffer, ta.byte_offset + k * bpe, kind, fill_num, fill_bi, true) }
+    receiver
+}
+
+priv fn ta_proto_copy_within(mut vm: Vm, uid: Uint8ArrayId, receiver: Value, len: u64, ilen: i64, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let _ = typed_array_validate_len(mut vm, uid)?
+    ta_require_mutable(mut vm, uid, "Cannot modify immutable TypedArray")?
+    let to = if args.is_empty() || args[0] is .Undefined { 0u64 } else { clamp_slice_index(to_number_vm(mut vm, args[0])?, ilen) }
+    let (from, end) = es_slice_bounds(mut vm, len, args, 1, 2)?
+    let init_count = if end > from && to < len && from < len { std.num.min(end - from, len - to) } else { 0u64 }
+    let cur_len = typed_array_validate_len(mut vm, uid)?
+    let count = if init_count > 0 && to < cur_len && from < cur_len { std.num.min(init_count, std.num.min(cur_len - to, cur_len - from)) } else { 0u64 }
+    let snap: Vec<Value> = Vec.with_capacity(count)
+    for i in 0..count { snap.push(typed_array_read_elem(mut vm.heap, uid, from + i)) }
+    for i in 0..count { let _ = typed_array_write_elem(mut vm, uid, to + i, snap[i])? }
+    receiver
+}
+
+priv fn ta_proto_join(mut vm: Vm, uid: Uint8ArrayId, len: u64, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let sep = if args.is_empty() || args[0] is .Undefined { "," } else { to_string_vm(mut vm, args[0])? }
+    let parts: Vec<str> = Vec.with_capacity(len)
+    for i in 0..len { let v = typed_array_read_elem(mut vm.heap, uid, i); parts.push(if v is .Undefined { "" } else { to_string_vm(mut vm, v)? }) }
+    .Str(vm.heap.alloc_str(std.text.join(parts, sep)))
+}
+
+priv fn ta_proto_to_locale_string(mut vm: Vm, uid: Uint8ArrayId, len: u64, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let pass_args: Vec<Value> = [es_arg(args, 0), es_arg(args, 1)]; let parts: Vec<str> = Vec.with_capacity(len)
+    for i in 0..len {
+        let v = typed_array_read_elem(mut vm.heap, uid, i)
+        if v is .Undefined { parts.push("") } else {
+            let tls = get_member(mut vm, v, "toLocaleString")?
+            parts.push(to_string_vm(mut vm, invoke_value(mut vm, tls, v, pass_args)?)?)
+        }
+    }
+    .Str(vm.heap.alloc_str(std.text.join(parts, ",")))
+}
+
+priv fn ta_proto_reverse(mut vm: Vm, uid: Uint8ArrayId, receiver: Value, len: u64) -> Value needs { HostBridge } fails { ExecError } {
+    ta_require_mutable(mut vm, uid, "Cannot modify immutable TypedArray")?
+    for lo in 0..(len / 2) {
+        let hi = len - lo - 1
+        let a = typed_array_read_elem(mut vm.heap, uid, lo); let b = typed_array_read_elem(mut vm.heap, uid, hi)
+        let _ = typed_array_write_elem(mut vm, uid, lo, b)?; let _ = typed_array_write_elem(mut vm, uid, hi, a)?
+    }
+    receiver
+}
+
+priv fn ta_proto_to_reversed(mut vm: Vm, uid: Uint8ArrayId, kind: TypedArrayKind, bpe: u64, len: u64) -> Value needs { HostBridge } fails { ExecError } {
+    let dst = ta_alloc_copy(mut vm.heap, kind, bpe, len)
+    for i in 0..len { let v = typed_array_read_elem(mut vm.heap, uid, len - 1 - i); let _ = typed_array_write_elem(mut vm, dst, i, v)? }
+    .Uint8Array(dst)
+}
+
+priv fn ta_insertion_sort(mut vm: Vm, mut items: Vec<Value>, cmp: Option<Value>) needs { HostBridge } fails { ExecError } {
+    let i: u64 = 1
+    while i < items.len() {
+        let key = items[i]; let j = i
+        while j > 0 {
+            let gt = match cmp {
+                .Some(cb) => to_number_vm(mut vm, invoke_value(mut vm, cb, .Undefined, [items[j - 1], key])?)? > 0.0,
+                .None => typed_array_cmp_default(vm, items[j - 1], key) > 0
+            }
+            if !gt { break }
+            items[j] = items[j - 1]; j -= 1
+        }
+        items[j] = key; i += 1
+    }
+}
+
+priv fn ta_proto_sort(mut vm: Vm, uid: Uint8ArrayId, receiver: Value, kind: TypedArrayKind, bpe: u64, len: u64, args: Vec<Value>, to_sorted: bool) -> Value needs { HostBridge } fails { ExecError } {
+    if !to_sorted { ta_require_mutable(mut vm, uid, "Cannot modify immutable TypedArray")? }
+    let cmp: Option<Value> = if !args.is_empty() && !(args[0] is .Undefined) {
+        if !is_callable_value(vm, args[0]) { fail es_type_err(mut vm.heap, "The comparison function must be either a function or undefined") }
+        .Some(args[0])
+    } else { .None }
+    let items: Vec<Value> = Vec.with_capacity(len)
+    for i in 0..len { items.push(typed_array_read_elem(mut vm.heap, uid, i)) }
+    ta_insertion_sort(mut vm, mut items, cmp)?
+    if to_sorted {
+        let dst = ta_alloc_copy(mut vm.heap, kind, bpe, len)
+        for k in 0..len { let _ = typed_array_write_elem(mut vm, dst, k, items[k])? }
+        return .Uint8Array(dst)
+    }
+    for k in 0..std.num.min(len, typed_array_effective_len(vm.heap, uid) ?? 0u64) { let _ = typed_array_write_elem(mut vm, uid, k, items[k])? }
+    receiver
+}
+
+priv fn ta_proto_with(mut vm: Vm, uid: Uint8ArrayId, kind: TypedArrayKind, bpe: u64, len: u64, ilen: i64, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let actual = resolve_relative_index(if args.is_empty() { 0.0 } else { to_number_vm(mut vm, args[0])? }, ilen)
+    let val_arg = es_arg(args, 1)
+    let coerced_val: Value = if kind.is_bigint() { .BigInt(to_bigint_vm(mut vm, val_arg)?) } else { .Number(to_number_vm(mut vm, val_arg)?) }
+    if actual < 0 || actual.to_u64() >= (typed_array_effective_len(vm.heap, uid) ?? 0u64) { fail es_range_err(mut vm.heap, "Invalid index") }
+    let dst = ta_alloc_copy(mut vm.heap, kind, bpe, len)
+    for i in 0..len {
+        let v = if i == actual.to_u64() { coerced_val } else { typed_array_read_elem(mut vm.heap, uid, i) }
+        let _ = typed_array_write_elem(mut vm, dst, i, v)?
+    }
+    .Uint8Array(dst)
+}
+
+priv fn ta_proto_last_index_of(mut vm: Vm, uid: Uint8ArrayId, ilen: i64, needle: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let k: i64 = if args.len() < 2 { ilen - 1 } else {
+        let fn_v = to_number_vm(mut vm, args[1])?
+        if std.f64.is_nan(fn_v) { 0 } else if fn_v < 0.0 { ilen + std.f64.trunc(fn_v).to_i64() } else { std.num.min(std.f64.trunc(fn_v).to_i64(), ilen - 1) }
+    }
+    while k >= 0 {
+        if k.to_u64() < (typed_array_effective_len(vm.heap, uid) ?? 0u64) && typed_array_read_elem(mut vm.heap, uid, k.to_u64()).strict_eq(needle, vm.heap) {
+            return .Number(k.to_f64())
+        }
+        k -= 1
+    }
+    .Number(-1.0)
+}
+
+priv fn ta_proto_search(mut vm: Vm, native_id: u32, uid: Uint8ArrayId, len: u64, ilen: i64, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if len == 0 { return if native_id == NAT_TA_INCLUDES { .Bool(false) } else { .Number(-1.0) } }
+    let needle = es_arg(args, 0)
+    if native_id == NAT_TA_LAST_INDEX_OF { return ta_proto_last_index_of(mut vm, uid, ilen, needle, args)? }
+    let from = if args.len() < 2 || args[1] is .Undefined { 0u64 } else { clamp_slice_index(to_number_vm(mut vm, args[1])?, ilen) }
+    for k in from..len {
+        let cur_len = typed_array_effective_len(vm.heap, uid) ?? 0u64
+        if native_id == NAT_TA_INCLUDES {
+            let v = if k < cur_len { typed_array_read_elem(mut vm.heap, uid, k) } else { Value.Undefined }
+            if v.same_value_zero(needle, vm.heap) { return .Bool(true) }
+        } else if k < cur_len && typed_array_read_elem(mut vm.heap, uid, k).strict_eq(needle, vm.heap) { return .Number(k.to_f64()) }
+    }
+    if native_id == NAT_TA_INCLUDES { .Bool(false) } else { .Number(-1.0) }
+}
+
+priv fn ta_proto_pred(mut vm: Vm, native_id: u32, uid: Uint8ArrayId, receiver: Value, len: u64, cb: Value, this_arg: Value) -> Value needs { HostBridge } fails { ExecError } {
+    for i in 0..len {
+        tick(mut vm)?
+        let v = typed_array_read_elem(mut vm.heap, uid, i)
+        let hit = invoke_value(mut vm, cb, this_arg, [v, .Number(i.to_f64()), receiver])?.is_truthy(vm.heap)
+        if native_id == NAT_TA_EVERY && !hit { return .Bool(false) }
+        if native_id == NAT_TA_SOME && hit { return .Bool(true) }
+        if native_id == NAT_TA_FIND && hit { return v }
+        if native_id == NAT_TA_FIND_INDEX && hit { return .Number(i.to_f64()) }
+    }
+    match native_id { NAT_TA_EVERY => .Bool(true), NAT_TA_SOME => .Bool(false), NAT_TA_FIND => .Undefined, _ => .Number(-1.0) }
+}
+
+priv fn ta_proto_find_last(mut vm: Vm, is_val: bool, uid: Uint8ArrayId, receiver: Value, len: u64, cb: Value, this_arg: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let k = len
+    while k > 0 {
+        tick(mut vm)?; k -= 1
+        let v = typed_array_read_elem(mut vm.heap, uid, k)
+        if invoke_value(mut vm, cb, this_arg, [v, .Number(k.to_f64()), receiver])?.is_truthy(vm.heap) { return if is_val { v } else { .Number(k.to_f64()) } }
+    }
+    if is_val { .Undefined } else { .Number(-1.0) }
+}
+
+priv fn ta_proto_map_or_filter(mut vm: Vm, uid: Uint8ArrayId, receiver: Value, len: u64, cb: Value, this_arg: Value, is_filter: bool) -> Value needs { HostBridge } fails { ExecError } {
+    if is_filter {
+        let kept: Vec<Value> = []
+        for i in 0..len {
+            tick(mut vm)?; let v = typed_array_read_elem(mut vm.heap, uid, i)
+            if invoke_value(mut vm, cb, this_arg, [v, .Number(i.to_f64()), receiver])?.is_truthy(vm.heap) { kept.push(v) }
+        }
+        let dst = typed_array_species_create(mut vm, uid, [.Number(kept.len().to_f64())], .Some(kept.len()))?
+        ta_require_mutable(mut vm, dst, "Cannot write to immutable TypedArray")?
+        for i in 0..kept.len() { let _ = typed_array_write_elem(mut vm, dst, i, kept[i])? }
+        return .Uint8Array(dst)
+    }
+    let dst = typed_array_species_create(mut vm, uid, [.Number(len.to_f64())], .Some(len))?
+    ta_require_mutable(mut vm, dst, "Cannot write to immutable TypedArray")?
+    for i in 0..len {
+        tick(mut vm)?; let v = typed_array_read_elem(mut vm.heap, uid, i)
+        let mapped = invoke_value(mut vm, cb, this_arg, [v, .Number(i.to_f64()), receiver])?
+        let _ = typed_array_write_elem(mut vm, dst, i, mapped)?
+    }
+    .Uint8Array(dst)
+}
+
+priv fn ta_proto_reduce(mut vm: Vm, uid: Uint8ArrayId, receiver: Value, len: u64, cb: Value, args: Vec<Value>, right: bool) -> Value needs { HostBridge } fails { ExecError } {
+    if len == 0 && args.len() < 2 { fail es_type_err(mut vm.heap, "Reduce of empty TypedArray with no initial value") }
+    let has_init = args.len() >= 2
+    let acc: Value = if has_init { args[1] } else { typed_array_read_elem(mut vm.heap, uid, if right { len - 1 } else { 0 }) }
+    let steps = if has_init { len } else { len - 1 }
+    for step in 0..steps {
+        tick(mut vm)?
+        let k = if right { (if has_init { len - 1 } else { len - 2 }) - step } else { (if has_init { 0 } else { 1 }) + step }
+        let v = typed_array_read_elem(mut vm.heap, uid, k)
+        acc = invoke_value(mut vm, cb, .Undefined, [acc, v, .Number(k.to_f64()), receiver])?
+    }
+    acc
+}
+
+priv fn ta_proto_hof(mut vm: Vm, native_id: u32, uid: Uint8ArrayId, receiver: Value, len: u64, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let cb = es_req_cb(mut vm, args, 0, "TypedArray callback is not a function")?; let this_arg = es_arg(args, 1)
+    match native_id {
+        NAT_TA_FOR_EACH => {
+            for i in 0..len { tick(mut vm)?; let v = typed_array_read_elem(mut vm.heap, uid, i); let _ = invoke_value(mut vm, cb, this_arg, [v, .Number(i.to_f64()), receiver])? }
+            .Undefined
+        }
+        NAT_TA_EVERY | NAT_TA_SOME | NAT_TA_FIND | NAT_TA_FIND_INDEX => ta_proto_pred(mut vm, native_id, uid, receiver, len, cb, this_arg)?,
+        NAT_TA_FIND_LAST | NAT_TA_FIND_LAST_INDEX => ta_proto_find_last(mut vm, native_id == NAT_TA_FIND_LAST, uid, receiver, len, cb, this_arg)?,
+        NAT_TA_MAP => ta_proto_map_or_filter(mut vm, uid, receiver, len, cb, this_arg, false)?,
+        NAT_TA_FILTER => ta_proto_map_or_filter(mut vm, uid, receiver, len, cb, this_arg, true)?,
+        NAT_TA_REDUCE => ta_proto_reduce(mut vm, uid, receiver, len, cb, args, false)?,
+        NAT_TA_REDUCE_RIGHT => ta_proto_reduce(mut vm, uid, receiver, len, cb, args, true)?,
+        _ => .Undefined
+    }
+}
+
+priv fn call_typed_array_proto_v2(mut vm: Vm, native_id: u32, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if native_id == NAT_TA_TO_STRING_TAG_GET {
+        let .Uint8Array(uid) = receiver else { return .Undefined }
+        let idx = uid.raw.to_u64()
+        if idx >= vm.heap.uint8_arrays.len() || !vm.heap.uint8_arrays[idx].alive { return .Undefined }
+        return .Str(vm.heap.alloc_str(vm.heap.uint8_arrays[idx].kind.type_name()))
+    }
+    let .Uint8Array(uid) = receiver else { fail es_type_err(mut vm.heap, "TypedArray.prototype method called on non-TypedArray") }
+    let ta = vm.heap.uint8_arrays[uid.raw.to_u64()]; let kind = ta.kind; let bpe = kind.byte_size()
+    match native_id {
+        NAT_TA_BUFFER_GET => return .ArrayBuffer(ta.buffer),
+        NAT_TA_LENGTH_GET => return .Number((typed_array_effective_len(vm.heap, uid) ?? 0u64).to_f64()),
+        NAT_TA_BYTE_LENGTH_GET => return .Number(((typed_array_effective_len(vm.heap, uid) ?? 0u64) * bpe).to_f64()),
+        NAT_TA_BYTE_OFFSET_GET => return .Number(if typed_array_effective_len(vm.heap, uid).is_none() { 0.0 } else { ta.byte_offset.to_f64() }),
+        NAT_TA_SUBARRAY => return ta_proto_subarray(mut vm, uid, args)?,
+        _ => {}
+    }
+    let len = typed_array_validate_len(mut vm, uid)?; let ilen = len.to_i64()
+    match native_id {
+        NAT_TA_KEYS => new_array_iterator(mut vm, receiver, 0), NAT_TA_VALUES => new_array_iterator(mut vm, receiver, 1),
+        NAT_TA_ENTRIES => new_array_iterator(mut vm, receiver, 2), NAT_TA_AT => ta_proto_at(mut vm, uid, ilen, args)?,
+        NAT_TA_SLICE => ta_proto_slice(mut vm, uid, len, args)?, NAT_TA_SET => ta_proto_set(mut vm, uid, kind, args)?,
+        NAT_TA_FILL => ta_proto_fill(mut vm, uid, receiver, len, args)?, NAT_TA_COPY_WITHIN => ta_proto_copy_within(mut vm, uid, receiver, len, ilen, args)?,
+        NAT_TA_JOIN => ta_proto_join(mut vm, uid, len, args)?, NAT_TA_TO_LOCALE_STRING => ta_proto_to_locale_string(mut vm, uid, len, args)?,
+        NAT_TA_REVERSE => ta_proto_reverse(mut vm, uid, receiver, len)?, NAT_TA_TO_REVERSED => ta_proto_to_reversed(mut vm, uid, kind, bpe, len)?,
+        NAT_TA_SORT => ta_proto_sort(mut vm, uid, receiver, kind, bpe, len, args, false)?,
+        NAT_TA_TO_SORTED => ta_proto_sort(mut vm, uid, receiver, kind, bpe, len, args, true)?,
+        NAT_TA_WITH => ta_proto_with(mut vm, uid, kind, bpe, len, ilen, args)?,
+        NAT_TA_INCLUDES | NAT_TA_INDEX_OF | NAT_TA_LAST_INDEX_OF => ta_proto_search(mut vm, native_id, uid, len, ilen, args)?,
+        _ => ta_proto_hof(mut vm, native_id, uid, receiver, len, args)?
+    }
+}

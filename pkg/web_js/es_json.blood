@@ -1,0 +1,1050 @@
+namespace web_js
+
+priv fn jp_syn_err(mut heap: Heap, msg: str) -> ExecError { ExecError.JsThrow(new_js_error(mut heap, "SyntaxError", msg)) }
+priv fn jp_circ_err(mut heap: Heap) -> ExecError { pm_type_err(mut heap, "Converting circular structure to JSON") }
+
+priv fn json_parse_replacer_opt(mut vm: Vm, args: Vec<Value>) -> (Option<Value>, Option<Vec<str>>) needs { HostBridge } fails { ExecError } {
+    if args.len() < 2 { return (.None, .None) }
+    if args[1] is .Function(_) || is_callable_proxy(vm, args[1]) { return (.Some(args[1]), .None) }
+    if !is_array_with_proxy(mut vm, args[1])? { return (.None, .None) }
+    let list: Vec<str> = []
+    let len = to_length_vm(mut vm, get_member(mut vm, args[1], "length")?)?
+    for i in 0..len {
+        let item = get_index(mut vm, args[1], .Number(i.to_f64()))?
+        let key_opt: Option<str> = match item {
+            .Str(sid) => .Some(vm.heap.get_str(sid))
+            .Number(n) => .Some(format_js_number(n))
+            .Object(oid) => match vm.heap.get_own_prop(oid, "\0prim") {
+                .Some(.Str(_)) | .Some(.Number(_)) => .Some(to_string_vm(mut vm, item)?), _ => .None
+            }
+            _ => .None
+        }
+        if key_opt is .Some(k) && !list.contains(k) { list.push(move k) }
+    }
+    (.None, .Some(move list))
+}
+
+priv fn json_parse_space_gap(mut vm: Vm, args: Vec<Value>) -> str needs { HostBridge } fails { ExecError } {
+    if args.len() < 3 || args[2] is .Undefined || args[2] is .Null { return "" }
+    let space_v = args[2]
+    if space_v is .Object(soid) {
+        match vm.heap.get_own_prop(soid, "\0prim") {
+            .Some(.Number(_)) => space_v = .Number(to_number_vm(mut vm, space_v)?)
+            .Some(.Str(_)) => space_v = .Str(vm.heap.alloc_str(to_string_vm(mut vm, space_v)?))
+            _ => {}
+        }
+    }
+    match space_v {
+        .Number(n) => std.text.repeat(" ", if std.f64.is_nan(n) || n < 1.0 { 0 } else { std.num.min(std.f64.trunc(n).to_u64(), 10) })
+        .Str(sid) => {
+            let u16s = vm.heap.utf16_units_of_str(sid)
+            let take = std.num.min(u16s.len(), 10)
+            let trimmed: Vec<u16> = Vec.with_capacity(take)
+            for i in 0..take { trimmed.push(u16s[i]) }
+            str_from_utf16_units(trimmed)
+        }
+        _ => ""
+    }
+}
+
+pub fn json_stringify_full(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if args.is_empty() { return .Undefined }
+    let (replacer_fn, prop_list) = json_parse_replacer_opt(mut vm, args)?
+    let gap = json_parse_space_gap(mut vm, args)?
+    if replacer_fn.is_none() && prop_list.is_none() && gap.is_empty()
+        && !vm.heap.has_prop(vm.object_proto, "toJSON") && !vm.heap.has_prop(vm.array_proto, "toJSON")
+        && !vm.heap.has_prop(vm.number_proto, "toJSON") && !vm.heap.has_prop(vm.string_proto, "toJSON")
+        && !vm.heap.has_prop(vm.boolean_proto, "toJSON") && !vm.heap.array_proto_has_indices
+    {
+        let init_cap: u64 = if args[0] is .Object(_) || args[0] is .Array(_) { 4096u64 } else { 64u64 }
+        let fast_out = std.bytes.Bytes.with_capacity(init_cap)
+        let seen_objs_f: Vec<ObjId> = []; let seen_arrs_f: Vec<ArrId> = []
+        if json_try_stringify_fast(vm, args[0].to_nan(), mut fast_out, mut seen_objs_f, mut seen_arrs_f) is .Some(wrote) {
+            if !wrote { return .Undefined }
+            let out_s = (try fast_out.to_str()).ok() ?? ""
+            return .Str(vm.heap.alloc_str_owned_real_if(move out_s, true))
+        }
+    }
+    let wrapper_oid = vm.heap.alloc_object()
+    vm.heap.set_prop(wrapper_oid, "", args[0])
+    let ctx = JsonStringifyCtx { replacer: replacer_fn, prop_list: move prop_list, gap: move gap }
+    match json_serialize_prop(mut vm, "", .Object(wrapper_oid), "", mut ctx)? {
+        .Some(s) => .Str(vm.heap.alloc_str_owned_real_if(move s, true)), .None => .Undefined
+    }
+}
+
+priv fn json_push_hex4_bytes(mut out: std.bytes.Bytes, u: u32) {
+    let hex = "0123456789abcdef"
+    out.push_str("\\u")
+    out.push_byte(hex.byte(((u >> 12u32) & 0xFu32).to_u64())); out.push_byte(hex.byte(((u >> 8u32) & 0xFu32).to_u64()))
+    out.push_byte(hex.byte(((u >> 4u32) & 0xFu32).to_u64())); out.push_byte(hex.byte((u & 0xFu32).to_u64()))
+}
+
+@inline(always)
+priv fn json_push_escaped_ascii_fast(mut out: std.bytes.Bytes, s: str) {
+    let sb: [u8] = s; let n = sb.len
+    if n < 32u64 {
+        let clean = for i in 0u64..n { let b = sb[i]; if b < 32u8 || b == '"' || b == '\\' { break false } } else { true }
+        if clean { out.push_byte('"'); out.push_str(s); out.push_byte('"'); return }
+    }
+    json_push_escaped_bytes(mut out, s, false)
+}
+
+@inline(always)
+priv fn json_scan_clean_bytes_pos(sb: [u8], start: u64, n: u64) -> u64 {
+    let pos = start
+    while pos + 32u64 <= n {
+        let chunk = std.simd.u8x32.load_slice(sb, pos)
+        let bad = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(chunk, 0u8, 31u8))
+            | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(chunk, '"', '"'))
+            | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(chunk, '\\', '\\'))
+            | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(chunk, 0xF4u8, 0xF4u8))
+        if bad == 0u32 { pos += 32u64; continue }
+        pos += std.u32.trailing_zeros(bad).to_u64(); break
+    }
+    while pos + 8u64 <= n {
+        let w = std.bytes.load_u64_le(sb, pos)
+        let m_hi = w & 0x8080_8080_8080_8080u64
+        let m_lt = std.u64.wrapping_sub(w, 0x2020_2020_2020_2020u64) & ~w & 0x8080_8080_8080_8080u64
+        let xq = w ^ 0x2222_2222_2222_2222u64
+        let m_q = std.u64.wrapping_sub(xq, 0x0101_0101_0101_0101u64) & ~xq & 0x8080_8080_8080_8080u64
+        let xb = w ^ 0x5C5C_5C5C_5C5C_5C5Cu64
+        let m_b = std.u64.wrapping_sub(xb, 0x0101_0101_0101_0101u64) & ~xb & 0x8080_8080_8080_8080u64
+        if (m_hi | m_lt | m_q | m_b) == 0u64 { pos += 8u64; continue }
+        break
+    }
+    while pos < n { let b = sb[pos]; if b < 32u8 || b == '"' || b == '\\' || b == 0xF4u8 { break }; pos += 1u64 }
+    pos
+}
+
+@inline(always)
+priv fn json_push_escape_at(mut out: std.bytes.Bytes, s: str, sb: [u8], pos: u64, n: u64, real_pua: bool) -> u64 {
+    let b = sb[pos]
+    match b {
+        '"' => { out.push_str("\\\""); pos + 1u64 }, '\\' => { out.push_str("\\\\"); pos + 1u64 }
+        '\n' => { out.push_str("\\n"); pos + 1u64 }, '\r' => { out.push_str("\\r"); pos + 1u64 }
+        '\t' => { out.push_str("\\t"); pos + 1u64 }, 8u8 => { out.push_str("\\b"); pos + 1u64 }
+        12u8 => { out.push_str("\\f"); pos + 1u64 }
+        _ => {
+            if b < 32u8 { json_push_hex4_bytes(mut out, b.to_u32()); return pos + 1u64 }
+            let dec = std.text.decode_char(s, pos)
+            if !real_pua && dec.c >= 0x10F000u32 && dec.c <= 0x10F7FFu32 { json_push_hex4_bytes(mut out, 0xD800u32 + (dec.c - 0x10F000u32)) }
+            else { let end_c = pos + dec.len; if end_c <= n { out.push_bytes(sb[pos..end_c]) } }
+            pos + (if dec.len > 0u64 { dec.len } else { 1u64 })
+        }
+    }
+}
+
+priv fn json_push_escaped_bytes(mut out: std.bytes.Bytes, s: str, real_pua: bool) {
+    let sb: [u8] = s; let n = sb.len
+    out.push_byte('"')
+    let pos: u64 = 0u64; let last_flush: u64 = 0u64
+    loop {
+        pos = json_scan_clean_bytes_pos(sb, pos, n)
+        if pos >= n {
+            if last_flush == 0u64 { out.push_str(s) } else if last_flush < n { out.push_bytes(sb[last_flush..n]) }
+            out.push_byte('"'); return
+        }
+        if pos > last_flush { out.push_bytes(sb[last_flush..pos]) }
+        pos = json_push_escape_at(mut out, s, sb, pos, n, real_pua)
+        last_flush = pos
+    }
+}
+
+@inline(always)
+priv fn json_push_smi(mut out: std.bytes.Bytes, n: i32) {
+    if n >= 0i32 { out.push_u64(n.to_u64()) } else { out.push_byte('-'); out.push_u64((-(n.to_i64())).to_u64()) }
+}
+
+@inline(always)
+priv fn json_push_f64_fast(mut out: std.bytes.Bytes, n: f64) {
+    if !std.f64.is_finite(n) { out.push_str("null"); return }
+    let neg = n < 0.0; let abs_n = if neg { -n } else { n }
+    if abs_n <= 9007199254740991.0 {
+        let whole = std.f64.trunc(abs_n); let frac = abs_n - whole
+        if frac == 0.0 { if neg && abs_n > 0.0 { out.push_byte('-') }; out.push_u64(whole.to_u64()); return }
+        if abs_n <= 1000000000000.0 && (frac == 0.5 || frac == 0.25 || frac == 0.75) {
+            if neg { out.push_byte('-') }; out.push_u64(whole.to_u64())
+            out.push_str(if frac == 0.5 { ".5" } else if frac == 0.25 { ".25" } else { ".75" }); return
+        }
+    }
+    out.push_str(format_js_number(n))
+}
+
+priv fn json_try_stringify_fast_array(vm: Vm, aid: ArrId, mut out: std.bytes.Bytes, mut seen_objs: Vec<ObjId>, mut seen_arrs: Vec<ArrId>) -> Option<bool> {
+    let aidx = aid.raw.to_u64()
+    if aidx >= vm.heap.arrays.len() || !vm.heap.arrays[aidx].alive { return .None }
+    if vm.heap.arrays[aidx].extra_props.is_some() || vm.heap.arrays[aidx].custom_proto.is_some()
+        || vm.heap.arrays[aidx].proto_proxy.is_some() || vm.heap.arrays[aidx].proto_val.is_some()
+        || vm.heap.arrays[aidx].virtual_len.is_some() || vm.heap.arrays[aidx].sparse.is_some()
+        || seen_arrs.contains(aid)
+    { return .None }
+    seen_arrs.push(aid)
+    out.push_byte('[')
+    for i in 0..vm.heap.arrays[aidx].items.len() {
+        if i > 0 { out.push_byte(',') }
+        let .Some(wrote) = json_try_stringify_fast(vm, vm.heap.arrays[aidx].items[i], mut out, mut seen_objs, mut seen_arrs) else {
+            let _ = seen_arrs.try_pop(); return .None
+        }
+        if !wrote { out.push_str("null") }
+    }
+    out.push_byte(']')
+    let _ = seen_arrs.try_pop()
+    .Some(true)
+}
+
+@inline(always)
+priv fn json_obj_is_plain_fast(vm: Vm, oidx: u64) -> bool {
+    if oidx >= vm.heap.objects.len() || !vm.heap.objects[oidx].alive { return false }
+    if vm.heap.objects[oidx].is_exotic || vm.heap.objects[oidx].has_meta || vm.heap.objects[oidx].is_raw_json
+        || !(vm.heap.objects[oidx].slot is .Plain) || vm.heap.objects[oidx].proto_proxy.is_some()
+        || vm.heap.objects[oidx].proto_arr.is_some() || vm.heap.objects[oidx].proto_val.is_some()
+    { return false }
+    match vm.heap.objects[oidx].proto { .None => true, .Some(poid) => poid == vm.object_proto }
+}
+
+@inline(always)
+priv fn json_try_push_inline_slot(vm: Vm, sv_raw: NanVal, mut out: std.bytes.Bytes) -> bool {
+    if sv_raw.is_smi() { json_push_smi(mut out, sv_raw.as_smi()); return true }
+    let shi = sv_raw.raw >> 32
+    if shi == NAN_HI_BOOL { out.push_str(if sv_raw.as_bool() { "true" } else { "false" }); return true }
+    if shi == NAN_HI_NULL { out.push_str("null"); return true }
+    if shi == NAN_HI_STR {
+        let sidx = sv_raw.raw.to_u32().to_u64()
+        if sidx < vm.heap.str_flags.len() && vm.heap.str_flags[sidx] == STR_FLAG_FLAT_ASCII {
+            json_push_escaped_ascii_fast(mut out, vm.heap.strings[sidx]); return true
+        }
+    }
+    false
+}
+
+priv fn json_try_stringify_fast_object(vm: Vm, oid: ObjId, mut out: std.bytes.Bytes, mut seen_objs: Vec<ObjId>, mut seen_arrs: Vec<ArrId>) -> Option<bool> {
+    let oidx = oid.raw.to_u64()
+    if !json_obj_is_plain_fast(vm, oidx) || seen_objs.contains(oid) { return .None }
+    let shp_idx = vm.heap.objects[oidx].shape.raw.to_u64()
+    if shp_idx >= vm.heap.shapes.len() { return .None }
+    let nprops = vm.heap.shapes[shp_idx].prop_names.len()
+    if nprops != vm.heap.obj_slot_len(oidx) || !vm.heap.shapes[shp_idx].json_plain_ok { return .None }
+    let safe_keys = vm.heap.shapes[shp_idx].json_keys_ascii_safe
+    seen_objs.push(oid)
+    out.reserve(nprops * 16u64 + 4u64)
+    out.push_byte('{')
+    let first = true
+    for i in 0..nprops {
+        let sv_raw = vm.heap.obj_slot_nan(oidx, i)
+        if sv_raw.is_undef() || sv_raw.is_fn() || (sv_raw.raw >> 32) == NAN_HI_SYMBOL || sv_raw.is_uninit() { continue }
+        let save_len = out.len()
+        if !first { out.push_byte(',') }
+        if safe_keys { out.push_byte('"'); out.push_str(vm.heap.shapes[shp_idx].prop_names[i]); out.push_str("\":") }
+        else { json_push_escaped_bytes(mut out, vm.heap.shapes[shp_idx].prop_names[i], false); out.push_byte(':') }
+        if json_try_push_inline_slot(vm, sv_raw, mut out) { first = false; continue }
+        let .Some(wrote) = json_try_stringify_fast(vm, sv_raw, mut out, mut seen_objs, mut seen_arrs) else {
+            let _ = seen_objs.try_pop(); return .None
+        }
+        if !wrote { if out.len() != save_len { let _ = seen_objs.try_pop(); return .None } }
+        else { first = false }
+    }
+    out.push_byte('}')
+    let _ = seen_objs.try_pop()
+    .Some(true)
+}
+
+priv fn json_try_stringify_fast(vm: Vm, val: NanVal, mut out: std.bytes.Bytes, mut seen_objs: Vec<ObjId>, mut seen_arrs: Vec<ArrId>) -> Option<bool> {
+    if val.is_smi() { json_push_smi(mut out, val.as_smi()); return .Some(true) }
+    if val.is_f64() { json_push_f64_fast(mut out, val.as_f64()); return .Some(true) }
+    let hi = val.raw >> 32
+    if hi == NAN_HI_STR {
+        let sid = val.as_str(); let sidx = sid.raw.to_u64()
+        let is_rope = vm.heap.has_ropes && sidx < vm.heap.str_flags.len() && is_rope_flag(vm.heap.str_flags[sidx])
+        let real_pua = vm.heap.str_real_unicode.contains(sid.raw)
+        if sidx < vm.heap.strings.len() && !is_rope { json_push_escaped_bytes(mut out, vm.heap.str_view(sid), real_pua) }
+        else { json_push_escaped_bytes(mut out, vm.heap.get_str(sid), real_pua) }
+        return .Some(true)
+    }
+    if hi == NAN_HI_BOOL { out.push_str(if val.as_bool() { "true" } else { "false" }); return .Some(true) }
+    if hi == NAN_HI_NULL { out.push_str("null"); return .Some(true) }
+    if hi == NAN_HI_UNDEF || hi == NAN_HI_FUNCTION || hi == NAN_HI_SYMBOL || hi == NAN_HI_UNINIT { return .Some(false) }
+    if hi == NAN_HI_ARRAY { return json_try_stringify_fast_array(vm, val.as_arr(), mut out, mut seen_objs, mut seen_arrs) }
+    if hi == NAN_HI_OBJECT { return json_try_stringify_fast_object(vm, val.as_obj(), mut out, mut seen_objs, mut seen_arrs) }
+    .None
+}
+
+priv struct JsonStringifyCtx {
+    replacer: Option<Value>, prop_list: Option<Vec<str>>, gap: str,
+    seen_objs: Vec<ObjId> = [], seen_arrs: Vec<ArrId> = [], seen_proxies: Vec<ProxyId> = [],
+}
+
+priv fn json_serialize_proxy_val(mut vm: Vm, val: Value, pid: ProxyId, indent: str, mut ctx: JsonStringifyCtx) -> Option<str> needs { HostBridge } fails { ExecError } {
+    if is_callable_proxy(vm, val) { return .None }
+    if ctx.seen_proxies.contains(pid) { fail jp_circ_err(mut vm.heap) }
+    ctx.seen_proxies.push(pid)
+    let out = if is_array_with_proxy(mut vm, val)? {
+        let len = to_length_vm(mut vm, get_member(mut vm, val, "length")?)?
+        json_serialize_array_elems(mut vm, val, len, indent, mut ctx)?
+    } else {
+        let keys: Vec<str> = match ctx.prop_list {
+            .Some(pl) => pl.clone()
+            .None => {
+                let out_k: Vec<str> = []
+                if proxy_own_keys(mut vm, pid)? is .Array(kaid) {
+                    for i in 0..vm.heap.array_len(kaid) {
+                        let kv = vm.heap.array_get(kaid, i)
+                        if kv is .Str(ksid) && proxy_get_own_prop_desc(mut vm, pid, value_to_prop_key_of(kv, vm.heap))? is .Object(doid) && pm_own_bool(vm.heap, doid, "enumerable", false) {
+                            out_k.push(vm.heap.get_str(ksid))
+                        }
+                    }
+                }
+                out_k
+            }
+        }
+        json_serialize_object_keys(mut vm, val, keys, indent, mut ctx)?
+    }
+    let _ = ctx.seen_proxies.try_pop()
+    .Some(move out)
+}
+
+priv fn json_serialize_prop(mut vm: Vm, key: str, holder: Value, indent: str, mut ctx: JsonStringifyCtx) -> Option<str> needs { HostBridge } fails { ExecError } {
+    let val = get_member(mut vm, holder, key)?
+    if is_js_object_like(val) || val is .BigInt(_) {
+        let to_json = get_member(mut vm, val, "toJSON")?
+        if to_json is .Function(_) || is_callable_proxy(vm, to_json) {
+            val = invoke_value(mut vm, to_json, val, [.Str(vm.heap.alloc_str(key))])?
+        }
+    }
+    if ctx.replacer is .Some(rfn) { val = invoke_value(mut vm, rfn, holder, [.Str(vm.heap.alloc_str(key)), val])? }
+    if val is .Object(oid) {
+        let oidx = oid.raw.to_u64()
+        if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].is_raw_json {
+            if vm.heap.get_own_prop(oid, "rawJSON") is .Some(.Str(rsid)) { return .Some(vm.heap.get_str(rsid)) }
+        }
+        if vm.heap.get_own_prop(oid, "\0prim") is .Some(pv) {
+            val = match pv {
+                .Number(_) => .Number(to_number_vm(mut vm, val)?)
+                .Str(_) => .Str(vm.heap.alloc_str(to_string_vm(mut vm, val)?))
+                .Bool(_) | .BigInt(_) => pv
+                _ => val
+            }
+        }
+    }
+    match val {
+        .Null => .Some("null"), .Bool(b) => .Some(if b { "true" } else { "false" })
+        .Number(n) => .Some(if std.f64.is_finite(n) { format_js_number(n) } else { "null" })
+        .Str(sid) => { let out = ""; json_push_escaped(mut out, vm.heap.get_str(sid), vm.heap.str_real_unicode.contains(sid.raw)); .Some(move out) }
+        .BigInt(_) => fail pm_type_err(mut vm.heap, "Do not know how to serialize a BigInt")
+        .Undefined | .Function(_) | .Symbol(_) | .Uninitialized => .None
+        .Array(aid) => {
+            if ctx.seen_arrs.contains(aid) { fail jp_circ_err(mut vm.heap) }
+            ctx.seen_arrs.push(aid)
+            let out = json_serialize_array_elems(mut vm, val, vm.heap.array_len(aid), indent, mut ctx)?
+            let _ = ctx.seen_arrs.try_pop(); .Some(move out)
+        }
+        .Proxy(pid) => json_serialize_proxy_val(mut vm, val, pid, indent, mut ctx)?
+        .Object(oid) => {
+            if ctx.seen_objs.contains(oid) { fail jp_circ_err(mut vm.heap) }
+            ctx.seen_objs.push(oid)
+            let keys = match ctx.prop_list { .Some(pl) => pl.clone(), .None => vm.heap.object_keys(oid) }
+            let out = json_serialize_object_keys(mut vm, val, keys, indent, mut ctx)?
+            let _ = ctx.seen_objs.try_pop(); .Some(move out)
+        }
+        .Uint8Array(uid) => {
+            let out = "{"
+            for i in 0..vm.heap.uint8_len(uid) {
+                if i > 0 { out.push(",") }
+                out.push("\"$i\":${(vm.heap.uint8_get(uid, i) ?? 0u8).to_u64()}")
+            }
+            out.push("}"); .Some(move out)
+        }
+        _ => .Some("{}")
+    }
+}
+
+priv fn json_serialize_array_elems(mut vm: Vm, val: Value, len: u64, indent: str, mut ctx: JsonStringifyCtx) -> str needs { HostBridge } fails { ExecError } {
+    if len == 0 { return "[]" }
+    let next_indent = "$indent${ctx.gap}"
+    let s = if ctx.gap.is_empty() { "[" } else { "[\n$next_indent" }
+    let sep = if ctx.gap.is_empty() { "," } else { ",\n$next_indent" }
+    for i in 0..len {
+        if i > 0 { s.push(sep) }
+        s.push(json_serialize_prop(mut vm, "$i", val, next_indent, mut ctx)? ?? "null")
+    }
+    s.push(if ctx.gap.is_empty() { "]" } else { "\n$indent]" })
+    s
+}
+
+priv fn json_serialize_object_keys(mut vm: Vm, val: Value, keys: Vec<str>, indent: str, mut ctx: JsonStringifyCtx) -> str needs { HostBridge } fails { ExecError } {
+    let next_indent = "$indent${ctx.gap}"
+    let parts: Vec<str> = []
+    for k in keys {
+        if json_serialize_prop(mut vm, k, val, next_indent, mut ctx)? is .Some(ps) {
+            let entry = ""
+            json_push_escaped(mut entry, k, false)
+            entry.push(if ctx.gap.is_empty() { ":" } else { ": " }); entry.push(ps)
+            parts.push(move entry)
+        }
+    }
+    if parts.is_empty() { "{}" }
+    else if ctx.gap.is_empty() { "{${std.text.join(parts, ",")}}" }
+    else { "{\n$next_indent${std.text.join(parts, ",\n$next_indent")}\n$indent}" }
+}
+
+priv fn json_apply_revived_prop(mut vm: Vm, val: Value, key: str, new_el: Value) -> () needs { HostBridge } fails { ExecError } {
+    if new_el is .Undefined { let _ = delete_prop_vm(mut vm, val, key)? }
+    else {
+        let d_oid = pm_new_data_desc(mut vm.heap, new_el)
+        let _ = define_prop_non_throwing(mut vm, val, .Str(vm.heap.alloc_str(key)), .Object(d_oid))?
+    }
+}
+
+priv fn json_internalize_proxy(mut vm: Vm, val: Value, pid: ProxyId, reviver: Value) -> () needs { HostBridge } fails { ExecError } {
+    if is_array_with_proxy(mut vm, val)? {
+        let len = to_length_vm(mut vm, get_member(mut vm, val, "length")?)?
+        for i in 0..len { json_apply_revived_prop(mut vm, val, "$i", json_internalize_prop(mut vm, val, "$i", reviver, .None)?)? }
+        return
+    }
+    if proxy_own_keys(mut vm, pid)? is .Array(kaid) {
+        for i in 0..vm.heap.array_len(kaid) {
+            let k = vm.heap.array_get(kaid, i).to_display(vm.heap)
+            json_apply_revived_prop(mut vm, val, k, json_internalize_prop(mut vm, val, k, reviver, .None)?)?
+        }
+    }
+}
+
+priv fn json_internalize_prop(mut vm: Vm, holder: Value, name: str, reviver: Value, parse_node: Option<JsonParseNode>) -> Value needs { HostBridge } fails { ExecError } {
+    let val = get_member(mut vm, holder, name)?
+    let node_matches = parse_node is .Some(pn) && val.same_value(pn.val, vm.heap)
+    let ctx_oid = vm.heap.alloc_object()
+    match val {
+        .Array(aid) => {
+            for i in 0..vm.heap.array_len(aid) {
+                let child_node: Option<JsonParseNode> = if node_matches && parse_node is .Some(pn) && i < pn.arr_kids.len() { .Some(pn.arr_kids[i].clone()) } else { .None }
+                json_apply_revived_prop(mut vm, val, "$i", json_internalize_prop(mut vm, val, "$i", reviver, child_node)?)?
+            }
+        }
+        .Proxy(pid) => json_internalize_proxy(mut vm, val, pid, reviver)?
+        .Object(oid) => {
+            for k in vm.heap.object_keys(oid) {
+                let child_node: Option<JsonParseNode> = if node_matches && parse_node is .Some(pn) { pn.obj_kids.lookup(k) } else { .None }
+                json_apply_revived_prop(mut vm, val, k, json_internalize_prop(mut vm, val, k, reviver, child_node)?)?
+            }
+        }
+        _ => if node_matches && parse_node is .Some(pn) && pn.raw is .Some(raw_s) { vm.heap.set_prop(ctx_oid, "source", .Str(vm.heap.alloc_str_real_if(raw_s, pn.raw_real_pua))) }
+    }
+    invoke_value(mut vm, reviver, holder, [.Str(vm.heap.alloc_str(name)), val, .Object(ctx_oid)])?
+}
+
+priv fn json_parse_full(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if args.is_empty() { return json_parse_fast("undefined", mut vm.heap)? }
+    let src_real_pua = false; let arg_is_str = false; let sid_arg = StrId { raw: 0u32 }
+    if args[0] is .Str(sid0) { arg_is_str = true; src_real_pua = vm.heap.str_real_unicode.contains(sid0.raw); sid_arg = sid0 }
+    let has_reviver = args.len() >= 2 && (args[1] is .Function(_) || is_callable_proxy(vm, args[1]))
+    if !has_reviver && arg_is_str { return json_parse_fast_sid(sid_arg, mut vm.heap)? }
+    let raw = "undefined"
+    if arg_is_str { raw = vm.heap.get_str(sid_arg) } else { raw = to_string_vm(mut vm, args[0])? }
+    if has_reviver {
+        let node = if src_real_pua { json_parse_with_node_opts(raw, true, mut vm.heap)? } else { json_parse_with_node(raw, mut vm.heap)? }
+        let root_oid = vm.heap.alloc_object()
+        vm.heap.set_prop(root_oid, "", node.val)
+        return json_internalize_prop(mut vm, .Object(root_oid), "", args[1], .Some(node))?
+    }
+    json_parse_fast(move raw, mut vm.heap)?
+}
+
+priv fn jp_push_hex4_str(mut out: str, u: u32) {
+    out.push("\\u")
+    std.text.push_scalar(mut out, std.enc.hex_digit_lower(((u >> 12u32) & 0xFu32).to_u64()).to_u32())
+    std.text.push_scalar(mut out, std.enc.hex_digit_lower(((u >> 8u32) & 0xFu32).to_u64()).to_u32())
+    std.text.push_scalar(mut out, std.enc.hex_digit_lower(((u >> 4u32) & 0xFu32).to_u64()).to_u32())
+    std.text.push_scalar(mut out, std.enc.hex_digit_lower((u & 0xFu32).to_u64()).to_u32())
+}
+
+priv fn json_push_escaped(mut out: str, s: str, real_pua: bool) {
+    let plain = for i in 0..s.len() { let b = s.byte(i); if b < 32u8 || b == '"' || b == '\\' || b >= 0x80u8 { break false } } else { true }
+    if plain { out.push("\""); out.push(s); out.push("\""); return }
+    out.push("\"")
+    for c: u32 in s.chars() {
+        if c == '"' { out.push("\\\"") } else if c == '\\' { out.push("\\\\") }
+        else if c == 8 { out.push("\\b") } else if c == 12 { out.push("\\f") }
+        else if c == 10 { out.push("\\n") } else if c == 13 { out.push("\\r") }
+        else if c == 9 { out.push("\\t") } else if c < 32 { jp_push_hex4_str(mut out, c) }
+        else if !real_pua && c >= 0x10F000u32 && c <= 0x10F7FFu32 { jp_push_hex4_str(mut out, 0xD800u32 + (c - 0x10F000u32)) }
+        else { std.text.push_scalar(mut out, c) }
+    }
+    out.push("\"")
+}
+
+pub fn json_stringify_val(v: Value, mut heap: Heap, mut out: str, mut seen_objs: Vec<ObjId>, mut seen_arrs: Vec<ArrId>) -> () fails { ExecError } {
+    match v {
+        .Null | .Undefined | .Function(_) | .Symbol(_) | .BigInt(_) | .Uninitialized => out.push("null")
+        .Bool(b) => out.push(if b { "true" } else { "false" })
+        .Number(n) => out.push(if std.f64.is_finite(n) { format_js_number(n) } else { "null" })
+        .Str(sid) => json_push_escaped(mut out, heap.get_str(sid), heap.str_real_unicode.contains(sid.raw))
+        .Array(aid) => {
+            if seen_arrs.contains(aid) { fail jp_circ_err(mut heap) }
+            seen_arrs.push(aid); out.push("[")
+            for i in 0..heap.array_len(aid) { if i > 0 { out.push(",") }; json_stringify_val(heap.array_get(aid, i), mut heap, mut out, mut seen_objs, mut seen_arrs)? }
+            out.push("]"); let _ = seen_arrs.try_pop()
+        }
+        .Object(oid) => {
+            if seen_objs.contains(oid) { fail jp_circ_err(mut heap) }
+            seen_objs.push(oid); out.push("{")
+            let emitted: u64 = 0
+            for k in heap.object_keys(oid) {
+                let pv = heap.get_prop(oid, k)
+                if pv is .Undefined || pv is .Function(_) || pv is .Symbol(_) { continue }
+                if emitted > 0 { out.push(",") }
+                json_push_escaped(mut out, k, false); out.push(":")
+                json_stringify_val(pv, mut heap, mut out, mut seen_objs, mut seen_arrs)?
+                emitted += 1
+            }
+            out.push("}"); let _ = seen_objs.try_pop()
+        }
+        .Uint8Array(uid) => {
+            out.push("{")
+            for i in 0..heap.uint8_len(uid) { if i > 0 { out.push(",") }; out.push("\"$i\":${(heap.uint8_get(uid, i) ?? 0u8).to_u64()}") }
+            out.push("}")
+        }
+        _ => out.push("{}")
+    }
+}
+@derive(Copy)
+priv struct JsonParser { src_root_idx: u64, pos: u64, end: u64, depth: u32, src_real_pua: bool = false }
+
+@derive(Copy)
+priv struct JpUnicodeFlags { has_real_pua: bool = false, has_lone_surr: bool = false }
+priv struct JpStringDecoded { text: str, is_ascii: bool, has_real_pua: bool = false, has_lone_surr: bool = false }
+
+@inline(always)
+priv fn jp_has_pua_scalar(s: str) -> bool {
+    let b: [u8] = s
+    if std.bytes.find_byte(b, 0u64, b.len, 0xF4u8) >= b.len { return false }
+    for c: u32 in s.chars() { if c >= 0x10F000u32 && c <= 0x10F7FFu32 { return true } }
+    false
+}
+
+@inline(always)
+priv fn jp_note_raw_pua(s: str, src_real_pua: bool, mut flags: JpUnicodeFlags) {
+    if jp_has_pua_scalar(s) {
+        if src_real_pua { flags.has_real_pua = true } else { flags.has_lone_surr = true }
+    }
+}
+
+@inline(always)
+priv fn jp_skip_ws(mut p: JsonParser, src: str) {
+    let n = p.end
+    while p.pos < n { let b = src.byte(p.pos); if b == ' ' || b == '\t' || b == '\n' || b == '\r' { p.pos += 1u64 } else { break } }
+}
+
+priv fn jp_begin_string(mut p: JsonParser, src: str, mut heap: Heap) -> (u64, u64, bool, bool) fails { ExecError } {
+    if p.pos >= p.end || src.byte(p.pos) != '"' { fail jp_syn_err(mut heap, "JSON: expected string") }
+    let start = p.pos + 1u64
+    let (stop_pos, hit_quote, is_ascii) = jp_scan_string_simd(src, start, p.end)
+    (start, stop_pos, hit_quote, is_ascii)
+}
+
+priv fn jp_scan_string_simd(src: str, start: u64, end: u64) -> (u64, bool, bool) {
+    let b: [u8] = src; let pos = start; let is_ascii = true
+    while pos + 32u64 <= end {
+        let chunk = std.simd.u8x32.load_slice(b, pos)
+        let stop = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(chunk, 0u8, 31u8))
+            | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(chunk, '"', '"'))
+            | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(chunk, '\\', '\\'))
+        if stop == 0u32 {
+            if std.simd.boolx32.bitmask(std.simd.u8x32.in_range(chunk, 0x80u8, 0xFFu8)) != 0u32 { is_ascii = false }
+            pos += 32u64; continue
+        }
+        let tz = std.u32.trailing_zeros(stop).to_u64()
+        if is_ascii && tz > 0u64 && (std.simd.boolx32.bitmask(std.simd.u8x32.in_range(chunk, 0x80u8, 0xFFu8)) & ((1u32 << tz.to_u32()) - 1u32)) != 0u32 { is_ascii = false }
+        pos += tz; return (pos, b[pos] == '"', is_ascii)
+    }
+    while pos < end {
+        let ch = b[pos]
+        if ch == '"' { return (pos, true, is_ascii) }
+        if ch == '\\' || ch < 32u8 { return (pos, false, is_ascii) }
+        if ch >= 0x80u8 { is_ascii = false }
+        pos += 1u64
+    }
+    (pos, false, is_ascii)
+}
+
+priv fn jp_parse_hex4_at(src: str, pos: u64) -> Option<u32> {
+    let .Some(h0) = bt_hex_digit(src.byte(pos)) else { return .None }
+    let .Some(h1) = bt_hex_digit(src.byte(pos + 1u64)) else { return .None }
+    let .Some(h2) = bt_hex_digit(src.byte(pos + 2u64)) else { return .None }
+    let .Some(h3) = bt_hex_digit(src.byte(pos + 3u64)) else { return .None }
+    .Some(h0 * 4096u32 + h1 * 256u32 + h2 * 16u32 + h3)
+}
+
+@cold
+priv fn jp_parse_unicode_escape(mut p: JsonParser, src: str, n: u64, mut heap: Heap, mut out: str, mut flags: JpUnicodeFlags) -> () fails { ExecError } {
+    if p.pos + 4u64 > n { fail jp_syn_err(mut heap, "JSON: short unicode escape") }
+    let .Some(code) = jp_parse_hex4_at(src, p.pos) else { fail jp_syn_err(mut heap, "JSON: bad unicode escape") }
+    p.pos += 4u64
+    if code >= 0xD800u32 && code <= 0xDBFFu32 && p.pos + 6u64 <= n && src.byte(p.pos) == '\\' && src.byte(p.pos + 1u64) == 'u' {
+        if jp_parse_hex4_at(src, p.pos + 2u64) is .Some(c2) && c2 >= 0xDC00u32 && c2 <= 0xDFFFu32 {
+            p.pos += 6u64
+            let cp = 0x10000u32 + ((code - 0xD800u32) << 10u32) + (c2 - 0xDC00u32)
+            if cp >= 0x10F000u32 && cp <= 0x10F7FFu32 { flags.has_real_pua = true }
+            std.text.push_scalar(mut out, cp); return
+        }
+    }
+    if code >= 0xD800u32 && code <= 0xDFFFu32 {
+        flags.has_lone_surr = true
+        std.text.push_scalar(mut out, 0x10F000u32 + (code - 0xD800u32))
+    } else { std.text.push_scalar(mut out, code) }
+}
+
+@cold
+priv fn jp_parse_string_escaped(mut p: JsonParser, src: str, mut heap: Heap, start: u64, stop_pos: u64) -> JpStringDecoded fails { ExecError } {
+    let n = p.end; p.pos = stop_pos
+    let prefix_v: view str = src[start..stop_pos]; let out = prefix_v.to_owned()
+    let flags = JpUnicodeFlags {}
+    jp_note_raw_pua(prefix_v, p.src_real_pua, mut flags)
+    while p.pos < n {
+        let b = src.byte(p.pos)
+        if b == '"' { p.pos += 1u64; return JpStringDecoded { text: out, is_ascii: false, has_real_pua: flags.has_real_pua, has_lone_surr: flags.has_lone_surr } }
+        if b < 32u8 { fail jp_syn_err(mut heap, "JSON: unescaped control character") }
+        if b == '\\' {
+            p.pos += 1u64
+            if p.pos >= n { fail jp_syn_err(mut heap, "JSON: unterminated escape") }
+            let esc = src.byte(p.pos); p.pos += 1u64
+            match esc {
+                '"' => out.push("\""), '\\' => out.push("\\"), '/' => out.push("/"), 'b' => std.text.push_scalar(mut out, 8)
+                'f' => std.text.push_scalar(mut out, 12), 'n' => out.push("\n"), 'r' => out.push("\r"), 't' => out.push("\t")
+                'u' => jp_parse_unicode_escape(mut p, src, n, mut heap, mut out, mut flags)?
+                _ => fail jp_syn_err(mut heap, "JSON: invalid escape")
+            }
+        } else {
+            let run_start = p.pos
+            let (next_stop, _, _) = jp_scan_string_simd(src, run_start, n)
+            p.pos = next_stop; let rv: view str = src[run_start..p.pos]
+            jp_note_raw_pua(rv, p.src_real_pua, mut flags)
+            out.push(rv)
+        }
+    }
+    fail jp_syn_err(mut heap, "JSON: unterminated string")
+}
+
+priv fn jp_alloc_decoded_sid(mut heap: Heap, d: JpStringDecoded) -> StrId {
+    let text = d.text.clone()
+    if d.has_real_pua && !d.has_lone_surr { return heap.alloc_str_real_if(text, true) }
+    alloc_dynamic_str_heap(mut heap, move text)
+}
+
+priv fn jp_parse_string_sid(mut p: JsonParser, src: str, mut heap: Heap) -> StrId fails { ExecError } {
+    let (start, stop_pos, hit_quote, is_ascii) = jp_begin_string(mut p, src, mut heap)?
+    if hit_quote {
+        p.pos = stop_pos + 1u64
+        let sv: view str = src[start..stop_pos]
+        if jp_has_pua_scalar(sv) {
+            if p.src_real_pua { return heap.alloc_str_real_unicode(sv.to_owned()) }
+            return heap.alloc_utf8_slice_detached(p.src_root_idx, src, start, stop_pos, false)
+        }
+        return heap.alloc_utf8_slice_detached(p.src_root_idx, src, start, stop_pos, is_ascii)
+    }
+    let decoded = jp_parse_string_escaped(mut p, src, mut heap, start, stop_pos)?
+    jp_alloc_decoded_sid(mut heap, decoded)
+}
+
+priv fn jp_parse_string_atom(mut p: JsonParser, src: str, mut heap: Heap) -> AtomId fails { ExecError } {
+    let (start, stop_pos, hit_quote, _) = jp_begin_string(mut p, src, mut heap)?
+    if hit_quote {
+        p.pos = stop_pos + 1u64
+        let kv: view str = src[start..stop_pos]
+        if heap.lookup_atom(kv) is .Some(atom) { return atom }
+        return heap.intern_atom(kv.to_owned())
+    }
+    let decoded = jp_parse_string_escaped(mut p, src, mut heap, start, stop_pos)?
+    heap.intern_atom(decoded.text)
+}
+
+priv fn jp_parse_string_decoded(mut p: JsonParser, src: str, mut heap: Heap) -> JpStringDecoded fails { ExecError } {
+    let (start, stop_pos, hit_quote, is_ascii) = jp_begin_string(mut p, src, mut heap)?
+    if hit_quote {
+        p.pos = stop_pos + 1u64
+        let sv: view str = src[start..stop_pos]
+        let flags = JpUnicodeFlags {}
+        jp_note_raw_pua(sv, p.src_real_pua, mut flags)
+        return JpStringDecoded { text: sv.to_owned(), is_ascii, has_real_pua: flags.has_real_pua, has_lone_surr: flags.has_lone_surr }
+    }
+    jp_parse_string_escaped(mut p, src, mut heap, start, stop_pos)?
+}
+@inline(always)
+priv fn jp_scan_int_digits(mut p: JsonParser, src: str, n: u64, mut heap: Heap) -> (u64, u64) fails { ExecError } {
+    if p.pos >= n { fail jp_syn_err(mut heap, "JSON: unexpected end of number") }
+    let first = src.byte(p.pos)
+    if first == '0' {
+        p.pos += 1u64
+        if p.pos < n && src.byte(p.pos) >= '0' && src.byte(p.pos) <= '9' { fail jp_syn_err(mut heap, "JSON: leading zero") }
+        return (0u64, 1u64)
+    }
+    if first < '1' || first > '9' { fail jp_syn_err(mut heap, "JSON: invalid number") }
+    let int_acc: u64 = 0u64; let int_digits: u64 = 0u64
+    while p.pos < n {
+        let db = src.byte(p.pos)
+        if db < '0' || db > '9' { break }
+        if int_digits < 16u64 { int_acc = int_acc * 10u64 + (db - '0').to_u64() }
+        int_digits += 1u64; p.pos += 1u64
+    }
+    (int_acc, int_digits)
+}
+
+@inline(always)
+priv fn jp_scan_frac_and_exp(mut p: JsonParser, src: str, n: u64, mut heap: Heap) -> (bool, bool, u64, u64) fails { ExecError } {
+    let is_float = false; let frac_acc: u64 = 0u64; let frac_digits: u64 = 0u64
+    if p.pos < n && src.byte(p.pos) == '.' {
+        is_float = true; p.pos += 1u64
+        while p.pos < n {
+            let db = src.byte(p.pos)
+            if db < '0' || db > '9' { break }
+            if frac_digits < 6u64 { frac_acc = frac_acc * 10u64 + (db - '0').to_u64() }
+            frac_digits += 1u64; p.pos += 1u64
+        }
+        if frac_digits == 0u64 { fail jp_syn_err(mut heap, "JSON: invalid fraction") }
+    }
+    let has_exp = false
+    if p.pos < n && (src.byte(p.pos) == 'e' || src.byte(p.pos) == 'E') {
+        is_float = true; has_exp = true; p.pos += 1u64
+        if p.pos < n && (src.byte(p.pos) == '+' || src.byte(p.pos) == '-') { p.pos += 1u64 }
+        let exp: u64 = 0u64
+        while p.pos < n && src.byte(p.pos) >= '0' && src.byte(p.pos) <= '9' { exp += 1u64; p.pos += 1u64 }
+        if exp == 0u64 { fail jp_syn_err(mut heap, "JSON: invalid exponent") }
+    }
+    (is_float, has_exp, frac_acc, frac_digits)
+}
+
+@inline(always)
+priv fn jp_number_fast_nan(neg: bool, is_float: bool, has_exp: bool, int_acc: u64, int_digits: u64, frac_acc: u64, frac_digits: u64) -> Option<NanVal> {
+    if !is_float && int_digits <= 15u64 {
+        if int_acc == 0u64 { return .Some(if neg { NanVal.from_f64_raw(-0.0) } else { NanVal.from_smi(0i32) }) }
+        if !neg && int_acc <= 2147483647u64 { return .Some(NanVal.from_smi(int_acc.to_i32())) }
+        if neg && int_acc <= 2147483648u64 { return .Some(NanVal.from_smi((-(int_acc.to_i64())).to_i32())) }
+        let fv = int_acc.to_f64()
+        return .Some(NanVal.from_f64_raw(if neg { -fv } else { fv }))
+    }
+    if has_exp || int_digits > 10u64 { return .None }
+    let fpart: f64 = match (frac_digits, frac_acc) {
+        (1u64, 0u64) | (2u64, 0u64) => 0.0, (1u64, 5u64) | (2u64, 50u64) => 0.5
+        (2u64, 25u64) => 0.25, (2u64, 75u64) => 0.75, _ => return .None
+    }
+    let fv = int_acc.to_f64() + fpart
+    .Some(NanVal.from_f64(if neg { -fv } else { fv }))
+}
+
+priv fn jp_parse_number_nan(mut p: JsonParser, src: str, mut heap: Heap) -> NanVal fails { ExecError } {
+    let n = p.end; let start = p.pos
+    let neg = p.pos < n && src.byte(p.pos) == '-'
+    if neg { p.pos += 1u64 }
+    let (int_acc, int_digits) = jp_scan_int_digits(mut p, src, n, mut heap)?
+    let (is_float, has_exp, frac_acc, frac_digits) = jp_scan_frac_and_exp(mut p, src, n, mut heap)?
+    if jp_number_fast_nan(neg, is_float, has_exp, int_acc, int_digits, frac_acc, frac_digits) is .Some(fast) { return fast }
+    let parsed = try std.num.parse_f64(src[start..p.pos])
+    let .Ok(num) = move parsed else { fail jp_syn_err(mut heap, "JSON: malformed number") }
+    NanVal.from_f64(num)
+}
+
+priv const JP_MAX_DEPTH: u32 = 128u32
+
+@derive(Copy, Eq)
+priv enum JpValueKind { Str, Obj, Arr, True, False, Null, Num }
+
+@inline(always)
+priv fn jp_enter_container(mut p: JsonParser, mut heap: Heap) fails { ExecError } {
+    if p.depth >= JP_MAX_DEPTH { fail ExecError.JsThrow(new_js_error(mut heap, "RangeError", "JSON: nesting too deep")) }
+    p.depth += 1u32; p.pos += 1u64
+}
+
+@inline(always)
+priv fn jp_leave_container(mut p: JsonParser) { p.depth -= 1u32 }
+
+@inline(always)
+priv fn jp_expect_colon(mut p: JsonParser, src: str, mut heap: Heap) fails { ExecError } {
+    jp_skip_ws(mut p, src)
+    if p.pos >= p.end || src.byte(p.pos) != ':' { fail jp_syn_err(mut heap, "JSON: expected `:`") }
+    p.pos += 1u64
+}
+
+@inline(always)
+priv fn jp_after_value(mut p: JsonParser, src: str, close: u8, mut heap: Heap) -> bool fails { ExecError } {
+    jp_skip_ws(mut p, src)
+    if p.pos < p.end && src.byte(p.pos) == ',' { p.pos += 1u64; return false }
+    if p.pos < p.end && src.byte(p.pos) == close { p.pos += 1u64; return true }
+    if close == '}' { fail jp_syn_err(mut heap, "JSON: expected `,` or `}`") }
+    fail jp_syn_err(mut heap, "JSON: expected `,` or `]`")
+}
+
+priv fn jp_match_literal(mut p: JsonParser, src: str, lit: str) -> bool {
+    if p.pos + lit.len() <= p.end && std.text.matches_at(src, p.pos, lit) { p.pos += lit.len(); true } else { false }
+}
+
+@inline(always)
+priv fn jp_begin_value(mut p: JsonParser, src: str, mut heap: Heap) -> JpValueKind fails { ExecError } {
+    jp_skip_ws(mut p, src)
+    if p.pos >= p.end { fail jp_syn_err(mut heap, "JSON: unexpected end of input") }
+    match src.byte(p.pos) {
+        '"' => .Str,
+        '{' => .Obj,
+        '[' => .Arr,
+        't' => if jp_match_literal(mut p, src, "true") { .True } else { fail jp_syn_err(mut heap, "JSON: unexpected token") },
+        'f' => if jp_match_literal(mut p, src, "false") { .False } else { fail jp_syn_err(mut heap, "JSON: unexpected token") },
+        'n' => if jp_match_literal(mut p, src, "null") { .Null } else { fail jp_syn_err(mut heap, "JSON: unexpected token") },
+        '-' | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => .Num,
+        _ => fail jp_syn_err(mut heap, "JSON: unexpected token")
+    }
+}
+
+@inline(always)
+priv fn jp_has_no_trailing(mut p: JsonParser, src: str) -> bool {
+    jp_skip_ws(mut p, src)
+    p.pos == p.end
+}
+
+priv fn jp_finish_input(mut p: JsonParser, src: str, mut heap: Heap) fails { ExecError } {
+    if !jp_has_no_trailing(mut p, src) { fail jp_syn_err(mut heap, "JSON: unexpected trailing data") }
+}
+
+priv fn jp_cache_obj_shape(mut heap: Heap, oid: ObjId) {
+    let oidx = oid.raw.to_u64()
+    if heap.objects[oidx].is_exotic { return }
+    let fshp = heap.objects[oidx].shape; let fsidx = fshp.raw.to_u64()
+    if fshp.raw == 0u32 || fshp == DICT_SHAPE || fsidx >= heap.shapes.len()
+        || !heap.shapes[fsidx].json_plain_ok || !heap.shapes[fsidx].json_keys_ascii_safe || heap.shapes[fsidx].prop_names.is_empty()
+    { return }
+    let raw = fshp.raw; let clen = heap.json_shape_cache_len.to_u64()
+    if clen > 0u64 && heap.json_shape_cache[0] == raw { return }
+    let found_pos = clen
+    for i in 1u64..clen { if heap.json_shape_cache[i] == raw { found_pos = i; break } }
+    let limit = if found_pos < clen { found_pos } else if clen < 8u64 { heap.json_shape_cache_len = (clen + 1u64).to_u8(); clen } else { 7u64 }
+    let k = limit
+    while k > 0u64 { heap.json_shape_cache[k] = heap.json_shape_cache[k - 1u64]; k -= 1u64 }
+    heap.json_shape_cache[0] = raw
+}
+
+priv fn jp_find_predicted_shape(p: JsonParser, src: str, heap: Heap) -> Option<ShapeId> {
+    let clen = heap.json_shape_cache_len.to_u64()
+    if clen == 0u64 || p.pos >= p.end || src.byte(p.pos) != '"' { return .None }
+    let n = p.end
+    for ci in 0u64..clen {
+        let sraw = heap.json_shape_cache[ci]; let sidx = sraw.to_u64()
+        if sidx >= heap.shapes.len() || heap.shapes[sidx].prop_names.is_empty() { continue }
+        let k0 = heap.shapes[sidx].prop_names[0]; let klen = k0.len()
+        if p.pos + 2u64 + klen <= n && std.text.matches_at(src, p.pos + 1u64, k0) && src.byte(p.pos + 1u64 + klen) == '"' {
+            return .Some(ShapeId { raw: sraw })
+        }
+    }
+    .None
+}
+
+priv fn jp_finish_obj_tail(mut p: JsonParser, src: str, mut heap: Heap, oid: ObjId, consumed_comma: bool) -> ObjId fails { ExecError } {
+    let n = p.end
+    if !consumed_comma {
+        jp_skip_ws(mut p, src)
+        if p.pos < n && src.byte(p.pos) == '}' { p.pos += 1u64; return oid }
+        if p.pos < n && src.byte(p.pos) == ',' { p.pos += 1u64 } else { fail jp_syn_err(mut heap, "JSON: expected `,` or `}`") }
+    }
+    loop {
+        jp_skip_ws(mut p, src)
+        let atom = jp_parse_string_atom(mut p, src, mut heap)?
+        jp_expect_colon(mut p, src, mut heap)?
+        let val = jp_parse_value_nan(mut p, src, mut heap)?
+        let _ = heap.set_prop_atom_with_slot_nan(oid, atom, val)
+        if jp_after_value(mut p, src, '}', mut heap)? { break }
+    }
+    jp_cache_obj_shape(mut heap, oid)
+    oid
+}
+
+@inline(always)
+priv fn jp_match_shaped_key_and_parse(mut p: JsonParser, src: str, mut heap: Heap, sidx: u64, ki: u64, mut consumed_comma: bool) -> Option<NanVal> fails { ExecError } {
+    let n = p.end; consumed_comma = false
+    if ki > 0u64 {
+        jp_skip_ws(mut p, src)
+        if p.pos >= n || src.byte(p.pos) != ',' { return .None }
+        p.pos += 1u64; consumed_comma = true; jp_skip_ws(mut p, src)
+    }
+    let klen = heap.shapes[sidx].prop_names[ki].len()
+    if p.pos + 2u64 + klen <= n && src.byte(p.pos) == '"'
+        && std.text.matches_at(src, p.pos + 1u64, heap.shapes[sidx].prop_names[ki]) && src.byte(p.pos + 1u64 + klen) == '"'
+    {
+        p.pos += 2u64 + klen
+        jp_expect_colon(mut p, src, mut heap)?
+        let val = jp_parse_value_nan(mut p, src, mut heap)?
+        consumed_comma = false; return .Some(val)
+    }
+    .None
+}
+
+priv fn jp_try_parse_shaped_obj(mut p: JsonParser, src: str, mut heap: Heap, pred_shape: ShapeId) -> Option<ObjId> fails { ExecError } {
+    let n = p.end; let sidx = pred_shape.raw.to_u64()
+    if sidx >= heap.shapes.len() { return .None }
+    let nkeys = heap.shapes[sidx].prop_names.len()
+    if nkeys == 0u64 { return .None }
+    let saved_pos = p.pos
+    if nkeys <= OBJ_INLINE_CAP {
+        let inline_vals: [NanVal; 8] = [NAN_UNDEF, NAN_UNDEF, NAN_UNDEF, NAN_UNDEF, NAN_UNDEF, NAN_UNDEF, NAN_UNDEF, NAN_UNDEF]
+        let matched_all = true; let consumed_comma = false; let ki: u64 = 0u64
+        while ki < nkeys {
+            if jp_match_shaped_key_and_parse(mut p, src, mut heap, sidx, ki, mut consumed_comma)? is .Some(val) { inline_vals[ki] = val; ki += 1u64 }
+            else { matched_all = false; break }
+        }
+        if matched_all {
+            jp_skip_ws(mut p, src)
+            if p.pos < n && src.byte(p.pos) == '}' { p.pos += 1u64; return .Some(heap.alloc_object_with_shape_inline_arr(heap.default_object_proto, pred_shape, inline_vals, nkeys)) }
+        }
+        if ki == 0u64 { p.pos = saved_pos; return .None }
+        let oid = heap.alloc_object()
+        for pk in 0u64..ki { let _ = heap.set_prop_atom_with_slot_nan(oid, AtomId { raw: heap.shapes[sidx].prop_atoms[pk] }, inline_vals[pk]) }
+        return .Some(jp_finish_obj_tail(mut p, src, mut heap, oid, consumed_comma)?)
+    }
+    let slots: Vec<NanVal> = Vec.with_capacity(nkeys)
+    let matched_all = true; let consumed_comma = false; let ki: u64 = 0u64
+    while ki < nkeys {
+        if jp_match_shaped_key_and_parse(mut p, src, mut heap, sidx, ki, mut consumed_comma)? is .Some(val) { slots.push(val); ki += 1u64 }
+        else { matched_all = false; break }
+    }
+    if matched_all {
+        jp_skip_ws(mut p, src)
+        if p.pos < n && src.byte(p.pos) == '}' { p.pos += 1u64; return .Some(heap.alloc_object_with_shape_nan(heap.default_object_proto, pred_shape, move slots, [], false)) }
+    }
+    if ki == 0u64 { p.pos = saved_pos; return .None }
+    let oid = heap.alloc_object()
+    for pk in 0u64..ki { let _ = heap.set_prop_atom_with_slot_nan(oid, AtomId { raw: heap.shapes[sidx].prop_atoms[pk] }, slots[pk]) }
+    .Some(jp_finish_obj_tail(mut p, src, mut heap, oid, consumed_comma)?)
+}
+
+priv fn jp_parse_object_nan(mut p: JsonParser, src: str, n: u64, mut heap: Heap) -> NanVal fails { ExecError } {
+    jp_enter_container(mut p, mut heap)?
+    jp_skip_ws(mut p, src)
+    if p.pos < n && src.byte(p.pos) == '}' { p.pos += 1u64; jp_leave_container(mut p); return NanVal.from_obj(heap.alloc_object()) }
+    if jp_find_predicted_shape(p, src, heap) is .Some(pred_shape) {
+        if jp_try_parse_shaped_obj(mut p, src, mut heap, pred_shape)? is .Some(soid) { jp_leave_container(mut p); return NanVal.from_obj(soid) }
+    }
+    let oid = heap.alloc_object()
+    let _ = jp_finish_obj_tail(mut p, src, mut heap, oid, true)?
+    jp_leave_container(mut p); NanVal.from_obj(oid)
+}
+
+priv fn jp_parse_array_nan(mut p: JsonParser, src: str, n: u64, mut heap: Heap) -> NanVal fails { ExecError } {
+    jp_enter_container(mut p, mut heap)?
+    jp_skip_ws(mut p, src)
+    if p.pos < n && src.byte(p.pos) == ']' { p.pos += 1u64; jp_leave_container(mut p); return NanVal.from_arr(heap.alloc_array()) }
+    let items: Vec<NanVal> = Vec.with_capacity(if n - p.pos > 512u64 { 32u64 } else { 8u64 })
+    loop {
+        items.push(jp_parse_value_nan(mut p, src, mut heap)?)
+        if jp_after_value(mut p, src, ']', mut heap)? { break }
+    }
+    jp_leave_container(mut p); NanVal.from_arr(heap.alloc_array_with_nan(move items))
+}
+
+priv fn jp_parse_value_nan(mut p: JsonParser, src: str, mut heap: Heap) -> NanVal fails { ExecError } {
+    let kind = jp_begin_value(mut p, src, mut heap)?
+    match kind {
+        .Str => NanVal.from_str(jp_parse_string_sid(mut p, src, mut heap)?),
+        .Obj => jp_parse_object_nan(mut p, src, p.end, mut heap)?,
+        .Arr => jp_parse_array_nan(mut p, src, p.end, mut heap)?,
+        .True => NAN_TRUE,
+        .False => NAN_FALSE,
+        .Null => NAN_NULL,
+        .Num => jp_parse_number_nan(mut p, src, mut heap)?,
+    }
+}
+
+priv struct JsonParseNode { pub val: Value, pub raw: Option<str> = .None, pub raw_real_pua: bool = false, pub arr_kids: Vec<JsonParseNode> = [], pub obj_kids: Map<str, JsonParseNode> = Map.new() }
+
+priv fn jp_parse_object_node(mut p: JsonParser, src: str, n: u64, mut heap: Heap) -> JsonParseNode fails { ExecError } {
+    jp_enter_container(mut p, mut heap)?
+    let oid = heap.alloc_object(); let obj_kids: Map<str, JsonParseNode> = Map.new()
+    jp_skip_ws(mut p, src)
+    if p.pos < n && src.byte(p.pos) == '}' { p.pos += 1u64; jp_leave_container(mut p); return JsonParseNode { val: .Object(oid), obj_kids: move obj_kids } }
+    loop {
+        jp_skip_ws(mut p, src)
+        let key_dec = jp_parse_string_decoded(mut p, src, mut heap)?
+        let key = key_dec.text
+        jp_expect_colon(mut p, src, mut heap)?
+        let child = jp_parse_value_node(mut p, src, mut heap)?
+        heap.set_prop(oid, key, child.val); obj_kids.insert(key.clone(), move child)
+        if jp_after_value(mut p, src, '}', mut heap)? { break }
+    }
+    jp_leave_container(mut p); JsonParseNode { val: .Object(oid), obj_kids: move obj_kids }
+}
+
+priv fn jp_parse_array_node(mut p: JsonParser, src: str, n: u64, mut heap: Heap) -> JsonParseNode fails { ExecError } {
+    jp_enter_container(mut p, mut heap)?
+    let items: Vec<Value> = []; let arr_kids: Vec<JsonParseNode> = []
+    jp_skip_ws(mut p, src)
+    if p.pos < n && src.byte(p.pos) == ']' { p.pos += 1u64; jp_leave_container(mut p); return JsonParseNode { val: .Array(heap.alloc_array_with(move items)), arr_kids: move arr_kids } }
+    loop {
+        let child = jp_parse_value_node(mut p, src, mut heap)?
+        items.push(child.val); arr_kids.push(move child)
+        if jp_after_value(mut p, src, ']', mut heap)? { break }
+    }
+    jp_leave_container(mut p); JsonParseNode { val: .Array(heap.alloc_array_with(move items)), arr_kids: move arr_kids }
+}
+
+priv fn jp_parse_value_node(mut p: JsonParser, src: str, mut heap: Heap) -> JsonParseNode fails { ExecError } {
+    jp_skip_ws(mut p, src); let start_pos = p.pos
+    let kind = jp_begin_value(mut p, src, mut heap)?
+    match kind {
+        .Str => {
+            let dec = jp_parse_string_decoded(mut p, src, mut heap)?
+            let rv: view str = src[start_pos..p.pos]
+            let sid = heap.alloc_str_real_if(dec.text, dec.has_real_pua && !dec.has_lone_surr)
+            JsonParseNode { val: .Str(sid), raw: .Some(rv.to_owned()), raw_real_pua: p.src_real_pua }
+        }
+        .Obj => jp_parse_object_node(mut p, src, p.end, mut heap)?,
+        .Arr => jp_parse_array_node(mut p, src, p.end, mut heap)?,
+        .True => JsonParseNode { val: .Bool(true), raw: .Some("true") },
+        .False => JsonParseNode { val: .Bool(false), raw: .Some("false") },
+        .Null => JsonParseNode { val: .Null, raw: .Some("null") },
+        .Num => {
+            let nv = jp_parse_number_nan(mut p, src, mut heap)?
+            let rv: view str = src[start_pos..p.pos]
+            JsonParseNode { val: nv.to_value(), raw: .Some(rv.to_owned()) }
+        }
+    }
+}
+
+priv fn jp_make_parser_for_sid(sid: StrId, mut heap: Heap) -> JsonParser {
+    let idx = sid.raw.to_u64()
+    if idx >= heap.strings.len() { return JsonParser { src_root_idx: heap.empty_str_id().raw.to_u64(), pos: 0u64, end: 0u64, depth: 0u32, src_real_pua: false } }
+    let src_real = heap.str_real_unicode.contains(sid.raw)
+    if heap.has_ropes && idx < heap.str_flags.len() && is_rope_flag(heap.str_flags[idx]) { heap.ensure_flat_str(sid) }
+    if heap.has_slices && idx < heap.str_flags.len() && is_slice_flag(heap.str_flags[idx]) && idx < heap.str_slice_idx.len() {
+        let sslot = heap.str_slice_idx[idx].to_u64()
+        if sslot < heap.str_slices.len() {
+            let sl = heap.str_slices[sslot]; let off = sl.off.to_u64()
+            return JsonParser { src_root_idx: sl.base.raw.to_u64(), pos: off, end: off + sl.len.to_u64(), depth: 0u32, src_real_pua: src_real }
+        }
+    }
+    JsonParser { src_root_idx: idx, pos: 0u64, end: heap.strings[idx].len(), depth: 0u32, src_real_pua: src_real }
+}
+
+priv fn json_parse_with_node_opts(raw: str, src_real_pua: bool, mut heap: Heap) -> JsonParseNode fails { ExecError } {
+    let p = JsonParser { src_root_idx: 0u64, pos: 0u64, end: raw.len(), depth: 0u32, src_real_pua }
+    let node = jp_parse_value_node(mut p, raw, mut heap)?
+    jp_finish_input(mut p, raw, mut heap)?
+    node
+}
+
+priv fn json_parse_with_node(raw: str, mut heap: Heap) -> JsonParseNode fails { ExecError } {
+    json_parse_with_node_opts(raw, false, mut heap)?
+}
+
+priv fn json_parse_fast_sid(sid: StrId, mut heap: Heap) -> Value fails { ExecError } {
+    let p = jp_make_parser_for_sid(sid, mut heap)
+    let ridx = p.src_root_idx
+    let src_owned = std.mem.take(mut heap.strings[ridx])
+    let parsed = try jp_parse_value_nan(mut p, src_owned, mut heap)
+    let ok_tail = if parsed is .Ok(_) { jp_has_no_trailing(mut p, src_owned) } else { true }
+    heap.strings[ridx] = move src_owned
+    match move parsed {
+        .Ok(nv) => { if !ok_tail { fail jp_syn_err(mut heap, "JSON: unexpected trailing data") }; nv.to_value() }
+        .Err(e) => fail e
+    }
+}
+
+priv fn json_parse_fast(move raw: str, mut heap: Heap) -> Value fails { ExecError } {
+    let sid = heap.alloc_str_owned(move raw)
+    json_parse_fast_sid(sid, mut heap)?
+}
+
+pub fn json_parse(raw: str, mut heap: Heap) -> Value fails { ExecError } { json_parse_fast(raw.clone(), mut heap)? }

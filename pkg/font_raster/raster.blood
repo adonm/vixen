@@ -1,0 +1,498 @@
+namespace font_raster
+
+const MAX_CACHE_ENTRIES: u64 = 4096
+const RASTER_TABLE_INIT_CAP: u64 = 256
+const RASTER_TABLE_MAX_CAP: u64 = 8192
+const MAX_RASTER_DIM: i32 = 256
+const FLATNESS_TOLERANCE: f32 = 0.125
+const BASELINE_SNAP_EPS: f32 = 1.0e-4
+
+// Crisp gamma-aware alpha coverage LUT: round(255 * (i/255)^0.8), exact 0->0 and 255->255.
+const GAMMA_ALPHA_LUT: [u8; 256] = [
+    0u8, 3u8, 5u8, 7u8, 9u8, 11u8, 13u8, 14u8, 16u8, 18u8, 19u8, 21u8, 22u8, 24u8, 25u8, 26u8,
+    28u8, 29u8, 31u8, 32u8, 33u8, 35u8, 36u8, 37u8, 39u8, 40u8, 41u8, 42u8, 44u8, 45u8, 46u8, 47u8,
+    48u8, 50u8, 51u8, 52u8, 53u8, 54u8, 56u8, 57u8, 58u8, 59u8, 60u8, 61u8, 63u8, 64u8, 65u8, 66u8,
+    67u8, 68u8, 69u8, 70u8, 71u8, 73u8, 74u8, 75u8, 76u8, 77u8, 78u8, 79u8, 80u8, 81u8, 82u8, 83u8,
+    84u8, 85u8, 86u8, 88u8, 89u8, 90u8, 91u8, 92u8, 93u8, 94u8, 95u8, 96u8, 97u8, 98u8, 99u8, 100u8,
+    101u8, 102u8, 103u8, 104u8, 105u8, 106u8, 107u8, 108u8, 109u8, 110u8, 111u8, 112u8, 113u8, 114u8, 115u8, 116u8,
+    117u8, 118u8, 119u8, 120u8, 121u8, 122u8, 123u8, 123u8, 124u8, 125u8, 126u8, 127u8, 128u8, 129u8, 130u8, 131u8,
+    132u8, 133u8, 134u8, 135u8, 136u8, 137u8, 138u8, 139u8, 140u8, 140u8, 141u8, 142u8, 143u8, 144u8, 145u8, 146u8,
+    147u8, 148u8, 149u8, 150u8, 151u8, 151u8, 152u8, 153u8, 154u8, 155u8, 156u8, 157u8, 158u8, 159u8, 160u8, 161u8,
+    161u8, 162u8, 163u8, 164u8, 165u8, 166u8, 167u8, 168u8, 169u8, 169u8, 170u8, 171u8, 172u8, 173u8, 174u8, 175u8,
+    176u8, 177u8, 177u8, 178u8, 179u8, 180u8, 181u8, 182u8, 183u8, 183u8, 184u8, 185u8, 186u8, 187u8, 188u8, 189u8,
+    190u8, 190u8, 191u8, 192u8, 193u8, 194u8, 195u8, 196u8, 196u8, 197u8, 198u8, 199u8, 200u8, 201u8, 202u8, 202u8,
+    203u8, 204u8, 205u8, 206u8, 207u8, 207u8, 208u8, 209u8, 210u8, 211u8, 212u8, 212u8, 213u8, 214u8, 215u8, 216u8,
+    217u8, 217u8, 218u8, 219u8, 220u8, 221u8, 222u8, 222u8, 223u8, 224u8, 225u8, 226u8, 227u8, 227u8, 228u8, 229u8,
+    230u8, 231u8, 232u8, 232u8, 233u8, 234u8, 235u8, 236u8, 236u8, 237u8, 238u8, 239u8, 240u8, 240u8, 241u8, 242u8,
+    243u8, 244u8, 245u8, 245u8, 246u8, 247u8, 248u8, 249u8, 249u8, 250u8, 251u8, 252u8, 253u8, 253u8, 254u8, 255u8,
+]
+
+@derive(Copy, Eq)
+priv struct LineEdge { x0: f32 = 0.0, y0: f32 = 0.0, x1: f32 = 0.0, y1: f32 = 0.0 }
+
+@derive(Copy, Eq)
+priv struct PathSeg { x0: f32 = 0.0, y0: f32 = 0.0, c1x: f32 = 0.0, c1y: f32 = 0.0, c2x: f32 = 0.0, c2y: f32 = 0.0, x1: f32 = 0.0, y1: f32 = 0.0 }
+
+priv struct RasterScratch {
+    font_scratch: text.font.Scratch = text.font.Scratch.new()
+    edges: Vec<LineEdge> = [], cov: Vec<f32> = [], cubics: Vec<PathSeg> = []
+}
+
+priv struct RasterTable {
+    keys: Vec<u64> = [], vals: Vec<RasterGlyph> = [], refs: Vec<u8> = []
+    mask: u64 = 0, count: u64 = 0, hand: u64 = 0
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn hash_raster_key(key: u64) -> u64 { let h = key * 0x9E3779B97F4A7C15u64; h ^ (h >> 32u64) }
+
+priv fn raster_table_clear(mut t: RasterTable) {
+    for k in mut t.keys { k = 0u64 }
+    for r in mut t.refs { r = 0u8 }
+    t.count = 0; t.hand = 0
+}
+
+priv fn raster_table_init(mut t: RasterTable, cap: u64) {
+    t.keys = Vec.filled(cap, 0u64)
+    t.vals = Vec.with_capacity(cap)
+    for _ in 0..cap { t.vals.push(RasterGlyph {}) }
+    t.refs = Vec.filled(cap, 0u8)
+    t.mask = cap - 1; t.count = 0; t.hand = 0
+}
+
+priv fn raster_table_grow(mut t: RasterTable) {
+    let old_cap = t.keys.len()
+    let new_cap = if old_cap == 0 { RASTER_TABLE_INIT_CAP } else if old_cap < RASTER_TABLE_MAX_CAP { old_cap * 2 } else { return }
+    let old_keys = std.mem.replace(mut t.keys, Vec.filled(new_cap, 0u64))
+    let new_vals: Vec<RasterGlyph> = Vec.with_capacity(new_cap)
+    for _ in 0..new_cap { new_vals.push(RasterGlyph {}) }
+    let old_vals = std.mem.replace(mut t.vals, move new_vals)
+    let old_refs = std.mem.replace(mut t.refs, Vec.filled(new_cap, 0u8))
+    let mask = new_cap - 1
+    t.mask = mask; t.hand = 0
+    for i in 0..old_cap {
+        let k = old_keys[i]
+        if k == 0u64 { continue }
+        let idx = hash_raster_key(k) & mask
+        while t.keys[idx] != 0u64 { idx = (idx + 1) & mask }
+        t.keys[idx] = k; t.refs[idx] = old_refs[i]
+        t.vals[idx] = std.mem.replace(mut old_vals[i], RasterGlyph {})
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn raster_table_find(t: RasterTable, key: u64) -> Option<u64> {
+    if t.count == 0 || key == 0u64 { return .None }
+    let mask = t.mask
+    let idx = hash_raster_key(key) & mask
+    loop {
+        let k = t.keys[idx]
+        if k == key { return .Some(idx) }
+        if k == 0u64 { return .None }
+        idx = (idx + 1) & mask
+    }
+}
+
+priv fn raster_table_get_view_at(t: RasterTable, idx: u64) -> Option<view RasterGlyph> { t.vals.get_view(idx) }
+priv fn raster_table_touch(mut t: RasterTable, idx: u64) { if idx < t.refs.len() { t.refs[idx] = 1u8 } }
+
+priv fn raster_table_delete_at(mut t: RasterTable, hole_idx: u64) {
+    let mask = t.mask
+    let hole = hole_idx
+    let next = (hole + 1) & mask
+    loop {
+        let k = t.keys[next]
+        if k == 0u64 {
+            t.keys[hole] = 0u64; t.refs[hole] = 0u8
+            let _ = std.mem.replace(mut t.vals[hole], RasterGlyph {})
+            return
+        }
+        let ideal = hash_raster_key(k) & mask
+        if ((hole + mask + 1 - ideal) & mask) < ((next + mask + 1 - ideal) & mask) {
+            t.keys[hole] = k; t.refs[hole] = t.refs[next]
+            t.keys[next] = 0u64; t.refs[next] = 0u8
+            t.vals[hole] = std.mem.replace(mut t.vals[next], RasterGlyph {})
+            hole = next
+        }
+        next = (next + 1) & mask
+    }
+}
+
+priv fn raster_table_evict_clock(mut t: RasterTable) {
+    if t.count == 0 || t.keys.is_empty() { return }
+    let mask = t.mask
+    for _ in 0..t.keys.len() * 2 {
+        let idx = t.hand & mask
+        t.hand = (idx + 1) & mask
+        if t.keys[idx] == 0u64 { continue }
+        if t.refs[idx] != 0u8 { t.refs[idx] = 0u8; continue }
+        raster_table_delete_at(mut t, idx)
+        t.count -= 1
+        return
+    }
+}
+
+priv fn raster_table_insert(mut t: RasterTable, key: u64, move val: RasterGlyph) {
+    if key == 0u64 { return }
+    if t.keys.is_empty() { raster_table_init(mut t, RASTER_TABLE_INIT_CAP) }
+    else if (t.count + 1) * 2 > t.keys.len() && t.keys.len() < RASTER_TABLE_MAX_CAP { raster_table_grow(mut t) }
+    let mask = t.mask
+    let idx = hash_raster_key(key) & mask
+    loop {
+        let k = t.keys[idx]
+        if k == 0u64 || k == key {
+            if k == 0u64 { t.keys[idx] = key; t.count += 1 }
+            t.vals[idx] = move val; t.refs[idx] = 1u8
+            return
+        }
+        idx = (idx + 1) & mask
+    }
+}
+
+@inline(always)
+priv fn make_cache_key(slot: u8, gid: u16, codepoint: u32, size_px: f32, subpx_x: u8) -> u64 {
+    let clamped = std.f32.clamp(size_px, 1.0, 1024.0)
+    let size_q4 = (clamped * 4.0 + 0.5).to_u64() & 0xFFFF
+    let glyph_bits = if gid != 0u16 { gid.to_u64() } else { (1 << 39) | (codepoint.to_u64() & 0x1F_FFFF) }
+    ((slot.to_u64() & 0xFF) << 56) | (size_q4 << 40) | ((subpx_x & 3u8).to_u64() << 36u64) | glyph_bits
+}
+
+priv fn glyph_cache_ensure_index(mut cache: GlyphCache, fs: FaceSet, slot: u8, gid: u16, codepoint: u32, size_px: f32, subpx_x: u8) -> Option<u64> {
+    if !std.f32.is_finite(size_px) || size_px <= 0.0 { return .None }
+    glyph_cache_sync_generation(mut cache, fs)
+    let key = make_cache_key(slot, gid, codepoint, size_px, subpx_x)
+    if raster_table_find(cache.entries, key) is .Some(idx) {
+        cache.hits += 1; raster_table_touch(mut cache.entries, idx); return .Some(idx)
+    }
+    cache.misses += 1
+    if cache.entries.count >= MAX_CACHE_ENTRIES { raster_table_evict_clock(mut cache.entries) }
+    let glyph = rasterize_glyph_with_scratch(fs, slot, gid, codepoint, size_px, subpx_x, mut cache.scratch)
+    raster_table_insert(mut cache.entries, key, move glyph)
+    raster_table_find(cache.entries, key)
+}
+
+priv fn glyph_cache_rasterize(mut cache: GlyphCache, fs: FaceSet, slot: u8, gid: u16, codepoint: u32, size_px: f32, subpx_x: u8) -> RasterGlyph {
+    if glyph_cache_ensure_index(mut cache, fs, slot, gid, codepoint, size_px, subpx_x) is .Some(idx) {
+        if raster_table_get_view_at(cache.entries, idx) is .Some(hit) { return hit.to_owned() }
+    }
+    RasterGlyph {}
+}
+
+priv fn glyph_cache_rasterize_view(mut cache: GlyphCache, fs: FaceSet, slot: u8, gid: u16, codepoint: u32, size_px: f32, subpx_x: u8) -> Option<view RasterGlyph> {
+    if glyph_cache_ensure_index(mut cache, fs, slot, gid, codepoint, size_px, subpx_x) is .Some(idx) {
+        return raster_table_get_view_at(cache.entries, idx)
+    }
+    .None
+}
+
+@inline(always)
+priv fn snap_baseline(y: f32) -> f32 { if y > -BASELINE_SNAP_EPS && y < BASELINE_SNAP_EPS { 0.0 } else { y } }
+
+priv fn push_quad_edges(x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32, mut edges: Vec<LineEdge>) {
+    let (ddx, ddy) = (x0 - 2.0 * cx + x1, y0 - 2.0 * cy + y1)
+    let d2 = ddx * ddx + ddy * ddy
+    if d2 <= 0.04 { if y0 != y1 { edges.push(LineEdge { x0, y0, x1, y1 }) }; return }
+    let steps: u64 = if d2 <= 4.0 { 2 } else if d2 <= 20.25 { 3 } else if d2 <= 64.0 { 4 }
+        else if d2 <= 156.25 { 5 } else if d2 <= 324.0 { 6 } else if d2 <= 1024.0 { 8 }
+        else { std.num.clamp(std.f32.ceil(std.f32.sqrt(std.f32.sqrt(d2) * 0.25 / FLATNESS_TOLERANCE)).to_u64(), 9, 32) }
+    let inv_n = 1.0 / steps.to_f32()
+    let dt2 = inv_n * inv_n
+    let (step_dx, step_dy) = (2.0 * (cx - x0) * inv_n + ddx * dt2, 2.0 * (cy - y0) * inv_n + ddy * dt2)
+    let (d2x, d2y) = (2.0 * ddx * dt2, 2.0 * ddy * dt2)
+    let (px, py) = (x0, y0)
+    for _ in 1..steps {
+        let (nx, ny) = (px + step_dx, py + step_dy)
+        if py != ny { edges.push(LineEdge { x0: px, y0: py, x1: nx, y1: ny }) }
+        px = nx; py = ny; step_dx += d2x; step_dy += d2y
+    }
+    if py != y1 { edges.push(LineEdge { x0: px, y0: py, x1, y1 }) }
+}
+
+priv fn push_cubic_edges(x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32, mut edges: Vec<LineEdge>) {
+    let (ddx, ddy) = (-x0 + 3.0 * x1 - 3.0 * x2 + x3, -y0 + 3.0 * y1 - 3.0 * y2 + y3)
+    let d2 = ddx * ddx + ddy * ddy
+    if d2 <= 0.04 { if y0 != y3 { edges.push(LineEdge { x0, y0, x1: x3, y1: y3 }) }; return }
+    let steps = std.num.clamp(std.f32.ceil(std.f32.sqrt(std.f32.sqrt(d2)) * 2.0).to_u64(), 4u64, 32u64)
+    let inv_n = 1.0 / steps.to_f32()
+    let (px, py) = (x0, y0)
+    for i in 1..=steps {
+        let t = i.to_f32() * inv_n
+        let u = 1.0 - t
+        let (b0, b1, b2, b3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+        let (nx, ny) = (b0 * x0 + b1 * x1 + b2 * x2 + b3 * x3, b0 * y0 + b1 * y1 + b2 * y2 + b3 * y3)
+        if py != ny { edges.push(LineEdge { x0: px, y0: py, x1: nx, y1: ny }) }
+        px = nx; py = ny
+    }
+}
+
+priv fn flatten_cubics_into(segs: [PathSeg], scale: f32, x_shift: f32, mut edges: Vec<LineEdge>) {
+    edges.clear()
+    edges.reserve(segs.len() * 8 + 8)
+    for s in segs {
+        push_cubic_edges(
+            s.x0 * scale + x_shift, snap_baseline(-(s.y0 * scale)),
+            s.c1x * scale + x_shift, snap_baseline(-(s.c1y * scale)),
+            s.c2x * scale + x_shift, snap_baseline(-(s.c2y * scale)),
+            s.x1 * scale + x_shift, snap_baseline(-(s.y1 * scale)), mut edges,
+        )
+    }
+}
+
+priv struct EdgeSink {
+    scale: f32 = 1.0, x_shift: f32 = 0.0
+    sx: f32 = 0.0, sy: f32 = 0.0, cx: f32 = 0.0, cy: f32 = 0.0
+    edges: Vec<LineEdge> = []
+}
+
+impl text.font.OutlineSink for EdgeSink {
+    fn move_to(mut s: EdgeSink, x: f32, y: f32) {
+        let (px, py) = (x * s.scale + s.x_shift, snap_baseline(-(y * s.scale)))
+        s.sx = px; s.sy = py; s.cx = px; s.cy = py
+    }
+    fn line_to(mut s: EdgeSink, x: f32, y: f32) {
+        let (px, py) = (x * s.scale + s.x_shift, snap_baseline(-(y * s.scale)))
+        if s.cy != py { s.edges.push(LineEdge { x0: s.cx, y0: s.cy, x1: px, y1: py }) }
+        s.cx = px; s.cy = py
+    }
+    fn quad_to(mut s: EdgeSink, qx: f32, qy: f32, x: f32, y: f32) {
+        let (cx, cy) = (qx * s.scale + s.x_shift, snap_baseline(-(qy * s.scale)))
+        let (px, py) = (x * s.scale + s.x_shift, snap_baseline(-(y * s.scale)))
+        push_quad_edges(s.cx, s.cy, cx, cy, px, py, mut s.edges)
+        s.cx = px; s.cy = py
+    }
+    fn cubic_to(mut s: EdgeSink, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        let (p1x, p1y) = (c1x * s.scale + s.x_shift, snap_baseline(-(c1y * s.scale)))
+        let (p2x, p2y) = (c2x * s.scale + s.x_shift, snap_baseline(-(c2y * s.scale)))
+        let (px, py) = (x * s.scale + s.x_shift, snap_baseline(-(y * s.scale)))
+        push_cubic_edges(s.cx, s.cy, p1x, p1y, p2x, p2y, px, py, mut s.edges)
+        s.cx = px; s.cy = py
+    }
+    fn close(mut s: EdgeSink) {
+        if s.cy != s.sy { s.edges.push(LineEdge { x0: s.cx, y0: s.cy, x1: s.sx, y1: s.sy }) }
+        s.cx = s.sx; s.cy = s.sy
+    }
+}
+
+@inline(always)
+priv fn fast_floor_i32(v: f32) -> i32 { if v >= 0.0 { v.to_i32() } else { std.f32.floor(v).to_i32() } }
+
+@overflow(wrap)
+priv fn rasterize_edges_with_scratch(edges: [LineEdge], mut cov: Vec<f32>) -> RasterGlyph {
+    if edges.is_empty() { return RasterGlyph {} }
+    let (min_x, max_x, min_y, max_y) = (edges[0].x0, edges[0].x0, edges[0].y0, edges[0].y0)
+    for e in edges {
+        min_x = std.f32.min(min_x, std.f32.min(e.x0, e.x1))
+        max_x = std.f32.max(max_x, std.f32.max(e.x0, e.x1))
+        min_y = std.f32.min(min_y, std.f32.min(e.y0, e.y1))
+        max_y = std.f32.max(max_y, std.f32.max(e.y0, e.y1))
+    }
+    let ix0 = std.f32.floor(min_x + BASELINE_SNAP_EPS).to_i32()
+    let iy0 = std.f32.floor(min_y + BASELINE_SNAP_EPS).to_i32()
+    let ix1 = std.f32.ceil(max_x - BASELINE_SNAP_EPS).to_i32()
+    let iy1 = std.f32.ceil(max_y - BASELINE_SNAP_EPS).to_i32()
+    if ix1 <= ix0 || iy1 <= iy0 { return RasterGlyph {} }
+
+    let w_i32 = std.num.clamp(ix1.to_i64() - ix0.to_i64(), 1, MAX_RASTER_DIM.to_i64()).to_i32()
+    let h_i32 = std.num.clamp(iy1.to_i64() - iy0.to_i64(), 1, MAX_RASTER_DIM.to_i64()).to_i32()
+    let (w, h) = (w_i32.to_u64(), h_i32.to_u64())
+    let stride = w + 1
+    let need = h * stride
+    if cov.len() < need { cov.reserve(need - cov.len()); while cov.len() < need { cov.push(0.0) } }
+    let cov_s = cov.slice_mut(0, need)
+    for x in mut cov_s { x = 0.0 }
+
+    let (ox, oy, hf) = (ix0.to_f32(), iy0.to_f32(), h.to_f32())
+    for e in edges {
+        let (ex0, ey0, ex1, ey1) = (e.x0 - ox, e.y0 - oy, e.x1 - ox, e.y1 - oy)
+        let (dir, ax, ay, bx, by) = if ey0 > ey1 { (-1.0f32, ex1, ey1, ex0, ey0) } else { (1.0f32, ex0, ey0, ex1, ey1) }
+        if by <= 0.0 || ay >= hf { continue }
+        let dx_dy = (bx - ax) / (by - ay)
+        let row_start = std.num.max(0, fast_floor_i32(ay))
+        let row_end = std.num.min(h_i32 - 1, fast_floor_i32(by))
+        if row_start > row_end { continue }
+
+        let row_base = row_start.to_u64() * stride
+        let cur_x = ax + (std.f32.max(ay, row_start.to_f32()) - ay) * dx_dy
+        for row_i in row_start..=row_end {
+            let row_f = row_i.to_f32()
+            let (y_top, y_bot) = (std.f32.max(ay, row_f), std.f32.min(by, row_f + 1.0))
+            let seg_dy = y_bot - y_top
+            if seg_dy <= 0.0 { row_base += stride; continue }
+            let xt = cur_x
+            let xb = if y_bot == by { bx } else { xt + seg_dy * dx_dy }
+            cur_x = xb
+            let signed_h = dir * seg_dy
+            let (xl, xr) = if xt < xb { (xt, xb) } else { (xb, xt) }
+            let (c0, c1) = (fast_floor_i32(xl), fast_floor_i32(xr))
+
+            if c0 == c1 || xr - xl <= 1.0e-6 {
+                if c0 < 0 { cov_s[row_base] += signed_h }
+                else if c0 < w_i32 {
+                    let area = signed_h * ((c0.to_f32() + 1.0) - 0.5 * (xl + xr))
+                    let cu = c0.to_u64()
+                    cov_s[row_base + cu] += area
+                    cov_s[row_base + cu + 1] += signed_h - area
+                }
+            } else {
+                let inv_dx = 1.0 / (xr - xl)
+                if xl < 0.0 { cov_s[row_base] += signed_h * ((std.f32.min(xr, 0.0) - xl) * inv_dx) }
+                let start_c = std.num.max(c0, 0)
+                let end_c = std.num.min(c1, w_i32 - 1)
+                if start_c <= end_c {
+                    for c in start_c..=end_c {
+                        let cf = c.to_f32()
+                        let c_next = cf + 1.0
+                        let (sx0, sx1) = (std.f32.max(xl, cf), std.f32.min(xr, c_next))
+                        if sx1 <= sx0 { continue }
+                        let seg_h = signed_h * ((sx1 - sx0) * inv_dx)
+                        let area = seg_h * (c_next - 0.5 * (sx0 + sx1))
+                        let cu = c.to_u64()
+                        cov_s[row_base + cu] += area
+                        cov_s[row_base + cu + 1] += seg_h - area
+                    }
+                }
+            }
+            row_base += stride
+        }
+    }
+
+    let total_px = w * h
+    let alpha: Vec<u8> = Vec.filled(total_px, 0u8)
+    let dst = alpha.slice_mut(0, total_px)
+    let row_off: u64 = 0
+    for row in 0..h {
+        let row_cov = cov_s[row * stride..row * stride + w]
+        let acc: f32 = 0.0
+        for col in 0..w {
+            acc += row_cov[col]
+            let mag = if acc < 0.0 { -acc } else { acc }
+            if mag >= 0.998 { dst[row_off + col] = 255u8 }
+            else if mag > 0.002 { dst[row_off + col] = GAMMA_ALPHA_LUT[(mag * 255.0 + 0.5).to_u64()] }
+        }
+        row_off += w
+    }
+    RasterGlyph {
+        width: w.to_u32(), height: h.to_u32(), bearing_x: ix0,
+        bearing_y: if iy0 <= -2_147_483_647 { 2_147_483_647 } else { -iy0 }, alpha,
+    }
+}
+
+priv fn rasterize_outline_alpha(face: Font, gid: u16, px: f32, subpx_x: u8, mut scratch: RasterScratch) -> RasterGlyph {
+    if face.units_per_em == 0u16 { return RasterGlyph {} }
+    let x_shift = (subpx_x & 3u8).to_f32() * 0.25
+    let scale = px / face.units_per_em.to_f32()
+    if face.has_cff_outline(gid) {
+        decode_cff_glyph_into(face, gid, mut scratch.cubics)
+        if !scratch.cubics.is_empty() {
+            flatten_cubics_into(scratch.cubics.view_of(), scale, x_shift, mut scratch.edges)
+            if !scratch.edges.is_empty() { return rasterize_edges_with_scratch(scratch.edges.view_of(), mut scratch.cov) }
+        }
+        return RasterGlyph {}
+    }
+    if font_face(face) is .Some(tf) && (tf.outline_format() is .TrueType) {
+        scratch.edges.clear()
+        let sink = EdgeSink { scale, x_shift, edges: std.mem.take(mut scratch.edges) }
+        let ok = (try tf.outline_into(text.font.GlyphId.from_u16(gid), mut scratch.font_scratch, mut sink)).is_ok()
+        scratch.edges = move sink.edges
+        if ok && !scratch.edges.is_empty() {
+            return rasterize_edges_with_scratch(scratch.edges.view_of(), mut scratch.cov)
+        }
+    }
+    RasterGlyph {}
+}
+
+priv fn rasterize_glyph_with_scratch(fs: FaceSet, slot: u8, gid: u16, codepoint: u32, size_px: f32, subpx_x: u8, mut scratch: RasterScratch) -> RasterGlyph {
+    if !std.f32.is_finite(size_px) || size_px <= 0.0 { return RasterGlyph {} }
+    let px = std.f32.clamp(size_px, 1.0, 1024.0)
+    if gid == 0u16 && (codepoint == 32u32 || codepoint == 9u32 || codepoint == 10u32 || codepoint == 13u32) { return RasterGlyph {} }
+    if fs.loaded_count == 0u32 || (gid == 0u16 && codepoint >= 33u32 && codepoint <= 126u32) { return rasterize_builtin_ascii(codepoint, px, subpx_x) }
+    if font_set_resolve_slot(fs, slot) is .Some(resolved) {
+        if fs.faces[resolved.to_u64()] is .Some(face) && face.units_per_em > 0u16 {
+            if face.has_color_glyph(gid) {
+                if rasterize_color_glyph(face, gid, px, subpx_x, mut scratch) is .Some(rg) { return rg }
+            }
+            return rasterize_outline_alpha(face, gid, px, subpx_x, mut scratch)
+        }
+    }
+    rasterize_builtin_ascii(codepoint, px, subpx_x)
+}
+// Built-in 5x7 ASCII fallback bitmap font (U+0021..U+007E, 7 rows/glyph).
+const ASCII_5X7_BITMAPS: [u8; 658] = [
+    0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04, 0x0A, 0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A, 0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04,
+    0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03, 0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D, 0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02,
+    0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08, 0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00, 0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08,
+    0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C, 0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10, 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E,
+    0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E, 0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F, 0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E, 0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02,
+    0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E, 0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E, 0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08, 0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E,
+    0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C, 0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00, 0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x04, 0x08, 0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02,
+    0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00, 0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08, 0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04, 0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E,
+    0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E, 0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E, 0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E,
+    0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F, 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10, 0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F, 0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11,
+    0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E, 0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C, 0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F,
+    0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11, 0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E, 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10,
+    0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D, 0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11, 0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E, 0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,
+    0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04, 0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11, 0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11,
+    0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04, 0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F, 0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E, 0x10, 0x10, 0x08, 0x04, 0x02, 0x01, 0x01,
+    0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E, 0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F, 0x08, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E, 0x00, 0x00, 0x0E, 0x10, 0x10, 0x11, 0x0E, 0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F,
+    0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E, 0x06, 0x08, 0x1C, 0x08, 0x08, 0x08, 0x08, 0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x0E, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x11,
+    0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E, 0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C, 0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E,
+    0x00, 0x00, 0x1A, 0x15, 0x15, 0x11, 0x11, 0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11, 0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E, 0x00, 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10,
+    0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10, 0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E, 0x08, 0x08, 0x1C, 0x08, 0x08, 0x09, 0x06,
+    0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D, 0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04, 0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A, 0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11,
+    0x00, 0x11, 0x11, 0x11, 0x0F, 0x01, 0x0E, 0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F, 0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,
+    0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08, 0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00,
+]
+
+priv fn ascii_has_descender(cp: u32) -> bool {
+    cp == 'g' || cp == 'j' || cp == 'p' || cp == 'q' || cp == 'y' || cp == ',' || cp == ';'
+}
+
+priv fn rasterize_builtin_ascii(codepoint: u32, size_px: f32, subpx_x: u8) -> RasterGlyph {
+    if codepoint == 32u32 || codepoint == 9u32 || codepoint == 10u32 || codepoint == 13u32 { return RasterGlyph {} }
+    let x_shift = (subpx_x & 3u8).to_f32() * 0.25
+    let h_i32 = std.num.clamp(std.f32.round(size_px * 0.72).to_i32(), 7, 128)
+    let w_i32 = std.num.clamp(std.f32.round(h_i32.to_f32() * (5.0 / 7.0)).to_i32(), 5, 96)
+    let (w, h) = (w_i32.to_u64(), h_i32.to_u64())
+    let alpha: Vec<u8> = Vec.with_capacity(w * h)
+    let is_ascii = codepoint >= 33u32 && codepoint <= 126u32
+    let base = if is_ascii { (codepoint - 33u32).to_u64() * 7 } else { 0 }
+
+    for py in 0..h {
+        let (fy0, fy1) = ((py.to_f32() * 7.0) / h.to_f32(), ((py + 1).to_f32() * 7.0) / h.to_f32())
+        let sy0 = std.num.min(6, std.f32.floor(fy0).to_u64())
+        let sy1 = std.num.min(6, std.f32.floor(std.f32.max(fy0, fy1 - 1.0e-5)).to_u64())
+        for px in 0..w {
+            if !is_ascii {
+                alpha.push(if py == 0 || py == h - 1 || px == 0 || px == w - 1 { 255u8 } else { 0u8 })
+                continue
+            }
+            let total = (5.0 / w.to_f32()) * (fy1 - fy0)
+            let sx_start = std.f32.max(((px.to_f32() - x_shift) * 5.0) / w.to_f32(), 0.0)
+            let sx_end = std.f32.min((((px + 1).to_f32() - x_shift) * 5.0) / w.to_f32(), 5.0)
+            if sx_end <= sx_start { alpha.push(0u8); continue }
+            let sx0 = std.num.min(4, std.f32.floor(sx_start).to_u64())
+            let sx1 = std.num.min(4, std.f32.floor(std.f32.max(sx_start, sx_end - 1.0e-5)).to_u64())
+            let covered: f32 = 0.0
+            for sy in sy0..=sy1 {
+                let row_bits = ASCII_5X7_BITMAPS[base + sy]
+                let oy = std.f32.min(fy1, (sy + 1).to_f32()) - std.f32.max(fy0, sy.to_f32())
+                for sx in sx0..=sx1 {
+                    if ((row_bits >> (4 - sx).to_u8()) & 1u8) != 0u8 {
+                        covered += (std.f32.min(sx_end, (sx + 1).to_f32()) - std.f32.max(sx_start, sx.to_f32())) * oy
+                    }
+                }
+            }
+            let frac = if total > 0.0 { std.f32.clamp(covered / total, 0.0, 1.0) } else { 0.0 }
+            alpha.push(std.f32.round(frac * 255.0).to_u8())
+        }
+    }
+    RasterGlyph {
+        width: w.to_u32(), height: h.to_u32(),
+        bearing_x: std.num.max(1, (size_px * 0.05).to_i32()),
+        bearing_y: if ascii_has_descender(codepoint) { h_i32 - (h_i32 / 4) } else { h_i32 },
+        alpha,
+    }
+}

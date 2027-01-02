@@ -1,0 +1,113 @@
+namespace browser
+
+@derive(Copy, Eq, Show)
+pub struct ParStyleWorkerStats {
+    pub chunks_resolved: u64 = 0u64
+    pub nodes_styled: u64 = 0u64
+}
+
+pub struct ParStyleResult {
+    pub tree: css.Tree
+    pub chunk_count: u64 = 0u64
+    pub nodes_styled_parallel: u64 = 0u64
+    pub used_parallel: bool = false
+}
+
+priv struct ParStyleSlot {
+    chunk_idx: u64
+    out: Vec<css.ChunkStyleOut>
+    stats: ParStyleWorkerStats = ParStyleWorkerStats {}
+}
+
+pub fn resolve_styles_par_with_parsed_sheets(
+    dom: web_html.Arena, move parsed_sheets: Vec<css.Stylesheet>, palette: css.Palette, media: css.MediaContext, width_override: u64,
+) -> ParStyleResult needs { std.tasks.Tasks } {
+    let width = if width_override > 0u64 { width_override } else { std.tasks.Tasks.width() }
+    match css.prepare_parallel_style_plan(dom, move parsed_sheets, palette, media, width) {
+        .Ready(tree) => ParStyleResult { tree, chunk_count: 0u64, nodes_styled_parallel: 0u64, used_parallel: false }
+        .Planned(plan) => {
+            let n_chunks = plan.chunk_count()
+            let slots: Vec<std.sync.CachePadded<ParStyleSlot>> = Vec.with_capacity(n_chunks)
+            for ci in 0..n_chunks { slots.push(std.sync.CachePadded.new(ParStyleSlot { chunk_idx: ci, out: [] })) }
+            {
+                let slice: [std.sync.CachePadded<ParStyleSlot>] = slots.view_of_mut()
+                std.tasks.par_for_chunks_mut<std.sync.CachePadded<ParStyleSlot>>(
+                    mut slice, 1u64,
+                    |_: u64, mut chunk: [std.sync.CachePadded<ParStyleSlot>]| -> () {
+                        for j in 0..chunk.len {
+                            let resolved = plan.resolve_chunk(dom, chunk[j].value.chunk_idx)
+                            let styled_n = resolved.len()
+                            chunk[j].value.out = move resolved
+                            chunk[j].value.stats.chunks_resolved += 1u64
+                            chunk[j].value.stats.nodes_styled += styled_n
+                        }
+                    },
+                )
+            }
+            let results: Vec<Vec<css.ChunkStyleOut>> = Vec.with_capacity(n_chunks)
+            let chunks_done: u64 = 0u64
+            let nodes_styled_parallel: u64 = 0u64
+            for slot in move slots {
+                let inner = std.sync.CachePadded.into_inner(move slot)
+                chunks_done += inner.stats.chunks_resolved
+                nodes_styled_parallel += inner.stats.nodes_styled
+                results.push(move inner.out)
+            }
+            ParStyleResult { tree: plan.finish(move results), chunk_count: chunks_done, nodes_styled_parallel, used_parallel: true }
+        }
+    }
+}
+
+pub fn resolve_styles_par_with_stats(
+    dom: web_html.Arena, external_sheets: Vec<str>, palette: css.Palette, media: css.MediaContext, width_override: u64,
+) -> ParStyleResult needs { std.tasks.Tasks } {
+    let parsed: Vec<css.Stylesheet> = Vec.with_capacity(external_sheets.len())
+    for raw in external_sheets { parsed.push(css.parse_stylesheet_with_context(raw, media)) }
+    resolve_styles_par_with_parsed_sheets(dom, move parsed, palette, media, width_override)
+}
+
+pub fn resolve_styles_par(
+    dom: web_html.Arena, external_sheets: Vec<str>, palette: css.Palette, media: css.MediaContext,
+) -> css.Tree needs { std.tasks.Tasks } {
+    resolve_styles_par_with_stats(dom, external_sheets, palette, media, 0u64).tree
+}
+
+priv fn choose_par_tile_chunk_len(n_dirty: u64, chunk_size_override: u64) -> u64 needs { std.tasks.Tasks } {
+    if chunk_size_override > 0u64 { return chunk_size_override }
+    let w = std.tasks.Tasks.width()
+    if w <= 1u64 || n_dirty <= 1u64 { return if n_dirty == 0u64 { 1u64 } else { n_dirty } }
+    let target_chunks = w * 2u64
+    let step = (n_dirty + target_chunks - 1u64) / target_chunks
+    if step == 0u64 { 1u64 } else { step }
+}
+
+pub fn rasterize_incremental_par_with_damage(
+    mut cache: paint.TileCache, list: paint.DisplayList, damage: [paint.DamageRect], chunk_size_override: u64,
+) -> paint.ParTileRenderResult needs { std.tasks.Tasks } {
+    let (ctx, slots) = paint.prepare_par_tile_work(mut cache, list, damage)
+    if ctx.total_tiles == 0u64 || ctx.repainted == 0u64 {
+        return paint.ParTileRenderResult {
+            stats: paint.TileRenderStats { total_tiles: ctx.total_tiles, tiles_reused: ctx.total_tiles, tiles_repainted: 0u64 },
+            damage_rects: [],
+        }
+    }
+    let n_dirty = slots.len()
+    let chunk_len = choose_par_tile_chunk_len(n_dirty, chunk_size_override)
+    let chunks_dispatched = if n_dirty == 0u64 { 0u64 } else { (n_dirty - 1u64) / chunk_len + 1u64 }
+    {
+        let slice: [std.sync.CachePadded<paint.ParTileSlot>] = slots.view_of_mut()
+        std.tasks.par_for_chunks_mut<std.sync.CachePadded<paint.ParTileSlot>>(
+            mut slice, chunk_len,
+            |_: u64, mut chunk: [std.sync.CachePadded<paint.ParTileSlot>]| -> () {
+                for j in 0..chunk.len { paint.rasterize_par_tile_slot_with_ctx(mut chunk[j].value, ctx, list) }
+            },
+        )
+    }
+    paint.commit_par_tile_slots(mut cache, ctx.total_tiles, ctx.repainted, chunks_dispatched, move slots)
+}
+
+pub fn rasterize_incremental_par(
+    mut cache: paint.TileCache, list: paint.DisplayList, damage: [paint.DamageRect],
+) -> paint.TileRenderStats needs { std.tasks.Tasks } {
+    rasterize_incremental_par_with_damage(mut cache, list, damage, 0u64).stats
+}

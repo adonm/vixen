@@ -1,0 +1,136 @@
+namespace js_cli
+
+priv fn run_captured(args: Vec<str>, stdin_text: str) -> (u8, str, str) needs { std.sys.Fs } {
+    let .Ok(opts) = parse_args(args) else { assert false; return (2u8, "", "parse_args failed") }
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.Clock.Test.set_step(std.time.millis(12i64))
+        if !stdin_text.is_empty() { std.sys.Stdio.Capture.feed_text(stdin_text) }
+        let rc = run(opts)
+        (rc, (try std.sys.Stdio.Capture.stdout_text()).ok() ?? "", (try std.sys.Stdio.Capture.stderr_text()).ok() ?? "")
+    }
+}
+
+priv fn write_file(path: str, content: str) needs { std.sys.Fs } { assert (try std.sys.write_text(path, content)).is_ok() }
+
+test "parse_args handles flags, files, positional scripts, modules, stdin, and errors" {
+    let .Ok(o) = parse_args([
+        "--js-file", "a.js", "b.js", "--js-prelude", "harness/sta.js", "--js-prelude", "globalThis.flag = 1;",
+        "--prelude-str", "globalThis.flag2 = 2;", "--eval", "1 + 2", "--stdin", "-", "pos.js",
+        "--module", "--max-instructions", "1234", "--console", "--print-result", "--", "-dash-file.js",
+    ]) else { assert false; return }
+    assert o.scripts.len() == 7u64 && o.scripts[0] is .File("a.js") && o.scripts[1] is .File("b.js")
+    assert o.scripts[2] is .Source("--eval", "1 + 2") && o.scripts[3] is .Stdin && o.scripts[4] is .Stdin
+    assert o.scripts[5] is .File("pos.js") && o.scripts[6] is .File("-dash-file.js")
+    assert o.preludes.len() == 3u64 && o.preludes[0] is .Prelude("harness/sta.js")
+    assert o.preludes[1] is .Prelude("globalThis.flag = 1;") && o.preludes[2] is .Source("--prelude-str", "globalThis.flag2 = 2;")
+    assert o.module_mode && o.max_instructions == 1234u64 && o.console && o.print_result && !o.help && !o.version
+    let .Ok(sm) = parse_args(["-m", "entry.js"]) else { assert false; return }
+    assert sm.module_mode && sm.scripts.len() == 1u64 && sm.scripts[0] is .File("entry.js")
+    let .Ok(h) = parse_args(["--help"]) else { assert false; return }; assert h.help
+    let .Ok(v) = parse_args(["--version"]) else { assert false; return }; assert v.version
+    let .Ok(sv) = parse_args(["-V"]) else { assert false; return }; assert sv.version
+    let .Ok(e) = parse_args(["-e", "42"]) else { assert false; return }
+    assert e.scripts.len() == 1u64 && e.scripts[0] is .Source("--eval", "42")
+    let bads: [Vec<str>; 9] = [
+        ["--js-file"], ["--js-file", "--console"], ["--max-instructions", "0"], ["--max-instructions", "abc"],
+        ["--js-prelude"], ["--prelude-str"], ["--eval"], ["--bogus"], ["-z"],
+    ]
+    for b in bads { assert parse_args(b).is_err() }
+}
+
+test "parse_max_instructions accepts positive integers only" {
+    assert parse_max_instructions("500000000") == .Ok(500_000_000u64)
+    assert parse_max_instructions("0").is_err() && parse_max_instructions("-1").is_err()
+}
+
+test "script evaluation smoke succeeds and rejects thrown errors" {
+    let vm = web_js.Vm.new()
+    assert (try vm.eval_standalone("let s = 0; for (let i = 0; i < 10; i++) s += i; s;")).is_ok()
+    assert (try vm.eval_standalone("throw new TypeError('boom')")).is_err()
+}
+
+test "usage text mentions all public flags" {
+    let u = usage_text()
+    for f in ["--js-file", "--js-prelude", "--module", "--stdin", "--max-instructions", "--console", "--version"] { assert u.contains(f) }
+}
+
+test "run evaluates positional script file and stdin with prelude and console" {
+    provide { std.sys.MemFs() } {
+        let dir = "/work/js-cli-script"; assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+        let sp = std.path.join(dir, "hello.js")
+        write_file(sp, "console.log('hi ' + globalThis.who); 21 * 2;")
+        let (rc, out, err) = run_captured(["--prelude-str", "globalThis.who = 'blood';", "--console", "--print-result", sp], "")
+        assert rc == 0u8 && err.is_empty() && out == "hi blood\n42\n"
+        let (rs, os, es) = run_captured(["--prelude-str", "const base = 10;", "--print-result", "-"], "base + 32")
+        assert rs == 0u8 && es.is_empty() && os == "42\n"
+        let (rs2, os2, es2) = run_captured(["--stdin", "--console"], "console.log('from-stdin');")
+        assert rs2 == 0u8 && es2.is_empty() && os2 == "from-stdin\n"
+        let (re, _, ee) = run_captured([], ""); assert re == 2u8 && ee.contains("no script provided")
+    }
+}
+
+test "run evaluates ES modules with relative imports, nested dirs, re-exports, caching, and promises" {
+    provide { std.sys.MemFs() } {
+        let dir = "/work/js-cli-mod"; let sub = std.path.join(dir, "sub")
+        assert (try std.sys.Fs.make_dir_all(sub)).is_ok()
+        write_file(std.path.join(dir, "shared.mjs"), "globalThis.sharedLoads = (globalThis.sharedLoads || 0) + 1;\nexport const BASE = 10;\n")
+        write_file(std.path.join(sub, "leaf.mjs"), "export default function mul(a, b) { return a * b; }\nexport const BONUS = 2;\n")
+        write_file(std.path.join(sub, "mid.mjs"), "import mul, { BONUS } from './leaf.mjs';\nimport { BASE } from '../shared.mjs';\nexport { BONUS } from './leaf.mjs';\nexport const COMPUTED = mul(BASE, 4) + BONUS;\n")
+        write_file(std.path.join(dir, "sibling.mjs"), "import { BASE } from './shared.mjs';\nexport const SIB = BASE + 5;\n")
+        let entry = std.path.join(dir, "entry.mjs")
+        write_file(entry, "import { COMPUTED, BONUS } from './sub/mid.mjs';\nimport * as sib from './sibling.mjs';\nconst localOnly = 999;\nexport const total = COMPUTED + sib.SIB + BONUS;\nexport default total + (globalThis.offset || 0);\nconsole.log('loads=' + globalThis.sharedLoads + ',total=' + total + ',leaked=' + (typeof globalThis.localOnly));\nPromise.resolve('async-ok').then(v => console.log(v));\n")
+        let (rc, out, err) = run_captured(["--prelude-str", "globalThis.offset = 1;", "--console", "--print-result", entry], "")
+        assert rc == 0u8 && err.is_empty() && out.contains("loads=1,total=59,leaked=undefined\n") && out.contains("async-ok\n") && out.contains("[Module { default: 60, total: 59 }]\n")
+        let jm = std.path.join(dir, "explicit.js")
+        write_file(jm, "import { BASE } from './shared';\nexport const doubled = BASE * 2;\n")
+        let (r2, o2, e2) = run_captured(["--module", "--print-result", jm], ""); assert r2 == 0u8 && e2.is_empty() && o2 == "[Module { doubled: 20 }]\n"
+        let sabs = std.path.join(dir, "shared.mjs")
+        let (r3, o3, e3) = run_captured(["--module", "--console", "--print-result", "-"], "import { BASE } from '$sabs';\nconsole.log('stdin-mod=' + BASE);\nexport const ok = BASE + 1;\n")
+        assert r3 == 0u8 && e3.is_empty() && o3 == "stdin-mod=10\n[Module { ok: 11 }]\n"
+    }
+}
+
+test "run reports missing module imports and strict-mode module errors cleanly" {
+    provide { std.sys.MemFs() } {
+        let dir = "/work/js-cli-err"; assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+        let mi = std.path.join(dir, "bad_import.mjs"); write_file(mi, "import { nope } from './does_not_exist.mjs';\nconsole.log(nope);\n")
+        let (r1, _, e1) = run_captured([mi], ""); assert r1 == 1u8 && e1.contains("Cannot resolve ES module")
+        let se = std.path.join(dir, "strict_fail.js"); write_file(se, "undeclaredVar = 123;\n")
+        let (r2, _, e2) = run_captured(["--module", se], ""); assert r2 == 1u8 && e2.contains("ReferenceError")
+        let (r3, _, e3) = run_captured([std.path.join(dir, "nonexistent.js")], ""); assert r3 == 1u8 && e3.contains("cannot read")
+    }
+}
+
+test "parse_args handles --time and format_elapsed_ns formats units" {
+    let .Ok(o) = parse_args(["--time", "-e", "1 + 1"]) else { assert false; return }
+    assert o.show_time && usage_text().contains("--time")
+    assert format_elapsed_ns(500u64) == "500ns" && format_elapsed_ns(12_340u64) == "12.34us"
+    assert format_elapsed_ns(45_670_000u64) == "45.67ms" && format_elapsed_ns(2_005_000_000u64) == "2.005s"
+}
+
+test "run supports WebAssembly in scripts, async instantiate, and ES modules with --time" {
+    provide { std.sys.MemFs() } {
+        let dir = "/work/js-cli-wasm"; assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+        let bytes_js = "const bytes = new Uint8Array([0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,0x01,0x07,0x01,0x60,0x02,0x7f,0x7f,0x01,0x7f,0x03,0x02,0x01,0x00,0x07,0x07,0x01,0x03,0x61,0x64,0x64,0x00,0x00,0x0a,0x09,0x01,0x07,0x00,0x20,0x00,0x20,0x01,0x6a,0x0b]);"
+        let (r1, o1, e1) = run_captured(["--console", "--print-result", "--time", "-e", "$bytes_js\nconst inst = new WebAssembly.Instance(new WebAssembly.Module(bytes));\nconsole.log('sync=' + inst.exports.add(19, 23));\nWebAssembly.instantiate(bytes).then(({ instance }) => { console.log('async=' + instance.exports.add(100, 23)); });\ninst.exports.add(20, 22);"], "")
+        assert r1 == 0u8 && o1 == "sync=42\nasync=123\n42\n" && e1.contains("js_cli: elapsed 12.00ms")
+        let mp = std.path.join(dir, "calc.mjs")
+        write_file(mp, "$bytes_js\nconst inst = new WebAssembly.Instance(new WebAssembly.Module(bytes));\nexport const sum = inst.exports.add(7, 35);\n")
+        let (r2, o2, e2) = run_captured(["--print-result", mp], ""); assert r2 == 0u8 && e2.is_empty() && o2 == "[Module { sum: 42 }]\n"
+    }
+}
+
+test "run formats thrown errors, syntax errors, budget exhaustion, and uncaught microtask errors" {
+    provide { std.sys.MemFs() } {
+        let (r1, _, e1) = run_captured(["-e", "throw new TypeError('bad input')"], ""); assert r1 == 1u8 && e1.contains("TypeError: bad input")
+        let (r2, _, e2) = run_captured(["-e", "const = ;"], ""); assert r2 == 1u8 && e2.contains("SyntaxError:")
+        let (r3, _, e3) = run_captured(["--max-instructions", "50", "-e", "while (true) {}"], ""); assert r3 == 1u8 && e3.contains("RangeError: script exceeded instruction budget")
+        let (r4, _, e4) = run_captured(["-e", "queueMicrotask(() => { throw new RangeError('async boom'); });"], "")
+        assert r4 == 1u8 && e4.contains("RangeError: async boom") && e4.contains("    at ")
+        let dir = "/work/js-cli-stack"; assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+        let sp = std.path.join(dir, "crash.js")
+        write_file(sp, "function innerFail() {\n  throw new TypeError('nested crash');\n}\nfunction outerFail() {\n  innerFail();\n}\nouterFail();\n")
+        let (r5, _, e5) = run_captured([sp.clone()], "")
+        assert r5 == 1u8 && e5.contains("TypeError: nested crash") && e5.contains("at innerFail ($sp:2:") && e5.contains("at outerFail ($sp:5:")
+    }
+}

@@ -1,0 +1,677 @@
+namespace sandbox_ipc
+
+// --- Shared-Memory Ring Control Header (96 bytes = 0x60) & Frame Header (40 bytes) ---
+pub const SHM_RING_MAGIC: u32 = 0x4350_5342u32
+pub const SHM_RING_VERSION: u16 = 1u16
+pub const SHM_HEADER_BYTES: u64 = 0x60u64
+pub const SHM_MAGIC_OFF: u64 = 0x00u64
+pub const SHM_VER_FLAGS_OFF: u64 = 0x04u64
+pub const SHM_CAPACITY_OFF: u64 = 0x08u64
+pub const SHM_EPOCH_OFF: u64 = 0x10u64
+pub const SHM_HDR_BYTES_OFF: u64 = 0x18u64
+pub const SHM_HEAD_OFF: u64 = 0x20u64
+pub const SHM_TAIL_OFF: u64 = 0x40u64
+pub const SHM_DATA_OFF: u64 = 0x60u64
+pub const SHM_MIN_CAPACITY: u64 = 64u64
+pub const SHM_MAX_PAYLOAD: u64 = 1_048_576u64
+pub const SHM_FRAME_MAGIC: u32 = 0x5246_5342u32
+pub const SHM_FRAME_VERSION: u16 = 1u16
+pub const SHM_FRAME_HEADER_BYTES: u64 = 40u64
+pub const SHM_FLAG_AUTH_TOKEN: u16 = 0x0001u16
+
+// --- Sealed Memfd BlobRef Constants (Linux uapi/linux/fcntl.h) ---
+pub const F_SEAL_SEAL: u32 = 0x0001u32
+pub const F_SEAL_SHRINK: u32 = 0x0002u32
+pub const F_SEAL_GROW: u32 = 0x0004u32
+pub const F_SEAL_WRITE: u32 = 0x0008u32
+pub const F_SEAL_FUTURE_WRITE: u32 = 0x0010u32
+pub const BLOB_SEALS_REQUIRED: u32 = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
+pub const BLOB_MAX_BYTES: u64 = 67_108_864u64
+pub const BLOB_MAX_DIM: u32 = 16_384u32
+pub const BLOB_REF_ENCODED_BYTES: u64 = 52u64
+priv const SHM_NONCE_DOMAIN: str = "VIXEN-SHM-NONCE-V1\0"
+
+@derive(Copy, Eq, Show)
+pub enum ShmRole { Producer, Consumer, Loopback }
+
+@derive(Copy, Eq, Show)
+pub struct ShmFrameHeader {
+    pub magic: u32
+    pub version: u16
+    pub kind: u16
+    pub seq: u64
+    pub nonce: u64
+    pub epoch: u32
+    pub flags: u16
+    pub payload_len: u32
+    pub crc32c: u32
+}
+
+@derive(Eq, Show)
+pub struct ShmFrame {
+    pub header: ShmFrameHeader
+    pub payload: Vec<u8>
+}
+
+pub fn ShmFrameHeader.parse(raw: [u8], offset: u64) -> (ShmFrameHeader, u64) fails { ShmError } {
+    if offset > raw.len() || raw.len() - offset < SHM_FRAME_HEADER_BYTES {
+        fail .CorruptFrame("truncated SHM frame header")
+    }
+    let magic = std.bytes.load_u32_le(raw, offset)
+    if magic != SHM_FRAME_MAGIC { fail .CorruptFrame("invalid frame magic") }
+    let ver_kind = std.bytes.load_u32_le(raw, offset + 4u64)
+    let version = (ver_kind & 0xFFFFu32).to_u16()
+    if version != SHM_FRAME_VERSION { fail .UnsupportedVersion }
+    let seq = std.bytes.load_u64_le(raw, offset + 8u64)
+    let nonce = std.bytes.load_u64_le(raw, offset + 16u64)
+    let epoch = std.bytes.load_u32_le(raw, offset + 24u64)
+    let flags_res = std.bytes.load_u32_le(raw, offset + 28u64)
+    if (flags_res >> 16u32) != 0u32 { fail .CorruptFrame("non-zero reserved header field") }
+    let payload_len = std.bytes.load_u32_le(raw, offset + 32u64)
+    if payload_len.to_u64() > SHM_MAX_PAYLOAD { fail .FrameTooLarge(payload_len.to_u64()) }
+    let crc32c = std.bytes.load_u32_le(raw, offset + 36u64)
+    (
+        ShmFrameHeader {
+            magic, version, kind: (ver_kind >> 16u32).to_u16(), seq, nonce, epoch
+            flags: (flags_res & 0xFFFFu32).to_u16(), payload_len, crc32c
+        },
+        offset + SHM_FRAME_HEADER_BYTES,
+    )
+}
+
+pub fn ShmFrame.parse(raw: [u8], offset: u64) -> (ShmFrame, u64) fails { ShmError } {
+    let (hdr, payload_start) = ShmFrameHeader.parse(raw, offset)?
+    let plen = hdr.payload_len.to_u64()
+    let stride = shm_frame_stride(plen)
+    if offset > raw.len() || stride > raw.len() - offset { fail .CorruptFrame("truncated SHM frame") }
+    let payload_view = raw[payload_start..(payload_start + plen)]
+    let actual = compute_shm_frame_crc(hdr, payload_view)
+    if actual != hdr.crc32c { fail .ChecksumMismatch { expected: hdr.crc32c, actual } }
+    (ShmFrame { header: hdr, payload: std.slice.to_vec(payload_view) }, offset + stride)
+}
+
+@derive(Eq, Show)
+pub enum ShmError {
+    InvalidMapping
+    InvalidMagic
+    UnsupportedVersion
+    InvalidCapacity
+    WouldBlock
+    FrameTooLarge(u64)
+    CorruptFrame(str)
+    ChecksumMismatch { expected: u32, actual: u32 }
+    EpochMismatch { expected: u32, actual: u32 }
+    SequenceReplay { expected_min: u64, actual: u64 }
+    NonceMismatch { expected: u64, actual: u64 }
+    InvalidToken(str)
+    OriginMismatch { expected: str, actual: str }
+    PermissionDenied { required: u32, granted: u32 }
+    TokenExpired
+    PidMismatch { expected: u32, actual: u32 }
+    NotOwner
+}
+
+pub fn ShmError.message(e: ShmError) -> str {
+    match e {
+        .InvalidMapping => "SHM mapping length or alignment invalid"
+        .InvalidMagic => "SHM ring header magic invalid"
+        .UnsupportedVersion => "SHM ring version unsupported"
+        .InvalidCapacity => "SHM ring capacity invalid (must be power of two >= 64)"
+        .WouldBlock => "SHM ring full (backpressure)"
+        .FrameTooLarge(n) => "SHM frame too large ($n bytes)"
+        .CorruptFrame(msg) => "SHM corrupt frame: $msg"
+        .ChecksumMismatch { expected, actual } => "SHM frame CRC32C mismatch (expected=$expected, actual=$actual)"
+        .EpochMismatch { expected, actual } => "SHM epoch mismatch (expected=$expected, actual=$actual)"
+        .SequenceReplay { expected_min, actual } => "SHM sequence replay rejected (expected >= $expected_min, got $actual)"
+        .NonceMismatch { expected, actual } => "SHM nonce mismatch (expected=$expected, actual=$actual)"
+        .InvalidToken(msg) => "SHM OriginCapToken rejected: $msg"
+        .OriginMismatch { expected, actual } => "SHM origin mismatch (expected '$expected', got '$actual')"
+        .PermissionDenied { required, granted } => "SHM permission denied (required=$required, granted=$granted)"
+        .TokenExpired => "SHM OriginCapToken expired or not yet valid"
+        .PidMismatch { expected, actual } => "SHM renderer PID mismatch (expected=$expected, actual=$actual)"
+        .NotOwner => "SHM operation not permitted for this ring endpoint role"
+    }
+}
+
+@derive(Eq, Show)
+pub struct ShmAuthorizedFrame {
+    pub header: ShmFrameHeader
+    pub token: OriginCapToken
+    pub payload: Vec<u8>
+}
+
+pub linear struct ShmRing {
+    priv pin: Option<std.SharedRwPin>
+    priv mem: std.bytes.Bytes
+    priv capacity: u64
+    priv mask: u64
+    priv role: ShmRole
+    priv epoch: u32
+    priv expected_next_seq: u64
+}
+
+// --- Aligned Backing Word Helpers ---
+
+priv fn validate_shm_capacity(capacity: u64) -> u64 fails { ShmError } {
+    if capacity < SHM_MIN_CAPACITY || (capacity & (capacity - 1u64)) != 0u64 || capacity > (1u64 << 30u64) { fail .InvalidCapacity }
+    capacity
+}
+
+pub fn shm_frame_stride(payload_len: u64) -> u64
+    requires payload_len <= SHM_MAX_PAYLOAD
+    ensures { r => r >= SHM_FRAME_HEADER_BYTES && (r & 7u64) == 0u64 }
+{ (SHM_FRAME_HEADER_BYTES + payload_len + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64 }
+
+priv fn ring_load_u32(ring: ShmRing, off: u64) -> u32 {
+    match ring.pin {
+        .Some(p) => p.load_u32_le(off)
+        .None => if off > ring.mem.len() || ring.mem.len() - off < 4u64 { 0u32 } else { std.bytes.load_u32_le(ring.mem.view_of(), off) }
+    }
+}
+
+priv fn ring_load_u64(ring: ShmRing, off: u64) -> u64 {
+    match ring.pin {
+        .Some(p) => p.load_u64_le(off)
+        .None => if off > ring.mem.len() || ring.mem.len() - off < 8u64 { 0u64 } else { std.bytes.load_u64_le(ring.mem.view_of(), off) }
+    }
+}
+
+priv fn ring_store_u32(mut ring: ShmRing, off: u64, v: u32) -> bool {
+    match ring.pin {
+        .Some(p) => p.store_u32_le(off, v)
+        .None => {
+            if off > ring.mem.len() || ring.mem.len() - off < 4u64 || (off & 3u64) != 0u64 { return false }
+            ring.mem.put_u32_le(off, v)
+            true
+        }
+    }
+}
+
+priv fn ring_store_u64(mut ring: ShmRing, off: u64, v: u64) -> bool {
+    match ring.pin {
+        .Some(p) => p.store_u64_le(off, v)
+        .None => {
+            if off > ring.mem.len() || ring.mem.len() - off < 8u64 || (off & 7u64) != 0u64 { return false }
+            ring.mem.put_u64_le(off, v)
+            true
+        }
+    }
+}
+
+priv fn ring_fence_release(ring: ShmRing) { if ring.pin is .Some(p) { p.fence_release() } }
+
+priv fn ring_data_offset(ring: ShmRing, pos: u64) -> u64
+    requires ring.capacity >= SHM_MIN_CAPACITY && ring.mask == ring.capacity - 1u64
+    ensures { r => r >= SHM_DATA_OFF && r < SHM_DATA_OFF + ring.capacity }
+{ SHM_DATA_OFF + (pos & ring.mask) }
+
+priv fn validate_ring_header_words(total_len: u64, magic: u32, ver_flags: u32, capacity: u64, epoch_word: u64, hdr_bytes: u64) -> (u64, u32)
+    fails { ShmError }
+    ensures { r => r.0 >= SHM_MIN_CAPACITY && (r.0 & (r.0 - 1u64)) == 0u64 && r.1 != 0u32 }
+{
+    if total_len < SHM_HEADER_BYTES + SHM_MIN_CAPACITY { fail .InvalidMapping }
+    if magic != SHM_RING_MAGIC { fail .InvalidMagic }
+    if (ver_flags & 0xFFFFu32).to_u16() != SHM_RING_VERSION { fail .UnsupportedVersion }
+    if hdr_bytes != SHM_HEADER_BYTES { fail .InvalidMapping }
+    let valid_capacity = validate_shm_capacity(capacity)?
+    if total_len != SHM_HEADER_BYTES + valid_capacity { fail .InvalidMapping }
+    let epoch = (epoch_word & 0xFFFF_FFFFu64).to_u32()
+    if epoch == 0u32 || (epoch_word >> 32u64) != 0u64 { fail .InvalidMapping }
+    (valid_capacity, epoch)
+}
+
+priv fn init_ring_header(mut ring: ShmRing) fails { ShmError } {
+    let ok = ring_store_u32(mut ring, SHM_MAGIC_OFF, SHM_RING_MAGIC)
+        && ring_store_u32(mut ring, SHM_VER_FLAGS_OFF, SHM_RING_VERSION.to_u32())
+        && ring_store_u64(mut ring, SHM_CAPACITY_OFF, ring.capacity)
+        && ring_store_u64(mut ring, SHM_EPOCH_OFF, ring.epoch.to_u64())
+        && ring_store_u64(mut ring, SHM_HDR_BYTES_OFF, SHM_HEADER_BYTES)
+        && ring_store_u64(mut ring, SHM_HEAD_OFF, 0u64)
+        && ring_store_u64(mut ring, SHM_TAIL_OFF, 0u64)
+    if !ok { fail .InvalidMapping }
+    ring_fence_release(ring)
+}
+
+priv fn make_shm_ring(move pin: Option<std.SharedRwPin>, move mem: std.bytes.Bytes, capacity: u64, role: ShmRole, epoch: u32) -> ShmRing {
+    ShmRing { pin: move pin, mem: move mem, capacity, mask: capacity - 1u64, role, epoch, expected_next_seq: 0u64 }
+}
+
+// --- Constructors, Lifecycle, and Inspection ---
+
+pub fn ShmRing.create(move pin: std.SharedRwPin, capacity: u64, epoch: u32) -> ShmRing fails { ShmError } {
+    let valid_capacity = match try validate_shm_capacity(capacity) {
+        .Err(e) => { std.SharedRwPin.release(move pin); fail e }
+        .Ok(c) => c
+    }
+    if epoch == 0u32 || pin.len() != SHM_HEADER_BYTES + valid_capacity || !pin.zero(0u64, SHM_HEADER_BYTES + valid_capacity) {
+        std.SharedRwPin.release(move pin)
+        fail .InvalidMapping
+    }
+    let ring = make_shm_ring(.Some(move pin), std.bytes.Bytes.new(), valid_capacity, .Producer, epoch)
+    errdefer ring.close()
+    init_ring_header(mut ring)?
+    ring
+}
+
+priv fn attach_pin_with_role(move pin: std.SharedRwPin, role: ShmRole) -> ShmRing fails { ShmError } {
+    let validated = try validate_ring_header_words(
+        pin.len(), pin.load_u32_le(SHM_MAGIC_OFF), pin.load_u32_le(SHM_VER_FLAGS_OFF),
+        pin.load_u64_le(SHM_CAPACITY_OFF), pin.load_u64_le(SHM_EPOCH_OFF), pin.load_u64_le(SHM_HDR_BYTES_OFF),
+    )
+    match validated {
+        .Err(e) => { std.SharedRwPin.release(move pin); fail e }
+        .Ok((capacity, epoch)) => make_shm_ring(.Some(move pin), std.bytes.Bytes.new(), capacity, role, epoch)
+    }
+}
+
+pub fn ShmRing.attach_producer(move pin: std.SharedRwPin) -> ShmRing fails { ShmError } { attach_pin_with_role(move pin, .Producer)? }
+pub fn ShmRing.attach_consumer(move pin: std.SharedRwPin) -> ShmRing fails { ShmError } { attach_pin_with_role(move pin, .Consumer)? }
+
+priv fn create_mem_with_role(capacity: u64, epoch: u32, role: ShmRole) -> ShmRing fails { ShmError } {
+    let valid_capacity = validate_shm_capacity(capacity)?
+    if epoch == 0u32 { fail .InvalidMapping }
+    let ring = make_shm_ring(.None, std.bytes.Bytes.zeroed(SHM_HEADER_BYTES + valid_capacity), valid_capacity, role, epoch)
+    errdefer ring.close()
+    init_ring_header(mut ring)?
+    ring
+}
+
+pub fn ShmRing.create_in_memory(capacity: u64, epoch: u32) -> ShmRing fails { ShmError } { create_mem_with_role(capacity, epoch, .Producer)? }
+pub fn ShmRing.create_loopback(capacity: u64, epoch: u32) -> ShmRing fails { ShmError } { create_mem_with_role(capacity, epoch, .Loopback)? }
+
+pub fn ShmRing.attach_in_memory(move mem: std.bytes.Bytes, role: ShmRole) -> ShmRing fails { ShmError } {
+    if mem.len() < SHM_HEADER_BYTES + SHM_MIN_CAPACITY { fail .InvalidMapping }
+    let v = mem.view_of()
+    let (capacity, epoch) = validate_ring_header_words(
+        v.len(), std.bytes.load_u32_le(v, SHM_MAGIC_OFF), std.bytes.load_u32_le(v, SHM_VER_FLAGS_OFF),
+        std.bytes.load_u64_le(v, SHM_CAPACITY_OFF), std.bytes.load_u64_le(v, SHM_EPOCH_OFF), std.bytes.load_u64_le(v, SHM_HDR_BYTES_OFF),
+    )?
+    make_shm_ring(.None, move mem, capacity, role, epoch)
+}
+
+pub fn ShmRing.into_bytes(move ring: ShmRing) -> Option<std.bytes.Bytes> {
+    let ShmRing { pin, mem, .. } = move ring
+    match pin { .Some(p) => { std.SharedRwPin.release(move p); .None }, .None => .Some(move mem) }
+}
+pub fn ShmRing.close(move ring: ShmRing) { let _ = ShmRing.into_bytes(move ring) }
+
+pub fn ShmRing.capacity(ring: ShmRing) -> u64 ensures { r => r >= SHM_MIN_CAPACITY && (r & (r - 1u64)) == 0u64 } { ring.capacity }
+pub fn ShmRing.epoch(ring: ShmRing) -> u32 ensures { r => r != 0u32 } { ring.epoch }
+pub fn ShmRing.role(ring: ShmRing) -> ShmRole { ring.role }
+pub fn ShmRing.expected_next_seq(ring: ShmRing) -> u64 { ring.expected_next_seq }
+pub fn ShmRing.free_bytes(ring: ShmRing) -> u64 ensures { r => r <= ring.capacity } { ring.capacity - ring.used_bytes() }
+pub fn ShmRing.is_empty(ring: ShmRing) -> bool { ring_load_u64(ring, SHM_HEAD_OFF) == ring_load_u64(ring, SHM_TAIL_OFF) }
+pub fn ShmRing.fence_seq_cst(ring: ShmRing) { if ring.pin is .Some(p) { p.fence_seq_cst() } }
+
+pub fn ShmRing.used_bytes(ring: ShmRing) -> u64 ensures { r => r <= ring.capacity } {
+    let head = ring_load_u64(ring, SHM_HEAD_OFF)
+    let tail = ring_load_u64(ring, SHM_TAIL_OFF)
+    if tail < head { ring.capacity } else { std.num.min(tail - head, ring.capacity) }
+}
+
+pub fn ShmRing.corrupt_raw_byte(mut ring: ShmRing, offset: u64, xor_mask: u8) {
+    if ring.pin is .Some(_) || offset >= ring.mem.len() { return }
+    ring.mem.set(offset, ring.mem.byte(offset) ^ xor_mask)
+}
+
+// --- Frame CRC32C, Aligned Serialization, Push, and Pop ---
+
+priv fn compute_shm_frame_crc(hdr: ShmFrameHeader, payload: [u8]) -> u32 {
+    let pre = std.bytes.Bytes.with_capacity(36u64)
+    pre.push_u32_le(hdr.magic)
+    pre.push_u16_le(hdr.version)
+    pre.push_u16_le(hdr.kind)
+    pre.push_u64_le(hdr.seq)
+    pre.push_u64_le(hdr.nonce)
+    pre.push_u32_le(hdr.epoch)
+    pre.push_u16_le(hdr.flags)
+    pre.push_u16_le(0u16)
+    pre.push_u32_le(hdr.payload_len)
+    std.hash.crc32c_from(std.hash.crc32c(pre.view_of()), payload)
+}
+
+priv fn pack_le_u32(src: [u8], off: u64) -> u32 {
+    if off + 4u64 <= src.len() { return std.bytes.load_u32_le(src, off) }
+    let w: u32 = 0u32
+    for i in 0..4u64 {
+        if off + i < src.len() { w = w | (src[off + i].to_u32() << (i * 8u64).to_u32()) }
+    }
+    w
+}
+
+priv fn write_aligned_frame(mut ring: ShmRing, tail: u64, hdr: ShmFrameHeader, payload: [u8], stride: u64) fails { ShmError } {
+    let ok = ring_store_u32(mut ring, ring_data_offset(ring, tail), hdr.magic)
+        && ring_store_u32(mut ring, ring_data_offset(ring, tail + 4u64), hdr.version.to_u32() | (hdr.kind.to_u32() << 16u32))
+        && ring_store_u64(mut ring, ring_data_offset(ring, tail + 8u64), hdr.seq)
+        && ring_store_u64(mut ring, ring_data_offset(ring, tail + 16u64), hdr.nonce)
+        && ring_store_u32(mut ring, ring_data_offset(ring, tail + 24u64), hdr.epoch)
+        && ring_store_u32(mut ring, ring_data_offset(ring, tail + 28u64), hdr.flags.to_u32())
+        && ring_store_u32(mut ring, ring_data_offset(ring, tail + 32u64), hdr.payload_len)
+        && ring_store_u32(mut ring, ring_data_offset(ring, tail + 36u64), hdr.crc32c)
+    if !ok { fail .InvalidMapping }
+    let off: u64 = 0u64
+    let body_stride = stride - SHM_FRAME_HEADER_BYTES
+    while off < body_stride {
+        if !ring_store_u32(mut ring, ring_data_offset(ring, tail + SHM_FRAME_HEADER_BYTES + off), pack_le_u32(payload, off)) { fail .InvalidMapping }
+        off += 4u64
+    }
+}
+
+priv fn read_payload_words(ring: ShmRing, head: u64, payload_len: u64, mut out: std.bytes.Bytes) {
+    out.clear()
+    let off: u64 = 0u64
+    while off < payload_len {
+        let word = ring_load_u32(ring, ring_data_offset(ring, head + SHM_FRAME_HEADER_BYTES + off))
+        let n = std.num.min(4u64, payload_len - off)
+        for i in 0..n { out.push_byte(((word >> (i * 8u64).to_u32()) & 0xFFu32).to_u8()) }
+        off += 4u64
+    }
+}
+
+pub fn ShmRing.try_push_frame(mut ring: ShmRing, kind: u16, flags: u16, seq: u64, nonce: u64, payload: [u8]) fails { ShmError } {
+    if ring.role == .Consumer { fail .NotOwner }
+    let plen = payload.len()
+    if plen > SHM_MAX_PAYLOAD { fail .FrameTooLarge(plen) }
+    let stride = shm_frame_stride(plen)
+    if stride > ring.capacity { fail .FrameTooLarge(stride) }
+    let head = ring_load_u64(ring, SHM_HEAD_OFF)
+    let tail = ring_load_u64(ring, SHM_TAIL_OFF)
+    if tail < head || (tail - head) > ring.capacity { fail .CorruptFrame("ring head/tail indices inconsistent") }
+    if stride > ring.capacity - (tail - head) { fail .WouldBlock }
+
+    let hdr = ShmFrameHeader {
+        magic: SHM_FRAME_MAGIC, version: SHM_FRAME_VERSION, kind, seq, nonce
+        epoch: ring.epoch, flags, payload_len: plen.to_u32(), crc32c: 0u32
+    }
+    hdr.crc32c = compute_shm_frame_crc(hdr, payload)
+    write_aligned_frame(mut ring, tail, hdr, payload, stride)?
+    ring_fence_release(ring)
+    if !ring_store_u64(mut ring, SHM_TAIL_OFF, tail + stride) { fail .InvalidMapping }
+}
+
+priv fn peek_validated_frame(ring: ShmRing, mut scratch: std.bytes.Bytes) -> Option<(ShmFrameHeader, u64, u64)> fails { ShmError } {
+    if ring.role == .Producer { fail .NotOwner }
+    let head = ring_load_u64(ring, SHM_HEAD_OFF)
+    let tail = ring_load_u64(ring, SHM_TAIL_OFF)
+    if tail == head { return .None }
+    if tail < head { fail .CorruptFrame("tail behind head") }
+    let used = tail - head
+    if used > ring.capacity || used < SHM_FRAME_HEADER_BYTES { fail .CorruptFrame("truncated frame header in ring") }
+
+    let hdr_bytes: [u8; 40] = [0u8; 40]
+    for i in 0..10u64 {
+        let w = ring_load_u32(ring, ring_data_offset(ring, head + i * 4u64))
+        for b in 0..4u64 {
+            hdr_bytes[i * 4u64 + b] = ((w >> (b * 8u64).to_u32()) & 0xFFu32).to_u8()
+        }
+    }
+    let (hdr, _) = ShmFrameHeader.parse(hdr_bytes, 0u64)?
+    let plen = hdr.payload_len.to_u64()
+    let stride = shm_frame_stride(plen)
+    if stride > ring.capacity || stride > used { fail .CorruptFrame("truncated frame payload in ring") }
+    if hdr.epoch != ring.epoch { fail .EpochMismatch { expected: ring.epoch, actual: hdr.epoch } }
+    if hdr.seq < ring.expected_next_seq { fail .SequenceReplay { expected_min: ring.expected_next_seq, actual: hdr.seq } }
+
+    read_payload_words(ring, head, plen, mut scratch)
+    let actual_crc = compute_shm_frame_crc(hdr, scratch.view_of())
+    if actual_crc != hdr.crc32c { fail .ChecksumMismatch { expected: hdr.crc32c, actual: actual_crc } }
+    .Some((hdr, head, stride))
+}
+
+priv fn advance_consumer_head(mut ring: ShmRing, head: u64, stride: u64, seq: u64) fails { ShmError } {
+    if seq == std.u64.MAX { fail .CorruptFrame("sequence number overflow") }
+    ring_fence_release(ring)
+    if !ring_store_u64(mut ring, SHM_HEAD_OFF, head + stride) { fail .InvalidMapping }
+    ring.expected_next_seq = seq + 1u64
+}
+
+pub fn ShmRing.try_pop_frame_into(mut ring: ShmRing, mut out: std.bytes.Bytes) -> Option<ShmFrameHeader> fails { ShmError } {
+    let scratch = std.bytes.Bytes.new()
+    let .Some((hdr, head, stride)) = peek_validated_frame(ring, mut scratch)? else { return .None }
+    advance_consumer_head(mut ring, head, stride, hdr.seq)?
+    out.clear()
+    out.push_bytes(scratch.view_of())
+    .Some(hdr)
+}
+
+// --- Capability-Authenticated Push/Pop ---
+
+priv fn map_ring_auth_error(e: RingError) -> ShmError {
+    match e {
+        .InvalidCapToken(msg) => .InvalidToken(msg.clone())
+        .OriginMismatch { expected, actual } => .OriginMismatch { expected: expected.clone(), actual: actual.clone() }
+        .PermissionDenied { required, granted } => .PermissionDenied { required, granted }
+        .TokenExpired { .. } => .TokenExpired
+        .PidMismatch { expected, actual } => .PidMismatch { expected, actual }
+        _ => .InvalidToken(e.message())
+    }
+}
+
+pub fn ShmRing.push_authorized(mut ring: ShmRing, token: OriginCapToken, kind: u16, flags: u16, seq: u64, payload: [u8]) fails { ShmError } {
+    let wire = std.bytes.Bytes.with_capacity(80u64 + token.origin.len() + payload.len())
+    encode_cap_token_into(token, mut wire)
+    wire.push_bytes(payload)
+    ring.try_push_frame(kind, flags | SHM_FLAG_AUTH_TOKEN, seq, token.nonce, wire.view_of())?
+}
+
+priv fn peek_authorized_checked(
+    ring: ShmRing, auth: CapAuthority, expected_origin: str, expected_pid: u32,
+    required_perms: u32, now_ms: u64, bind_epoch_seq: bool, kind_a: u16, kind_b: u16,
+) -> Option<(ShmAuthorizedFrame, u64, u64)> fails { ShmError } {
+    let scratch = std.bytes.Bytes.new()
+    let .Some((hdr, head, stride)) = peek_validated_frame(ring, mut scratch)? else { return .None }
+    if kind_a != 0u16 && hdr.kind != kind_a && hdr.kind != kind_b { fail .CorruptFrame("unexpected SHM frame kind ${hdr.kind}") }
+    if (hdr.flags & SHM_FLAG_AUTH_TOKEN) == 0u16 { fail .InvalidToken("missing SHM_FLAG_AUTH_TOKEN flag") }
+    let raw = scratch.view_of()
+    let (token, payload_off) = try { decode_cap_token_at(raw, 0u64)? } catch { e => fail map_ring_auth_error(e) }
+    if token.nonce != hdr.nonce { fail .NonceMismatch { expected: hdr.nonce, actual: token.nonce } }
+    if bind_epoch_seq {
+        let want_nonce = shm_binding_nonce(hdr.epoch, hdr.seq)
+        if token.nonce != want_nonce { fail .NonceMismatch { expected: want_nonce, actual: token.nonce } }
+    }
+    try { auth.verify_with_pid(token, expected_origin, expected_pid, required_perms, now_ms)? } catch { e => fail map_ring_auth_error(e) }
+    .Some((ShmAuthorizedFrame { header: hdr, token: move token, payload: std.slice.to_vec(raw[payload_off..raw.len()]) }, head, stride))
+}
+
+pub fn ShmRing.pop_authorized_for_pid(
+    mut ring: ShmRing, auth: CapAuthority, expected_origin: str, expected_pid: u32, required_perms: u32, now_ms: u64,
+) -> Option<ShmAuthorizedFrame> fails { ShmError } {
+    let .Some((frame, head, stride)) = peek_authorized_checked(ring, auth, expected_origin, expected_pid, required_perms, now_ms, false, 0u16, 0u16)? else { return .None }
+    advance_consumer_head(mut ring, head, stride, frame.header.seq)?
+    .Some(move frame)
+}
+
+@derive(Eq, Show)
+pub struct ShmPeekedFrame {
+    pub frame: ShmAuthorizedFrame
+    priv head: u64
+    priv stride: u64
+}
+
+pub fn ShmRing.peek_authorized(
+    ring: ShmRing, auth: CapAuthority, expected_origin: str, expected_pid: u32,
+    required_perms: u32, now_ms: u64, bind_epoch_seq: bool, kind_a: u16, kind_b: u16,
+) -> Option<ShmPeekedFrame> fails { ShmError } {
+    let .Some((frame, head, stride)) = peek_authorized_checked(ring, auth, expected_origin, expected_pid, required_perms, now_ms, bind_epoch_seq, kind_a, kind_b)? else { return .None }
+    .Some(ShmPeekedFrame { frame: move frame, head, stride })
+}
+
+pub fn ShmRing.commit_peeked(mut ring: ShmRing, peeked: ShmPeekedFrame) fails { ShmError } {
+    let current_head = ring_load_u64(ring, SHM_HEAD_OFF)
+    if current_head != peeked.head { fail .CorruptFrame("stale peeked frame head (expected ${peeked.head}, have $current_head)") }
+    advance_consumer_head(mut ring, peeked.head, peeked.stride, peeked.frame.header.seq)?
+}
+
+// --- Sealed Memfd BlobRef & Linear BlobLease ---
+
+/// Bounds-checked slice of a mapped blob region.
+@sealed
+@derive(Copy, Eq, Show)
+pub struct BlobRegion {
+    pub offset: u64
+    pub len: u64
+    priv end: u64
+    priv region_len: u64
+}
+
+pub fn BlobRegion.end(rgn: BlobRegion) -> u64 { rgn.end }
+pub fn BlobRegion.region_len(rgn: BlobRegion) -> u64 { rgn.region_len }
+pub fn BlobRegion.contains(rgn: BlobRegion, offset: u64, len: u64) -> bool {
+    if offset > rgn.end { return false }
+    if len > rgn.end - offset { return false }
+    offset >= rgn.offset
+}
+
+pub fn BlobRegion.parse(offset: u64, len: u64, region_len: u64) -> BlobRegion fails { BlobRefError } {
+    if len == 0u64 { fail .ZeroLength }
+    if len > BLOB_MAX_BYTES { fail .TooLarge(len) }
+    if offset > std.u64.MAX - len { fail .RangeOverflow }
+    let end = offset + len
+    if end > region_len { fail .OutOfBounds { end, region_len } }
+    BlobRegion { offset, len, end, region_len }
+}
+
+/// Validated RGBA framebuffer geometry over a blob.
+@sealed
+@derive(Copy, Eq, Show)
+pub struct BlobGeometry {
+    pub width: u32
+    pub height: u32
+    pub stride: u32
+    priv byte_len: u64
+}
+
+pub fn BlobGeometry.byte_len(geom: BlobGeometry) -> u64 { geom.byte_len }
+
+pub fn BlobGeometry.parse(width: u32, height: u32, stride: u32, blob_len: u64) -> BlobGeometry fails { BlobRefError } {
+    if width == 0u32 || height == 0u32 || width > BLOB_MAX_DIM || height > BLOB_MAX_DIM {
+        fail .InvalidFrameGeometry("dimensions out of range 1..=$BLOB_MAX_DIM")
+    }
+    let stride_u64 = stride.to_u64()
+    if stride_u64 < width.to_u64() * 4u64 || (stride_u64 & 3u64) != 0u64 {
+        fail .InvalidFrameGeometry("stride smaller than width * 4 or not 4-byte aligned")
+    }
+    let needed = stride_u64 * height.to_u64()
+    if needed > blob_len {
+        fail .InvalidFrameGeometry("RGBA buffer ($needed bytes) exceeds blob length ($blob_len)")
+    }
+    BlobGeometry { width, height, stride, byte_len: needed }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BlobRef {
+    pub offset: u64
+    pub len: u64
+    pub seal_flags: u32
+    pub digest: [u8; 32]
+}
+
+@derive(Eq, Show)
+pub enum BlobRefError {
+    ZeroLength
+    TooLarge(u64)
+    RangeOverflow
+    OutOfBounds { end: u64, region_len: u64 }
+    MissingRequiredSeals { required: u32, actual: u32 }
+    DigestMismatch
+    InvalidFrameGeometry(str)
+    TruncatedEncoding
+}
+
+pub fn BlobRefError.message(e: BlobRefError) -> str {
+    match e {
+        .ZeroLength => "blob reference has zero length"
+        .TooLarge(n) => "blob reference exceeds limit ($n > $BLOB_MAX_BYTES bytes)"
+        .RangeOverflow => "blob reference offset + len overflows u64"
+        .OutOfBounds { end, region_len } => "blob reference end ($end) exceeds mapped region length ($region_len)"
+        .MissingRequiredSeals { required, actual } => "blob memfd missing required seals (required=$required, actual=$actual)"
+        .DigestMismatch => "blob BLAKE3 digest mismatch"
+        .InvalidFrameGeometry(msg) => "invalid RGBA frame geometry: $msg"
+        .TruncatedEncoding => "truncated BlobRef wire encoding"
+    }
+}
+
+pub fn BlobRef.from_bytes(offset: u64, data: [u8], seal_flags: u32) -> BlobRef
+    ensures { r => r.offset == offset && r.len == data.len && r.seal_flags == seal_flags }
+{ BlobRef { offset, len: data.len(), seal_flags, digest: std.hash.blake3(data) } }
+
+pub fn BlobRef.validate(blob: BlobRef, region_len: u64, required_seals: u32) fails { BlobRefError } {
+    if blob.len == 0u64 { fail .ZeroLength }
+    if blob.len > BLOB_MAX_BYTES { fail .TooLarge(blob.len) }
+    if (blob.seal_flags & required_seals) != required_seals { fail .MissingRequiredSeals { required: required_seals, actual: blob.seal_flags } }
+    let _ = BlobRegion.parse(blob.offset, blob.len, region_len)?
+}
+
+pub fn BlobRef.region(blob: BlobRef, region_len: u64, required_seals: u32) -> BlobRegion fails { BlobRefError } {
+    blob.validate(region_len, required_seals)?
+    BlobRegion.parse(blob.offset, blob.len, region_len)?
+}
+
+pub fn BlobRef.verify_and_extract(blob: BlobRef, backing: [u8], required_seals: u32) -> Vec<u8>
+    fails { BlobRefError }
+    ensures { out => out.len() == blob.len && blob.len > 0u64 && blob.len <= BLOB_MAX_BYTES }
+{
+    blob.validate(backing.len(), required_seals)?
+    let slice = backing[blob.offset..(blob.offset + blob.len)]
+    if !std.crypto.ct_eq(std.hash.blake3(slice), blob.digest) { fail .DigestMismatch }
+    std.slice.to_vec(slice)
+}
+
+pub fn BlobRef.validate_rgba_frame(blob: BlobRef, region_len: u64, width: u32, height: u32, stride: u32) fails { BlobRefError } {
+    blob.validate(region_len, BLOB_SEALS_REQUIRED)?
+    let _ = BlobGeometry.parse(width, height, stride, blob.len)?
+}
+
+pub linear struct BlobLease {
+    priv blob: BlobRef
+    priv region_len: u64
+    priv required_seals: u32
+}
+
+pub fn BlobLease.acquire(blob: BlobRef, region_len: u64, required_seals: u32) -> BlobLease fails { BlobRefError } {
+    blob.validate(region_len, required_seals)?
+    BlobLease { blob, region_len, required_seals }
+}
+
+pub fn BlobLease.blob_ref(lease: BlobLease) -> BlobRef { lease.blob }
+pub fn BlobLease.release(move lease: BlobLease) { let BlobLease { .. } = move lease }
+pub fn BlobLease.into_ref(move lease: BlobLease) -> BlobRef { let BlobLease { blob, .. } = move lease; blob }
+
+pub fn BlobLease.verify_and_extract(lease: BlobLease, backing: [u8]) -> Vec<u8>
+    fails { BlobRefError }
+    ensures { out => out.len() == lease.blob.len && lease.blob.len > 0u64 && lease.blob.len <= BLOB_MAX_BYTES }
+{
+    if backing.len() < lease.region_len { fail .OutOfBounds { end: lease.region_len, region_len: backing.len() } }
+    lease.blob.verify_and_extract(backing, lease.required_seals)?
+}
+
+pub fn BlobRef.encode_into(blob: BlobRef, mut out: std.bytes.Bytes) {
+    out.push_u64_le(blob.offset); out.push_u64_le(blob.len); out.push_u32_le(blob.seal_flags); out.push_bytes(blob.digest)
+}
+
+pub fn BlobRef.decode_at(raw: [u8], offset: u64) -> (BlobRef, u64) fails { BlobRefError } {
+    if offset > raw.len() || raw.len() - offset < BLOB_REF_ENCODED_BYTES { fail .TruncatedEncoding }
+    let digest: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut digest, raw[(offset + 20u64)..(offset + 52u64)])
+    (
+        BlobRef {
+            offset: std.bytes.load_u64_le(raw, offset), len: std.bytes.load_u64_le(raw, offset + 8u64)
+            seal_flags: std.bytes.load_u32_le(raw, offset + 16u64), digest
+        },
+        offset + BLOB_REF_ENCODED_BYTES,
+    )
+}
+
+// --- SHM Epoch/Sequence Token Binding Helpers ---
+
+pub fn shm_binding_nonce(epoch: u32, seq: u64) -> u64 {
+    let input = std.bytes.Bytes.with_capacity(SHM_NONCE_DOMAIN.len() + 12u64)
+    input.push_str(SHM_NONCE_DOMAIN); input.push_u32_le(epoch); input.push_u64_le(seq)
+    std.bytes.load_u64_le(std.hash.blake3(input.view_of()), 0u64)
+}
+
+pub fn CapAuthority.mint_shm_token(
+    auth: CapAuthority, site_key: str, renderer_pid: u32, epoch: u32, perms: u32, issued_at_ms: u64, expires_at_ms: u64, seq: u64,
+) -> OriginCapToken {
+    auth.mint(site_key, renderer_pid, perms, issued_at_ms, expires_at_ms, shm_binding_nonce(epoch, seq))
+}

@@ -1,0 +1,470 @@
+namespace tab_plan
+
+@derive(Copy, Eq, Show)
+pub enum ScriptPhase { Immediate, Async, Defer }
+
+@derive(Eq, Show)
+pub struct PlannedScript {
+    pub node_id: web_html.NodeId
+    pub src: Option<str> = .None
+    pub inline_code: str = ""
+    pub is_module: bool = false
+    pub phase: ScriptPhase = .Immediate
+}
+
+@derive(Eq, Show)
+pub struct SrcsetCandidate {
+    pub url: str
+    pub width: Option<u32> = .None
+    pub density: f32 = 1.0
+}
+
+priv fn is_ascii_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0Cu8
+}
+
+priv fn mime_essence(raw: str) -> str {
+    let trimmed = raw.trim()
+    match (try trimmed.find(";")).ok() {
+        .Some(semi) => web_cap.to_ascii_lower(trimmed[0..semi].trim())
+        .None => web_cap.to_ascii_lower(trimmed)
+    }
+}
+
+pub fn dom_preorder_ids(dom: web_html.Arena) -> Vec<web_html.NodeId> {
+    let out: Vec<web_html.NodeId> = []
+    if dom.nodes.is_empty() { return out }
+    let stack: Vec<web_html.NodeId> = [web_html.ROOT_NODE]
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let id = stack[last]
+        stack.truncate(last)
+        out.push(id)
+        let kids = dom.children_ids(id)
+        loop (i: u64 = kids.len()) {
+            if i == 0 { break }
+            stack.push(kids[i - 1])
+            continue(i - 1)
+        }
+    }
+    out
+}
+
+pub fn is_executable_script_type(raw_type: str) -> bool {
+    let mime = mime_essence(raw_type)
+    mime.is_empty() || mime == "text/javascript" || mime == "application/javascript"
+        || mime == "application/x-javascript" || mime == "text/ecmascript"
+        || mime == "application/ecmascript" || mime == "module"
+}
+
+pub fn effective_base_url(doc_url: web_cap.Url, dom: web_html.Arena) -> web_cap.Url {
+    for id in dom_preorder_ids(dom) {
+        if dom.nodes[id.index()].kind is .Element(el) && web_cap.eq_ignore_ascii_case(el.tag, "base") {
+            if el.attr("href") is .Some(raw_href) {
+                let trimmed = raw_href.trim()
+                if !trimmed.is_empty() {
+                    if (try doc_url.resolve(trimmed)).ok() is .Some(resolved) { return resolved }
+                }
+                return doc_url.clone()
+            }
+        }
+    }
+    doc_url.clone()
+}
+
+priv fn resolve_script_phase(is_module: bool, has_async: bool, has_defer: bool, is_external: bool) -> ScriptPhase {
+    if is_module { return if has_async { .Async } else { .Defer } }
+    if !is_external { return .Immediate }
+    if has_async { return .Async }
+    if has_defer { return .Defer }
+    .Immediate
+}
+
+priv fn plan_single_script_element(dom: web_html.Arena, id: web_html.NodeId, el: web_html.ElementData) -> Option<PlannedScript> {
+    if !web_cap.eq_ignore_ascii_case(el.tag, "script") || el.attr("nomodule").is_some() { return .None }
+    let raw_type = el.attr("type") ?? ""
+    if !is_executable_script_type(raw_type) { return .None }
+    let is_module = mime_essence(raw_type) == "module"
+    let has_async = el.attr("async").is_some()
+    let has_defer = el.attr("defer").is_some()
+    if el.attr("src") is .Some(raw_src) {
+        let trimmed = raw_src.trim()
+        if trimmed.is_empty() { return .None }
+        let phase = resolve_script_phase(is_module, has_async, has_defer, true)
+        return .Some(PlannedScript { node_id: id, src: .Some(move trimmed), inline_code: "", is_module, phase })
+    }
+    let body = dom.text_content(id)
+    if body.trim().is_empty() { return .None }
+    let phase = resolve_script_phase(is_module, has_async, has_defer, false)
+    .Some(PlannedScript { node_id: id, src: .None, inline_code: move body, is_module, phase })
+}
+
+pub fn plan_document_scripts(dom: web_html.Arena) -> Vec<PlannedScript> {
+    let immediate: Vec<PlannedScript> = []
+    let async_list: Vec<PlannedScript> = []
+    let defer_list: Vec<PlannedScript> = []
+    for id in dom_preorder_ids(dom) {
+        if dom.nodes[id.index()].kind is .Element(el) {
+            if plan_single_script_element(dom, id, el) is .Some(item) {
+                match item.phase {
+                    .Immediate => immediate.push(move item)
+                    .Async => async_list.push(move item)
+                    .Defer => defer_list.push(move item)
+                }
+            }
+        }
+    }
+    let out: Vec<PlannedScript> = Vec.with_capacity(immediate.len() + async_list.len() + defer_list.len())
+    for s in move immediate { out.push(move s) }
+    for s in move async_list { out.push(move s) }
+    for s in move defer_list { out.push(move s) }
+    out
+}
+
+pub fn http_status_text(status: u16) -> str {
+    match status {
+        200u16 => "OK"
+        201u16 => "Created"
+        202u16 => "Accepted"
+        204u16 => "No Content"
+        301u16 => "Moved Permanently"
+        302u16 => "Found"
+        304u16 => "Not Modified"
+        400u16 => "Bad Request"
+        401u16 => "Unauthorized"
+        403u16 => "Forbidden"
+        404u16 => "Not Found"
+        405u16 => "Method Not Allowed"
+        500u16 => "Internal Server Error"
+        502u16 => "Bad Gateway"
+        503u16 => "Service Unavailable"
+        _ => if status >= 200u16 && status < 300u16 { "OK" } else { "" }
+    }
+}
+
+priv fn canvas_rgba(color: str) -> css.Rgba { css.parse_color(color) ?? css.Rgba.rgb(0, 0, 0) }
+
+pub fn convert_canvas_cmds(raw_map: Map<u32, Vec<web_runtime.CanvasCmd>>, palette: css.Palette) -> Map<u32, Vec<paint.CanvasDrawCmd>> {
+    let out: Map<u32, Vec<paint.CanvasDrawCmd>> = Map.new()
+    for dom_id in raw_map.keys_view() {
+        let .Some(js_cmds) = raw_map.lookup(dom_id) else { continue }
+        let paint_cmds: Vec<paint.CanvasDrawCmd> = []
+        for cmd in js_cmds {
+            match cmd {
+                .ClearRect { x, y, w, h } => if x <= 0.0 && y <= 0.0 {
+                    paint_cmds.clear()
+                } else {
+                    paint_cmds.push(.FillRect { rect: layout.Rect { x, y, width: w, height: h }, color: palette.bg })
+                }
+                .FillRect { x, y, w, h, color } => paint_cmds.push(.FillRect { rect: layout.Rect { x, y, width: w, height: h }, color: canvas_rgba(color) })
+                .StrokeRect { x, y, w, h, color, line_width } => paint_cmds.push(.StrokeRect { rect: layout.Rect { x, y, width: w, height: h }, color: canvas_rgba(color), line_width })
+                .Line { x1, y1, x2, y2, color, line_width } => paint_cmds.push(.Line { x1, y1, x2, y2, color: canvas_rgba(color), line_width })
+                .Arc { cx, cy, r, color, fill, line_width } => paint_cmds.push(.Arc { cx, cy, radius: r, start_angle: 0.0, end_angle: 6.2831853, color: canvas_rgba(color), fill, line_width })
+                .FillText { x, y, text, color, font_size } => paint_cmds.push(.FillText { text: text.clone(), x, y, color: canvas_rgba(color), font_size })
+            }
+        }
+        if !paint_cmds.is_empty() { out.insert(dom_id, move paint_cmds) }
+    }
+    out
+}
+
+priv fn is_supported_picture_mime(raw_type: str) -> bool {
+    let base = mime_essence(raw_type)
+    base.is_empty() || base == "image/png" || base == "image/jpeg" || base == "image/jpg"
+        || base == "image/gif" || base == "image/webp" || base == "image/bmp"
+        || base == "image/svg+xml" || base == "image/x-icon" || base == "image/vnd.microsoft.icon"
+}
+
+priv fn scan_srcset_descriptor(raw: str, start: u64) -> (str, u64) {
+    let n = raw.len()
+    let i = start
+    while i < n && is_ascii_ws_byte(raw.byte(i)) { i += 1 }
+    let desc_start = i
+    let paren_depth: u32 = 0u32
+    while i < n {
+        let b = raw.byte(i)
+        if b == '(' { paren_depth += 1u32 }
+        else if b == ')' && paren_depth > 0u32 { paren_depth -= 1u32 }
+        else if b == ',' && paren_depth == 0u32 { break }
+        i += 1
+    }
+    let desc = raw[desc_start..i].trim()
+    if i < n && raw.byte(i) == ',' { i += 1 }
+    (move desc, i)
+}
+
+priv fn parse_srcset_candidate(move url: str, desc_str: str) -> Option<SrcsetCandidate> {
+    if url.is_empty() { return .None }
+    if desc_str.is_empty() { return .Some(SrcsetCandidate { url: move url, width: .None, density: 1.0 }) }
+    let first_tok = match (try desc_str.find(" ")).ok() {
+        .Some(sp) => desc_str[0..sp].trim()
+        .None => desc_str.clone()
+    }
+    if first_tok.len() < 2 { return .None }
+    let last_b = first_tok.byte(first_tok.len() - 1)
+    let num_s = first_tok[0..(first_tok.len() - 1)]
+    if last_b == 'w' || last_b == 'W' {
+        if (try std.num.parse_u64(num_s)).ok() is .Some(w) && w > 0 && w <= 65535 {
+            return .Some(SrcsetCandidate { url: move url, width: .Some(w.to_u32()), density: 1.0 })
+        }
+        return .None
+    }
+    if (last_b == 'x' || last_b == 'X') && (try std.num.parse_f64(num_s)).ok() is .Some(d) && std.f64.is_finite(d) && d > 0.0 {
+        return .Some(SrcsetCandidate { url: move url, width: .None, density: d.to_f32() })
+    }
+    .None
+}
+
+pub fn parse_srcset(raw: str) -> Vec<SrcsetCandidate> {
+    let out: Vec<SrcsetCandidate> = []
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (is_ascii_ws_byte(raw.byte(i)) || raw.byte(i) == ',') { i += 1 }
+        if i >= n { break }
+        let url_start = i
+        while i < n && !is_ascii_ws_byte(raw.byte(i)) { i += 1 }
+        let url_end = i
+        let had_comma = false
+        while url_end > url_start && raw.byte(url_end - 1) == ',' { url_end -= 1; had_comma = true }
+        let url = raw[url_start..url_end].clone()
+        let desc_str = if had_comma { "" } else { let (d, next_i) = scan_srcset_descriptor(raw, i); i = next_i; move d }
+        if parse_srcset_candidate(move url, desc_str) is .Some(cand) { out.push(move cand) }
+    }
+    out
+}
+
+pub fn parse_sizes_length_px(tok: str, media: css.MediaContext) -> Option<f32> {
+    let s = web_cap.to_ascii_lower(tok.trim())
+    let units: [(str, f32); 5] = [
+        ("px", 1.0),
+        ("vw", media.viewport_width / 100.0),
+        ("vh", media.viewport_height / 100.0),
+        ("rem", 16.0),
+        ("em", 16.0),
+    ]
+    for (suffix, scale) in units {
+        if s.ends_with(suffix) && s.len() > suffix.len() {
+            let v = (try std.num.parse_f64(s[0..(s.len() - suffix.len())])).ok()?
+            return if std.f64.is_finite(v) && v > 0.0 { .Some(v.to_f32() * scale) } else { .None }
+        }
+    }
+    .None
+}
+
+pub fn eval_sizes_width(sizes: str, media: css.MediaContext) -> f32 {
+    let trimmed = sizes.trim()
+    if trimmed.is_empty() { return media.viewport_width }
+    for raw_item in trimmed.split(",") {
+        let item = raw_item.trim()
+        if item.is_empty() { continue }
+        let last_ws: Option<u64> = .None
+        for i in 0..item.len() {
+            if is_ascii_ws_byte(item.byte(i)) { last_ws = .Some(i) }
+        }
+        match last_ws {
+            .Some(sp) => {
+                let cond = item[0..sp].trim()
+                if parse_sizes_length_px(item[(sp + 1)..].trim(), media) is .Some(px) && (cond.is_empty() || css.eval_media_query(cond, media)) {
+                    return px
+                }
+            }
+            .None => if parse_sizes_length_px(item, media) is .Some(px) { return px }
+        }
+    }
+    media.viewport_width
+}
+
+pub fn select_srcset_candidate(srcset: str, sizes: str, media: css.MediaContext, dpr: f32) -> Option<str> {
+    let cands = parse_srcset(srcset)
+    if cands.is_empty() { return .None }
+    let eff_dpr = if dpr > 0.0 { dpr } else { 1.0 }
+    let has_width = for c in cands { if c.width.is_some() { break true } } else { false }
+    let target = if has_width { eval_sizes_width(sizes, media) * eff_dpr } else { eff_dpr }
+    let best_ge: Option<u64> = .None
+    let best_ge_v: f32 = 1_000_000_000.0
+    let largest: Option<u64> = .None
+    let largest_v: f32 = -1.0
+    for i in 0..cands.len() {
+        let val = if has_width {
+            let .Some(w) = cands[i].width else { continue }
+            w.to_f32()
+        } else {
+            cands[i].density
+        }
+        if val >= target && val < best_ge_v { best_ge_v = val; best_ge = .Some(i) }
+        if val > largest_v { largest_v = val; largest = .Some(i) }
+    }
+    let idx = best_ge ?? (largest ?? 0u64)
+    .Some(cands[idx].url.clone())
+}
+
+priv fn augment_srcset_with_fallback_src(srcset: str, fallback_src: str) -> str {
+    if fallback_src.is_empty() { return srcset.clone() }
+    let has_w_or_1x = for c in parse_srcset(srcset) {
+        if c.width.is_some() || (c.density >= 0.99 && c.density <= 1.01) { break true }
+    } else { false }
+    if has_w_or_1x { srcset.clone() } else { "$fallback_src 1x, $srcset" }
+}
+
+priv fn is_element_tag_ci(dom: web_html.Arena, id: web_html.NodeId, tag: str) -> bool {
+    dom.nodes[id.index()].kind is .Element(el) && web_cap.eq_ignore_ascii_case(el.tag, tag)
+}
+
+priv fn get_orig_img_src(dom: web_html.Arena, img_id: web_html.NodeId) -> str {
+    (dom.get_element_attr(img_id, "data-browser-orig-src") ?? (dom.get_element_attr(img_id, "src") ?? "")).trim()
+}
+
+priv fn apply_img_src_override(mut dom: web_html.Arena, img_id: web_html.NodeId, orig_src: str, chosen: str) {
+    if dom.get_element_attr(img_id, "data-browser-orig-src").is_none() && !orig_src.is_empty() {
+        dom.set_element_attr(img_id, "data-browser-orig-src", orig_src)
+    }
+    dom.set_element_attr(img_id, "src", chosen)
+}
+
+priv fn select_picture_source_candidate(dom: web_html.Arena, kids: Vec<web_html.NodeId>, img_id: web_html.NodeId, img_sizes: str, media: css.MediaContext, dpr: f32) -> Option<str> {
+    for k in kids {
+        if k == img_id { break }
+        let .Element(el) = dom.nodes[k.index()].kind else { continue }
+        if !web_cap.eq_ignore_ascii_case(el.tag, "source") || !is_supported_picture_mime((el.attr("type") ?? "").trim()) { continue }
+        let mq = (el.attr("media") ?? "").trim()
+        if !mq.is_empty() && !css.eval_media_query(mq, media) { continue }
+        let src_set = (el.attr("srcset") ?? "").trim()
+        if src_set.is_empty() { continue }
+        let src_sizes = (el.attr("sizes") ?? "").trim()
+        let eff_sizes = if !src_sizes.is_empty() { src_sizes } else { img_sizes }
+        if select_srcset_candidate(src_set, eff_sizes, media, dpr) is .Some(chosen) { return .Some(move chosen) }
+    }
+    .None
+}
+
+priv fn resolve_img_fallback(mut dom: web_html.Arena, id: web_html.NodeId, img_sizes: str, orig_src: str, media: css.MediaContext, dpr: f32, restore_orig: bool) {
+    let img_srcset = (dom.get_element_attr(id, "srcset") ?? "").trim()
+    if !img_srcset.is_empty() {
+        if select_srcset_candidate(augment_srcset_with_fallback_src(img_srcset, orig_src), img_sizes, media, dpr) is .Some(chosen) {
+            apply_img_src_override(mut dom, id, orig_src, chosen)
+        }
+    } else if restore_orig && !orig_src.is_empty() {
+        dom.set_element_attr(id, "src", orig_src)
+    }
+}
+
+pub fn resolve_responsive_images(mut dom: web_html.Arena, media: css.MediaContext, dpr: f32) {
+    let handled: Set<u32> = Set.new()
+    let order = dom_preorder_ids(dom)
+    for id in order {
+        if !is_element_tag_ci(dom, id, "picture") { continue }
+        let kids = dom.children_ids(id)
+        let img_opt: Option<web_html.NodeId> = for k in kids { if is_element_tag_ci(dom, k, "img") { break .Some(k) } } else { .None }
+        let .Some(img_id) = img_opt else { continue }
+        let _ = handled.insert(img_id.raw)
+        let img_sizes = (dom.get_element_attr(img_id, "sizes") ?? "").trim()
+        let orig = get_orig_img_src(dom, img_id)
+        if select_picture_source_candidate(dom, kids, img_id, img_sizes, media, dpr) is .Some(chosen) {
+            apply_img_src_override(mut dom, img_id, orig, chosen)
+        } else {
+            resolve_img_fallback(mut dom, img_id, img_sizes, orig, media, dpr, true)
+        }
+    }
+    for id in order {
+        if !handled.contains(id.raw) && is_element_tag_ci(dom, id, "img") {
+            resolve_img_fallback(mut dom, id, (dom.get_element_attr(id, "sizes") ?? "").trim(), get_orig_img_src(dom, id), media, dpr, false)
+        }
+    }
+}
+
+pub fn is_full_fallback_tag(tag: str) -> bool {
+    tag == "style" || tag == "meta" || tag == "base" || tag == "img" || tag == "picture" || tag == "source" || tag == "title"
+}
+
+pub fn is_form_tag(tag: str) -> bool {
+    tag == "form" || tag == "input" || tag == "select" || tag == "textarea" || tag == "button" || tag == "option"
+}
+
+pub fn sync_paragraph_runs_for_block(mut doc: layout.DisplayDoc, bi: u64) {
+    if bi >= doc.blocks.len() { return }
+    let st = doc.blocks[bi].style
+    let old_kind = std.mem.replace(mut doc.blocks[bi].kind, .Rule)
+    match move old_kind {
+        .Paragraph { text, runs, links, list_marker } => {
+            for run in mut runs {
+                run.color = st.color; run.bold = st.font_weight == .Bold; run.italic = st.italic
+                run.underline = st.underline; run.monospace = st.monospace; run.ahem = st.ahem; run.font_size = st.font_size
+            }
+            doc.blocks[bi].kind = .Paragraph { text: move text, runs: move runs, links: move links, list_marker: move list_marker }
+        }
+        other => { doc.blocks[bi].kind = move other }
+    }
+}
+
+pub fn markup_may_have_scripts_or_dsd(markup: str) -> bool {
+    if markup.is_empty() { return false }
+    let lower = web_cap.to_ascii_lower(markup)
+    lower.contains("<script") || lower.contains("shadowrootmode")
+}
+
+pub fn inline_module_specifier(base_url: web_cap.Url, mod_idx: u64) -> str {
+    let raw = base_url.without_fragment()
+    let clean = match (try raw.find("?")).ok() { .Some(qi) => raw[0..qi].clone(), .None => raw }
+    let with_slash = if base_url.has_host && base_url.path.is_empty() { "$clean/" } else { clean }
+    if mod_idx == 0 { with_slash } else { "$with_slash#inline-$mod_idx" }
+}
+
+pub fn normalize_mangled_module_url(raw: str) -> str {
+    let s = raw.trim()
+    if s.starts_with("./https:/") && !s.starts_with("./https://") { return "https://${s[9..]}" }
+    if s.starts_with("./http:/") && !s.starts_with("./http://") { return "http://${s[8..]}" }
+    if s.starts_with("./file:/") && !s.starts_with("./file://") {
+        let rest = s[8..]
+        return if rest.starts_with("/") { "file://$rest" } else { "file:///$rest" }
+    }
+    s
+}
+
+pub fn mangled_module_alias(abs: str) -> Option<str> {
+    if abs.starts_with("https://") { return .Some("./https:/${abs[8..]}") }
+    if abs.starts_with("http://") { return .Some("./http:/${abs[7..]}") }
+    if abs.starts_with("file:///") { return .Some("./file:/${abs[8..]}") }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum ModuleMimeKind { JavaScript, Json, Text, Bytes }
+
+pub fn parse_module_mime(content_type: str) -> Option<ModuleMimeKind> {
+    let e = mime_essence(content_type)
+    let js = e == "text/javascript" || e == "application/javascript" || e == "application/ecmascript"
+        || e == "text/ecmascript" || e == "application/x-javascript" || e == "text/x-javascript"
+        || e == "application/x-ecmascript" || e == "text/x-ecmascript" || e == "text/jscript"
+        || e == "text/livescript" || e == "text/javascript1.0" || e == "text/javascript1.1"
+        || e == "text/javascript1.2" || e == "text/javascript1.3" || e == "text/javascript1.4" || e == "text/javascript1.5"
+    if e.is_empty() || js { return .Some(.JavaScript) }
+    .None
+}
+
+pub fn parse_module_mime_for_type(content_type: str, attr_type: str) -> Option<ModuleMimeKind> {
+    let e = mime_essence(content_type)
+    if e.is_empty() { return .Some(.JavaScript) }
+    if attr_type == "bytes" { return .Some(.Bytes) }
+    if attr_type == "json" {
+        if e == "application/json" || e == "text/json" || e.ends_with("+json") { return .Some(.Json) }
+        return .None
+    }
+    if attr_type == "text" {
+        if e.starts_with("text/") { return .Some(.Text) }
+        return .None
+    }
+    parse_module_mime(content_type)
+}
+
+pub fn register_module_with_aliases(mut vm: web_runtime.WebRuntime, spec: str, code: str) {
+    vm.register_module(spec, code)
+    if mangled_module_alias(spec) is .Some(alias) { vm.register_module(alias, code) }
+}
+
+pub fn resolve_script_name(base_url: web_cap.Url, src: Option<str>) -> str {
+    match src {
+        .Some(raw_src) => match (try base_url.resolve(raw_src)).ok() { .Some(r) => r.to_string(), .None => raw_src.clone() }
+        .None => "<inline-script>"
+    }
+}

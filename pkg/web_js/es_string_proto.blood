@@ -1,0 +1,246 @@
+namespace web_js
+
+priv struct StrReplaceSpec { full: str, search: str, rep_s: str, rep_v: Value, is_fn: bool }
+priv enum StrReplacePrelude { Delegated(Value), Ready(StrReplaceSpec) }
+
+priv fn str_to_sid(mut vm: Vm, val: Value) -> StrId needs { HostBridge } fails { ExecError } {
+    match val {
+        .Str(rsid) => rsid,
+        _ => { let s = to_string_vm(mut vm, val)?; vm.heap.alloc_str_owned(move s) }
+    }
+}
+
+priv fn str_replace_eval_piece(mut vm: Vm, spec: StrReplaceSpec, char_pos: u64, byte_pos: u64) -> str needs { HostBridge } fails { ExecError } {
+    if spec.is_fn {
+        let r = invoke_value(mut vm, spec.rep_v, .Undefined, [.Str(vm.heap.alloc_str(spec.search)), .Number(char_pos.to_f64()), .Str(vm.heap.alloc_str(spec.full))])?
+        return to_string_vm(mut vm, r)?
+    }
+    get_substitution_str(spec.search, spec.full, byte_pos, spec.rep_s)
+}
+
+priv fn str_proto_split(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let sep_arg = es_arg(args, 0)
+    if is_js_object_like(sep_arg) {
+        let splitter = { let sym_id = vm.sym_split; get_member_sym(mut vm, sep_arg, sym_id)? }
+        if !(splitter is .Undefined) && !(splitter is .Null) { return invoke_value(mut vm, splitter, sep_arg, [receiver, es_arg(args, 1)])? }
+    }
+    let sid_split = str_to_sid(mut vm, receiver)?
+    let limit: Option<u64> = if args.len() >= 2 && !(args[1] is .Undefined) { .Some(js_to_uint32(to_number_vm(mut vm, args[1])?).to_u64()) } else { .None }
+    if limit == .Some(0) { return .Array(vm.heap.alloc_array()) }
+    if args.is_empty() || args[0] is .Undefined { return .Array(vm.heap.alloc_array_with([.Str(sid_split)])) }
+    if args[0] is .RegExp(rid) { return string_split_regexp(mut vm, vm.heap.get_str(sid_split), rid, limit) }
+    let sep_sid = str_to_sid(mut vm, args[0])?
+    if vm.heap.ensure_str_flat_classified(sid_split) == STR_FLAG_FLAT_ASCII && vm.heap.ensure_str_flat_classified(sep_sid) == STR_FLAG_FLAT_ASCII {
+        return .Array(vm.heap.split_ascii(sid_split.raw.to_u64(), sep_sid.raw.to_u64(), limit))
+    }
+    let s_split = vm.heap.get_str(sid_split); let sep = vm.heap.get_str(sep_sid); let items: Vec<Value> = []
+    if sep.is_empty() {
+        for c in str_chars(s_split) { if limit is .Some(lim) && items.len() >= lim { break }; items.push(.Str(vm.heap.alloc_str(std.text.from_scalar(c)))) }
+        return .Array(vm.heap.alloc_array_with(move items))
+    }
+    for p in s_split.split(sep) { if limit is .Some(lim) && items.len() >= lim { break }; items.push(.Str(vm.heap.alloc_str(p))) }
+    .Array(vm.heap.alloc_array_with(move items))
+}
+
+priv fn str_replace_prelude(mut vm: Vm, receiver: Value, args: Vec<Value>, is_all: bool) -> StrReplacePrelude needs { HostBridge } fails { ExecError } {
+    let search_v = es_arg(args, 0); let rep_v = es_arg(args, 1)
+    if is_js_object_like(search_v) {
+        if is_all && is_regexp_vm(mut vm, search_v)? {
+            let flags_v = get_member(mut vm, search_v, "flags")?
+            require_object_coercible(mut vm, flags_v, "String.prototype.replaceAll")?
+            if !to_string_vm(mut vm, flags_v)?.contains("g") { fail es_type_err(mut vm.heap, "String.prototype.replaceAll called with a non-global RegExp argument") }
+        }
+        let replacer = { let sym_id = vm.sym_replace; get_member_sym(mut vm, search_v, sym_id)? }
+        if !(replacer is .Undefined) && !(replacer is .Null) { return .Delegated(invoke_value(mut vm, replacer, search_v, [receiver, rep_v])?) }
+    }
+    let full = to_string_vm(mut vm, receiver)?; let search = to_string_vm(mut vm, search_v)?
+    let is_fn = is_callable_value(vm, rep_v); let rep_s = if is_fn { "" } else { to_string_vm(mut vm, rep_v)? }
+    .Ready(StrReplaceSpec { full, search, rep_s, rep_v, is_fn })
+}
+
+priv fn str_proto_replace(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let spec = match str_replace_prelude(mut vm, receiver, args, false)? { .Delegated(v) => return v, .Ready(s) => s }
+    if spec.search.is_empty() { let piece = str_replace_eval_piece(mut vm, spec, 0, 0)?; return .Str(vm.heap.alloc_str("$piece${spec.full}")) }
+    let found = try spec.full.find(spec.search)
+    let out = match move found {
+        .Ok(pos) => {
+            let pre_v: view str = spec.full[0..pos]; let pre = pre_v.to_owned()
+            let post_v: view str = spec.full[(pos + spec.search.len())..spec.full.len()]; let post = post_v.to_owned()
+            let piece = str_replace_eval_piece(mut vm, spec, if spec.is_fn { str_chars(pre).len() } else { 0u64 }, pos)?
+            "$pre$piece$post"
+        }
+        .Err(_) => spec.full
+    }
+    .Str(vm.heap.alloc_str(out))
+}
+
+priv fn str_proto_replace_all(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let spec = match str_replace_prelude(mut vm, receiver, args, true)? { .Delegated(v) => return v, .Ready(s) => s }
+    if spec.search.is_empty() {
+        let chars = str_chars(spec.full); let out = ""; let byte_pos: u64 = 0
+        for idx in 0..(chars.len() + 1) {
+            out.push(str_replace_eval_piece(mut vm, spec, idx, byte_pos)?)
+            if idx < chars.len() { let ch = std.text.from_scalar(chars[idx]); out.push(ch); byte_pos += ch.len() }
+        }
+        return .Str(vm.heap.alloc_str(out))
+    }
+    let out = ""; let cur: u64 = 0; let char_pos: u64 = 0; let slen = spec.full.len(); let search_chars = str_chars(spec.search).len()
+    while cur <= slen {
+        let found = try spec.full.find_from(spec.search, cur)
+        let .Ok(pos) = move found else { let tail_v: view str = spec.full[cur..slen]; out.push(tail_v.to_owned()); break }
+        let pre_v: view str = spec.full[cur..pos]; let pre_s = pre_v.to_owned()
+        out.push(pre_s); char_pos += str_chars(pre_s).len()
+        out.push(str_replace_eval_piece(mut vm, spec, char_pos, pos)?)
+        char_pos += search_chars; cur = pos + spec.search.len()
+    }
+    .Str(vm.heap.alloc_str(out))
+}
+
+priv fn str_proto_search(mut vm: Vm, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if !args.is_empty() && is_js_object_like(args[0]) {
+        let searcher = { let sym_id = vm.sym_search; get_member_sym(mut vm, args[0], sym_id)? }
+        if !(searcher is .Undefined) && !(searcher is .Null) { return invoke_value(mut vm, searcher, args[0], [receiver])? }
+    }
+    let s = to_string_vm(mut vm, receiver)?
+    let pat = if args.is_empty() || args[0] is .Undefined { "" } else { to_string_vm(mut vm, args[0])? }
+    let rid = compile_js_regexp_full(mut vm, pat, "")?
+    let sym_search = { let sym_id = vm.sym_search; get_member_sym(mut vm, .RegExp(rid), sym_id)? }
+    invoke_value(mut vm, sym_search, .RegExp(rid), [.Str(vm.heap.alloc_str(s))])?
+}
+
+priv fn str_clamp_substring_idx(raw: f64, ulen: u64) -> u64 {
+    if std.f64.is_nan(raw) || raw <= 0.0 { 0u64 } else if raw >= ulen.to_f64() { ulen } else { std.f64.trunc(raw).to_u64() }
+}
+
+priv fn str_proto_substring(mut vm: Vm, sid: StrId, sidx: u64, is_ascii: bool, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let ulen = if is_ascii { vm.heap.str_view(sid).len() } else { vm.heap.utf16_len_of_str(sid) }
+    let s_idx = str_clamp_substring_idx(if args.is_empty() || args[0] is .Undefined { 0.0 } else { to_number_vm(mut vm, args[0])? }, ulen)
+    let e_idx = str_clamp_substring_idx(if args.len() < 2 || args[1] is .Undefined { ulen.to_f64() } else { to_number_vm(mut vm, args[1])? }, ulen)
+    let (lo, hi) = if s_idx < e_idx { (s_idx, e_idx) } else { (e_idx, s_idx) }
+    if is_ascii { return .Str(vm.heap.alloc_ascii_slice(sidx, lo, hi)) }
+    let real_pua = vm.heap.str_real_unicode.contains(sid.raw)
+    let out = vm.heap.utf16_slice_str_direct(sid, lo, hi)
+    .Str(vm.heap.alloc_str_slice_real(out, real_pua, hi - lo))
+}
+
+priv fn str_proto_slice(mut vm: Vm, sid: StrId, sidx: u64, is_ascii: bool, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let len = if is_ascii { vm.heap.str_view(sid).len() } else { vm.heap.utf16_len_of_str(sid) }
+    let (start, end) = es_slice_bounds(mut vm, len, args, 0, 1)?
+    if is_ascii { return .Str(vm.heap.alloc_ascii_slice(sidx, start, end)) }
+    let real_pua = vm.heap.str_real_unicode.contains(sid.raw)
+    let span: u64 = if end > start { end - start } else { 0u64 }
+    let out = if start < end { vm.heap.utf16_slice_str_direct(sid, start, end) } else { "" }
+    .Str(vm.heap.alloc_str_slice_real(out, real_pua, span))
+}
+
+priv fn str_proto_concat(mut vm: Vm, sid: StrId, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let real_pua = vm.heap.str_real_unicode.contains(sid.raw)
+    let buf = std.bytes.Bytes.with_capacity(vm.heap.str_view(sid).len())
+    buf.push_str(vm.heap.str_view(sid))
+    for a in args {
+        match a {
+            .Str(asid) => {
+                if vm.heap.str_real_unicode.contains(asid.raw) { real_pua = true }
+                vm.heap.push_str_into_bytes(asid, mut buf)
+            },
+            _ => buf.push_str(to_string_vm(mut vm, a)?)
+        }
+    }
+    let out = (try buf.to_str()).ok() ?? ""
+    .Str(vm.heap.alloc_str_real_if(out, real_pua))
+}
+
+priv fn str_last_index_of_max_pos(mut vm: Vm, hlen: u64, args: Vec<Value>) -> u64 needs { HostBridge } fails { ExecError } {
+    if args.len() < 2 || args[1] is .Undefined { return hlen }
+    let n = to_number_vm(mut vm, args[1])?
+    if std.f64.is_nan(n) { hlen } else { clamp_nonneg_int(n, hlen) }
+}
+
+priv fn str_proto_last_index_of(mut vm: Vm, sid: StrId, is_ascii: bool, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if is_ascii {
+        let nsid: StrId = if !args.is_empty() && args[0] is .Str(existing) { existing }
+            else { let ns = es_arg_str(mut vm, args, 0)?; vm.heap.alloc_str_owned(move ns) }
+        let nf = vm.heap.ensure_str_view_classified(nsid)
+        let max_pos = str_last_index_of_max_pos(mut vm, vm.heap.str_view(sid).len(), args)?
+        if !is_ascii_view_flag(nf) { return .Number(-1.0) }
+        return match ascii_last_index_of(vm.heap.str_view(sid), vm.heap.str_view(nsid), max_pos) { .Some(p) => .Number(p.to_f64()), .None => .Number(-1.0) }
+    }
+    let hay = str_chars(vm.heap.get_str(sid)); let nchars = str_chars(es_arg_str(mut vm, args, 0)?)
+    let max_pos = str_last_index_of_max_pos(mut vm, hay.len(), args)?
+    if nchars.is_empty() { return .Number(max_pos.to_f64()) }
+    if nchars.len() > hay.len() { return .Number(-1.0) }
+    loop (i: u64 = std.num.min(max_pos, hay.len() - nchars.len()) + 1) {
+        if i == 0 { break }
+        let k = i - 1
+        if (for j in 0..nchars.len() { if hay[k + j] != nchars[j] { break false } } else { true }) { return .Number(k.to_f64()) }
+        continue(k)
+    }
+    .Number(-1.0)
+}
+
+priv fn str_proto_code_point_at(mut vm: Vm, sid: StrId, is_ascii: bool, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let raw = if args.is_empty() { 0.0 } else { to_number_vm(mut vm, args[0])? }
+    let idx_f = if std.f64.is_nan(raw) { 0.0 } else { std.f64.trunc(raw) }
+    if is_ascii {
+        let sv = vm.heap.str_view(sid)
+        if idx_f < 0.0 || !std.f64.is_finite(idx_f) || idx_f >= sv.len().to_f64() { return .Undefined }
+        return .Number(sv.byte(idx_f.to_u64()).to_f64())
+    }
+    let chars = str_chars(vm.heap.get_str(sid))
+    let real_pua = vm.heap.str_real_unicode.contains(sid.raw)
+    if idx_f < 0.0 || !std.f64.is_finite(idx_f) || idx_f >= (chars.len() * 2).to_f64() { return .Undefined }
+    let target = idx_f.to_u64(); let unit_pos: u64 = 0
+    for cp in chars {
+        if !real_pua && cp >= 0x10F000 && cp <= 0x10F7FF {
+            if target == unit_pos { return .Number((0xD800 + (cp - 0x10F000)).to_f64()) }
+            unit_pos += 1
+        } else if cp > 65535 {
+            if target == unit_pos { return .Number(cp.to_f64()) }
+            if target == unit_pos + 1 { return .Number((56320 + ((cp - 65536) & 1023)).to_f64()) }
+            unit_pos += 2
+        } else {
+            if target == unit_pos { return .Number(cp.to_f64()) }
+            unit_pos += 1
+        }
+    }
+    .Undefined
+}
+
+priv fn str_method_name_for_nat(native_id: u32) -> str {
+    match native_id {
+        NAT_STR_SUBSTRING => "substring", NAT_STR_INDEX_OF => "indexOf", NAT_STR_INCLUDES => "includes",
+        NAT_STR_STARTS_WITH => "startsWith", NAT_STR_ENDS_WITH => "endsWith", NAT_STR_TRIM => "trim",
+        NAT_STR_TRIM_START => "trimStart", NAT_STR_TRIM_END => "trimEnd", NAT_STR_TO_LOWER => "toLowerCase",
+        NAT_STR_TO_UPPER => "toUpperCase", NAT_STR_REPLACE => "replace", NAT_STR_REPLACE_ALL => "replaceAll",
+        NAT_STR_CHAR_AT => "charAt", NAT_STR_CHAR_CODE_AT => "charCodeAt", NAT_STR_REPEAT => "repeat",
+        NAT_STR_PAD_START => "padStart", NAT_STR_PAD_END => "padEnd", NAT_STR_MATCH => "match", _ => "search"
+    }
+}
+
+priv fn call_generic_string_proto(mut vm: Vm, fid: FnId, native_id: u32, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if native_id == NAT_STR_TO_STRING || native_id == NAT_STR_VALUE_OF {
+        if receiver is .Str(_) { return receiver }
+        if unbox_primitive_wrapper(vm, receiver) is .Some(pv) && pv is .Str(_) { return pv }
+        fail es_realm_type_err(mut vm, fn_realm_global(vm, fid), "String.prototype.valueOf requires that 'this' be a String")
+    }
+    require_object_coercible(mut vm, receiver, "String.prototype")?
+    match native_id {
+        NAT_STR_SPLIT => return str_proto_split(mut vm, receiver, args)?,
+        NAT_STR_REPLACE => return str_proto_replace(mut vm, receiver, args)?,
+        NAT_STR_REPLACE_ALL => return str_proto_replace_all(mut vm, receiver, args)?,
+        NAT_STR_SEARCH => return str_proto_search(mut vm, receiver, args)?,
+        _ => {}
+    }
+    let sid = str_to_sid(mut vm, receiver)?
+    let is_ascii = is_ascii_view_flag(vm.heap.ensure_str_view_classified(sid))
+    let sidx = sid.raw.to_u64()
+    match native_id {
+        NAT_STR_SUBSTRING => str_proto_substring(mut vm, sid, sidx, is_ascii, args)?,
+        NAT_STR_SLICE => str_proto_slice(mut vm, sid, sidx, is_ascii, args)?,
+        NAT_STR_CONCAT => str_proto_concat(mut vm, sid, args)?,
+        NAT_STR_LAST_INDEX_OF => str_proto_last_index_of(mut vm, sid, is_ascii, args)?,
+        NAT_STR_CODE_POINT_AT => str_proto_code_point_at(mut vm, sid, is_ascii, args)?,
+        NAT_STR_ITERATOR => new_array_iterator(mut vm, .Str(sid), 1),
+        _ => call_string_method(mut vm, sid, str_method_name_for_nat(native_id), args)?
+    }
+}

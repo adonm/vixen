@@ -1,0 +1,544 @@
+namespace web_runtime
+
+// Wave 3 Round 3 Shard A: IndexedDB Record/Index Storage, Query Engine,
+// and IDBCursor / IDBCursorWithValue implementation.
+// Pure Blood (caps: [], zero unsafe, zero extern).
+
+pub struct IdbRecord {
+    pub key: IdbKey
+    pub value: web_js.Value
+}
+
+pub struct IdbIndexEntry {
+    pub index_key: IdbKey
+    pub primary_key: IdbKey
+}
+
+pub struct IdbIndexData {
+    pub name: str
+    pub key_path: IdbKeyPath
+    pub unique: bool = false
+    pub multi_entry: bool = false
+    pub entries: Vec<IdbIndexEntry> = []
+    pub active: bool = true
+    pub schema_deleted: bool = false
+}
+
+pub struct IdbStoreData {
+    pub name: str
+    pub key_path: IdbKeyPath = .None
+    pub auto_increment: bool = false
+    pub key_generator: i64 = 1
+    pub records: Vec<IdbRecord> = []
+    pub indexes: Vec<IdbIndexData> = []
+}
+
+pub struct IdbCursorData {
+    pub id: u32
+    pub obj_id: web_js.ObjId
+    pub req_id: u32
+    pub tx_id: u32
+    pub db_name: str
+    pub store_name: str
+    pub index_name: Option<str> = .None
+    pub source_obj: web_js.ObjId
+    pub direction: str
+    pub range: IdbKeyRangeData
+    pub key_only: bool = false
+    pub got_value: bool = false
+    pub position: Option<IdbKey> = .None
+    pub object_store_position: Option<IdbKey> = .None
+    pub current_key: Option<IdbKey> = .None
+    pub current_pk: Option<IdbKey> = .None
+    pub current_key_val: web_js.Value = .Undefined
+    pub current_pk_val: web_js.Value = .Undefined
+    pub current_val: web_js.Value = .Undefined
+}
+
+priv struct IdbQueryOptions {
+    range: IdbKeyRangeData
+    count: Option<u32> = .None
+    direction: str = "next"
+}
+
+// Store & Index Record Operations (Sorted Vec + Index Maintenance)
+
+priv fn idb_record_find_idx(records: Vec<IdbRecord>, key: IdbKey) -> Option<u64> {
+    for i in 0..records.len() { if idb_key_eq(records[i].key, key) { return .Some(i) } }
+    .None
+}
+
+priv fn idb_lookup_record_val(web: WebState, db_idx: u64, store_idx: u64, pk: IdbKey) -> Option<web_js.Value> {
+    match idb_record_find_idx(web.r3_idb.databases[db_idx].stores[store_idx].records, pk) {
+        .Some(ri) => .Some(web.r3_idb.databases[db_idx].stores[store_idx].records[ri].value)
+        .None => .None
+    }
+}
+
+priv fn idb_record_insert_sorted(mut records: Vec<IdbRecord>, move rec: IdbRecord) {
+    let pos = records.len()
+    for i in 0..records.len() {
+        let c = idb_key_cmp(rec.key, records[i].key)
+        if c == 0i32 { records[i] = move rec; return }
+        if c < 0i32 { pos = i; break }
+    }
+    records.push(move rec)
+    let j = records.len() - 1
+    while j > pos { let tmp = records[j].clone(); records[j] = records[j - 1].clone(); records[j - 1] = move tmp; j -= 1 }
+}
+
+priv fn idb_index_entry_cmp(a: IdbIndexEntry, b: IdbIndexEntry) -> i32 {
+    let c = idb_key_cmp(a.index_key, b.index_key)
+    if c != 0i32 { c } else { idb_key_cmp(a.primary_key, b.primary_key) }
+}
+
+priv fn idb_index_insert_sorted(mut entries: Vec<IdbIndexEntry>, move ent: IdbIndexEntry) {
+    let pos = entries.len()
+    for i in 0..entries.len() {
+        let c = idb_index_entry_cmp(ent, entries[i])
+        if c == 0i32 { return }
+        if c < 0i32 { pos = i; break }
+    }
+    entries.push(move ent)
+    let j = entries.len() - 1
+    while j > pos { let tmp = entries[j].clone(); entries[j] = entries[j - 1].clone(); entries[j - 1] = move tmp; j -= 1 }
+}
+
+priv fn idb_index_remove_pk(mut entries: Vec<IdbIndexEntry>, pk: IdbKey) {
+    let out: Vec<IdbIndexEntry> = Vec.with_capacity(entries.len())
+    for e in entries { if !idb_key_eq(e.primary_key, pk) { out.push(e.clone()) } }
+    entries = move out
+}
+
+priv fn idb_index_has_unique_conflict(entries: Vec<IdbIndexEntry>, ik: IdbKey, ignore_pk: IdbKey) -> bool {
+    for e in entries { if idb_key_eq(e.index_key, ik) && !idb_key_eq(e.primary_key, ignore_pk) { return true } }
+    false
+}
+
+priv fn idb_extract_keys_for_index(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, val: web_js.Value, idx: IdbIndexData) -> Vec<IdbKey> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if idx.multi_entry { return idb_extract_multi_entry_keys(mut vm, mut web, mut dom, val, idx.key_path)? }
+    match idb_extract_key_from_value(mut vm, mut web, mut dom, val, idx.key_path)? { .Some(k) => [k], .None => [] }
+}
+
+priv fn idb_store_put_record(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, db_idx: u64, store_idx: u64, pk: IdbKey, val: web_js.Value, no_overwrite: bool) -> Result<IdbKey, (str, str)> needs { web_js.HostBridge, WebHostSlot } {
+    if no_overwrite && idb_record_find_idx(web.r3_idb.databases[db_idx].stores[store_idx].records, pk).is_some() {
+        return .Err(("ConstraintError", "Key already exists in the object store."))
+    }
+    let idx_count = web.r3_idb.databases[db_idx].stores[store_idx].indexes.len()
+    let extracted_all: Vec<Vec<IdbKey>> = Vec.with_capacity(idx_count)
+    for ii in 0..idx_count {
+        if !web.r3_idb.databases[db_idx].stores[store_idx].indexes[ii].active { extracted_all.push([]); continue }
+        let idx_copy = web.r3_idb.databases[db_idx].stores[store_idx].indexes[ii].clone()
+        let keys = match try idb_extract_keys_for_index(mut vm, mut web, mut dom, val, idx_copy) { .Ok(ks) => ks, .Err(_) => [] }
+        if idx_copy.unique {
+            for k in keys {
+                if idb_index_has_unique_conflict(web.r3_idb.databases[db_idx].stores[store_idx].indexes[ii].entries, k, pk) {
+                    return .Err(("ConstraintError", "Unable to add key to index: at least one key does not satisfy the uniqueness requirements."))
+                }
+            }
+        }
+        extracted_all.push(move keys)
+    }
+    if web.r3_idb.databases[db_idx].stores[store_idx].auto_increment && pk is .Number(n) && n >= 1.0 {
+        let next_gen = std.f64.floor(std.f64.min(n, 9007199254740992.0)).to_i64() + 1i64
+        if next_gen > web.r3_idb.databases[db_idx].stores[store_idx].key_generator { web.r3_idb.databases[db_idx].stores[store_idx].key_generator = next_gen }
+    }
+    idb_record_insert_sorted(mut web.r3_idb.databases[db_idx].stores[store_idx].records, IdbRecord { key: pk.clone(), value: val })
+    for ii in 0..idx_count {
+        if !web.r3_idb.databases[db_idx].stores[store_idx].indexes[ii].active { continue }
+        idb_index_remove_pk(mut web.r3_idb.databases[db_idx].stores[store_idx].indexes[ii].entries, pk)
+        for k in extracted_all[ii] { idb_index_insert_sorted(mut web.r3_idb.databases[db_idx].stores[store_idx].indexes[ii].entries, IdbIndexEntry { index_key: k.clone(), primary_key: pk.clone() }) }
+    }
+    .Ok(pk.clone())
+}
+
+priv fn idb_store_delete_range(mut web: WebState, db_idx: u64, store_idx: u64, range: IdbKeyRangeData) {
+    let removed_pks: Vec<IdbKey> = []; let kept: Vec<IdbRecord> = []
+    for rec in web.r3_idb.databases[db_idx].stores[store_idx].records { if idb_key_range_includes(range, rec.key) { removed_pks.push(rec.key.clone()) } else { kept.push(rec.clone()) } }
+    web.r3_idb.databases[db_idx].stores[store_idx].records = move kept
+    for ii in 0..web.r3_idb.databases[db_idx].stores[store_idx].indexes.len() {
+        for pk in removed_pks { idb_index_remove_pk(mut web.r3_idb.databases[db_idx].stores[store_idx].indexes[ii].entries, pk) }
+    }
+}
+
+priv fn idb_store_clear_all(mut web: WebState, db_idx: u64, store_idx: u64) {
+    web.r3_idb.databases[db_idx].stores[store_idx].records.clear()
+    for ii in 0..web.r3_idb.databases[db_idx].stores[store_idx].indexes.len() { web.r3_idb.databases[db_idx].stores[store_idx].indexes[ii].entries.clear() }
+}
+
+priv fn idb_populate_new_index(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, db_idx: u64, store_idx: u64, idx_idx: u64) -> Result<(), (str, str)> needs { web_js.HostBridge, WebHostSlot } {
+    let recs = web.r3_idb.databases[db_idx].stores[store_idx].records.clone()
+    let idx_meta = web.r3_idb.databases[db_idx].stores[store_idx].indexes[idx_idx].clone()
+    for rec in recs {
+        let keys = match try idb_extract_keys_for_index(mut vm, mut web, mut dom, rec.value, idx_meta) { .Ok(ks) => ks, .Err(_) => [] }
+        for k in keys {
+            if idx_meta.unique && idb_index_has_unique_conflict(web.r3_idb.databases[db_idx].stores[store_idx].indexes[idx_idx].entries, k, rec.key) {
+                return .Err(("ConstraintError", "Index uniqueness constraint violated while populating index."))
+            }
+            idb_index_insert_sorted(mut web.r3_idb.databases[db_idx].stores[store_idx].indexes[idx_idx].entries, IdbIndexEntry { index_key: k.clone(), primary_key: rec.key.clone() })
+        }
+    }
+    .Ok(())
+}
+
+// Query Execution Helpers (Unified Store & Index get / getAll / getAllRecords / count)
+
+priv fn idb_clone_for_output(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, val: web_js.Value) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } {
+    let seen: Map<u64, web_js.Value> = Map.new()
+    match try structured_clone_val(mut vm, mut web, mut dom, val, mut seen, 0) { .Ok(v) => v, .Err(_) => val }
+}
+
+priv fn idb_validate_cursor_direction(mut vm: web_js.Vm, dir: str) -> str fails { web_js.ExecError } {
+    if dir == "next" || dir == "nextunique" || dir == "prev" || dir == "prevunique" { return dir.clone() }
+    fail webapi_idl_type_error(mut vm, "The provided value '$dir' is not a valid enum value of type IDBCursorDirection.")
+}
+
+priv fn idb_is_plain_options_dict(vm: web_js.Vm, web: WebState, val: web_js.Value) -> bool {
+    let .Object(oid) = val else { return false }
+    idb_extract_key_range(vm, web, val).is_none() && vm.heap.obj_date_ms(oid).is_none() && vm.heap.obj_data_view(oid).is_none()
+}
+
+priv fn idb_parse_get_all_args(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, args: Vec<web_js.Value>) -> IdbQueryOptions needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if args.is_empty() { return IdbQueryOptions { range: IdbKeyRangeData {}, count: .None, direction: "next" } }
+    if idb_is_plain_options_dict(vm, web, args[0]) {
+        let qv = dom_get_member(mut vm, mut web, mut dom, args[0], "query")?
+        let cv = dom_get_member(mut vm, mut web, mut dom, args[0], "count")?
+        let dv = dom_get_member(mut vm, mut web, mut dom, args[0], "direction")?
+        let dir = if dv is .Undefined { "next" } else { idb_validate_cursor_direction(mut vm, dom_to_string_vm(mut vm, mut web, mut dom, dv)?)? }
+        let cnt: Option<u32> = if cv is .Undefined { .None } else { .Some(r3_enforce_range_u32(mut vm, mut web, mut dom, cv)?) }
+        return IdbQueryOptions { range: idb_query_to_key_range(mut vm, mut web, mut dom, qv, true)?, count: cnt, direction: dir }
+    }
+    let cnt: Option<u32> = if args.len() >= 2 && !(args[1] is .Undefined) { .Some(r3_enforce_range_u32(mut vm, mut web, mut dom, args[1])?) } else { .None }
+    IdbQueryOptions { range: idb_query_to_key_range(mut vm, mut web, mut dom, args[0], true)?, count: cnt, direction: "next" }
+}
+
+priv fn idb_make_record_obj(mut vm: web_js.Vm, k: IdbKey, pk: IdbKey, val: web_js.Value) -> web_js.Value {
+    let oid = vm.heap.alloc_object()
+    vm.heap.set_prop(oid, "key", idb_key_to_value(mut vm, k)); vm.heap.set_prop(oid, "primaryKey", idb_key_to_value(mut vm, pk)); vm.heap.set_prop(oid, "value", val)
+    .Object(oid)
+}
+
+priv fn idb_collect_index_entries(entries: Vec<IdbIndexEntry>, opts: IdbQueryOptions) -> Vec<IdbIndexEntry> {
+    let rev = opts.direction == "prev" || opts.direction == "prevunique"
+    let uniq = opts.direction == "nextunique" || opts.direction == "prevunique"
+    let limit = match opts.count { .Some(c) if c > 0u32 => c.to_u64(), _ => std.u64.MAX }
+    let matched: Vec<IdbIndexEntry> = []
+    if opts.direction == "prevunique" {
+        let fwd: Vec<IdbIndexEntry> = []; let last_ik: Option<IdbKey> = .None
+        for ent in entries {
+            if !idb_key_range_includes(opts.range, ent.index_key) { continue }
+            if last_ik is .Some(pk) && idb_key_eq(pk, ent.index_key) { continue }
+            last_ik = .Some(ent.index_key.clone()); fwd.push(ent.clone())
+        }
+        for s in 0..fwd.len() { if matched.len() >= limit { break }; matched.push(fwd[fwd.len() - 1 - s].clone()) }
+        return matched
+    }
+    let last_ik: Option<IdbKey> = .None; let n = entries.len()
+    for step in 0..n {
+        if matched.len() >= limit { break }
+        let ent = entries[if rev { n - 1 - step } else { step }]
+        if !idb_key_range_includes(opts.range, ent.index_key) { continue }
+        if uniq { if last_ik is .Some(prev_k) && idb_key_eq(prev_k, ent.index_key) { continue }; last_ik = .Some(ent.index_key.clone()) }
+        matched.push(ent.clone())
+    }
+    matched
+}
+
+priv fn idb_exec_query_get(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, db_idx: u64, store_idx: u64, idx_opt: Option<u64>, range: IdbKeyRangeData, key_only: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } {
+    match idx_opt {
+        .None => {
+            let found_key: Option<IdbKey> = .None; let found_val: Option<web_js.Value> = .None
+            for rec in web.r3_idb.databases[db_idx].stores[store_idx].records {
+                if idb_key_range_includes(range, rec.key) {
+                    if key_only { found_key = .Some(rec.key.clone()) } else { found_val = .Some(rec.value) }; break
+                }
+            }
+            if found_key is .Some(k) { return idb_key_to_value(mut vm, k) }
+            if found_val is .Some(v) { return idb_clone_for_output(mut vm, mut web, mut dom, v) }
+        }
+        .Some(ii) => {
+            let found_pk: Option<IdbKey> = .None
+            for ent in web.r3_idb.databases[db_idx].stores[store_idx].indexes[ii].entries {
+                if idb_key_range_includes(range, ent.index_key) { found_pk = .Some(ent.primary_key.clone()); break }
+            }
+            if found_pk is .Some(pk) {
+                if key_only { return idb_key_to_value(mut vm, pk) }
+                return match idb_lookup_record_val(web, db_idx, store_idx, pk) { .Some(v) => idb_clone_for_output(mut vm, mut web, mut dom, v), .None => .Undefined }
+            }
+        }
+    }
+    .Undefined
+}
+
+// mode: 0 = values, 1 = keys, 2 = records
+priv fn idb_exec_query_all(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, db_idx: u64, store_idx: u64, idx_opt: Option<u64>, opts: IdbQueryOptions, mode: u8) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } {
+    let out: Vec<web_js.Value> = []
+    match idx_opt {
+        .None => {
+            let recs = web.r3_idb.databases[db_idx].stores[store_idx].records.clone()
+            let rev = opts.direction == "prev" || opts.direction == "prevunique"
+            let limit = match opts.count { .Some(c) if c > 0u32 => c.to_u64(), _ => std.u64.MAX }
+            let n = recs.len()
+            for step in 0..n {
+                if out.len() >= limit { break }
+                let rec = recs[if rev { n - 1 - step } else { step }]
+                if !idb_key_range_includes(opts.range, rec.key) { continue }
+                if mode == 1u8 { out.push(idb_key_to_value(mut vm, rec.key)) }
+                else {
+                    let v = idb_clone_for_output(mut vm, mut web, mut dom, rec.value)
+                    out.push(if mode == 2u8 { idb_make_record_obj(mut vm, rec.key, rec.key, v) } else { v })
+                }
+            }
+        }
+        .Some(ii) => {
+            for ent in idb_collect_index_entries(web.r3_idb.databases[db_idx].stores[store_idx].indexes[ii].entries, opts) {
+                if mode == 1u8 { out.push(idb_key_to_value(mut vm, ent.primary_key)) }
+                else if idb_lookup_record_val(web, db_idx, store_idx, ent.primary_key) is .Some(raw_v) {
+                    let v = idb_clone_for_output(mut vm, mut web, mut dom, raw_v)
+                    out.push(if mode == 2u8 { idb_make_record_obj(mut vm, ent.index_key, ent.primary_key, v) } else { v })
+                }
+            }
+        }
+    }
+    .Array(vm.heap.alloc_array_with(move out))
+}
+
+priv fn idb_exec_query_count(web: WebState, db_idx: u64, store_idx: u64, idx_opt: Option<u64>, range: IdbKeyRangeData) -> web_js.Value {
+    let count: u64 = 0
+    match idx_opt {
+        .None => { for rec in web.r3_idb.databases[db_idx].stores[store_idx].records { if idb_key_range_includes(range, rec.key) { count += 1 } } }
+        .Some(ii) => { for ent in web.r3_idb.databases[db_idx].stores[store_idx].indexes[ii].entries { if idb_key_range_includes(range, ent.index_key) { count += 1 } } }
+    }
+    .Number(count.to_f64())
+}
+
+// IDBCursor & IDBCursorWithValue Iteration Engine
+
+priv fn idb_cursor_find_idx(web: WebState, cursor_id: u32) -> Option<u64> {
+    for i in 0..web.r3_idb.cursors.len() { if web.r3_idb.cursors[i].id == cursor_id { return .Some(i) } }
+    .None
+}
+
+priv fn idb_cursor_from_receiver(mut vm: web_js.Vm, web: WebState, receiver: web_js.Value) -> u64 fails { web_js.ExecError } {
+    let oid = webapi_require_obj(mut vm, receiver, "Illegal invocation on IDBCursor")?
+    let .Some(.Number(cid_n)) = vm.heap.get_own_prop(oid, "\0idb_cursor_id") else { fail webapi_idl_type_error(mut vm, "Illegal invocation on IDBCursor") }
+    let .Some(idx) = idb_cursor_find_idx(web, cid_n.to_u32()) else { fail webapi_idl_type_error(mut vm, "Illegal invocation on IDBCursor") }
+    idx
+}
+
+priv fn idb_cursor_cmp_pair_ok(c: i32, pk_cmp: i32, forward: bool, strict: bool) -> bool {
+    let s = if forward { c } else { -c }
+    if s < 0i32 { return false }
+    if s > 0i32 { return true }
+    let p = if forward { pk_cmp } else { -pk_cmp }
+    if strict { p > 0i32 } else { p >= 0i32 }
+}
+
+priv fn idb_cursor_matches_store_pos(dir: str, rec_key: IdbKey, pos: Option<IdbKey>, target_key: Option<IdbKey>) -> bool {
+    let forward = dir == "next" || dir == "nextunique"
+    if target_key is .Some(tk) { let s = if forward { idb_key_cmp(rec_key, tk) } else { -idb_key_cmp(rec_key, tk) }; if s < 0i32 { return false } }
+    if pos is .Some(pk) { let s = if forward { idb_key_cmp(rec_key, pk) } else { -idb_key_cmp(rec_key, pk) }; if s <= 0i32 { return false } }
+    true
+}
+
+priv fn idb_cursor_matches_index_pos(dir: str, ent: IdbIndexEntry, pos: Option<IdbKey>, os_pos: Option<IdbKey>, target_key: Option<IdbKey>, target_pk: Option<IdbKey>) -> bool {
+    let forward = dir == "next" || dir == "nextunique"; let unique = dir == "nextunique" || dir == "prevunique"
+    if target_key is .Some(tk) {
+        let pkc = match target_pk { .Some(tpk) => idb_key_cmp(ent.primary_key, tpk), .None => 0i32 }
+        if !idb_cursor_cmp_pair_ok(idb_key_cmp(ent.index_key, tk), pkc, forward, false) { return false }
+    }
+    if pos is .Some(pk) {
+        let kc = idb_key_cmp(ent.index_key, pk)
+        if unique { if (if forward { kc } else { -kc }) <= 0i32 { return false } } else {
+            let pkc = match os_pos { .Some(osp) => idb_key_cmp(ent.primary_key, osp), .None => if forward { 1i32 } else { -1i32 } }
+            if !idb_cursor_cmp_pair_ok(kc, pkc, forward, true) { return false }
+        }
+    }
+    true
+}
+
+priv fn idb_cursor_step_once_store(web: WebState, db_idx: u64, store_idx: u64, c: IdbCursorData, target_key: Option<IdbKey>) -> Option<(IdbKey, IdbKey, web_js.Value)> {
+    let recs = web.r3_idb.databases[db_idx].stores[store_idx].records
+    let rev = c.direction == "prev" || c.direction == "prevunique"; let n = recs.len()
+    for step in 0..n {
+        let rec = recs[if rev { n - 1 - step } else { step }]
+        if idb_key_range_includes(c.range, rec.key) && idb_cursor_matches_store_pos(c.direction, rec.key, c.position, target_key) {
+            return .Some((rec.key.clone(), rec.key.clone(), rec.value))
+        }
+    }
+    .None
+}
+
+priv fn idb_cursor_step_once_index(web: WebState, db_idx: u64, store_idx: u64, idx_idx: u64, c: IdbCursorData, target_key: Option<IdbKey>, target_pk: Option<IdbKey>) -> Option<(IdbKey, IdbKey, web_js.Value)> {
+    let entries = web.r3_idb.databases[db_idx].stores[store_idx].indexes[idx_idx].entries
+    let rev = c.direction == "prev" || c.direction == "prevunique"; let n = entries.len()
+    if c.direction == "prevunique" {
+        let found_ik: Option<IdbKey> = .None; let best_pk: Option<IdbKey> = .None
+        for step in 0..n {
+            let ent = entries[n - 1 - step]
+            if !idb_key_range_includes(c.range, ent.index_key) || !idb_cursor_matches_index_pos(c.direction, ent, c.position, c.object_store_position, target_key, target_pk) { continue }
+            match found_ik {
+                .None => { found_ik = .Some(ent.index_key.clone()); best_pk = .Some(ent.primary_key.clone()) }
+                .Some(fik) => if idb_key_eq(fik, ent.index_key) { best_pk = .Some(ent.primary_key.clone()) } else { break }
+            }
+        }
+        if found_ik is .Some(ik) && best_pk is .Some(pk) {
+            return .Some((ik, pk.clone(), idb_lookup_record_val(web, db_idx, store_idx, pk) ?? .Undefined))
+        }
+        return .None
+    }
+    for step in 0..n {
+        let ent = entries[if rev { n - 1 - step } else { step }]
+        if !idb_key_range_includes(c.range, ent.index_key) || !idb_cursor_matches_index_pos(c.direction, ent, c.position, c.object_store_position, target_key, target_pk) { continue }
+        return .Some((ent.index_key.clone(), ent.primary_key.clone(), idb_lookup_record_val(web, db_idx, store_idx, ent.primary_key) ?? .Undefined))
+    }
+    .None
+}
+
+priv fn idb_cursor_iterate(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, cursor_id: u32, count: u32, target_key: Option<IdbKey>, target_pk: Option<IdbKey>) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } {
+    let .Some(cidx) = idb_cursor_find_idx(web, cursor_id) else { return .Null }
+    let db_name = web.r3_idb.cursors[cidx].db_name.clone(); let store_name = web.r3_idb.cursors[cidx].store_name.clone()
+    let index_name = web.r3_idb.cursors[cidx].index_name.clone()
+    let .Some(db_idx) = idb_find_db_idx(web, db_name) else { return .Null }
+    let .Some(store_idx) = idb_find_store_idx(web, db_idx, store_name) else { return .Null }
+    let idx_idx_opt: Option<u64> = match index_name { .Some(iname) => idb_find_index_idx(web, db_idx, store_idx, iname), .None => .None }
+    if index_name.is_some() && idx_idx_opt.is_none() { return .Null }
+    let cur_tkey = target_key.clone(); let cur_tpk = target_pk.clone()
+    let found: Option<(IdbKey, IdbKey, web_js.Value)> = .None
+    for _s in 0..(if count == 0u32 { 1u32 } else { count }) {
+        let c_snap = web.r3_idb.cursors[cidx].clone()
+        let res = match idx_idx_opt {
+            .Some(ii) => idb_cursor_step_once_index(web, db_idx, store_idx, ii, c_snap, cur_tkey, cur_tpk)
+            .None => idb_cursor_step_once_store(web, db_idx, store_idx, c_snap, cur_tkey)
+        }
+        cur_tkey = .None; cur_tpk = .None
+        match res {
+            .Some((k, pk, v)) => { web.r3_idb.cursors[cidx].position = .Some(k.clone()); web.r3_idb.cursors[cidx].object_store_position = .Some(pk.clone()); found = .Some((k, pk, v)) }
+            .None => { found = .None; break }
+        }
+    }
+    match found {
+        .Some((k, pk, raw_v)) => {
+            web.r3_idb.cursors[cidx].current_key_val = idb_key_to_value(mut vm, k)
+            web.r3_idb.cursors[cidx].current_pk_val = idb_key_to_value(mut vm, pk)
+            web.r3_idb.cursors[cidx].current_key = .Some(k); web.r3_idb.cursors[cidx].current_pk = .Some(pk)
+            web.r3_idb.cursors[cidx].current_val = if web.r3_idb.cursors[cidx].key_only { .Undefined } else { idb_clone_for_output(mut vm, mut web, mut dom, raw_v) }
+            web.r3_idb.cursors[cidx].got_value = true
+            .Object(web.r3_idb.cursors[cidx].obj_id)
+        }
+        .None => {
+            web.r3_idb.cursors[cidx].got_value = false; web.r3_idb.cursors[cidx].current_key = .None; web.r3_idb.cursors[cidx].current_pk = .None
+            web.r3_idb.cursors[cidx].current_key_val = .Undefined; web.r3_idb.cursors[cidx].current_pk_val = .Undefined; web.r3_idb.cursors[cidx].current_val = .Undefined
+            .Null
+        }
+    }
+}
+
+priv fn idb_cursor_attr_get(mut vm: web_js.Vm, web: WebState, fid: web_js.FnId, receiver: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+    let c = web.r3_idb.cursors[idb_cursor_from_receiver(mut vm, web, receiver)?]
+    match r3_fn_name(vm, fid) {
+        "get source" => .Object(c.source_obj)
+        "get direction" => webapi_idl_str_val(mut vm, c.direction)
+        "get key" => c.current_key_val
+        "get primaryKey" => c.current_pk_val
+        "get request" => match idb_find_req_idx(web, c.req_id) { .Some(ri) => .Object(web.r3_idb.requests[ri].obj_id), .None => .Null }
+        "get value" => { if c.key_only { fail webapi_idl_type_error(mut vm, "Illegal invocation on IDBCursorWithValue") }; c.current_val }
+        _ => .Undefined
+    }
+}
+
+priv fn idb_cursor_check_active_and_live(mut vm: web_js.Vm, mut web: WebState, cidx: u64) -> () fails { web_js.ExecError } {
+    idb_require_tx_active(mut vm, mut web, web.r3_idb.cursors[cidx].tx_id)?
+    let .Some(db_idx) = idb_find_db_idx(web, web.r3_idb.cursors[cidx].db_name.clone()) else { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "Database does not exist.") }
+    let .Some(store_idx) = idb_find_store_idx(web, db_idx, web.r3_idb.cursors[cidx].store_name.clone()) else { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "The object store has been deleted.") }
+    if web.r3_idb.cursors[cidx].index_name.clone() is .Some(iname) && idb_find_index_idx(web, db_idx, store_idx, iname).is_none() {
+        fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "The index has been deleted.")
+    }
+}
+
+priv fn idb_cursor_requeue(mut vm: web_js.Vm, mut web: WebState, cidx: u64, count: u32, move tkey: Option<IdbKey>, move tpk: Option<IdbKey>) {
+    let cursor_id = web.r3_idb.cursors[cidx].id; let req_id = web.r3_idb.cursors[cidx].req_id; let tx_id = web.r3_idb.cursors[cidx].tx_id
+    web.r3_idb.cursors[cidx].got_value = false
+    if idb_find_req_idx(web, req_id) is .Some(ri) {
+        web.r3_idb.requests[ri].done = false; web.r3_idb.requests[ri].result = .Undefined; web.r3_idb.requests[ri].error = .Null
+        web.r3_idb.requests[ri].action = .CursorIterate { cursor_id, count, target_key: move tkey, target_pk: move tpk }
+    }
+    if idb_find_tx_idx(web, tx_id) is .Some(ti) { web.r3_idb.transactions[ti].pending_requests += 1 }
+    r3_queue_zero_timer(mut vm, mut web, NAT_R3_IDB_TASK_REQ, .Number(req_id.to_f64()))
+}
+
+priv fn idb_cursor_require_got_value(mut vm: web_js.Vm, mut web: WebState, cidx: u64) -> () fails { web_js.ExecError } {
+    if !web.r3_idb.cursors[cidx].got_value { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "The cursor is being iterated or has iterated past its end.") }
+}
+
+priv fn idb_cursor_advance(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let cidx = idb_cursor_from_receiver(mut vm, web, receiver)?
+    webapi_idl_require_args(mut vm, args, 1, "Failed to execute 'advance' on 'IDBCursor'")?
+    let count = r3_enforce_range_u32(mut vm, mut web, mut dom, args[0])?
+    if count == 0u32 { fail webapi_idl_type_error(mut vm, "A count argument with value 0 (zero) was supplied, must be greater than 0.") }
+    idb_cursor_check_active_and_live(mut vm, mut web, cidx)?; idb_cursor_require_got_value(mut vm, mut web, cidx)?
+    idb_cursor_requeue(mut vm, mut web, cidx, count, move Option.None, move Option.None); .Undefined
+}
+
+priv fn idb_cursor_continue(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let cidx = idb_cursor_from_receiver(mut vm, web, receiver)?
+    idb_cursor_check_active_and_live(mut vm, mut web, cidx)?; idb_cursor_require_got_value(mut vm, mut web, cidx)?
+    let tkey: Option<IdbKey> = if !args.is_empty() && !(args[0] is .Undefined) {
+        let k = idb_value_to_key(mut vm, mut web, mut dom, args[0])?
+        if web.r3_idb.cursors[cidx].position is .Some(pos) {
+            let cmp = idb_key_cmp(k, pos)
+            let forward = web.r3_idb.cursors[cidx].direction == "next" || web.r3_idb.cursors[cidx].direction == "nextunique"
+            if (forward && cmp <= 0i32) || (!forward && cmp >= 0i32) { fail web_dom_ex_err(mut vm, mut web, "DataError", "The parameter is less than or equal to this cursor's position.") }
+        }
+        .Some(move k)
+    } else { .None }
+    idb_cursor_requeue(mut vm, mut web, cidx, 1u32, move tkey, move Option.None); .Undefined
+}
+
+priv fn idb_cursor_continue_pk(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let cidx = idb_cursor_from_receiver(mut vm, web, receiver)?
+    webapi_idl_require_args(mut vm, args, 2, "Failed to execute 'continuePrimaryKey' on 'IDBCursor'")?
+    idb_cursor_check_active_and_live(mut vm, mut web, cidx)?
+    if web.r3_idb.cursors[cidx].index_name.is_none() { fail web_dom_ex_err(mut vm, mut web, "InvalidAccessError", "The cursor's source is not an index.") }
+    let dir = web.r3_idb.cursors[cidx].direction.clone()
+    if dir != "next" && dir != "prev" { fail web_dom_ex_err(mut vm, mut web, "InvalidAccessError", "The cursor's direction is not 'next' or 'prev'.") }
+    idb_cursor_require_got_value(mut vm, mut web, cidx)?
+    let k = idb_value_to_key(mut vm, mut web, mut dom, args[0])?; let pk = idb_value_to_key(mut vm, mut web, mut dom, args[1])?
+    if web.r3_idb.cursors[cidx].position is .Some(pos) {
+        let kc = idb_key_cmp(k, pos)
+        let pkc = match web.r3_idb.cursors[cidx].object_store_position { .Some(osp) => idb_key_cmp(pk, osp), .None => if dir == "next" { 1i32 } else { -1i32 } }
+        if !idb_cursor_cmp_pair_ok(kc, pkc, dir == "next", true) { fail web_dom_ex_err(mut vm, mut web, "DataError", "Key/primaryKey is out of cursor order.") }
+    }
+    idb_cursor_requeue(mut vm, mut web, cidx, 1u32, move Option.Some(move k), move Option.Some(move pk)); .Undefined
+}
+
+priv fn idb_cursor_require_writable_pk(mut vm: web_js.Vm, mut web: WebState, cidx: u64, verb: str) -> (u32, IdbKey, str, web_js.ObjId) fails { web_js.ExecError } {
+    let tx_id = web.r3_idb.cursors[cidx].tx_id
+    idb_cursor_check_active_and_live(mut vm, mut web, cidx)?; idb_require_tx_writable(mut vm, mut web, tx_id)?
+    if !web.r3_idb.cursors[cidx].got_value || web.r3_idb.cursors[cidx].key_only { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "Cannot $verb on a key cursor or unpositioned cursor.") }
+    let .Some(pk) = web.r3_idb.cursors[cidx].current_pk.clone() else { fail web_dom_ex_err(mut vm, mut web, "InvalidStateError", "Cursor has no current key.") }
+    (tx_id, pk, web.r3_idb.cursors[cidx].store_name.clone(), web.r3_idb.cursors[cidx].obj_id)
+}
+
+priv fn idb_cursor_update(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, receiver: web_js.Value, args: Vec<web_js.Value>) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let cidx = idb_cursor_from_receiver(mut vm, web, receiver)?
+    webapi_idl_require_args(mut vm, args, 1, "Failed to execute 'update' on 'IDBCursor'")?
+    let (tx_id, pk, store_name, cursor_obj) = idb_cursor_require_writable_pk(mut vm, mut web, cidx, "update")?
+    let cloned = idb_clone_with_inactive_tx(mut vm, mut web, mut dom, tx_id, args[0])?
+    let db_name = web.r3_idb.cursors[cidx].db_name.clone()
+    if idb_find_db_idx(web, db_name) is .Some(db_idx) && idb_find_store_idx(web, db_idx, store_name) is .Some(store_idx) {
+        let kp = web.r3_idb.databases[db_idx].stores[store_idx].key_path.clone()
+        if !(kp is .None) {
+            let .Some(ek) = idb_extract_key_from_value(mut vm, mut web, mut dom, cloned, kp)? else { fail web_dom_ex_err(mut vm, mut web, "DataError", "Evaluating the object store's key path did not yield a value.") }
+            if !idb_key_eq(ek, pk) { fail web_dom_ex_err(mut vm, mut web, "DataError", "The effective object store's in-line key does not match the cursor's primary key.") }
+        }
+    }
+    idb_enqueue_tx_request(mut vm, mut web, tx_id, .Some(cursor_obj), .Put { store_name, value: cloned, explicit_key: .Some(move pk), no_overwrite: false })
+}
+
+priv fn idb_cursor_delete(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+    let cidx = idb_cursor_from_receiver(mut vm, web, receiver)?
+    let (tx_id, pk, store_name, cursor_obj) = idb_cursor_require_writable_pk(mut vm, mut web, cidx, "delete")?
+    let range = IdbKeyRangeData { lower: .Some(pk.clone()), upper: .Some(move pk), lower_open: false, upper_open: false }
+    idb_enqueue_tx_request(mut vm, mut web, tx_id, .Some(cursor_obj), .Delete { store_name, range })
+}

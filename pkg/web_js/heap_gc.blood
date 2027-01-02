@@ -1,0 +1,1157 @@
+namespace web_js
+
+pub fn Heap.set_obj_slot(mut h: Heap, oid: ObjId, slot: ObjSlot) {
+    let idx = oid.raw.to_u64()
+    if idx >= h.objects.len() || !h.objects[idx].alive { return }
+    let prev = h.objects[idx].slot
+    if prev != slot {
+        if (h.objects[idx].obj_flags & OBJ_FLAG_HAS_SLOT) != 0u16 {
+            h.objects[idx].slot = .Plain
+            h.gc_release_obj_slot(oid.raw, prev)
+        }
+        if slot is .Wasm(wid) {
+            let widx = wid.raw.to_u64()
+            if widx < h.wasm_objs.len() && h.wasm_objs[widx].alive && (h.wasm_objs[widx].data is .Memory { .. }) {
+                h.wasm_mem_objs.push(oid)
+            }
+        }
+    }
+    h.objects[idx].slot = slot
+    match slot {
+        .Plain | .Date(_) => h.objects[idx].obj_flags &= ~OBJ_FLAG_HAS_SLOT
+        _ => {
+            h.objects[idx].obj_flags |= OBJ_FLAG_HAS_SLOT
+            if h.inc_gc_marking { inc_barrier_obj_slot(mut h, idx, slot) }
+            if (h.objects[idx].obj_flags & OBJ_FLAG_OLD_MARK) == 0u16 {
+                h.nursery_has_side_meta = true
+            } else if (h.objects[idx].obj_flags & OBJ_FLAG_REMEMBERED) == 0u16 {
+                h.write_barrier_obj_slot(idx, slot)
+            }
+        }
+    }
+}
+
+priv fn Heap.write_barrier_obj_slot(mut h: Heap, oidx: u64, slot: ObjSlot) {
+    if !h.has_young_allocs() { return }
+    match slot {
+        .UrlParams(upid) => {
+            let u = upid.raw.to_u64()
+            if u < h.url_params.len() && h.url_params[u].alive && h.url_params[u].owner_url is .Some(o) { h.write_barrier_obj(oidx, .Object(o)) }
+        }
+        .AnnexBRegExpState(abid) => {
+            let a = abid.raw.to_u64()
+            if a < h.annex_b_re_states.len() && h.annex_b_re_states[a].alive && h.annex_b_re_states[a].realm_global is .Some(rg) { h.write_barrier_obj(oidx, .Object(rg)) }
+        }
+        .Wasm(wid) => {
+            let w = wid.raw.to_u64()
+            if w >= h.wasm_objs.len() || !h.wasm_objs[w].alive { return }
+            match h.wasm_objs[w].data {
+                .Instance { exports_obj } => {
+                    h.write_barrier_obj(oidx, .Object(exports_obj))
+                    for i in 0u64..h.wasm_objs[w].imported_objs.len() { let iv = h.wasm_objs[w].imported_objs[i]; h.write_barrier_obj(oidx, iv) }
+                }
+                .Table { .. } => {
+                    for i in 0u64..h.wasm_objs[w].table_funcs.len() { let fv = h.wasm_objs[w].table_funcs[i]; h.write_barrier_obj(oidx, fv) }
+                    for i in 0u64..h.wasm_objs[w].table_externrefs.len() {
+                        if h.wasm_objs[w].table_externrefs[i] is .Some(x) { let xv = h.wasm_lookup_externref(x); h.write_barrier_obj(oidx, xv) }
+                    }
+                }
+                .Global { .. } => if h.wasm_objs[w].global_ref is .Some(x) { let xv = h.wasm_lookup_externref(x); h.write_barrier_obj(oidx, xv) }
+                .ExportFunc { inst_obj, .. } => h.write_barrier_obj(oidx, .Object(inst_obj))
+                _ => ()
+            }
+        }
+        _ => ()
+    }
+}
+
+@inline(always)
+priv fn Heap.gc_push_slot_ref(h: Heap, val: Value, mut val_work: Vec<Value>, mut minor_work: Vec<NanVal>, minor_only: bool) {
+    if minor_only { h.push_young_nan(val.to_nan(), mut minor_work) } else { val_work.push(val) }
+}
+
+priv fn Heap.gc_trace_wasm_externref_mode(h: Heap, idx: u32, mut val_work: Vec<Value>, mut minor_work: Vec<NanVal>, mode: u8, mut ext_marks: Vec<bool>) {
+    let u = idx.to_u64()
+    if u >= h.wasm_externrefs.len() { return }
+    let minor_only = mode == 0u8
+    match h.wasm_externrefs[u] {
+        .Some(v) => {
+            if !minor_only && u < ext_marks.len() { ext_marks[u] = true }
+            h.gc_push_slot_ref(v, mut val_work, mut minor_work, minor_only)
+        }
+        .None => ()
+    }
+}
+
+priv fn Heap.gc_trace_wasm_slot(h: Heap, wid: WasmObjId, mut val_work: Vec<Value>, mut minor_work: Vec<NanVal>, minor_only: bool, mut ext_marks: Vec<bool>) {
+    let w = wid.raw.to_u64()
+    if w >= h.wasm_objs.len() || !h.wasm_objs[w].alive { return }
+    match h.wasm_objs[w].data {
+        .Instance { exports_obj } => {
+            h.gc_push_slot_ref(.Object(exports_obj), mut val_work, mut minor_work, minor_only)
+            for iv in h.wasm_objs[w].imported_objs { h.gc_push_slot_ref(iv, mut val_work, mut minor_work, minor_only) }
+        }
+        .Memory { buffer, .. } => if buffer is .Some(bid) { h.gc_push_slot_ref(.ArrayBuffer(bid), mut val_work, mut minor_work, minor_only) }
+        .Table { .. } => for fv in h.wasm_objs[w].table_funcs { h.gc_push_slot_ref(fv, mut val_work, mut minor_work, minor_only) }
+        .ExportFunc { inst_obj, .. } => h.gc_push_slot_ref(.Object(inst_obj), mut val_work, mut minor_work, minor_only)
+        _ => ()
+    }
+    let mode: u8 = if minor_only { 0u8 } else { 1u8 }
+    let n = h.wasm_objs[w].table_externrefs.len()
+    for i in 0u64..n {
+        if h.wasm_objs[w].table_externrefs[i] is .Some(idx) {
+            h.gc_trace_wasm_externref_mode(idx, mut val_work, mut minor_work, mode, mut ext_marks)
+        }
+    }
+    if h.wasm_objs[w].global_ref is .Some(idx) {
+        h.gc_trace_wasm_externref_mode(idx, mut val_work, mut minor_work, mode, mut ext_marks)
+    }
+}
+
+priv fn gc_trace_obj_slot(h: Heap, slot: ObjSlot, mut val_work: Vec<Value>, mut minor_work: Vec<NanVal>, minor_only: bool, mut ext_marks: Vec<bool>) {
+    match slot {
+        .Plain | .Date(_) | .Headers(_) => ()
+        .UrlParams(upid) => {
+            let u = upid.raw.to_u64()
+            if u < h.url_params.len() && h.url_params[u].alive && h.url_params[u].owner_url is .Some(o) {
+                h.gc_push_slot_ref(.Object(o), mut val_work, mut minor_work, minor_only)
+            }
+        }
+        .DataView(dvid) => {
+            let d = dvid.raw.to_u64()
+            if d < h.data_views.len() && h.data_views[d].alive {
+                h.gc_push_slot_ref(.ArrayBuffer(h.data_views[d].buffer), mut val_work, mut minor_work, minor_only)
+            }
+        }
+        .AnnexBRegExpState(abid) => {
+            let a = abid.raw.to_u64()
+            if a < h.annex_b_re_states.len() && h.annex_b_re_states[a].alive {
+                h.gc_push_slot_ref(.Function(h.annex_b_re_states[a].owner_ctor), mut val_work, mut minor_work, minor_only)
+                if h.annex_b_re_states[a].realm_global is .Some(rg) { h.gc_push_slot_ref(.Object(rg), mut val_work, mut minor_work, minor_only) }
+            }
+        }
+        .Temporal(tid) => {
+            let t = tid.raw.to_u64()
+            if t < h.temporals.len() && h.temporals[t].alive {
+                match h.temporals[t].data {
+                    .Instant(bid) => h.gc_push_slot_ref(.BigInt(bid), mut val_work, mut minor_work, minor_only)
+                    .ZonedDateTime { ns, .. } => h.gc_push_slot_ref(.BigInt(ns), mut val_work, mut minor_work, minor_only)
+                    _ => ()
+                }
+            }
+        }
+        .Wasm(wid) => h.gc_trace_wasm_slot(wid, mut val_work, mut minor_work, minor_only, mut ext_marks)
+    }
+}
+
+priv fn Heap.unregister_wasm_memory_obj(mut h: Heap, oid: ObjId) {
+    let i: u64 = 0u64
+    while i < h.wasm_mem_objs.len() {
+        if h.wasm_mem_objs[i] == oid {
+            let last = h.wasm_mem_objs.len() - 1u64
+            h.wasm_mem_objs[i] = h.wasm_mem_objs[last]
+            h.wasm_mem_objs.truncate(last)
+        } else { i += 1u64 }
+    }
+}
+
+priv fn Heap.release_wasm_obj_slot(mut h: Heap, raw_oid: u32, wid: WasmObjId) {
+    let i = wid.raw.to_u64()
+    if i >= h.wasm_objs.len() || !h.wasm_objs[i].alive { return }
+    let is_mem = h.wasm_objs[i].data is .Memory { .. }
+    match h.wasm_objs[i].data {
+        .Instance { .. } => h.wasm_freed_handles.push(.Instance(h.wasm_objs[i].inst_handle.raw)),
+        .Table { handle, .. } => h.wasm_freed_handles.push(.Table(handle.raw)),
+        .Global { handle, .. } => h.wasm_freed_handles.push(.Global(handle.raw)),
+        .Memory { handle, .. } => h.wasm_freed_handles.push(.Memory(handle.raw)),
+        .Module { handle, .. } => h.wasm_freed_handles.push(.Module(handle.raw)),
+        _ => (),
+    }
+    h.wasm_objs[i].alive = false; h.wasm_objs[i].data = .Empty
+    h.wasm_objs[i].table_funcs = []; h.wasm_objs[i].imported_objs = []
+    h.wasm_objs[i].table_externrefs = []; h.wasm_objs[i].global_ref = .None
+    h.free_wasm_objs.push(wid.raw)
+    if is_mem { h.unregister_wasm_memory_obj(ObjId { raw: raw_oid }) }
+}
+
+priv fn Heap.gc_release_obj_slot(mut h: Heap, raw_oid: u32, slot: ObjSlot) {
+    match slot {
+        .Plain | .Date(_) => ()
+        .UrlParams(upid) => {
+            let i = upid.raw.to_u64()
+            if i < h.url_params.len() && h.url_params[i].alive {
+                h.url_params[i] = UrlParams { alive: false }
+                h.free_url_params.push(upid.raw)
+            }
+        }
+        .Headers(hid) => {
+            let i = hid.raw.to_u64()
+            if i < h.headers_list.len() && h.headers_list[i].alive {
+                h.headers_list[i].alive = false; h.headers_list[i].entries = []; h.free_headers.push(hid.raw)
+            }
+        }
+        .DataView(dvid) => {
+            let i = dvid.raw.to_u64()
+            if i < h.data_views.len() && h.data_views[i].alive { h.data_views[i].alive = false; h.free_data_views.push(dvid.raw) }
+        }
+        .AnnexBRegExpState(abid) => {
+            let i = abid.raw.to_u64()
+            if i < h.annex_b_re_states.len() && h.annex_b_re_states[i].alive {
+                h.annex_b_re_states[i].alive = false; h.annex_b_re_states[i].realm_global = .None; h.free_annex_b_re_states.push(abid.raw)
+            }
+        }
+        .Temporal(tid) => {
+            let i = tid.raw.to_u64()
+            if i < h.temporals.len() && h.temporals[i].alive { h.temporals[i].alive = false; h.free_temporals.push(tid.raw) }
+        }
+        .Wasm(wid) => h.release_wasm_obj_slot(raw_oid, wid),
+    }
+}
+
+@inline(always)
+pub fn Heap.val_is_young_nan(h: Heap, val: NanVal) -> bool {
+    if !val.is_gc_ref() { return false }
+    let hi = val.raw >> 32
+    if hi > NAN_HI_SET { return false }
+    let idx = val.raw.to_u32().to_u64()
+    if hi == NAN_HI_OBJECT { idx < h.objects.len() && (h.objects[idx].obj_flags & OBJ_FLAG_IN_NURSERY) != 0u16 }
+    else if hi == NAN_HI_ARRAY { idx < h.arrays.len() && (h.arrays[idx].arr_flags & ARR_FLAG_IN_NURSERY) != 0u8 }
+    else if hi == NAN_HI_PROMISE { idx < h.promises.len() && (h.promises[idx].promise_flags & PROMISE_FLAG_IN_NURSERY) != 0u8 }
+    else if hi == NAN_HI_REGEXP { idx < h.regexps.len() && (h.regexps[idx].regexp_flags & REGEXP_FLAG_IN_NURSERY) != 0u8 }
+    else if hi == NAN_HI_MAP { idx < h.maps.len() && (h.maps[idx].map_flags & MAP_FLAG_IN_NURSERY) != 0u8 }
+    else if hi == NAN_HI_SET { idx < h.sets.len() && (h.sets[idx].set_flags & SET_FLAG_IN_NURSERY) != 0u8 }
+    else { false }
+}
+
+@inline(always)
+pub fn Heap.val_is_young(h: Heap, val: Value) -> bool { h.val_is_young_nan(val.to_nan()) }
+
+@inline(always)
+priv fn bump_delta(len: u64, base: u32) -> u64 { let b = base.to_u64(); if len > b { len - b } else { 0u64 } }
+
+@inline(always)
+priv fn Heap.young_count(h: Heap) -> u64 {
+    bump_delta(h.objects.len(), h.nursery_base_objects) + bump_delta(h.arrays.len(), h.nursery_base_arrays)
+        + bump_delta(h.promises.len(), h.nursery_base_promises) + bump_delta(h.maps.len(), h.nursery_base_maps)
+        + bump_delta(h.sets.len(), h.nursery_base_sets) + bump_delta(h.regexps.len(), h.nursery_base_regexps)
+        + h.nursery_recycled_objects.len() + h.nursery_recycled_arrays.len() + h.nursery_recycled_promises.len()
+        + h.nursery_recycled_maps.len() + h.nursery_recycled_sets.len() + h.nursery_recycled_regexps.len()
+}
+
+@inline(always)
+priv fn Heap.has_young_allocs(h: Heap) -> bool { h.young_count() > 0u64 }
+
+@inline(always)
+pub fn Heap.write_barrier_obj_nan(mut h: Heap, oidx: u64, val: NanVal) {
+    if !val.is_gc_ref() { return }
+    if h.inc_gc_marking { inc_barrier_edge(mut h, .Object(ObjId { raw: oidx.to_u32() }), val.to_value()) }
+    if (h.objects[oidx].obj_flags & (OBJ_FLAG_IN_NURSERY | OBJ_FLAG_REMEMBERED)) == 0u16 && h.val_is_young_nan(val) {
+        h.objects[oidx].obj_flags |= OBJ_FLAG_REMEMBERED
+        h.remembered_objects.push(oidx.to_u32())
+    }
+}
+
+@inline(always)
+pub fn Heap.write_barrier_obj(mut h: Heap, oidx: u64, val: Value) { h.write_barrier_obj_nan(oidx, val.to_nan()) }
+
+@inline(always)
+pub fn Heap.write_barrier_arr_nan(mut h: Heap, aidx: u64, val: NanVal) {
+    if !val.is_gc_ref() { return }
+    if h.inc_gc_marking { inc_barrier_edge(mut h, .Array(ArrId { raw: aidx.to_u32() }), val.to_value()) }
+    if (h.arrays[aidx].arr_flags & (ARR_FLAG_IN_NURSERY | ARR_FLAG_REMEMBERED)) == 0u8 && h.val_is_young_nan(val) {
+        h.arrays[aidx].arr_flags |= ARR_FLAG_REMEMBERED
+        h.remembered_arrays.push(aidx.to_u32())
+    }
+}
+
+@inline(always)
+pub fn Heap.write_barrier_arr(mut h: Heap, aidx: u64, val: Value) { h.write_barrier_arr_nan(aidx, val.to_nan()) }
+
+@inline(always)
+pub fn Heap.write_barrier_env_nan(mut h: Heap, env: EnvId, val: NanVal) {
+    if !val.is_gc_ref() { return }
+    let eidx = env.raw.to_u64()
+    if h.inc_gc_marking { inc_barrier_env_val(mut h, eidx, val.to_value()) }
+    if !h.val_is_young_nan(val) { return }
+    if eidx < h.envs.len() && (h.envs[eidx].env_flags & ENV_FLAG_REMEMBERED) == 0u8 {
+        h.envs[eidx].env_flags |= ENV_FLAG_REMEMBERED
+        h.dirty_envs.push(env.raw)
+    }
+}
+
+@inline(always)
+pub fn Heap.write_barrier_env(mut h: Heap, env: EnvId, val: Value) { h.write_barrier_env_nan(env, val.to_nan()) }
+
+@inline(always)
+pub fn Heap.write_barrier_map(mut h: Heap, midx: u64, val: Value) {
+    if h.inc_gc_marking { inc_barrier_edge(mut h, .Map(MapId { raw: midx.to_u32() }), val) }
+    if !h.has_young_allocs() || !h.val_is_young(val) { return }
+    if midx < h.maps.len() && (h.maps[midx].map_flags & (MAP_FLAG_IN_NURSERY | MAP_FLAG_REMEMBERED)) == 0u8 {
+        h.maps[midx].map_flags |= MAP_FLAG_REMEMBERED; h.remembered_maps.push(midx.to_u32())
+    }
+}
+
+@inline(always)
+pub fn Heap.write_barrier_set(mut h: Heap, sidx: u64, val: Value) {
+    if h.inc_gc_marking { inc_barrier_edge(mut h, .Set(SetId { raw: sidx.to_u32() }), val) }
+    if !h.has_young_allocs() || !h.val_is_young(val) { return }
+    if sidx < h.sets.len() && (h.sets[sidx].set_flags & (SET_FLAG_IN_NURSERY | SET_FLAG_REMEMBERED)) == 0u8 {
+        h.sets[sidx].set_flags |= SET_FLAG_REMEMBERED; h.remembered_sets.push(sidx.to_u32())
+    }
+}
+
+@inline(always)
+pub fn Heap.write_barrier_promise(mut h: Heap, pidx: u64, val: Value) {
+    if h.inc_gc_marking { inc_barrier_edge(mut h, .Promise(PromiseId { raw: pidx.to_u32() }), val) }
+    if !h.has_young_allocs() || !h.val_is_young(val) { return }
+    if pidx < h.promises.len() && (h.promises[pidx].promise_flags & (PROMISE_FLAG_IN_NURSERY | PROMISE_FLAG_REMEMBERED)) == 0u8 {
+        h.promises[pidx].promise_flags |= PROMISE_FLAG_REMEMBERED; h.remembered_promises.push(pidx.to_u32())
+    }
+}
+
+@inline(always)
+priv fn gc_write_barrier_promise_reaction(mut h: Heap, pidx: u64, r: PromiseReaction) {
+    if r.on_fulfilled is .Some(f) { h.write_barrier_promise(pidx, f) }
+    if r.on_rejected is .Some(f) { h.write_barrier_promise(pidx, f) }
+    if r.child is .Some(cp) { h.write_barrier_promise(pidx, .Promise(cp)) }
+    if h.inc_gc_marking && r.resume is .Gen(gid) {
+        inc_barrier_edge(mut h, .Promise(PromiseId { raw: pidx.to_u32() }), .Generator(gid))
+    }
+}
+
+@inline(always)
+pub fn Heap.write_barrier_weak_map(mut h: Heap, wmidx: u64, key: Value, val: Value) {
+    if h.inc_gc_marking { inc_barrier_weak_map(mut h, wmidx, key, val) }
+    if !h.has_young_allocs() { return }
+    if (h.val_is_young(key) || h.val_is_young(val)) && wmidx < h.weak_maps.len() && (h.weak_maps[wmidx].wmap_flags & WMAP_FLAG_REMEMBERED) == 0u8 {
+        h.weak_maps[wmidx].wmap_flags |= WMAP_FLAG_REMEMBERED; h.remembered_weak_maps.push(wmidx.to_u32())
+    }
+}
+
+@inline(always)
+pub fn Heap.write_barrier_weak_set(mut h: Heap, wsidx: u64, item: Value) {
+    if !h.has_young_allocs() || !h.val_is_young(item) { return }
+    if wsidx < h.weak_sets.len() && (h.weak_sets[wsidx].wset_flags & WSET_FLAG_REMEMBERED) == 0u8 {
+        h.weak_sets[wsidx].wset_flags |= WSET_FLAG_REMEMBERED; h.remembered_weak_sets.push(wsidx.to_u32())
+    }
+}
+
+@inline(always)
+pub fn Heap.write_barrier_root_nan(mut h: Heap, val: NanVal) {
+    if !val.is_gc_ref() { return }
+    if h.inc_gc_marking { inc_barrier_shade_val(mut h, val.to_value()) }
+    if !h.has_young_allocs() || !h.val_is_young_nan(val) { return }
+    h.dirty_roots.push(val)
+}
+
+@inline(always)
+pub fn Heap.write_barrier_root(mut h: Heap, val: Value) { h.write_barrier_root_nan(val.to_nan()) }
+
+pub fn Heap.write_barrier_gen_stack(mut h: Heap, gidx: u64) {
+    if gidx >= h.generators.len() { return }
+    if h.inc_gc_marking { inc_barrier_gen_stack(mut h, gidx) }
+    if !h.has_young_allocs() { return }
+    for i in 0u64..h.generators[gidx].stack.len() {
+        let nv = h.generators[gidx].stack[i].to_nan()
+        if h.val_is_young_nan(nv) { h.dirty_roots.push(nv) }
+    }
+}
+
+@inline(always)
+pub fn Heap.needs_safepoint_gc(h: Heap) -> bool {
+    h.young_count() >= h.nursery_limit.to_u64() || h.allocs_since_gc >= h.next_full_gc_allocs
+}
+
+@inline(always)
+priv fn ephemeron_key_token(v: Value) -> Option<u64> {
+    match v {
+        .Object(id) => .Some((1u64 << 56u64) | id.raw.to_u64())
+        .Array(id) => .Some((2u64 << 56u64) | id.raw.to_u64())
+        .Function(id) => .Some((3u64 << 56u64) | id.raw.to_u64())
+        .Promise(id) => .Some((4u64 << 56u64) | id.raw.to_u64())
+        .RegExp(id) => .Some((5u64 << 56u64) | id.raw.to_u64())
+        .Map(id) => .Some((6u64 << 56u64) | id.raw.to_u64())
+        .Set(id) => .Some((7u64 << 56u64) | id.raw.to_u64())
+        .ArrayBuffer(id) => .Some((8u64 << 56u64) | id.raw.to_u64())
+        .Uint8Array(id) => .Some((9u64 << 56u64) | id.raw.to_u64())
+        .WeakMap(id) => .Some((10u64 << 56u64) | id.raw.to_u64())
+        .WeakSet(id) => .Some((11u64 << 56u64) | id.raw.to_u64())
+        .Generator(id) => .Some((12u64 << 56u64) | id.raw.to_u64())
+        .Proxy(id) => .Some((13u64 << 56u64) | id.raw.to_u64())
+        _ => .None
+    }
+}
+
+priv struct GcMarkState {
+    objs: Vec<bool>, arrs: Vec<bool>, envs: Vec<bool>, fns: Vec<bool>, promises: Vec<bool>,
+    regexps: Vec<bool>, maps: Vec<bool>, sets: Vec<bool>, bufs: Vec<bool>, u8s: Vec<bool>,
+    wmaps: Vec<bool>, wsets: Vec<bool>, gens: Vec<bool>, bigints: Vec<bool>, proxies: Vec<bool>,
+    externrefs: Vec<bool>,
+    val_work: Vec<Value> = [], env_work: Vec<EnvId> = [],
+    eph_vals: Vec<Value> = [], eph_next: Vec<u32> = [], eph_head: Map<u64, u32> = Map.new(),
+}
+
+priv fn gc_mark_state_new(h: Heap) -> GcMarkState {
+    GcMarkState {
+        objs: Vec.filled<bool>(h.objects.len(), false), arrs: Vec.filled<bool>(h.arrays.len(), false),
+        envs: Vec.filled<bool>(h.envs.len(), false), fns: Vec.filled<bool>(h.functions.len(), false),
+        promises: Vec.filled<bool>(h.promises.len(), false), regexps: Vec.filled<bool>(h.regexps.len(), false),
+        maps: Vec.filled<bool>(h.maps.len(), false), sets: Vec.filled<bool>(h.sets.len(), false),
+        bufs: Vec.filled<bool>(h.array_buffers.len(), false), u8s: Vec.filled<bool>(h.uint8_arrays.len(), false),
+        wmaps: Vec.filled<bool>(h.weak_maps.len(), false), wsets: Vec.filled<bool>(h.weak_sets.len(), false),
+        gens: Vec.filled<bool>(h.generators.len(), false), bigints: Vec.filled<bool>(h.bigints.len(), false),
+        proxies: Vec.filled<bool>(h.proxies.len(), false), externrefs: Vec.filled<bool>(h.wasm_externrefs.len(), false),
+    }
+}
+
+@inline(always)
+priv fn eph_register(tok: u64, val: Value, mut m: GcMarkState) {
+    let node_idx = m.eph_vals.len().to_u32()
+    m.eph_vals.push(val)
+    m.eph_next.push(m.eph_head.lookup(tok) ?? 4294967295u32)
+    m.eph_head.insert(tok, node_idx)
+}
+
+@inline(always)
+priv fn eph_trigger(tok: u64, mut m: GcMarkState) {
+    if m.eph_head.is_empty() { return }
+    if m.eph_head.remove(tok) is .Some(head) {
+        let cur = head
+        while cur != 4294967295u32 {
+            let ci = cur.to_u64()
+            m.val_work.push(m.eph_vals[ci])
+            cur = m.eph_next[ci]
+        }
+    }
+}
+
+@inline(always)
+priv fn push_opt_obj_val(opt: Option<ObjId>, mut work: Vec<Value>) { if opt is .Some(p) { work.push(.Object(p)) } }
+
+priv fn gc_seed_roots(h: Heap, roots: Vec<Value>, env_roots: Vec<EnvId>, mut m: GcMarkState) {
+    for r in roots { m.val_work.push(r) }
+    if h.legacy_re_pending is .Some((lrid, lsid)) { m.val_work.push(.RegExp(lrid)); m.val_work.push(.Str(lsid)) }
+    let tp = h.temporal_protos
+    let wp = h.wasm_protos
+    let opt_objs: Vec<Option<ObjId>> = [
+        h.main_annex_b_re_state,
+        tp.instant, tp.duration, tp.plain_date, tp.plain_time, tp.plain_dt, tp.plain_ym, tp.plain_md, tp.zoned_dt,
+        wp.compile_err, wp.link_err, wp.runtime_err, wp.module, wp.instance, wp.memory, wp.table, wp.global,
+    ]
+    for o in opt_objs { push_opt_obj_val(o, mut m.val_work) }
+    for idx in h.wasm_active_refs {
+        let u = idx.to_u64()
+        if u < h.wasm_externrefs.len() {
+            m.externrefs[u] = true
+            if h.wasm_externrefs[u] is .Some(v) { m.val_work.push(v) }
+        }
+    }
+    for e in env_roots { m.env_work.push(e) }
+}
+
+priv fn gc_mark_obj_props(h: Heap, idx: u64, raw_oid: u32, mut val_work: Vec<Value>) {
+    if h.objects[idx].shape == DICT_SHAPE {
+        let .Some(did) = h.obj_dict_id.lookup(raw_oid) else { return }
+        let di = did.to_u64()
+        if di >= h.dict_arena.len() { return }
+        for child in h.dict_arena[di].vals { if child.is_gc_ref() { val_work.push(child.to_value()) } }
+        return
+    }
+    let slen = h.obj_slot_len(idx)
+    let in_n = if slen < OBJ_INLINE_CAP { slen } else { OBJ_INLINE_CAP }
+    let ibase = idx << OBJ_INLINE_SHIFT
+    for si in 0u64..in_n { let c = h.inline_slots[ibase + si]; if c.is_gc_ref() { val_work.push(c.to_value()) } }
+    if slen > OBJ_INLINE_CAP {
+        for c in h.objects[idx].overflow_slots { if c.is_gc_ref() { val_work.push(c.to_value()) } }
+    }
+}
+
+priv fn Heap.gc_mark_object(h: Heap, oid: ObjId, mut m: GcMarkState, mut dummy_minor: Vec<NanVal>) {
+    let idx = oid.raw.to_u64()
+    if idx >= m.objs.len() || !h.objects[idx].alive || m.objs[idx] { return }
+    m.objs[idx] = true
+    eph_trigger((1u64 << 56u64) | idx, mut m)
+    push_opt_obj_val(h.objects[idx].proto, mut m.val_work)
+    if h.objects[idx].proto_proxy is .Some(pp) { m.val_work.push(.Proxy(pp)) }
+    if h.objects[idx].proto_arr is .Some(pa) { m.val_work.push(.Array(pa)) }
+    if h.objects[idx].proto_val is .Some(pv) { m.val_work.push(pv) }
+    if (h.objects[idx].obj_flags & OBJ_FLAG_HAS_SLOT) != 0u16 {
+        gc_trace_obj_slot(h, h.objects[idx].slot, mut m.val_work, mut dummy_minor, false, mut m.externrefs)
+    }
+    if (h.objects[idx].obj_flags & OBJ_FLAG_HAS_PROP_META) != 0u16 {
+        if h.obj_prop_meta.get_view(oid.raw) is .Some(pm) {
+            pm.for_each { _, meta => {
+                if meta.getter is .Some(g) { m.val_work.push(g) }
+                if meta.setter is .Some(s) { m.val_work.push(s) }
+            } }
+        }
+    }
+    let oflags = h.objects[idx].obj_flags
+    if (oflags & OBJ_FLAG_HAS_SYMS) != 0u16 { h.trace_obj_sym_full(oid.raw, mut m.val_work) }
+    if (oflags & OBJ_FLAG_HAS_PRIV) != 0u16 { h.trace_obj_priv_full(oid.raw, mut m.val_work) }
+    if (oflags & OBJ_FLAG_HAS_HOST_SLOTS) != 0u16 { h.trace_host_slots_full(oid.raw, 0u8, mut m.val_work) }
+    if (oflags & OBJ_FLAG_HAS_VM_SLOTS) != 0u16 { h.trace_vm_slots_full(oid.raw, mut m.val_work) }
+    gc_mark_obj_props(h, idx, oid.raw, mut m.val_work)
+}
+
+priv fn Heap.gc_mark_array(h: Heap, aid: ArrId, mut m: GcMarkState) {
+    let idx = aid.raw.to_u64()
+    if idx >= m.arrs.len() || !h.arrays[idx].alive || m.arrs[idx] { return }
+    m.arrs[idx] = true
+    eph_trigger((2u64 << 56u64) | idx, mut m)
+    push_opt_obj_val(h.arrays[idx].extra_props, mut m.val_work)
+    push_opt_obj_val(h.arrays[idx].custom_proto, mut m.val_work)
+    if h.arrays[idx].proto_proxy is .Some(pp) { m.val_work.push(.Proxy(pp)) }
+    if h.arrays[idx].proto_val is .Some(pv) { m.val_work.push(pv) }
+    for item in h.arrays[idx].items { if item.is_gc_ref() { m.val_work.push(item.to_value()) } }
+    if h.arrays[idx].sparse is .Some(sp) { sp.for_each { _, sv => { m.val_work.push(sv) } } }
+    h.trace_host_slots_full(aid.raw, 1u8, mut m.val_work)
+}
+
+priv fn Heap.gc_mark_function(h: Heap, fid: FnId, mut m: GcMarkState) {
+    let idx = fid.raw.to_u64()
+    if idx >= m.fns.len() || !h.functions[idx].alive || m.fns[idx] { return }
+    m.fns[idx] = true
+    eph_trigger((3u64 << 56u64) | idx, mut m)
+    if h.functions[idx].env is .Some(eid) { m.env_work.push(eid) }
+    push_opt_obj_val(h.functions[idx].props, mut m.val_work)
+    if h.functions[idx].super_ctor is .Some(sfid) { m.val_work.push(.Function(sfid)) }
+    push_opt_obj_val(h.functions[idx].home_obj, mut m.val_work)
+    if h.functions[idx].bound_data is .Some(bd) { m.val_work.push(bd) }
+    if h.functions[idx].fn_proto_override is .Some(fpo) { m.val_work.push(fpo) }
+}
+
+@inline(always)
+priv fn gc_mark_reaction(r: PromiseReaction, mut val_work: Vec<Value>) {
+    if r.on_fulfilled is .Some(f) { val_work.push(f) }
+    if r.on_rejected is .Some(f) { val_work.push(f) }
+    if r.child is .Some(cp) { val_work.push(.Promise(cp)) }
+    if r.resume is .Gen(gid) { val_work.push(.Generator(gid)) }
+}
+
+priv fn Heap.gc_mark_promise(h: Heap, pid: PromiseId, mut m: GcMarkState) {
+    let idx = pid.raw.to_u64()
+    if idx >= m.promises.len() || !h.promises[idx].alive || m.promises[idx] { return }
+    m.promises[idx] = true
+    eph_trigger((4u64 << 56u64) | idx, mut m)
+    m.val_work.push(h.promises[idx].value)
+    push_opt_obj_val(h.promises[idx].extra_props, mut m.val_work)
+    push_opt_obj_val(h.promises[idx].custom_proto, mut m.val_work)
+    if h.promises[idx].reaction0 is .Some(r0) { gc_mark_reaction(r0, mut m.val_work) }
+    for r in h.promises[idx].reactions { gc_mark_reaction(r, mut m.val_work) }
+}
+
+priv fn Heap.gc_mark_collections(h: Heap, val: Value, mut m: GcMarkState, defer_entries: bool, mut marked_wmaps: Vec<u32>) {
+    match val {
+        .RegExp(id) => {
+            let i = id.raw.to_u64()
+            if i >= m.regexps.len() || !h.regexps[i].alive || m.regexps[i] { return }
+            m.regexps[i] = true; eph_trigger((5u64 << 56u64) | i, mut m)
+            m.val_work.push(h.regexps[i].last_index_val); push_opt_obj_val(h.regexps[i].extra_props, mut m.val_work); push_opt_obj_val(h.regexps[i].custom_proto, mut m.val_work)
+        }
+        .Map(id) => {
+            let i = id.raw.to_u64()
+            if i >= m.maps.len() || !h.maps[i].alive || m.maps[i] { return }
+            m.maps[i] = true; eph_trigger((6u64 << 56u64) | i, mut m)
+            for e in h.maps[i].entries { m.val_work.push(e.key); m.val_work.push(e.value) }
+            push_opt_obj_val(h.maps[i].custom_proto, mut m.val_work); push_opt_obj_val(h.maps[i].extra_props, mut m.val_work)
+        }
+        .Set(id) => {
+            let i = id.raw.to_u64()
+            if i >= m.sets.len() || !h.sets[i].alive || m.sets[i] { return }
+            m.sets[i] = true; eph_trigger((7u64 << 56u64) | i, mut m)
+            for item in h.sets[i].items { m.val_work.push(item) }
+            push_opt_obj_val(h.sets[i].custom_proto, mut m.val_work); push_opt_obj_val(h.sets[i].extra_props, mut m.val_work)
+        }
+        .WeakMap(id) => {
+            let i = id.raw.to_u64()
+            if i >= m.wmaps.len() || !h.weak_maps[i].alive || m.wmaps[i] { return }
+            m.wmaps[i] = true; eph_trigger((10u64 << 56u64) | i, mut m)
+            push_opt_obj_val(h.weak_maps[i].custom_proto, mut m.val_work); push_opt_obj_val(h.weak_maps[i].extra_props, mut m.val_work)
+            if defer_entries { marked_wmaps.push(id.raw); return }
+            for e in h.weak_maps[i].entries {
+                if inc_is_value_marked(e.key, h, m) { m.val_work.push(e.value) }
+                else if ephemeron_key_token(e.key) is .Some(tok) { eph_register(tok, e.value, mut m) }
+            }
+        }
+        .WeakSet(id) => {
+            let i = id.raw.to_u64()
+            if i >= m.wsets.len() || !h.weak_sets[i].alive || m.wsets[i] { return }
+            m.wsets[i] = true; eph_trigger((11u64 << 56u64) | i, mut m); push_opt_obj_val(h.weak_sets[i].custom_proto, mut m.val_work); push_opt_obj_val(h.weak_sets[i].extra_props, mut m.val_work)
+        }
+        _ => ()
+    }
+}
+
+priv fn Heap.gc_mark_other(h: Heap, val: Value, mut m: GcMarkState) {
+    match val {
+        .ArrayBuffer(id) => {
+            let i = id.raw.to_u64()
+            if i >= m.bufs.len() || !h.array_buffers[i].alive || m.bufs[i] { return }
+            m.bufs[i] = true; eph_trigger((8u64 << 56u64) | i, mut m)
+            push_opt_obj_val(h.array_buffers[i].extra_props, mut m.val_work); push_opt_obj_val(h.array_buffers[i].custom_proto, mut m.val_work)
+        }
+        .Uint8Array(id) => {
+            let i = id.raw.to_u64()
+            if i >= m.u8s.len() || !h.uint8_arrays[i].alive || m.u8s[i] { return }
+            m.u8s[i] = true; eph_trigger((9u64 << 56u64) | i, mut m)
+            m.val_work.push(.ArrayBuffer(h.uint8_arrays[i].buffer))
+            push_opt_obj_val(h.uint8_arrays[i].extra_props, mut m.val_work); push_opt_obj_val(h.uint8_arrays[i].custom_proto, mut m.val_work)
+        }
+        .Generator(id) => {
+            let i = id.raw.to_u64()
+            if i >= m.gens.len() || !h.generators[i].alive || m.gens[i] { return }
+            m.gens[i] = true; eph_trigger((12u64 << 56u64) | i, mut m)
+            m.env_work.push(h.generators[i].cur_env); m.env_work.push(h.generators[i].fn_env)
+            push_opt_obj_val(h.generators[i].proto_override, mut m.val_work); push_opt_obj_val(h.generators[i].extra_props, mut m.val_work)
+            for v in h.generators[i].stack { m.val_work.push(v) }
+            for th in h.generators[i].handlers { m.env_work.push(th.env) }
+            for req in h.generators[i].queue { m.val_work.push(req.value); m.val_work.push(.Promise(req.promise)) }
+        }
+        .BigInt(id) => { let i = id.raw.to_u64(); if i < m.bigints.len() && h.bigints[i].alive { m.bigints[i] = true } }
+        .Proxy(id) => {
+            let i = id.raw.to_u64()
+            if i >= m.proxies.len() || !h.proxies[i].alive || m.proxies[i] { return }
+            m.proxies[i] = true; eph_trigger((13u64 << 56u64) | i, mut m)
+            m.val_work.push(h.proxies[i].target); m.val_work.push(h.proxies[i].handler); push_opt_obj_val(h.proxies[i].priv_obj, mut m.val_work)
+        }
+        _ => ()
+    }
+}
+
+priv fn gc_mark_env(h: Heap, eid: EnvId, mut m: GcMarkState) {
+    let idx = eid.raw.to_u64()
+    if idx >= m.envs.len() || !h.envs[idx].alive || m.envs[idx] { return }
+    m.envs[idx] = true
+    if h.envs[idx].parent is .Some(pid) { m.env_work.push(pid) }
+    if (h.envs[idx].env_flags & ENV_FLAG_HAS_WITH) != 0u8 && h.env_with_vals.lookup(eid.raw) is .Some(wv) {
+        m.val_work.push(wv)
+    }
+    h.envs[idx].bindings.for_each { _, child => if child.is_gc_ref() { m.val_work.push(child.to_value()) } }
+    h.trace_env_meta_full(eid.raw, mut m.val_work)
+}
+
+priv fn gc_mark_one_val(h: Heap, val: Value, mut m: GcMarkState, mut dummy_minor: Vec<NanVal>, defer_weak_maps: bool, mut marked_wmaps: Vec<u32>) {
+    match val {
+        .Object(oid) => h.gc_mark_object(oid, mut m, mut dummy_minor)
+        .Array(aid) => h.gc_mark_array(aid, mut m)
+        .Function(fid) => h.gc_mark_function(fid, mut m)
+        .Promise(pid) => h.gc_mark_promise(pid, mut m)
+        .RegExp(_) | .Map(_) | .Set(_) | .WeakMap(_) | .WeakSet(_) => h.gc_mark_collections(val, mut m, defer_weak_maps, mut marked_wmaps)
+        _ => h.gc_mark_other(val, mut m)
+    }
+}
+
+priv fn Heap.gc_drain_mark_work(h: Heap, mut m: GcMarkState) {
+    let dummy_minor: Vec<NanVal> = []
+    let dummy_wmaps: Vec<u32> = []
+    while !m.val_work.is_empty() || !m.env_work.is_empty() {
+        if m.val_work.try_pop() is .Some(val) {
+            gc_mark_one_val(h, val, mut m, mut dummy_minor, false, mut dummy_wmaps)
+        } else if m.env_work.try_pop() is .Some(eid) {
+            gc_mark_env(h, eid, mut m)
+        }
+    }
+}
+
+priv struct GcSweepCounts {
+    live_objs: u64 = 0u64, reclaimed_objs: u64 = 0u64, live_arrs: u64 = 0u64, reclaimed_arrs: u64 = 0u64,
+    live_envs: u64 = 0u64, reclaimed_envs: u64 = 0u64, live_fns: u64 = 0u64,
+    live_promises: u64 = 0u64, reclaimed_promises: u64 = 0u64, live_regexps: u64 = 0u64, reclaimed_regexps: u64 = 0u64,
+    live_maps: u64 = 0u64, reclaimed_maps: u64 = 0u64, live_sets: u64 = 0u64, reclaimed_sets: u64 = 0u64,
+    live_bufs: u64 = 0u64, reclaimed_bufs: u64 = 0u64, live_u8s: u64 = 0u64, reclaimed_u8s: u64 = 0u64,
+    live_wmaps: u64 = 0u64, reclaimed_wmaps: u64 = 0u64, live_wsets: u64 = 0u64, reclaimed_wsets: u64 = 0u64,
+    live_gens: u64 = 0u64, reclaimed_gens: u64 = 0u64,
+}
+
+priv fn gc_counts_live_nursery(c: GcSweepCounts) -> u64 {
+    c.live_objs + c.live_arrs + c.live_promises + c.live_maps + c.live_sets + c.live_regexps
+}
+
+priv fn gc_counts_to_stats(c: GcSweepCounts, strings: u64) -> GcStats {
+    GcStats {
+        strings,
+        live_objects: c.live_objs + c.live_arrs + c.live_maps + c.live_sets + c.live_promises + c.live_regexps + c.live_bufs + c.live_u8s + c.live_wmaps + c.live_wsets + c.live_gens,
+        reclaimed_objects: c.reclaimed_objs + c.reclaimed_arrs + c.reclaimed_maps + c.reclaimed_sets + c.reclaimed_promises + c.reclaimed_regexps + c.reclaimed_bufs + c.reclaimed_u8s + c.reclaimed_wmaps + c.reclaimed_wsets + c.reclaimed_gens,
+        functions: c.live_fns, live_arrays: c.live_arrs, reclaimed_arrays: c.reclaimed_arrs,
+        live_envs: c.live_envs, reclaimed_envs: c.reclaimed_envs, live_maps: c.live_maps, reclaimed_maps: c.reclaimed_maps,
+        live_sets: c.live_sets, reclaimed_sets: c.reclaimed_sets, live_promises: c.live_promises, reclaimed_promises: c.reclaimed_promises,
+        live_regexps: c.live_regexps, reclaimed_regexps: c.reclaimed_regexps,
+    }
+}
+
+priv fn gc_reset_dead_env_slot(mut h: Heap, i: u64, raw_i: u32) {
+    h.gc_release_env_meta(raw_i)
+    let f = h.envs[i].env_flags
+    if (f & ENV_FLAG_HAS_WITH) != 0u8 { let _ = h.env_with_vals.remove(raw_i) }
+    if (f & ENV_FLAG_HAS_CONST) != 0u8 { let _ = h.env_const_bindings.remove(raw_i) }
+    if (f & ENV_FLAG_HAS_SLOPPY_IMMUT) != 0u8 { let _ = h.env_sloppy_immut.remove(raw_i) }
+    if (f & ENV_FLAG_HAS_CONFIGURABLE) != 0u8 { let _ = h.env_configurable.remove(raw_i) }
+    h.envs[i].alive = false; h.envs[i].is_simple_catch = false; h.envs[i].env_flags = 0u8; h.envs[i].parent = .None
+    h.envs[i].bindings.clear(); h.envs[i].lexical_bindings.clear()
+}
+
+priv fn gc_reset_dead_fn_slot(mut h: Heap, i: u64) { h.functions[i] = Function { alive: false } }
+priv fn gc_reset_dead_promise_slot(mut h: Heap, i: u64) { h.promises[i] = Promise { alive: false } }
+priv fn gc_reset_dead_regexp_slot(mut h: Heap, i: u64) { h.regexps[i] = RegExp { alive: false } }
+
+priv fn gc_reset_dead_map_slot(mut h: Heap, i: u64) {
+    h.maps[i].alive = false; h.maps[i].map_flags = 0u8; h.maps[i].entries = []; h.maps[i].live_count = 0u64
+    h.maps[i].custom_proto = .None; h.maps[i].extra_props = .None; h.maps[i].key_index.clear(); h.maps[i].index_built = false; h.maps[i].has_collision = false
+}
+
+priv fn gc_reset_dead_set_slot(mut h: Heap, i: u64) {
+    h.sets[i].alive = false; h.sets[i].set_flags = 0u8; h.sets[i].items = []; h.sets[i].live_count = 0u64
+    h.sets[i].custom_proto = .None; h.sets[i].extra_props = .None; h.sets[i].key_index.clear(); h.sets[i].index_built = false; h.sets[i].has_collision = false
+}
+
+priv fn gc_reset_nursery_after_full(mut h: Heap, live_total: u64) {
+    for raw in h.remembered_promises { let pi = raw.to_u64(); if pi < h.promises.len() { h.promises[pi].promise_flags &= ~PROMISE_FLAG_REMEMBERED } }
+    for raw in h.remembered_maps { let mi = raw.to_u64(); if mi < h.maps.len() { h.maps[mi].map_flags &= ~MAP_FLAG_REMEMBERED } }
+    for raw in h.remembered_sets { let si = raw.to_u64(); if si < h.sets.len() { h.sets[si].set_flags &= ~SET_FLAG_REMEMBERED } }
+    h.nursery_base_objects = h.objects.len().to_u32(); h.nursery_base_arrays = h.arrays.len().to_u32()
+    h.nursery_base_promises = h.promises.len().to_u32(); h.nursery_base_maps = h.maps.len().to_u32()
+    h.nursery_base_sets = h.sets.len().to_u32(); h.nursery_base_regexps = h.regexps.len().to_u32()
+    h.nursery_has_side_meta = false
+    h.nursery_recycled_objects.clear(); h.nursery_recycled_arrays.clear(); h.nursery_recycled_promises.clear()
+    h.nursery_recycled_maps.clear(); h.nursery_recycled_sets.clear(); h.nursery_recycled_regexps.clear()
+    h.remembered_objects.clear(); h.remembered_arrays.clear(); h.remembered_promises.clear()
+    h.remembered_maps.clear(); h.remembered_sets.clear(); h.remembered_weak_maps.clear()
+    h.remembered_weak_sets.clear(); h.dirty_envs.clear(); h.dirty_roots.clear()
+    h.allocs_since_gc = 0u32
+    let next_thresh = if live_total * 2 > 32768 { live_total * 2 } else { 32768 }
+    h.next_full_gc_allocs = if next_thresh > 1_000_000 { 1_000_000u32 } else { next_thresh.to_u32() }
+}
+
+pub fn Heap.collect_garbage(mut h: Heap, roots: Vec<Value>) -> GcStats { h.collect_garbage_with_envs(roots, []) }
+
+pub fn Heap.collect_garbage_with_envs(mut h: Heap, roots: Vec<Value>, env_roots: Vec<EnvId>) -> GcStats {
+    if h.inc_gc_active { inc_gc_abort(mut h) }
+    let m = gc_mark_state_new(h)
+    gc_seed_roots(h, roots, env_roots, mut m)
+    h.gc_drain_mark_work(mut m)
+    let st = IncGcState { phase: .Sweeping, mark: move m, marked_re_matchers: Vec.filled<bool>(h.re_matchers.len(), false) }
+    let _ = inc_sweep_step(mut h, mut st, std.u64.MAX)
+    gc_reset_nursery_after_full(mut h, gc_counts_live_nursery(st.counts))
+    gc_counts_to_stats(st.counts, h.strings.len())
+}
+
+priv fn Heap.clean_truncated_obj_side_meta(mut h: Heap, i: u64) -> bool {
+    let raw_o = i.to_u32()
+    let f = h.objects[i].obj_flags
+    let was_proto = (f & OBJ_FLAG_IS_PROTO) != 0u16
+    if (f & OBJ_FLAG_HAS_PROP_META) != 0u16 { let _ = h.obj_prop_meta.remove(raw_o) }
+    if (f & OBJ_FLAG_HAS_SLOT_FLAGS) != 0u16 { let _ = h.obj_slot_flags.remove(raw_o) }
+    if h.objects[i].shape == DICT_SHAPE { heap_free_obj_dict(mut h, raw_o) }
+    if !h.obj_delete_counts.is_empty() { let _ = h.obj_delete_counts.remove(raw_o) }
+    if (f & OBJ_FLAG_HAS_SLOT) != 0u16 {
+        let prev_slot = h.objects[i].slot
+        h.objects[i].slot = .Plain
+        h.gc_release_obj_slot(raw_o, prev_slot)
+    }
+    h.release_obj_side_tables(raw_o)
+    was_proto
+}
+
+priv fn gc_reset_dead_obj_slot(mut h: Heap, i: u64, raw_o: u32) -> bool {
+    let _ = raw_o
+    let was_proto = h.clean_truncated_obj_side_meta(i)
+    h.obj_clear_slots(i)
+    h.objects[i] = Object { alive: false }
+    was_proto
+}
+
+priv fn gc_reset_dead_arr_slot(mut h: Heap, i: u64) {
+    h.gc_release_arr_host_slots(i.to_u32())
+    h.arrays[i].alive = false; h.arrays[i].arr_flags = 0u8
+    if h.arrays[i].items.len() > 16384u64 { h.arrays[i].items = [] } else { h.arrays[i].items.clear() }
+    h.arrays[i].virtual_len = .None; h.arrays[i].sparse = .None; h.arrays[i].extra_props = .None
+    h.arrays[i].custom_proto = .None; h.arrays[i].proto_proxy = .None; h.arrays[i].proto_val = .None; h.arrays[i].proto_is_null = false
+}
+
+@inline(always)
+priv fn Heap.push_young_nan(h: Heap, nv: NanVal, mut work: Vec<NanVal>) { if h.val_is_young_nan(nv) { work.push(nv) } }
+
+@inline(always)
+priv fn Heap.minor_trace_obj_props(h: Heap, idx: u64, raw_o: u32, mut work: Vec<NanVal>) {
+    if h.objects[idx].shape == DICT_SHAPE {
+        let .Some(did) = h.obj_dict_id.lookup(raw_o) else { return }
+        let di = did.to_u64()
+        if di < h.dict_arena.len() { for c in h.dict_arena[di].vals { h.push_young_nan(c, mut work) } }
+        return
+    }
+    let slen = h.obj_slot_len(idx)
+    let in_n = if slen < OBJ_INLINE_CAP { slen } else { OBJ_INLINE_CAP }
+    let ibase = idx << OBJ_INLINE_SHIFT
+    for si in 0u64..in_n { h.push_young_nan(h.inline_slots[ibase + si], mut work) }
+    if slen > OBJ_INLINE_CAP { for c in h.objects[idx].overflow_slots { h.push_young_nan(c, mut work) } }
+}
+
+@inline(always)
+priv fn Heap.minor_trace_obj_children(h: Heap, idx: u64, raw_o: u32, mut dummy_vals: Vec<Value>, mut work: Vec<NanVal>) {
+    let flags = h.objects[idx].obj_flags
+    let dummy_ext: Vec<bool> = []
+    if (flags & OBJ_FLAG_HAS_SLOT) != 0u16 { gc_trace_obj_slot(h, h.objects[idx].slot, mut dummy_vals, mut work, true, mut dummy_ext) }
+    if h.objects[idx].proto is .Some(pid) { h.push_young_nan(NanVal.from_obj(pid), mut work) }
+    if h.objects[idx].proto_arr is .Some(pa) { h.push_young_nan(NanVal.from_arr(pa), mut work) }
+    if h.objects[idx].proto_val is .Some(pv) { h.push_young_nan(pv.to_nan(), mut work) }
+    if (flags & OBJ_FLAG_HAS_PROP_META) != 0u16 && h.obj_prop_meta.get_view(raw_o) is .Some(pm) {
+        pm.for_each { _, meta => {
+            if meta.getter is .Some(g) { h.push_young_nan(g.to_nan(), mut work) }
+            if meta.setter is .Some(s) { h.push_young_nan(s.to_nan(), mut work) }
+        } }
+    }
+    if (flags & OBJ_FLAG_HAS_SYMS) != 0u16 { h.trace_obj_sym_minor(raw_o, mut work) }
+    if (flags & OBJ_FLAG_HAS_PRIV) != 0u16 { h.trace_obj_priv_minor(raw_o, mut work) }
+    if (flags & OBJ_FLAG_HAS_HOST_SLOTS) != 0u16 { h.trace_host_slots_minor(raw_o, 0u8, mut work) }
+    if (flags & OBJ_FLAG_HAS_VM_SLOTS) != 0u16 { h.trace_vm_slots_minor(raw_o, mut work) }
+    h.minor_trace_obj_props(idx, raw_o, mut work)
+}
+
+@inline(always)
+priv fn Heap.minor_trace_array_children(h: Heap, idx: u64, mut work: Vec<NanVal>) {
+    if h.arrays[idx].extra_props is .Some(ep) { h.push_young_nan(NanVal.from_obj(ep), mut work) }
+    if h.arrays[idx].custom_proto is .Some(cp) { h.push_young_nan(NanVal.from_obj(cp), mut work) }
+    if h.arrays[idx].proto_val is .Some(pv) { h.push_young_nan(pv.to_nan(), mut work) }
+    for item in h.arrays[idx].items { h.push_young_nan(item, mut work) }
+    if h.arrays[idx].sparse is .Some(sp) { for sv in sp.values_view() { h.push_young_nan(sv.to_nan(), mut work) } }
+    h.trace_host_slots_minor(idx.to_u32(), 1u8, mut work)
+}
+
+@inline(always)
+priv fn Heap.minor_trace_env(h: Heap, eidx: u64, raw_e: u32, mut work: Vec<NanVal>) {
+    for v in h.envs[eidx].bindings.values_view() { h.push_young_nan(v, mut work) }
+    if (h.envs[eidx].env_flags & ENV_FLAG_HAS_WITH) != 0u8 && h.env_with_vals.lookup(raw_e) is .Some(wv) {
+        h.push_young_nan(wv.to_nan(), mut work)
+    }
+    h.trace_env_meta_minor(raw_e, mut work)
+}
+
+@derive(Copy)
+priv struct MinorBases { objs: u64, arrs: u64, promises: u64, maps: u64, sets: u64, regexps: u64 }
+
+@derive(Copy)
+priv struct MinorBumpCounts { objs: u64 = 0u64, arrs: u64 = 0u64, promises: u64 = 0u64, maps: u64 = 0u64, sets: u64 = 0u64, regexps: u64 = 0u64 }
+
+@inline(always)
+priv fn Heap.minor_trace_reaction(h: Heap, r: PromiseReaction, mut work: Vec<NanVal>) {
+    if r.on_fulfilled is .Some(f) { h.push_young_nan(f.to_nan(), mut work) }
+    if r.on_rejected is .Some(f) { h.push_young_nan(f.to_nan(), mut work) }
+    if r.child is .Some(cp) { h.push_young_nan(NanVal.from_promise(cp), mut work) }
+}
+
+@inline(always)
+priv fn Heap.minor_trace_promise_children(h: Heap, idx: u64, mut work: Vec<NanVal>) {
+    h.push_young_nan(h.promises[idx].value.to_nan(), mut work)
+    if h.promises[idx].extra_props is .Some(ep) { h.push_young_nan(NanVal.from_obj(ep), mut work) }
+    if h.promises[idx].custom_proto is .Some(cp) { h.push_young_nan(NanVal.from_obj(cp), mut work) }
+    if h.promises[idx].reaction0 is .Some(r0) { h.minor_trace_reaction(r0, mut work) }
+    for r in h.promises[idx].reactions { h.minor_trace_reaction(r, mut work) }
+}
+
+@inline(always)
+priv fn Heap.minor_trace_map_children(h: Heap, idx: u64, mut work: Vec<NanVal>) {
+    for e in h.maps[idx].entries { h.push_young_nan(e.key.to_nan(), mut work); h.push_young_nan(e.value.to_nan(), mut work) }
+    if h.maps[idx].custom_proto is .Some(cp) { h.push_young_nan(NanVal.from_obj(cp), mut work) }
+    if h.maps[idx].extra_props is .Some(ep) { h.push_young_nan(NanVal.from_obj(ep), mut work) }
+}
+
+@inline(always)
+priv fn Heap.minor_trace_set_children(h: Heap, idx: u64, mut work: Vec<NanVal>) {
+    for it in h.sets[idx].items { h.push_young_nan(it.to_nan(), mut work) }
+    if h.sets[idx].custom_proto is .Some(cp) { h.push_young_nan(NanVal.from_obj(cp), mut work) }
+    if h.sets[idx].extra_props is .Some(ep) { h.push_young_nan(NanVal.from_obj(ep), mut work) }
+}
+
+priv fn Heap.minor_promote_extra(mut h: Heap, hi: u64, idx: u64, bases: MinorBases, mut surv: MinorBumpCounts, mut work: Vec<NanVal>) {
+    if hi == NAN_HI_PROMISE && idx < h.promises.len() && h.promises[idx].alive && (h.promises[idx].promise_flags & PROMISE_FLAG_OLD_MARK) == 0u8 {
+        h.promises[idx].promise_flags = (h.promises[idx].promise_flags | PROMISE_FLAG_OLD_MARK) & ~PROMISE_FLAG_IN_NURSERY
+        if idx >= bases.promises { surv.promises += 1u64 }
+        h.minor_trace_promise_children(idx, mut work)
+    } else if hi == NAN_HI_REGEXP && idx < h.regexps.len() && h.regexps[idx].alive && (h.regexps[idx].regexp_flags & REGEXP_FLAG_OLD_MARK) == 0u8 {
+        h.regexps[idx].regexp_flags = (h.regexps[idx].regexp_flags | REGEXP_FLAG_OLD_MARK) & ~REGEXP_FLAG_IN_NURSERY
+        if idx >= bases.regexps { surv.regexps += 1u64 }
+        h.push_young_nan(h.regexps[idx].last_index_val.to_nan(), mut work)
+        if h.regexps[idx].extra_props is .Some(ep) { h.push_young_nan(NanVal.from_obj(ep), mut work) }
+        if h.regexps[idx].custom_proto is .Some(cp) { h.push_young_nan(NanVal.from_obj(cp), mut work) }
+    } else if hi == NAN_HI_MAP && idx < h.maps.len() && h.maps[idx].alive && (h.maps[idx].map_flags & MAP_FLAG_OLD_MARK) == 0u8 {
+        h.maps[idx].map_flags = (h.maps[idx].map_flags | MAP_FLAG_OLD_MARK) & ~MAP_FLAG_IN_NURSERY
+        if idx >= bases.maps { surv.maps += 1u64 }
+        h.minor_trace_map_children(idx, mut work)
+    } else if hi == NAN_HI_SET && idx < h.sets.len() && h.sets[idx].alive && (h.sets[idx].set_flags & SET_FLAG_OLD_MARK) == 0u8 {
+        h.sets[idx].set_flags = (h.sets[idx].set_flags | SET_FLAG_OLD_MARK) & ~SET_FLAG_IN_NURSERY
+        if idx >= bases.sets { surv.sets += 1u64 }
+        h.minor_trace_set_children(idx, mut work)
+    }
+}
+
+priv fn Heap.drain_minor_work(mut h: Heap, mut work: Vec<NanVal>, bases: MinorBases, mut surv: MinorBumpCounts) {
+    let dummy_vals: Vec<Value> = []
+    while work.try_pop() is .Some(nv) {
+        let hi = nv.raw >> 32
+        let raw = nv.raw.to_u32()
+        let idx = raw.to_u64()
+        if hi == NAN_HI_OBJECT {
+            if idx < h.objects.len() && h.objects[idx].alive && (h.objects[idx].obj_flags & OBJ_FLAG_OLD_MARK) == 0u16 {
+                h.objects[idx].obj_flags = (h.objects[idx].obj_flags | OBJ_FLAG_OLD_MARK) & ~OBJ_FLAG_IN_NURSERY
+                if idx >= bases.objs { surv.objs += 1u64 }
+                h.minor_trace_obj_children(idx, raw, mut dummy_vals, mut work)
+            }
+        } else if hi == NAN_HI_ARRAY {
+            if idx < h.arrays.len() && h.arrays[idx].alive && (h.arrays[idx].arr_flags & ARR_FLAG_OLD_MARK) == 0u8 {
+                h.arrays[idx].arr_flags = (h.arrays[idx].arr_flags | ARR_FLAG_OLD_MARK) & ~ARR_FLAG_IN_NURSERY
+                if idx >= bases.arrs { surv.arrs += 1u64 }
+                h.minor_trace_array_children(idx, mut work)
+            }
+        } else { h.minor_promote_extra(hi, idx, bases, mut surv, mut work) }
+    }
+}
+
+priv fn Heap.minor_seed_roots_and_envs(mut h: Heap, roots: Vec<Value>, env_roots: Vec<EnvId>, mut work: Vec<NanVal>) {
+    for r in roots { h.push_young_nan(r.to_nan(), mut work) }
+    for idx in h.wasm_active_refs {
+        let u = idx.to_u64()
+        if u < h.wasm_externrefs.len() { if h.wasm_externrefs[u] is .Some(v) { h.push_young_nan(v.to_nan(), mut work) } }
+    }
+    if h.legacy_re_pending is .Some((lrid, _)) { h.push_young_nan(NanVal.from_regexp(lrid), mut work) }
+    for g in h.generators {
+        if g.alive && !g.queue.is_empty() {
+            for req in g.queue { h.push_young_nan(NanVal.from_promise(req.promise), mut work); h.push_young_nan(req.value.to_nan(), mut work) }
+        }
+    }
+    for eid in env_roots {
+        let e = eid.raw.to_u64()
+        if e < h.envs.len() && h.envs[e].alive { h.minor_trace_env(e, eid.raw, mut work) }
+    }
+    for raw_e in h.dirty_envs {
+        let e = raw_e.to_u64()
+        if e < h.envs.len() { h.envs[e].env_flags &= ~ENV_FLAG_REMEMBERED; if h.envs[e].alive { h.minor_trace_env(e, raw_e, mut work) } }
+    }
+    h.dirty_envs.clear()
+    for dr in h.dirty_roots { h.push_young_nan(dr, mut work) }
+    h.dirty_roots.clear()
+}
+
+priv fn Heap.minor_seed_remsets(mut h: Heap, mut work: Vec<NanVal>) {
+    let rem_dummy: Vec<Value> = []
+    for raw_o in h.remembered_objects {
+        let o = raw_o.to_u64()
+        if o < h.objects.len() { h.objects[o].obj_flags &= ~OBJ_FLAG_REMEMBERED; if h.objects[o].alive { h.minor_trace_obj_children(o, raw_o, mut rem_dummy, mut work) } }
+    }
+    h.remembered_objects.clear()
+    for raw_a in h.remembered_arrays {
+        let a = raw_a.to_u64()
+        if a < h.arrays.len() { h.arrays[a].arr_flags &= ~ARR_FLAG_REMEMBERED; if h.arrays[a].alive { h.minor_trace_array_children(a, mut work) } }
+    }
+    h.remembered_arrays.clear()
+    for raw_p in h.remembered_promises {
+        let p = raw_p.to_u64()
+        if p < h.promises.len() { h.promises[p].promise_flags &= ~PROMISE_FLAG_REMEMBERED; if h.promises[p].alive { h.minor_trace_promise_children(p, mut work) } }
+    }
+    h.remembered_promises.clear()
+    for raw_m in h.remembered_maps {
+        let m = raw_m.to_u64()
+        if m < h.maps.len() { h.maps[m].map_flags &= ~MAP_FLAG_REMEMBERED; if h.maps[m].alive { h.minor_trace_map_children(m, mut work) } }
+    }
+    h.remembered_maps.clear()
+    for raw_s in h.remembered_sets {
+        let s = raw_s.to_u64()
+        if s < h.sets.len() { h.sets[s].set_flags &= ~SET_FLAG_REMEMBERED; if h.sets[s].alive { h.minor_trace_set_children(s, mut work) } }
+    }
+    h.remembered_sets.clear()
+    h.minor_seed_weak_extras(mut work)
+}
+
+priv fn Heap.minor_seed_weak_extras(h: Heap, mut work: Vec<NanVal>) {
+    for raw_wm in h.remembered_weak_maps {
+        let w = raw_wm.to_u64()
+        if w < h.weak_maps.len() && h.weak_maps[w].alive && h.weak_maps[w].extra_props is .Some(ep) { h.push_young_nan(NanVal.from_obj(ep), mut work) }
+    }
+    for raw_ws in h.remembered_weak_sets {
+        let w = raw_ws.to_u64()
+        if w < h.weak_sets.len() && h.weak_sets[w].alive && h.weak_sets[w].extra_props is .Some(ep) { h.push_young_nan(NanVal.from_obj(ep), mut work) }
+    }
+}
+
+priv fn Heap.minor_process_weak_maps(mut h: Heap, mut work: Vec<NanVal>, bases: MinorBases, mut surv: MinorBumpCounts) {
+    if h.remembered_weak_maps.is_empty() { return }
+    let changed = true
+    while changed {
+        changed = false
+        for raw_wm in h.remembered_weak_maps {
+            let w = raw_wm.to_u64()
+            if w >= h.weak_maps.len() || !h.weak_maps[w].alive { continue }
+            for e in h.weak_maps[w].entries {
+                if !h.val_is_young(e.key) {
+                    let vnv = e.value.to_nan()
+                    if h.val_is_young_nan(vnv) { work.push(vnv); changed = true }
+                }
+            }
+        }
+        if changed { h.drain_minor_work(mut work, bases, mut surv) }
+    }
+    for raw_wm in h.remembered_weak_maps {
+        let w = raw_wm.to_u64()
+        if w >= h.weak_maps.len() { continue }
+        h.weak_maps[w].wmap_flags &= ~WMAP_FLAG_REMEMBERED
+        if !h.weak_maps[w].alive { continue }
+        let kept: Vec<MapEntry> = []
+        for e in h.weak_maps[w].entries { if !h.val_is_young(e.key) { kept.push(e) } }
+        h.weak_maps[w].entries = move kept
+    }
+    h.remembered_weak_maps.clear()
+}
+
+priv fn Heap.minor_process_weak_sets(mut h: Heap) {
+    for raw_ws in h.remembered_weak_sets {
+        let w = raw_ws.to_u64()
+        if w >= h.weak_sets.len() { continue }
+        h.weak_sets[w].wset_flags &= ~WSET_FLAG_REMEMBERED
+        if !h.weak_sets[w].alive { continue }
+        let kept: Vec<Value> = []
+        for it in h.weak_sets[w].items { if !h.val_is_young(it) { kept.push(it) } }
+        h.weak_sets[w].items = move kept
+    }
+    h.remembered_weak_sets.clear()
+}
+
+priv fn Heap.minor_sweep_bump_objects(mut h: Heap, base_o: u64, end_o: u64, survived_bump_objs: u64) -> (u64, bool) {
+    let reclaimed: u64 = 0u64
+    let reclaimed_proto = false
+    if survived_bump_objs == 0u64 {
+        if h.nursery_has_side_meta { for i in base_o..end_o { if h.clean_truncated_obj_side_meta(i) { reclaimed_proto = true } } }
+        h.objects.truncate(base_o); h.inline_slots.truncate(base_o << OBJ_INLINE_SHIFT)
+        return (end_o - base_o, reclaimed_proto)
+    }
+    let tail = end_o
+    while tail > base_o && (h.objects[tail - 1u64].obj_flags & OBJ_FLAG_OLD_MARK) == 0u16 {
+        tail -= 1u64
+        if h.nursery_has_side_meta && h.clean_truncated_obj_side_meta(tail) { reclaimed_proto = true }
+        reclaimed += 1u64
+    }
+    if tail < end_o { h.objects.truncate(tail); h.inline_slots.truncate(tail << OBJ_INLINE_SHIFT) }
+    for i in base_o..tail {
+        if !h.objects[i].alive || (h.objects[i].obj_flags & OBJ_FLAG_OLD_MARK) != 0u16 { continue }
+        let raw_o = i.to_u32()
+        if gc_reset_dead_obj_slot(mut h, i, raw_o) { reclaimed_proto = true }
+        h.free_objects.push(raw_o); reclaimed += 1u64
+    }
+    (reclaimed, reclaimed_proto)
+}
+
+priv fn Heap.minor_sweep_objects(mut h: Heap, base_o: u64, survived_bump_objs: u64) -> (u64, bool) {
+    let end_o = h.objects.len()
+    let (reclaimed, reclaimed_proto) = if end_o > base_o { h.minor_sweep_bump_objects(base_o, end_o, survived_bump_objs) } else { (0u64, false) }
+    h.nursery_base_objects = h.objects.len().to_u32()
+    h.nursery_has_side_meta = false
+    for raw_o in h.nursery_recycled_objects {
+        let i = raw_o.to_u64()
+        if i >= h.objects.len() || !h.objects[i].alive || (h.objects[i].obj_flags & OBJ_FLAG_OLD_MARK) != 0u16 { continue }
+        if gc_reset_dead_obj_slot(mut h, i, raw_o) { reclaimed_proto = true }
+        h.free_objects.push(raw_o); reclaimed += 1u64
+    }
+    h.nursery_recycled_objects.clear()
+    (reclaimed, reclaimed_proto)
+}
+
+@derive(Copy, Eq)
+priv enum NurseryArenaKind { Arr, Promise, Map, Set, RegExp }
+
+priv fn Heap.nursery_arena_len(h: Heap, kind: NurseryArenaKind) -> u64 {
+    match kind { .Arr => h.arrays.len(), .Promise => h.promises.len(), .Map => h.maps.len(), .Set => h.sets.len(), .RegExp => h.regexps.len() }
+}
+priv fn Heap.nursery_arena_is_old(h: Heap, kind: NurseryArenaKind, i: u64) -> bool {
+    match kind {
+        .Arr => (h.arrays[i].arr_flags & ARR_FLAG_OLD_MARK) != 0u8
+        .Promise => (h.promises[i].promise_flags & PROMISE_FLAG_OLD_MARK) != 0u8
+        .Map => (h.maps[i].map_flags & MAP_FLAG_OLD_MARK) != 0u8
+        .Set => (h.sets[i].set_flags & SET_FLAG_OLD_MARK) != 0u8
+        .RegExp => (h.regexps[i].regexp_flags & REGEXP_FLAG_OLD_MARK) != 0u8
+    }
+}
+priv fn Heap.nursery_arena_is_alive(h: Heap, kind: NurseryArenaKind, i: u64) -> bool {
+    match kind { .Arr => h.arrays[i].alive, .Promise => h.promises[i].alive, .Map => h.maps[i].alive, .Set => h.sets[i].alive, .RegExp => h.regexps[i].alive }
+}
+priv fn Heap.nursery_arena_truncate(mut h: Heap, kind: NurseryArenaKind, new_len: u64) {
+    match kind { .Arr => h.arrays.truncate(new_len), .Promise => h.promises.truncate(new_len), .Map => h.maps.truncate(new_len), .Set => h.sets.truncate(new_len), .RegExp => h.regexps.truncate(new_len) }
+}
+priv fn Heap.nursery_arena_free_dead(mut h: Heap, kind: NurseryArenaKind, i: u64) {
+    let raw = i.to_u32()
+    match kind {
+        .Arr => { gc_reset_dead_arr_slot(mut h, i); h.free_arrays.push(raw) }
+        .Promise => { gc_reset_dead_promise_slot(mut h, i); h.free_promises.push(raw) }
+        .Map => { gc_reset_dead_map_slot(mut h, i); h.free_maps.push(raw) }
+        .Set => { gc_reset_dead_set_slot(mut h, i); h.free_sets.push(raw) }
+        .RegExp => { gc_reset_dead_regexp_slot(mut h, i); h.free_regexps.push(raw) }
+    }
+}
+priv fn Heap.nursery_arena_set_base(mut h: Heap, kind: NurseryArenaKind, new_base: u32) {
+    match kind { .Arr => h.nursery_base_arrays = new_base, .Promise => h.nursery_base_promises = new_base, .Map => h.nursery_base_maps = new_base, .Set => h.nursery_base_sets = new_base, .RegExp => h.nursery_base_regexps = new_base }
+}
+priv fn Heap.nursery_arena_take_recycled(mut h: Heap, kind: NurseryArenaKind) -> Vec<u32> {
+    match kind { .Arr => std.mem.take(mut h.nursery_recycled_arrays), .Promise => std.mem.take(mut h.nursery_recycled_promises), .Map => std.mem.take(mut h.nursery_recycled_maps), .Set => std.mem.take(mut h.nursery_recycled_sets), .RegExp => std.mem.take(mut h.nursery_recycled_regexps) }
+}
+priv fn Heap.nursery_arena_put_recycled(mut h: Heap, kind: NurseryArenaKind, move rec: Vec<u32>) {
+    match kind { .Arr => h.nursery_recycled_arrays = move rec, .Promise => h.nursery_recycled_promises = move rec, .Map => h.nursery_recycled_maps = move rec, .Set => h.nursery_recycled_sets = move rec, .RegExp => h.nursery_recycled_regexps = move rec }
+}
+
+priv fn Heap.minor_sweep_arena(mut h: Heap, kind: NurseryArenaKind, base: u64, survived_bump: u64) -> u64 {
+    let reclaimed: u64 = 0u64
+    let end = h.nursery_arena_len(kind)
+    if end > base {
+        if survived_bump == 0u64 {
+            if kind is .Arr { for ri in base..end { h.gc_release_arr_host_slots(ri.to_u32()) } }
+            reclaimed += end - base; h.nursery_arena_truncate(kind, base)
+        } else {
+            let tail = end
+            while tail > base && !h.nursery_arena_is_old(kind, tail - 1u64) {
+                tail -= 1u64; reclaimed += 1u64
+                if kind is .Arr { h.gc_release_arr_host_slots(tail.to_u32()) }
+            }
+            if tail < end { h.nursery_arena_truncate(kind, tail) }
+            for i in base..tail {
+                if !h.nursery_arena_is_alive(kind, i) || h.nursery_arena_is_old(kind, i) { continue }
+                h.nursery_arena_free_dead(kind, i); reclaimed += 1u64
+            }
+        }
+    }
+    h.nursery_arena_set_base(kind, h.nursery_arena_len(kind).to_u32())
+    let rec = h.nursery_arena_take_recycled(kind)
+    for raw in rec {
+        let i = raw.to_u64()
+        if i >= h.nursery_arena_len(kind) || !h.nursery_arena_is_alive(kind, i) || h.nursery_arena_is_old(kind, i) { continue }
+        h.nursery_arena_free_dead(kind, i); reclaimed += 1u64
+    }
+    rec.clear()
+    h.nursery_arena_put_recycled(kind, move rec)
+    reclaimed
+}
+
+@cold
+pub fn Heap.collect_minor_nursery(mut h: Heap, roots: Vec<Value>, env_roots: Vec<EnvId>) -> u64 {
+    if h.inc_gc_active || !h.has_young_allocs() { return 0u64 }
+    let bases = MinorBases {
+        objs: h.nursery_base_objects.to_u64(), arrs: h.nursery_base_arrays.to_u64(),
+        promises: h.nursery_base_promises.to_u64(), maps: h.nursery_base_maps.to_u64(),
+        sets: h.nursery_base_sets.to_u64(), regexps: h.nursery_base_regexps.to_u64(),
+    }
+    let work = std.mem.take(mut h.minor_gc_work)
+    work.clear()
+    h.minor_seed_roots_and_envs(roots, env_roots, mut work)
+    h.minor_seed_remsets(mut work)
+    let surv = MinorBumpCounts {}
+    h.drain_minor_work(mut work, bases, mut surv)
+    h.minor_process_weak_maps(mut work, bases, mut surv)
+    h.minor_process_weak_sets()
+    h.minor_gc_work = move work
+    let (reclaimed_objs, reclaimed_proto) = h.minor_sweep_objects(bases.objs, surv.objs)
+    let reclaimed = reclaimed_objs
+        + h.minor_sweep_arena(.Arr, bases.arrs, surv.arrs)
+        + h.minor_sweep_arena(.Promise, bases.promises, surv.promises)
+        + h.minor_sweep_arena(.Map, bases.maps, surv.maps)
+        + h.minor_sweep_arena(.Set, bases.sets, surv.sets)
+        + h.minor_sweep_arena(.RegExp, bases.regexps, surv.regexps)
+    if reclaimed_proto { h.proto_epoch = h.proto_epoch.wrapping_add(1u32) }
+    h.minor_gc_count += 1u64
+    reclaimed
+}

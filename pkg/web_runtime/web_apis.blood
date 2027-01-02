@@ -1,0 +1,1292 @@
+namespace web_runtime
+
+// Web APIs Coordinator, Bootstrap (`install_web_api_extensions`), Dispatch Routers, & Core Built-ins
+
+// --- URL & URLSearchParams (backed by `web_cap.Url`) ---
+
+priv fn decode_form_component(s: str) -> str { let out = ""; std.enc.push_percent_decode_form_lossy(mut out, s); out }
+
+priv fn parse_query_pairs_raw(raw: str) -> Vec<web_js.UrlParamPair> {
+    let pairs: Vec<web_js.UrlParamPair> = []
+    if raw.is_empty() { return pairs }
+    for part in raw.split("&") {
+        if part.is_empty() { continue }
+        match (try part.find("=")).ok() {
+            .Some(eq) => {
+                let kv: view str = part[0..eq]; let vv: view str = part[eq + 1..]
+                pairs.push(web_js.UrlParamPair { key: decode_form_component(kv.to_owned()), value: decode_form_component(vv.to_owned()) })
+            }
+            .None => pairs.push(web_js.UrlParamPair { key: decode_form_component(part), value: "" })
+        }
+    }
+    pairs
+}
+
+priv fn parse_query_pairs(raw: str) -> Vec<web_js.UrlParamPair> {
+    parse_query_pairs_raw(if raw.starts_with("?") { let tv: view str = raw[1..]; tv.to_owned() } else { raw.clone() })
+}
+
+priv fn serialize_query_pairs(pairs: Vec<web_js.UrlParamPair>) -> str {
+    let out = ""; let first = true
+    for p in pairs {
+        if !first { std.text.push_byte(mut out, '&') }
+        first = false
+        std.enc.push_percent(mut out, p.key, .Form); std.text.push_byte(mut out, '='); std.enc.push_percent(mut out, p.value, .Form)
+    }
+    out
+}
+
+priv fn sync_owner_url_query(mut vm: web_js.Vm, mut web: WebState, upid: web_js.UrlParamsId) {
+    let _ = web
+    let uidx = upid.raw.to_u64()
+    if uidx >= vm.heap.url_params.len() || !vm.heap.url_params[uidx].alive { return }
+    let .Some(url_oid) = vm.heap.url_params[uidx].owner_url else { return }
+    let q = serialize_query_pairs(vm.heap.url_params[uidx].pairs)
+    webapi_idl_set_str(mut vm, url_oid, "search", if q.is_empty() { "" } else { "?$q" })
+    if (try web_cap.Url.parse(vm.heap.get_prop(url_oid, "href").to_display(vm.heap))).ok() is .Some(u) {
+        let updated = web_cap.Url { query: if q.is_empty() { .None } else { .Some(move q) }, ..u }
+        webapi_idl_set_str(mut vm, url_oid, "href", updated.to_string())
+    }
+}
+
+priv fn construct_url(mut vm: web_js.Vm, mut web: WebState, args: Vec<web_js.Value>) -> web_js.Value fails { web_js.ExecError } {
+    if args.is_empty() { fail webapi_idl_type_error(mut vm, "URL constructor requires at least 1 argument") }
+    let input = args[0].to_display(vm.heap)
+    let res = if args.len() >= 2 && !(args[1] is .Undefined) {
+        let base_raw = args[1].to_display(vm.heap)
+        let .Ok(base_url) = (try web_cap.Url.parse(base_raw)) else { fail webapi_idl_type_error(mut vm, "Invalid base URL: `$base_raw`") }
+        try base_url.resolve(input)
+    } else { try web_cap.Url.parse(input) }
+    let parsed = match move res { .Ok(u) => u, .Err(e) => fail web_js.ExecError.JsThrow(web_js.new_js_error(mut vm.heap, "TypeError", "Invalid URL: ${e.message()}")) }
+    let url_oid = vm.heap.alloc_object_with_proto(.Some(web.url_proto))
+    let pairs = match parsed.query { .Some(q) => parse_query_pairs_raw(q), .None => [] }
+    let upid = vm.heap.alloc_url_params(move pairs, .Some(url_oid))
+    let sp_oid = vm.heap.alloc_object_with_proto(.Some(web.url_params_proto))
+    vm.heap.set_obj_url_params(sp_oid, upid)
+    url_write_parsed_props(mut vm, mut web, url_oid, parsed, false)
+    vm.heap.set_prop(url_oid, "searchParams", .Object(sp_oid))
+    .Object(url_oid)
+}
+
+priv fn receiver_url_params(vm: web_js.Vm, web: WebState, receiver: web_js.Value) -> Option<web_js.UrlParamsId> {
+    let _ = web
+    if receiver is .Object(oid) { vm.heap.obj_url_params(oid) } else { .None }
+}
+
+// --- Bootstrap (`install_web_api_extensions`) ---
+
+priv fn lookup_global_ctor_proto(mut heap: web_js.Heap, global_env: web_js.EnvId, name: str) -> Option<(web_js.FnId, web_js.ObjId, web_js.ObjId)> {
+    let .Some(.Function(ctor_fid)) = heap.env_get(global_env, name) else { return .None }
+    let props_oid = heap.ensure_fn_props(ctor_fid)
+    let .Some(.Object(proto_oid)) = heap.get_own_prop(props_oid, "prototype") else { return .None }
+    .Some((ctor_fid, props_oid, proto_oid))
+}
+
+priv fn webapi_alloc_tagged_proto(mut heap: web_js.Heap, global_obj: web_js.ObjId, sym_tag: web_js.SymId, tag: str, store_key: str, methods: Vec<(str, u32, u32)>) -> web_js.ObjId {
+    let proto = heap.alloc_object()
+    if !tag.is_empty() { web_js.set_to_string_tag(mut heap, proto, sym_tag, tag) }
+    webapi_idl_bind_methods(mut heap, proto, methods)
+    if !store_key.is_empty() { heap.set_prop(global_obj, store_key, .Object(proto)) }
+    proto
+}
+
+priv fn webapi_define_enum_getter(mut heap: web_js.Heap, proto: web_js.ObjId, name: str, nat_id: u32) {
+    let gf = heap.alloc_native_fn_meta(nat_id, "get $name", 0, false)
+    web_js.heap_define_accessor(mut heap, proto, name, .Getter, .Function(gf), true)
+}
+
+priv fn webapi_patch_proto(mut heap: web_js.Heap, global_env: web_js.EnvId, ctor: str, getters: Vec<(str, u32)>, accessors: Vec<(str, u32, u32)>, methods: Vec<(str, u32, u32)>) -> Option<web_js.ObjId> {
+    let .Some((_, _, p)) = lookup_global_ctor_proto(mut heap, global_env, ctor) else { return .None }
+    webapi_idl_bind_getters(mut heap, p, getters); webapi_idl_bind_accessors(mut heap, p, accessors); webapi_idl_bind_methods(mut heap, p, methods)
+    .Some(p)
+}
+
+priv fn webapi_install_iface_with(mut heap: web_js.Heap, global_env: web_js.EnvId, global_obj: web_js.ObjId, sym_tag: web_js.SymId, name: str, ctor: u32, arity: u32, parent: Option<web_js.ObjId>, hk: str, methods: Vec<(str, u32, u32)>, getters: Vec<(str, u32)>, accessors: Vec<(str, u32, u32)>) -> web_js.ObjId {
+    let (_, _, p) = webapi_idl_install_iface(mut heap, global_env, global_obj, sym_tag, name, ctor, arity, parent, hk, false)
+    webapi_idl_bind_methods(mut heap, p, methods); webapi_idl_bind_getters(mut heap, p, getters); webapi_idl_bind_accessors(mut heap, p, accessors)
+    p
+}
+
+priv fn install_webapi_url_headers_table(mut heap: web_js.Heap, global_env: web_js.EnvId, global_obj: web_js.ObjId, sym_tag: web_js.SymId, sym_iter: web_js.SymId, iter_proto_opt: Option<web_js.ObjId>) {
+    if lookup_global_ctor_proto(mut heap, global_env, "EventTarget") is .Some((_, _, et_proto)) {
+        for nm in ["addEventListener", "removeEventListener", "dispatchEvent"] { if heap.get_own_prop(et_proto, nm) is .Some(v) { heap.env_define(global_env, nm, v) } }
+    }
+    if lookup_global_ctor_proto(mut heap, global_env, "URL") is .Some((_, url_props, url_proto)) {
+        webapi_idl_bind_methods(mut heap, url_props, [("parse", NAT_URL_PARSE_STATIC, 1), ("canParse", NAT_URL_CAN_PARSE_STATIC, 1)])
+        web_js.bind_builtin_method(mut heap, url_proto, "toJSON", NAT_URL_TO_JSON, 0)
+    }
+    if lookup_global_ctor_proto(mut heap, global_env, "URLSearchParams") is .Some((_, _, usp_proto)) {
+        web_js.bind_builtin_getter(mut heap, usp_proto, "size", NAT_URL_PARAMS_SIZE_GET)
+        webapi_idl_bind_methods(mut heap, usp_proto, [
+            ("sort", NAT_URL_PARAMS_SORT, 0), ("has", NAT_URL_PARAMS_HAS_V2, 1), ("delete", NAT_URL_PARAMS_DELETE_V2, 1),
+            ("forEach", NAT_URL_PARAMS_FOR_EACH, 1), ("entries", NAT_URL_PARAMS_ENTRIES, 0), ("keys", NAT_URL_PARAMS_KEYS, 0), ("values", NAT_URL_PARAMS_VALUES, 0),
+        ])
+        webapi_idl_alias_iter(mut heap, usp_proto, sym_iter, "entries")
+        let _ = webapi_idl_install_iter_proto(mut heap, global_obj, iter_proto_opt, sym_tag, "URLSearchParams Iterator", NAT_URL_PARAMS_ITER_NEXT, "\0usp_iter_proto")
+    }
+    if lookup_global_ctor_proto(mut heap, global_env, "Headers") is .Some((_, _, hdr_proto)) {
+        webapi_idl_bind_methods(mut heap, hdr_proto, [
+            ("get", NAT_HEADERS_GET_V2, 1), ("set", NAT_HEADERS_SET_V2, 2), ("append", NAT_HEADERS_APPEND_V2, 2),
+            ("has", NAT_HEADERS_HAS_V2, 1), ("delete", NAT_HEADERS_DELETE_V2, 1), ("getSetCookie", NAT_HEADERS_GET_SET_COOKIE, 0),
+            ("entries", NAT_HEADERS_ENTRIES_V2, 0), ("keys", NAT_HEADERS_KEYS_V2, 0), ("values", NAT_HEADERS_VALUES_V2, 0), ("forEach", NAT_HEADERS_FOR_EACH_V2, 1),
+        ])
+        webapi_idl_alias_iter(mut heap, hdr_proto, sym_iter, "entries")
+        let _ = webapi_idl_install_iter_proto(mut heap, global_obj, iter_proto_opt, sym_tag, "Headers Iterator", NAT_HEADERS_ITER_NEXT, "\0headers_iter_proto")
+    }
+    let _ = webapi_patch_proto(mut heap, global_env, "HTMLTableElement", [("tBodies", NAT_TABLE_TBODIES_GET), ("rows", NAT_TABLE_ROWS_GET)],
+        [("caption", NAT_TABLE_CAPTION_GET, NAT_TABLE_CAPTION_SET), ("tHead", NAT_TABLE_THEAD_GET, NAT_TABLE_THEAD_SET), ("tFoot", NAT_TABLE_TFOOT_GET, NAT_TABLE_TFOOT_SET)],
+        [("createCaption", NAT_TABLE_CREATE_CAPTION, 0), ("deleteCaption", NAT_TABLE_DELETE_CAPTION, 0), ("createTHead", NAT_TABLE_CREATE_THEAD, 0),
+         ("deleteTHead", NAT_TABLE_DELETE_THEAD, 0), ("createTFoot", NAT_TABLE_CREATE_TFOOT, 0), ("deleteTFoot", NAT_TABLE_DELETE_TFOOT, 0),
+         ("createTBody", NAT_TABLE_CREATE_TBODY, 0), ("insertRow", NAT_TABLE_INSERT_ROW, 0), ("deleteRow", NAT_TABLE_DELETE_ROW, 1)])
+    let _ = webapi_patch_proto(mut heap, global_env, "HTMLTableSectionElement", [("rows", NAT_TSECTION_ROWS_GET)], [], [("insertRow", NAT_TSECTION_INSERT_ROW, 0), ("deleteRow", NAT_TSECTION_DELETE_ROW, 1)])
+    let _ = webapi_patch_proto(mut heap, global_env, "HTMLTableRowElement", [("cells", NAT_TROW_CELLS_GET), ("rowIndex", NAT_TROW_ROW_INDEX_GET), ("sectionRowIndex", NAT_TROW_SECTION_ROW_INDEX_GET)], [], [("insertCell", NAT_TROW_INSERT_CELL, 0), ("deleteCell", NAT_TROW_DELETE_CELL, 1)])
+    let _ = webapi_patch_proto(mut heap, global_env, "HTMLTableCellElement", [("cellIndex", NAT_TCELL_CELL_INDEX_GET)], [("headers", NAT_TCELL_HEADERS_GET, NAT_TCELL_HEADERS_SET), ("colSpan", NAT_TCELL_COLSPAN_GET, NAT_TCELL_COLSPAN_SET), ("rowSpan", NAT_TCELL_ROWSPAN_GET, NAT_TCELL_ROWSPAN_SET)], [])
+    let _ = webapi_patch_proto(mut heap, global_env, "HTMLTableColElement", [], [("span", NAT_TCOL_SPAN_GET, NAT_TCOL_SPAN_SET)], [])
+    let _ = webapi_patch_proto(mut heap, global_env, "HTMLIFrameElement", [], [("srcdoc", NAT_IFRAME_SRCDOC_GET, NAT_IFRAME_SRCDOC_SET)], [])
+}
+
+priv fn install_webapi_dom_selection_css_ns(mut heap: web_js.Heap, global_env: web_js.EnvId, global_obj: web_js.ObjId, sym_tag: web_js.SymId) {
+    for (ctor, m, nat, ar) in [("TextDecoder", "decode", NAT_TEXT_DECODER_DECODE_V2, 0u32), ("TextEncoder", "encodeInto", NAT_TEXT_ENCODER_ENCODE_INTO, 2u32)] {
+        if lookup_global_ctor_proto(mut heap, global_env, ctor) is .Some((_, _, p)) { web_js.bind_builtin_method(mut heap, p, m, nat, ar) }
+    }
+    if lookup_global_ctor_proto(mut heap, global_env, "Range") is .Some((_, range_props, range_proto)) {
+        webapi_idl_bind_methods(mut heap, range_proto, [
+            ("comparePoint", NAT_RANGE_COMPARE_POINT, 2), ("isPointInRange", NAT_RANGE_IS_POINT_IN_RANGE, 2), ("intersectsNode", NAT_RANGE_INTERSECTS_NODE, 1),
+            ("detach", NAT_RANGE_DETACH, 0), ("compareBoundaryPoints", NAT_RANGE_COMPARE_BOUNDARY_POINTS, 2), ("cloneContents", NAT_RANGE_CLONE_CONTENTS, 0),
+            ("expand", NAT_RANGE_EXPAND, 1), ("getBoundingClientRect", NAT_S20_RANGE_GET_BCR, 0), ("getClientRects", NAT_S20_RANGE_GET_CLIENT_RECTS, 0),
+        ])
+        webidl_gen_bind_consts(mut heap, range_props, .Some(range_proto), "Range")
+    }
+    let _ = webapi_install_iface_with(mut heap, global_env, global_obj, sym_tag, "Selection", NAT_DOM_ILLEGAL_CTOR, 0, .None, "\0selection_proto", [
+        ("getRangeAt", NAT_SEL_GET_RANGE_AT, 1), ("addRange", NAT_SEL_ADD_RANGE, 1), ("removeRange", NAT_SEL_REMOVE_RANGE, 1),
+        ("removeAllRanges", NAT_SEL_REMOVE_ALL_RANGES, 0), ("empty", NAT_SEL_REMOVE_ALL_RANGES, 0), ("collapse", NAT_SEL_COLLAPSE, 1),
+        ("setPosition", NAT_SEL_COLLAPSE, 1), ("collapseToStart", NAT_SEL_COLLAPSE_TO_START, 0), ("collapseToEnd", NAT_SEL_COLLAPSE_TO_END, 0),
+        ("selectAllChildren", NAT_SEL_SELECT_ALL_CHILDREN, 1), ("setBaseAndExtent", NAT_SEL_SET_BASE_AND_EXTENT, 4), ("extend", NAT_SEL_EXTEND, 1),
+        ("containsNode", NAT_SEL_CONTAINS_NODE, 1), ("deleteFromDocument", NAT_SEL_DELETE_FROM_DOC, 0), ("toString", NAT_SEL_TO_STRING, 0),
+    ], [
+        ("rangeCount", NAT_SEL_RANGE_COUNT_GET), ("anchorNode", NAT_SEL_ANCHOR_NODE_GET), ("anchorOffset", NAT_SEL_ANCHOR_OFFSET_GET),
+        ("focusNode", NAT_SEL_FOCUS_NODE_GET), ("focusOffset", NAT_SEL_FOCUS_OFFSET_GET), ("isCollapsed", NAT_SEL_IS_COLLAPSED_GET),
+        ("type", NAT_SEL_TYPE_GET), ("direction", NAT_SEL_DIRECTION_GET),
+    ], [])
+    let _ = web_js.bind_native_global_meta(mut heap, global_env, "getSelection", NAT_GET_SELECTION, 0, false)
+    let _ = web_js.bind_native_global_meta(mut heap, global_env, "getComputedStyle", NAT_GET_COMPUTED_STYLE, 1, false)
+    let css_obj = webapi_alloc_tagged_proto(mut heap, global_obj, sym_tag, "CSS", "", [("supports", NAT_CSS_SUPPORTS, 1), ("escape", NAT_CSS_ESCAPE, 1)])
+    for uf in ["cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax", "px", "em", "rem", "vw", "vh", "vmin", "vmax", "percent", "number", "deg", "rad", "s", "ms"] {
+        let ufn = heap.alloc_bound_native_fn(NAT_CSS_UNIT_FACTORY, uf, .Some(.Str(heap.alloc_str(uf))))
+        heap.set_prop(css_obj, uf, .Function(ufn))
+    }
+    heap.env_define(global_env, "CSS", .Object(css_obj))
+    if lookup_global_ctor_proto(mut heap, global_env, "CSSStyleDeclaration") is .Some((_, _, css_style_proto)) {
+        webapi_idl_bind_methods(mut heap, css_style_proto, [("item", NAT_CSS_STYLE_ITEM, 1), ("getPropertyPriority", NAT_CSS_STYLE_GET_PRIORITY, 1)])
+        let cs_proto = heap.alloc_object_with_proto(.Some(css_style_proto))
+        populate_computed_style_proto_keys(mut heap, cs_proto)
+        heap.set_prop(global_obj, "\0cs_proto", .Object(cs_proto))
+    }
+    if heap.env_get(global_env, "AbortSignal") is .Some(.Object(old_asig_obj)) && heap_own_obj(heap, old_asig_obj, "prototype") is .Some(asig_proto) {
+        if lookup_global_ctor_proto(mut heap, global_env, "EventTarget") is .Some((_, _, et_proto)) { heap.set_proto(asig_proto, .Some(et_proto)) }
+        web_js.set_to_string_tag(mut heap, asig_proto, sym_tag, "AbortSignal")
+        web_js.bind_builtin_method(mut heap, asig_proto, "throwIfAborted", NAT_ABORT_SIGNAL_THROW_IF_ABORTED, 0)
+        let asig_ctor = web_js.bind_native_global_meta(mut heap, global_env, "AbortSignal", NAT_DOM_ILLEGAL_CTOR, 0, true)
+        heap.functions[asig_ctor.raw.to_u64()].props = .Some(old_asig_obj)
+        heap.set_prop(old_asig_obj, "prototype", .Object(asig_proto)); heap.set_prop(asig_proto, "constructor", .Function(asig_ctor))
+        webapi_idl_bind_methods(mut heap, old_asig_obj, [("abort", NAT_ABORT_SIGNAL_ABORT_STATIC, 0), ("timeout", NAT_ABORT_SIGNAL_TIMEOUT_STATIC, 1), ("any", NAT_ABORT_SIGNAL_ANY_STATIC, 1)])
+    }
+    let _ = webapi_idl_install_iface(mut heap, global_env, global_obj, sym_tag, "StaticRange", NAT_STATIC_RANGE_CTOR, 1, .None, "\0static_range_proto", false)
+    if heap.env_get(global_env, "console") is .Some(.Object(console_oid)) {
+        for m in ["warn", "error", "info", "debug"] { if heap.get_own_prop(console_oid, m).is_none() { web_js.bind_builtin_method(mut heap, console_oid, m, NAT_CONSOLE_NOOP, 0) } }
+    }
+    let _ = webapi_patch_proto(mut heap, global_env, "Document", [("styleSheets", NAT_DOC_STYLE_SHEETS_GET)], [("dir", NAT_DOC_DIR_GET, NAT_DOC_DIR_SET)],
+        [("getSelection", NAT_GET_SELECTION, 0), ("elementFromPoint", NAT_DOC_ELEMENT_FROM_POINT, 2), ("startViewTransition", NAT_DOC_START_VIEW_TRANSITION, 0), ("getAnimations", NAT_DOC_GET_ANIMATIONS, 0)])
+    let _ = webapi_patch_proto(mut heap, global_env, "HTMLElement", [], [("translate", NAT_EL_TRANSLATE_GET, NAT_EL_TRANSLATE_SET)], [("click", NAT_HTML_EL_CLICK, 0)])
+    let _ = webapi_patch_proto(mut heap, global_env, "HTMLAnchorElement", [("pathname", NAT_ANCHOR_PATHNAME_GET), ("protocol", NAT_ANCHOR_PROTOCOL_GET),
+        ("host", NAT_ANCHOR_HOST_GET), ("hostname", NAT_ANCHOR_HOSTNAME_GET), ("port", NAT_ANCHOR_PORT_GET), ("hash", NAT_ANCHOR_HASH_GET), ("origin", NAT_ANCHOR_ORIGIN_GET)],
+        [("href", NAT_ANCHOR_HREF_GET, NAT_ANCHOR_HREF_SET), ("search", NAT_ANCHOR_SEARCH_GET, NAT_ANCHOR_SEARCH_SET)], [])
+}
+
+priv fn install_webapi_formdata_streams_domex(mut heap: web_js.Heap, global_env: web_js.EnvId, global_obj: web_js.ObjId, sym_tag: web_js.SymId, sym_iter: web_js.SymId, iter_proto_opt: Option<web_js.ObjId>) {
+    let fd_proto = webapi_install_iface_with(mut heap, global_env, global_obj, sym_tag, "FormData", NAT_FORM_DATA_CTOR, 0, .None, "\0form_data_proto", [
+        ("append", NAT_R3_FD_APPEND, 2), ("delete", NAT_FORM_DATA_DELETE, 1), ("get", NAT_FORM_DATA_GET, 1),
+        ("getAll", NAT_FORM_DATA_GET_ALL, 1), ("has", NAT_FORM_DATA_HAS, 1), ("set", NAT_R3_FD_SET, 2),
+        ("entries", NAT_FORM_DATA_ENTRIES, 0), ("keys", NAT_FORM_DATA_KEYS, 0), ("values", NAT_FORM_DATA_VALUES, 0), ("forEach", NAT_FORM_DATA_FOR_EACH, 1),
+    ], [], [])
+    webapi_idl_alias_iter(mut heap, fd_proto, sym_iter, "entries")
+    let _ = webapi_idl_install_iter_proto(mut heap, global_obj, iter_proto_opt, sym_tag, "FormData Iterator", NAT_FORM_DATA_ITER_NEXT, "\0fd_iter_proto")
+    let _ = webapi_install_iface_with(mut heap, global_env, global_obj, sym_tag, "ReadableStream", NAT_RS_CTOR, 0, .None, "\0rs_proto", [("getReader", NAT_RS_GET_READER, 0), ("pipeThrough", NAT_RS_PIPE_THROUGH, 1), ("pipeTo", NAT_RS_PIPE_TO, 1), ("cancel", NAT_RS_CANCEL, 0)], [("locked", NAT_RS_LOCKED_GET)], [])
+    let rs_ctrl = webapi_alloc_tagged_proto(mut heap, global_obj, sym_tag, "", "\0rs_ctrl_proto", [("enqueue", NAT_RS_CTRL_ENQUEUE, 1), ("close", NAT_RS_CTRL_CLOSE, 0), ("error", NAT_RS_CTRL_ERROR, 1)])
+    web_js.bind_builtin_getter(mut heap, rs_ctrl, "desiredSize", NAT_RS_CTRL_DESIRED_SIZE_GET)
+    let _ = webapi_alloc_tagged_proto(mut heap, global_obj, sym_tag, "ReadableStreamDefaultReader", "\0rs_reader_proto", [("read", NAT_RS_READER_READ, 0), ("releaseLock", NAT_RS_READER_RELEASE_LOCK, 0), ("cancel", NAT_RS_READER_CANCEL, 0)])
+    let _ = webapi_install_iface_with(mut heap, global_env, global_obj, sym_tag, "WritableStream", NAT_WS_CTOR, 0, .None, "\0ws_proto", [("getWriter", NAT_WS_GET_WRITER, 0), ("abort", NAT_WS_ABORT, 0), ("close", NAT_WSTREAM_CLOSE, 0)], [("locked", NAT_WS_LOCKED_GET)], [])
+    let _ = webapi_alloc_tagged_proto(mut heap, global_obj, sym_tag, "", "\0ws_ctrl_proto", [("error", NAT_WS_CTRL_ERROR, 1)])
+    let _ = webapi_alloc_tagged_proto(mut heap, global_obj, sym_tag, "WritableStreamDefaultWriter", "\0ws_writer_proto", [("write", NAT_WS_WRITER_WRITE, 1), ("close", NAT_WS_WRITER_CLOSE, 0), ("abort", NAT_WS_WRITER_ABORT, 0), ("releaseLock", NAT_WS_WRITER_RELEASE_LOCK, 0)])
+    for (nm, nat, hk) in [("TransformStream", NAT_TS_CTOR, "\0ts_proto"), ("TextDecoderStream", NAT_TDS_CTOR, "\0tds_proto"), ("TextEncoderStream", NAT_TES_CTOR, "\0tes_proto")] {
+        let _ = webapi_idl_install_iface(mut heap, global_env, global_obj, sym_tag, nm, nat, 0, .None, hk, false)
+    }
+    let _ = webapi_alloc_tagged_proto(mut heap, global_obj, sym_tag, "", "\0ts_ctrl_proto", [("enqueue", NAT_TS_CTRL_ENQUEUE, 1), ("terminate", NAT_TS_CTRL_TERMINATE, 0), ("error", NAT_TS_CTRL_ERROR, 1)])
+    if heap.env_get(global_env, "Object") is .Some(.Function(obj_fid)) {
+        web_js.bind_builtin_method(mut heap, heap.ensure_fn_props(obj_fid), "getOwnPropertyDescriptor", NAT_OBJECT_GET_OWN_PROP_DESC_V2, 2)
+    }
+    if heap.env_get(global_env, "DOMException") is .Some(.Function(de_fid)) {
+        let de_props = heap.ensure_fn_props(de_fid)
+        heap.set_prop_meta(de_props, "prototype", web_js.PropMeta { writable: false, enumerable: false, configurable: false })
+        let de_proto_opt = heap_own_obj(heap, de_props, "prototype")
+        webidl_gen_bind_consts(mut heap, de_props, de_proto_opt, "DOMException")
+        if de_proto_opt is .Some(de_proto) {
+            for (nm, gid) in [("name", NAT_DOM_EX_NAME_GET), ("message", NAT_DOM_EX_MSG_GET), ("code", NAT_DOM_EX_CODE_GET)] {
+                let _ = heap.delete_prop(de_proto, nm); webapi_define_enum_getter(mut heap, de_proto, nm, gid)
+            }
+        }
+    }
+}
+
+priv fn install_webapi_cssom_rules(mut heap: web_js.Heap, global_env: web_js.EnvId, global_obj: web_js.ObjId, sym_tag: web_js.SymId) {
+    let (_, _, abs_range_proto) = webapi_idl_install_iface(mut heap, global_env, global_obj, sym_tag, "AbstractRange", NAT_ABSTRACT_RANGE_CTOR, 0, .None, "\0abstract_range_proto", false)
+    if heap_own_obj(heap, global_obj, "\0static_range_proto") is .Some(srp) { heap.set_proto(srp, .Some(abs_range_proto)) }
+    if lookup_global_ctor_proto(mut heap, global_env, "Range") is .Some((_, _, rp)) { heap.set_proto(rp, .Some(abs_range_proto)) }
+    let (_, _, opq_range_proto) = webapi_idl_install_iface(mut heap, global_env, global_obj, sym_tag, "OpaqueRange", NAT_OPAQUE_RANGE_CTOR, 0, .Some(abs_range_proto), "\0opaque_range_proto", false)
+    webapi_idl_bind_methods(mut heap, opq_range_proto, [("disconnect", NAT_OPAQUE_RANGE_DISCONNECT, 0), ("getClientRects", NAT_OPAQUE_RANGE_GET_CLIENT_RECTS, 0), ("getBoundingClientRect", NAT_OPAQUE_RANGE_GET_BCR, 0)])
+    if lookup_global_ctor_proto(mut heap, global_env, "Element") is .Some((_, _, el_proto)) {
+        webapi_idl_bind_methods(mut heap, el_proto, [
+            ("focus", NAT_EL_FOCUS, 0), ("createValueRange", NAT_EL_CREATE_VALUE_RANGE, 2), ("setRangeText", NAT_EL_SET_RANGE_TEXT, 1),
+            ("setSelectionRange", NAT_EL_SET_SELECTION_RANGE, 2), ("computedStyleMap", NAT_EL_COMPUTED_STYLE_MAP, 0), ("showModal", NAT_EL_SHOW_MODAL, 0),
+            ("close", NAT_EL_CLOSE, 0), ("showPopover", NAT_EL_SHOW_POPOVER, 0), ("hidePopover", NAT_EL_HIDE_POPOVER, 0), ("togglePopover", NAT_EL_TOGGLE_POPOVER, 0),
+            ("setHTMLUnsafe", NAT_EL_SET_HTML_UNSAFE, 1), ("assign", NAT_SLOT_ASSIGN, 0), ("animate", NAT_EL_ANIMATE, 2), ("getAnimations", NAT_EL_GET_ANIMATIONS, 0),
+        ])
+        web_js.bind_builtin_getter(mut heap, el_proto, "sheet", NAT_EL_SHEET_GET)
+        webapi_idl_bind_accessor(mut heap, el_proto, "slot", NAT_EL_SLOT_GET, NAT_EL_SLOT_SET)
+        webapi_define_enum_getter(mut heap, el_proto, "attributeStyleMap", NAT_EL_ATTR_STYLE_MAP_GET)
+    }
+    let _ = webapi_alloc_tagged_proto(mut heap, global_obj, sym_tag, "StylePropertyMap", "\0style_map_proto", [("get", NAT_ASM_GET, 1), ("set", NAT_ASM_SET, 1), ("delete", NAT_ASM_DELETE, 1), ("clear", NAT_ASM_CLEAR, 0), ("has", NAT_ASM_HAS, 1)])
+    let (_, _, css_unit_val_proto) = webapi_idl_install_iface(mut heap, global_env, global_obj, sym_tag, "CSSUnitValue", NAT_CSS_UNIT_VALUE_CTOR, 2, .None, "\0css_unit_val_proto", false)
+    web_js.bind_builtin_method(mut heap, css_unit_val_proto, "toString", NAT_CSS_UNIT_TO_STRING, 0)
+    let (css_rule_ctor, css_rule_props, css_rule_proto) = webapi_idl_install_iface(mut heap, global_env, global_obj, sym_tag, "CSSRule", NAT_DOM_ILLEGAL_CTOR, 0, .None, "\0css_rule_proto", false)
+    webidl_gen_bind_consts(mut heap, css_rule_props, .Some(css_rule_proto), "CSSRule")
+    let (grp_ctor, _, grp_proto) = webapi_idl_install_sub_iface(mut heap, global_env, global_obj, sym_tag, "CSSGroupingRule", NAT_DOM_ILLEGAL_CTOR, 0, css_rule_proto, css_rule_ctor, "\0css_grouping_rule_proto")
+    webapi_idl_bind_methods(mut heap, grp_proto, [("insertRule", NAT_GROUPING_INSERT_RULE, 1), ("deleteRule", NAT_GROUPING_DELETE_RULE, 1)])
+    let (cond_ctor, _, cond_proto) = webapi_idl_install_sub_iface(mut heap, global_env, global_obj, sym_tag, "CSSConditionRule", NAT_DOM_ILLEGAL_CTOR, 0, grp_proto, grp_ctor, "\0css_condition_rule_proto")
+    let (_, _, style_rule_proto) = webapi_idl_install_sub_iface(mut heap, global_env, global_obj, sym_tag, "CSSStyleRule", NAT_DOM_ILLEGAL_CTOR, 0, grp_proto, grp_ctor, "\0css_style_rule_proto")
+    webapi_idl_bind_accessors(mut heap, style_rule_proto, [("selectorText", NAT_RULE_SELECTOR_TEXT_GET, NAT_RULE_SELECTOR_TEXT_SET), ("style", NAT_RULE_STYLE_GET, NAT_RULE_STYLE_SET)])
+    for (nm, hk, pp, pc) in [
+        ("CSSMediaRule", "\0css_media_rule_proto", cond_proto, cond_ctor), ("CSSSupportsRule", "\0css_supports_rule_proto", cond_proto, cond_ctor),
+        ("CSSContainerRule", "\0css_container_rule_proto", cond_proto, cond_ctor), ("CSSScopeRule", "\0css_scope_rule_proto", grp_proto, grp_ctor),
+        ("CSSLayerBlockRule", "\0css_layer_block_rule_proto", grp_proto, grp_ctor), ("CSSLayerStatementRule", "\0css_layer_stmt_rule_proto", css_rule_proto, css_rule_ctor),
+        ("CSSImportRule", "\0css_import_rule_proto", css_rule_proto, css_rule_ctor), ("CSSPositionTryRule", "\0css_pos_try_rule_proto", css_rule_proto, css_rule_ctor),
+    ] {
+        let _ = webapi_idl_install_sub_iface(mut heap, global_env, global_obj, sym_tag, nm, NAT_DOM_ILLEGAL_CTOR, 0, pp, pc, hk)
+    }
+    let (_, _, nested_proto) = webapi_idl_install_sub_iface(mut heap, global_env, global_obj, sym_tag, "CSSNestedDeclarations", NAT_DOM_ILLEGAL_CTOR, 0, css_rule_proto, css_rule_ctor, "\0css_nested_decls_proto")
+    webapi_idl_bind_accessor(mut heap, nested_proto, "style", NAT_RULE_STYLE_GET, NAT_RULE_STYLE_SET)
+    let arr_proto_opt: Option<web_js.ObjId> = match lookup_global_ctor_proto(mut heap, global_env, "Array") { .Some((_, _, ap)) => .Some(ap), .None => .None }
+    let (_, _, rl_proto) = webapi_idl_install_iface(mut heap, global_env, global_obj, sym_tag, "CSSRuleList", NAT_DOM_ILLEGAL_CTOR, 0, arr_proto_opt, "\0css_rule_list_proto", false)
+    web_js.bind_builtin_method(mut heap, rl_proto, "item", NAT_CSS_RULE_LIST_ITEM, 1)
+}
+
+priv fn install_webapi_anim_fonts_highlights(mut heap: web_js.Heap, global_env: web_js.EnvId, global_obj: web_js.ObjId, sym_tag: web_js.SymId) {
+    let (_, _, doc_tl_proto) = webapi_idl_install_iface(mut heap, global_env, global_obj, sym_tag, "DocumentTimeline", NAT_DOM_ILLEGAL_CTOR, 0, .None, "", false)
+    webapi_define_enum_getter(mut heap, doc_tl_proto, "currentTime", NAT_DOC_TIMELINE_CURTIME_GET)
+    let doc_tl_obj = heap.alloc_object_with_proto(.Some(doc_tl_proto))
+    heap.set_prop(global_obj, "\0doc_timeline", .Object(doc_tl_obj))
+    let _ = web_js.bind_native_global_meta(mut heap, global_env, "matchMedia", NAT_WINDOW_MATCH_MEDIA, 1, false)
+    let ce_proto = webapi_install_iface_with(mut heap, global_env, global_obj, sym_tag, "CustomElementRegistry", NAT_S13_CER_CTOR, 0, .None, "", [("define", NAT_CE_DEFINE, 2), ("get", NAT_CE_GET, 1), ("whenDefined", NAT_CE_WHEN_DEFINED, 1), ("upgrade", NAT_CE_UPGRADE, 1)], [], [])
+    let ce_obj = heap.alloc_object_with_proto(.Some(ce_proto))
+    heap.env_define(global_env, "customElements", .Object(ce_obj)); heap.set_prop(global_obj, "customElements", .Object(ce_obj))
+    heap.set_prop(global_obj, "\0ce_registry", .Object(heap.alloc_object_with_proto(.None))); heap.set_prop(global_obj, "\0ce_promises", .Object(heap.alloc_object_with_proto(.None)))
+    let _ = webapi_idl_install_iface(mut heap, global_env, global_obj, sym_tag, "FontFace", NAT_FONT_FACE_CTOR, 2, .None, "\0font_face_proto", false)
+    let ffs_proto = webapi_alloc_tagged_proto(mut heap, global_obj, sym_tag, "FontFaceSet", "", [("add", NAT_FONTS_ADD, 1), ("load", NAT_FONTS_LOAD, 1)])
+    webapi_define_enum_getter(mut heap, ffs_proto, "ready", NAT_FONTS_READY_GET)
+    let ffs_obj = heap.alloc_object_with_proto(.Some(ffs_proto))
+    heap.set_prop(ffs_obj, "status", .Str(heap.alloc_str("loaded"))); heap.set_prop(ffs_obj, "\0added_fonts", .Object(heap.alloc_object_with_proto(.None)))
+    heap.set_prop(global_obj, "\0loaded_fonts", .Object(heap.alloc_object_with_proto(.None))); heap.set_prop(global_obj, "\0doc_fonts", .Object(ffs_obj))
+    if heap_own_obj(heap, global_obj, "document") is .Some(d_oid) { heap.set_prop(d_oid, "timeline", .Object(doc_tl_obj)); heap.set_prop(d_oid, "fonts", .Object(ffs_obj)) }
+    let _ = webapi_install_iface_with(mut heap, global_env, global_obj, sym_tag, "Highlight", NAT_HIGHLIGHT_CTOR, 0, .None, "\0highlight_proto", [("add", NAT_HIGHLIGHT_ADD, 1), ("delete", NAT_HIGHLIGHT_DELETE, 1), ("has", NAT_HIGHLIGHT_HAS, 1), ("clear", NAT_HIGHLIGHT_CLEAR, 0)], [], [])
+    let hreg_proto = webapi_alloc_tagged_proto(mut heap, global_obj, sym_tag, "HighlightRegistry", "", [
+        ("set", NAT_HIGHLIGHT_REG_SET, 2), ("get", NAT_HIGHLIGHT_REG_GET, 1), ("delete", NAT_HIGHLIGHT_REG_DELETE, 1),
+        ("has", NAT_HIGHLIGHT_REG_HAS, 1), ("clear", NAT_HIGHLIGHT_REG_CLEAR, 0), ("highlightsFromPoint", NAT_HIGHLIGHT_REG_FROM_POINT, 2),
+    ])
+    let hreg_obj = heap.alloc_object_with_proto(.Some(hreg_proto))
+    heap.set_prop(hreg_obj, "\0is_highlight_reg", .Bool(true)); heap.set_prop(hreg_obj, "size", .Number(0.0))
+    if heap.env_get(global_env, "CSS") is .Some(.Object(css_obj)) {
+        heap.set_prop(css_obj, "highlights", .Object(hreg_obj))
+        web_js.bind_builtin_method(mut heap, css_obj, "registerProperty", NAT_CSS_REGISTER_PROPERTY, 1)
+    }
+    let _ = webapi_install_iface_with(mut heap, global_env, global_obj, sym_tag, "Animation", NAT_ANIM_CTOR, 0, .None, "\0wa_anim_proto", [("play", NAT_ANIM_PLAY, 0), ("pause", NAT_ANIM_PAUSE, 0), ("cancel", NAT_ANIM_CANCEL, 0), ("finish", NAT_ANIM_FINISH, 0)], [("playState", NAT_ANIM_PLAYSTATE_GET), ("ready", NAT_ANIM_READY_GET), ("finished", NAT_ANIM_FINISHED_GET)], [("currentTime", NAT_ANIM_CURTIME_GET, NAT_ANIM_CURTIME_SET)])
+    let _ = webapi_idl_install_iface(mut heap, global_env, global_obj, sym_tag, "KeyframeEffect", NAT_KEYFRAME_EFFECT_CTOR, 2, .None, "\0wa_kfe_proto", false)
+    let css_rule_style_proto = webapi_alloc_tagged_proto(mut heap, global_obj, sym_tag, "CSSStyleDeclaration", "\0css_rule_style_proto", [
+        ("getPropertyValue", NAT_CSS_RULE_STYLE_GET_PROP, 1), ("setProperty", NAT_CSS_RULE_STYLE_SET_PROP, 2),
+        ("removeProperty", NAT_CSS_RULE_STYLE_REM_PROP, 1), ("getPropertyPriority", NAT_CSS_RULE_STYLE_GET_PRIO, 1), ("item", NAT_CSS_RULE_STYLE_ITEM, 1),
+    ])
+    webapi_idl_bind_accessor(mut heap, css_rule_style_proto, "cssText", NAT_CSS_RULE_STYLE_CSSTEXT_GET, NAT_CSS_RULE_STYLE_CSSTEXT_SET)
+    let _ = webapi_idl_install_iface(mut heap, global_env, global_obj, sym_tag, "CSSPositionTryDescriptors", NAT_DOM_ILLEGAL_CTOR, 0, .Some(css_rule_style_proto), "\0css_pos_try_desc_proto", true)
+    heap.set_prop(global_obj, "\0css_reg_props", .Object(heap.alloc_object()))
+}
+
+priv fn install_web_api_extensions(mut heap: web_js.Heap, sym_tag: web_js.SymId) {
+    if heap.envs.is_empty() { return }
+    let global_env = web_js.EnvId { raw: 0 }
+    let .Some(.Object(global_obj)) = heap.env_get(global_env, "window") else { return }
+    let sym_iter = web_js.SymId { raw: 0 }
+    let iter_proto_opt: Option<web_js.ObjId> = match lookup_global_ctor_proto(mut heap, global_env, "Iterator") { .Some((_, _, p)) => .Some(p), .None => .None }
+    install_webapi_url_headers_table(mut heap, global_env, global_obj, sym_tag, sym_iter, iter_proto_opt)
+    install_webapi_dom_selection_css_ns(mut heap, global_env, global_obj, sym_tag)
+    install_webapi_formdata_streams_domex(mut heap, global_env, global_obj, sym_tag, sym_iter, iter_proto_opt)
+    install_webapi_cssom_rules(mut heap, global_env, global_obj, sym_tag)
+    install_webapi_anim_fonts_highlights(mut heap, global_env, global_obj, sym_tag)
+    install_s12_dom_extensions(mut heap, sym_tag, sym_iter)
+    install_s13_cssom_anim_extensions(mut heap, global_env, global_obj, sym_tag, sym_iter)
+    install_s13_dom_extensions(mut heap, sym_tag)
+    init_s12_web_apis(mut heap, global_env, global_obj, sym_tag)
+    init_web_crypto_apis(mut heap, global_env, global_obj, sym_tag)
+    if lookup_global_ctor_proto(mut heap, global_env, "Request") is .Some((_, _, req_proto))
+        && lookup_global_ctor_proto(mut heap, global_env, "Response") is .Some((_, _, res_proto))
+    {
+        init_fetch_v2_apis(mut heap, global_env, req_proto, res_proto)
+    }
+}
+
+// --- URL Helpers & Live Setters ---
+
+priv fn url_strip_tabs_newlines(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { let b = s.byte(i); if b != 9u8 && b != 10u8 && b != 13u8 { out.push_byte(b) } }
+    out.to_str() ?? ""
+}
+
+priv fn url_strip_c0_space(s: str) -> str {
+    let start: u64 = 0; let end = s.len()
+    while start < end && s.byte(start) <= 32u8 { start += 1 }
+    while end > start && s.byte(end - 1) <= 32u8 { end -= 1 }
+    let v: view str = s[start..end]; v.to_owned()
+}
+
+priv fn url_percent_encode_controls(s: str) -> str {
+    web_cap.utf8_percent_encode(webidl.to_usv_string(s), .C0Control)
+}
+
+priv fn url_write_parsed_props(mut vm: web_js.Vm, mut web: WebState, url_oid: web_js.ObjId, parsed: web_cap.Url, sync_params: bool) {
+    let _ = web
+    let port_str = match parsed.port { .Some(p) => "$p", .None => "" }
+    let host_str = if port_str.is_empty() { parsed.host.clone() } else { "${parsed.host}:$port_str" }
+    let search_str = match parsed.query { .Some(q) if !q.is_empty() => "?$q", _ => "" }
+    let hash_str = match parsed.fragment { .Some(f) if !f.is_empty() => "#$f", _ => "" }
+    heap_set_strs(mut vm.heap, url_oid, [
+        ("href", parsed.to_string()), ("protocol", "${parsed.scheme}:"), ("username", parsed.username.clone()), ("password", parsed.password.clone()),
+        ("host", host_str), ("hostname", parsed.host.clone()), ("port", port_str), ("pathname", parsed.path.clone()), ("search", search_str), ("hash", hash_str), ("origin", parsed.origin()),
+    ])
+    if sync_params && heap_own_obj(vm.heap, url_oid, "searchParams") is .Some(sp_oid) && vm.heap.obj_url_params(sp_oid) is .Some(upid) {
+        let uidx = upid.raw.to_u64()
+        if uidx < vm.heap.url_params.len() && vm.heap.url_params[uidx].alive {
+            vm.heap.url_params[uidx].pairs = match parsed.query { .Some(q) => parse_query_pairs_raw(q), .None => [] }
+        }
+    }
+}
+
+priv fn url_host_has_forbidden_code_point(h: str, allow_pct: bool) -> bool {
+    let forbidden: Vec<u32> = ['/', '?', '#', '\\', '@', '<', '>', '|', '^']
+    for c: u32 in h.chars() {
+        if c <= 0x20u32 || c == 0x7Fu32 || c == 0xFFFDu32 || (!allow_pct && c == '%') { return true }
+        for bad in forbidden { if c == bad { return true } }
+    }
+    false
+}
+
+priv fn url_parse_scheme_part(s: str) -> Option<str> {
+    let sc = std.text.ascii_lower_str(s)
+    let sp = match try sc.find(":") { .Ok(ci) => { let v: view str = sc[0..ci]; v.to_owned() }, .Err(_) => sc }
+    if sp.is_empty() || sp.byte(0) < 'a' || sp.byte(0) > 'z' { return .None }
+    for i in 1..sp.len() {
+        let b = sp.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.') { return .None }
+    }
+    .Some(sp)
+}
+
+priv fn url_sanitize_host_candidate(raw: str, is_special: bool) -> Option<str> {
+    if raw.is_empty() { return .None }
+    let cand = if is_special { std.text.ascii_lower_str(raw) } else if raw.contains("\0") { return .None } else { url_percent_encode_controls(raw) }
+    if cand.is_empty() || url_host_has_forbidden_code_point(cand, !is_special) { .None } else { .Some(cand) }
+}
+
+priv fn url_parse_port_prefix(s: str, require_full: bool) -> Option<u16> {
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) >= '0' && s.byte(n) <= '9' { n += 1 }
+    if n == 0 || (require_full && n != s.len()) { return .None }
+    let dv: view str = s[0..n]
+    if (try std.num.parse_u64(dv.to_owned())).ok() is .Some(pn) && pn <= 65535 { .Some(pn.to_u16()) } else { .None }
+}
+
+priv fn url_apply_component_set(move cur: web_cap.Url, key: str, raw_s: str, s: str) -> Option<(web_cap.Url, bool)> {
+    let is_special = cur.is_special()
+    match key {
+        "search" => {
+            let enc = url_percent_encode_controls(if s.starts_with("?") { let v: view str = s[1..]; v.to_owned() } else { s })
+            .Some((web_cap.Url { query: if enc.is_empty() { .None } else { .Some(enc) }, ..cur }, true))
+        }
+        "hash" => {
+            let enc = url_percent_encode_controls(if s.starts_with("#") { let v: view str = s[1..]; v.to_owned() } else { s })
+            .Some((web_cap.Url { fragment: if enc.is_empty() { .None } else { .Some(enc) }, ..cur }, false))
+        }
+        "pathname" => {
+            let p = url_percent_encode_controls(s)
+            .Some((web_cap.Url { path: if p.is_empty() { "/" } else if p.starts_with("/") { p } else { "/$p" }, ..cur }, false))
+        }
+        "protocol" => { let .Some(sp) = url_parse_scheme_part(s) else { return .None }; .Some((web_cap.Url { scheme: move sp, ..cur }, false)) }
+        "username" => .Some((web_cap.Url { username: url_percent_encode_controls(raw_s), ..cur }, false))
+        "password" => .Some((web_cap.Url { password: url_percent_encode_controls(raw_s), ..cur }, false))
+        "hostname" => {
+            if s.contains(":") { return .None }
+            let .Some(hc) = url_sanitize_host_candidate(s, is_special) else { return .None }
+            .Some((web_cap.Url { host: move hc, ..cur }, false))
+        }
+        "port" => {
+            if s.is_empty() { return .Some((web_cap.Url { port: .None, ..cur }, false)) }
+            let .Some(pn) = url_parse_port_prefix(s, false) else { return .None }
+            .Some((web_cap.Url { port: .Some(pn), ..cur }, false))
+        }
+        "host" => {
+            if s.is_empty() || s.contains("/") { return .None }
+            let .Ok(ci) = (try s.find(":")) else {
+                let .Some(hc) = url_sanitize_host_candidate(s, is_special) else { return .None }
+                return .Some((web_cap.Url { host: move hc, ..cur }, false))
+            }
+            let host_v: view str = s[0..ci]; let port_v: view str = s[ci + 1..]
+            let .Some(hp) = url_sanitize_host_candidate(host_v.to_owned(), is_special) else { return .None }
+            let pr = port_v.to_owned()
+            if pr.is_empty() { return .Some((web_cap.Url { host: move hp, port: .None, ..cur }, false)) }
+            let .Some(pn) = url_parse_port_prefix(pr, true) else { return .None }
+            .Some((web_cap.Url { host: move hp, port: .Some(pn), ..cur }, false))
+        }
+        _ => .None
+    }
+}
+
+priv fn handle_url_prop_set(mut vm: web_js.Vm, mut web: WebState, url_oid: web_js.ObjId, key: str, val: web_js.Value, mut dom: web_html.Arena) -> Option<bool> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if key == "searchParams" || key == "origin" { return .Some(false) }
+    let is_url_prop = for k in ["href", "protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash"] { if k == key { break true } } else { false }
+    if !is_url_prop { return .None }
+    let raw_s = webapi_idl_to_usv(mut vm, mut web, mut dom, val)?
+    if key == "href" {
+        let .Ok(parsed) = (try web_cap.Url.parse(url_strip_tabs_newlines(url_strip_c0_space(raw_s)))) else { fail webapi_idl_type_error(mut vm, "Invalid URL: `$raw_s`") }
+        url_write_parsed_props(mut vm, mut web, url_oid, parsed, true); return .Some(true)
+    }
+    let .Ok(cur) = (try web_cap.Url.parse(vm.heap.get_prop(url_oid, "href").to_display(vm.heap))) else { return .Some(true) }
+    if url_apply_component_set(move cur, key, raw_s, url_strip_tabs_newlines(raw_s)) is .Some((updated, sync_params)) {
+        url_write_parsed_props(mut vm, mut web, url_oid, updated, sync_params)
+    }
+    .Some(true)
+}
+
+priv fn cmp_utf16_strings(a: str, b: str) -> i32 {
+    let ua = web_js.utf16_units_of_str(a); let ub = web_js.utf16_units_of_str(b)
+    for i in 0..std.num.min(ua.len(), ub.len()) {
+        if ua[i] < ub[i] { return -1 }
+        if ua[i] > ub[i] { return 1 }
+    }
+    if ua.len() < ub.len() { -1 } else if ua.len() > ub.len() { 1 } else { 0 }
+}
+
+priv fn stable_sort_url_params(mut pairs: Vec<web_js.UrlParamPair>) {
+    let i: u64 = 1
+    while i < pairs.len() {
+        let cur_k = pairs[i].key.clone(); let cur_v = pairs[i].value.clone(); let j = i
+        while j > 0 && cmp_utf16_strings(pairs[j - 1].key, cur_k) > 0 {
+            pairs[j].key = pairs[j - 1].key.clone(); pairs[j].value = pairs[j - 1].value.clone(); j -= 1
+        }
+        pairs[j].key = move cur_k; pairs[j].value = move cur_v; i += 1
+    }
+}
+
+priv fn construct_url_search_params_v2(mut vm: web_js.Vm, mut web: WebState, args: Vec<web_js.Value>, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let pairs: Vec<web_js.UrlParamPair> = []
+    if !args.is_empty() && !(args[0] is .Undefined) {
+        match args[0] {
+            .Null => pairs = parse_query_pairs("null")
+            .Object(_) | .Array(_) | .Map(_) | .Set(_) | .Proxy(_) | .Function(_) => {
+                for (k, v) in webapi_idl_extract_pair_init(mut vm, mut web, mut dom, args[0], true, false, "URLSearchParams")? {
+                    pairs.push(web_js.UrlParamPair { key: k.clone(), value: v.clone() })
+                }
+            }
+            _ => pairs = parse_query_pairs(webapi_idl_to_usv(mut vm, mut web, mut dom, args[0])?)
+        }
+    }
+    let upid = vm.heap.alloc_url_params(move pairs, .None)
+    let oid = vm.heap.alloc_object_with_proto(.Some(web.url_params_proto))
+    vm.heap.set_obj_url_params(oid, upid)
+    .Object(oid)
+}
+
+// --- Headers Validation, Guards & Iterators ---
+
+@sealed
+@derive(Eq, Show)
+priv struct HttpHeaderName { priv value: str }
+
+priv fn parse_http_header_name(name: str) -> Option<HttpHeaderName> {
+    if name.is_empty() { return .None }
+    let specials = "!#$%&'*+-.^_`|~"
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let alnum = (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+        if !alnum {
+            let ok = for j in 0..specials.len() { if specials.byte(j) == b { break true } } else { false }
+            if !ok { return .None }
+        }
+    }
+    .Some(HttpHeaderName { value: std.text.ascii_lower_str(name) })
+}
+
+priv fn HttpHeaderName.as_str(h: HttpHeaderName) -> str { h.value.clone() }
+
+@sealed
+@derive(Eq, Show)
+priv struct HttpHeaderValue { priv value: str }
+
+priv fn parse_http_header_value(val: str) -> Option<HttpHeaderValue> {
+    let norm = normalize_http_header_value(val)
+    for c: u32 in norm.chars() { if c == 0 || c == 10 || c == 13 || c > 255 { return .None } }
+    .Some(HttpHeaderValue { value: norm })
+}
+
+priv fn HttpHeaderValue.as_str(h: HttpHeaderValue) -> str { h.value.clone() }
+
+priv fn is_http_ws_byte(b: u8) -> bool { b == 9u8 || b == 10u8 || b == 13u8 || b == 32u8 }
+
+priv fn normalize_http_header_value(val: str) -> str {
+    let start: u64 = 0; let end = val.len()
+    while start < end && is_http_ws_byte(val.byte(start)) { start += 1 }
+    while end > start && is_http_ws_byte(val.byte(end - 1)) { end -= 1 }
+    let v: view str = val[start..end]; v.to_owned()
+}
+
+priv fn is_forbidden_request_header(name_lower: str, val: str) -> bool {
+    if name_lower.starts_with("proxy-") || name_lower.starts_with("sec-") { return true }
+    for bad in ["accept-charset", "accept-encoding", "access-control-request-headers", "access-control-request-method",
+        "connection", "content-length", "cookie", "cookie2", "date", "dnt", "expect", "host", "keep-alive", "origin",
+        "referer", "set-cookie", "te", "trailer", "transfer-encoding", "upgrade", "via", "available-dictionary", "dictionary-id"]
+    {
+        if name_lower == bad { return true }
+    }
+    if name_lower == "x-http-method" || name_lower == "x-http-method-override" || name_lower == "x-method-override" {
+        for part in val.split(",") {
+            let tok = std.text.ascii_upper_str(normalize_http_header_value(part))
+            if tok == "CONNECT" || tok == "TRACE" || tok == "TRACK" { return true }
+        }
+    }
+    false
+}
+
+priv fn is_no_cors_safelisted_request_header(name_lower: str, value: str) -> bool {
+    if name_lower == "accept" || name_lower == "accept-language" || name_lower == "content-language" { return true }
+    if name_lower == "content-type" {
+        let low = std.text.ascii_lower_str(value.trim())
+        let essence = match (try low.find(";")).ok() { .Some(pos) => { let v: view str = low[0..pos]; v.to_owned().trim() }, .None => low }
+        return essence == "application/x-www-form-urlencoded" || essence == "multipart/form-data" || essence == "text/plain"
+    }
+    false
+}
+
+priv fn headers_filter_mode(mut heap: web_js.Heap, hdr_oid: web_js.ObjId, mode: u8) {
+    let .Some(hid) = heap.obj_headers_id(hdr_oid) else { return }
+    let hidx = hid.raw.to_u64()
+    if hidx >= heap.headers_list.len() || !heap.headers_list[hidx].alive { return }
+    let kept: Vec<web_js.HeaderEntry> = []
+    for e in heap.headers_list[hidx].entries {
+        let keep = match mode {
+            0u8 => !is_forbidden_request_header(e.name, e.value)
+            1u8 => e.name != "set-cookie" && e.name != "set-cookie2"
+            _ => is_no_cors_safelisted_request_header(e.name, e.value)
+        }
+        if keep { kept.push(web_js.HeaderEntry { name: e.name.clone(), value: e.value.clone() }) }
+    }
+    heap.headers_list[hidx].entries = move kept
+}
+
+priv fn filter_forbidden_response_headers(mut heap: web_js.Heap, hdr_oid: web_js.ObjId) { headers_filter_mode(mut heap, hdr_oid, 1u8) }
+
+priv fn headers_guard_kind(heap: web_js.Heap, receiver: web_js.Value) -> str {
+    if receiver is .Object(oid) && heap.get_own_prop(oid, "\0guard") is .Some(.Str(gsid)) { heap.get_str(gsid) } else { "none" }
+}
+
+priv fn headers_guard_blocks(mut vm: web_js.Vm, guard_kind: str, norm_name: str, norm_val: str) -> bool fails { web_js.ExecError } {
+    if guard_kind == "immutable" { fail webapi_idl_type_error(mut vm, "Headers are immutable") }
+    (guard_kind == "request" && is_forbidden_request_header(norm_name, norm_val))
+        || (guard_kind == "request-no-cors" && !is_no_cors_safelisted_request_header(norm_name, norm_val))
+        || (guard_kind == "response" && (norm_name == "set-cookie" || norm_name == "set-cookie2"))
+}
+
+priv fn headers_validate_and_check_guard(mut vm: web_js.Vm, name: str, value: str, guard_kind: str) -> Option<(str, str)> fails { web_js.ExecError } {
+    let .Some(hname) = parse_http_header_name(name) else { fail webapi_idl_type_error(mut vm, "Invalid header name: '$name'") }
+    let .Some(hval) = parse_http_header_value(value) else { fail webapi_idl_type_error(mut vm, "Invalid header value") }
+    let norm_name = hname.as_str()
+    let norm_val = hval.as_str()
+    if headers_guard_blocks(mut vm, guard_kind, norm_name, norm_val)? { .None } else { .Some((norm_name, norm_val)) }
+}
+
+priv fn headers_append_validated(mut vm: web_js.Vm, mut web: WebState, hid: web_js.HeadersId, name: str, value: str, guard_kind: str) -> () fails { web_js.ExecError } {
+    let _ = web
+    let .Some((norm_name, norm_val)) = headers_validate_and_check_guard(mut vm, name, value, guard_kind)? else { return }
+    let idx = hid.raw.to_u64()
+    if idx < vm.heap.headers_list.len() && vm.heap.headers_list[idx].alive { vm.heap.headers_list[idx].entries.push(web_js.HeaderEntry { name: move norm_name, value: move norm_val }) }
+}
+
+priv fn headers_set_validated(mut vm: web_js.Vm, hid: web_js.HeadersId, name: str, value: str, guard_kind: str) -> () fails { web_js.ExecError } {
+    let .Some((norm_name, norm_val)) = headers_validate_and_check_guard(mut vm, name, value, guard_kind)? else { return }
+    let idx = hid.raw.to_u64()
+    if idx >= vm.heap.headers_list.len() || !vm.heap.headers_list[idx].alive { return }
+    let next: Vec<web_js.HeaderEntry> = []; let replaced = false
+    for e in vm.heap.headers_list[idx].entries {
+        if e.name == norm_name {
+            if !replaced { next.push(web_js.HeaderEntry { name: norm_name.clone(), value: norm_val.clone() }); replaced = true }
+        } else { next.push(web_js.HeaderEntry { name: e.name.clone(), value: e.value.clone() }) }
+    }
+    if !replaced { next.push(web_js.HeaderEntry { name: move norm_name, value: move norm_val }) }
+    vm.heap.headers_list[idx].entries = move next
+}
+
+priv fn headers_sorted_pairs(heap: web_js.Heap, hid: web_js.HeadersId) -> Vec<(str, str)> {
+    let hidx = hid.raw.to_u64()
+    if hidx >= heap.headers_list.len() || !heap.headers_list[hidx].alive { return [] }
+    let distinct: Vec<str> = []
+    for e in heap.headers_list[hidx].entries { if !distinct.contains(e.name) { distinct.push(e.name.clone()) } }
+    let i: u64 = 1
+    while i < distinct.len() {
+        let cur = distinct[i].clone(); let j = i
+        while j > 0 && distinct[j - 1] > cur { distinct[j] = distinct[j - 1].clone(); j -= 1 }
+        distinct[j] = move cur; i += 1
+    }
+    let out: Vec<(str, str)> = []
+    for nm in distinct {
+        if nm == "set-cookie" { for e in heap.headers_list[hidx].entries { if e.name == "set-cookie" { out.push(("set-cookie", e.value.clone())) } } }
+        else {
+            let vals: Vec<str> = []
+            for e in heap.headers_list[hidx].entries { if e.name == nm { vals.push(e.value.clone()) } }
+            out.push((nm.clone(), std.text.join(vals, ", ")))
+        }
+    }
+    out
+}
+
+priv fn construct_headers_v2(mut vm: web_js.Vm, mut web: WebState, args: Vec<web_js.Value>, mut dom: web_html.Arena, _has_dom: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let hid = vm.heap.alloc_headers([])
+    if !args.is_empty() && !(args[0] is .Undefined) {
+        match args[0] {
+            .Object(oid) if vm.heap.obj_headers_id(oid).is_some() => {
+                if vm.heap.obj_headers_id(oid) is .Some(src_hid) {
+                    let sidx = src_hid.raw.to_u64()
+                    if sidx < vm.heap.headers_list.len() && vm.heap.headers_list[sidx].alive {
+                        for e in vm.heap.headers_list[sidx].entries.clone() { headers_append_validated(mut vm, mut web, hid, e.name, e.value, "none")? }
+                    }
+                }
+            }
+            .Object(_) | .Array(_) | .Map(_) | .Set(_) | .Proxy(_) | .Function(_) => {
+                for (pk, pv) in webapi_idl_extract_pair_init(mut vm, mut web, mut dom, args[0], false, true, "Headers")? {
+                    headers_append_validated(mut vm, mut web, hid, pk, pv, "none")?
+                }
+            }
+            _ => fail webapi_idl_type_error(mut vm, "Headers init must be an object or sequence")
+        }
+    }
+    let oid = vm.heap.alloc_object_with_proto(.Some(web.headers_proto))
+    vm.heap.set_obj_headers_id(oid, hid)
+    .Object(oid)
+}
+
+// --- URLSearchParams & Headers Native Dispatchers ---
+
+priv fn webapi_url_static_parse_args(mut vm: web_js.Vm, mut web: WebState, args: Vec<web_js.Value>, mut dom: web_html.Arena, ctx: str) -> Vec<web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    webapi_idl_require_args(mut vm, args, 1, ctx)?
+    let out: Vec<web_js.Value> = [webapi_idl_str_val(mut vm, dom_to_string_vm(mut vm, mut web, mut dom, args[0])?)]
+    if args.len() >= 2 && !(args[1] is .Undefined) { out.push(webapi_idl_str_val(mut vm, dom_to_string_vm(mut vm, mut web, mut dom, args[1])?)) }
+    out
+}
+
+priv fn webapi_make_pair_iter(mut vm: web_js.Vm, proto_key: str, id_key: str, raw_id: u32, kind: f64) -> web_js.Value {
+    let it = vm.heap.alloc_object_with_proto(heap_own_obj(vm.heap, vm.global_obj, proto_key))
+    vm.heap.set_prop(it, id_key, .Number(raw_id.to_f64())); vm.heap.set_prop(it, "\0iter_idx", .Number(0.0)); vm.heap.set_prop(it, "\0iter_kind", .Number(kind))
+    .Object(it)
+}
+
+priv fn webapi_read_iter_state(mut vm: web_js.Vm, receiver: web_js.Value, id_key: str) -> (web_js.ObjId, u32, u64, u64) fails { web_js.ExecError } {
+    let it_oid = webapi_require_obj(mut vm, receiver, "Illegal invocation")?
+    let .Some(.Number(raw_n)) = vm.heap.get_own_prop(it_oid, id_key) else { fail webapi_idl_type_error(mut vm, "Illegal invocation") }
+    (it_oid, raw_n.to_u32(), heap_own_num(vm.heap, it_oid, "\0iter_idx", 0.0).to_u64(), heap_own_num(vm.heap, it_oid, "\0iter_kind", 2.0).to_u64())
+}
+
+priv fn webapi_pair_iter_result(mut vm: web_js.Vm, kind: u64, k: str, v: str) -> web_js.Value {
+    let val: web_js.Value = if kind == 0 { webapi_idl_str_val(mut vm, k) }
+        else if kind == 1 { webapi_idl_str_val(mut vm, v) }
+        else { .Array(vm.heap.alloc_array_with([webapi_idl_str_val(mut vm, k), webapi_idl_str_val(mut vm, v)])) }
+    web_js.new_iter_result(mut vm.heap, val, false)
+}
+
+priv fn webapi_usp_has_or_delete(mut vm: web_js.Vm, mut web: WebState, upid: web_js.UrlParamsId, args: Vec<web_js.Value>, mut dom: web_html.Arena, is_delete: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    webapi_idl_require_args(mut vm, args, 1, if is_delete { "URLSearchParams.delete" } else { "URLSearchParams.has" })?
+    let k = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    let has_val = args.len() >= 2 && !(args[1] is .Undefined)
+    let v = if has_val { dom_to_string_vm(mut vm, mut web, mut dom, args[1])? } else { "" }
+    let uidx = upid.raw.to_u64()
+    if uidx >= vm.heap.url_params.len() || !vm.heap.url_params[uidx].alive { return if is_delete { .Undefined } else { .Bool(false) } }
+    if !is_delete {
+        for p in vm.heap.url_params[uidx].pairs { if p.key == k && (!has_val || p.value == v) { return .Bool(true) } }
+        return .Bool(false)
+    }
+    let next: Vec<web_js.UrlParamPair> = []
+    for p in vm.heap.url_params[uidx].pairs { if !(p.key == k && (!has_val || p.value == v)) { next.push(web_js.UrlParamPair { key: p.key.clone(), value: p.value.clone() }) } }
+    vm.heap.url_params[uidx].pairs = move next
+    sync_owner_url_query(mut vm, mut web, upid); .Undefined
+}
+
+priv fn call_url_params_native(mut vm: web_js.Vm, mut web: WebState, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    match native_id {
+        NAT_URL_PARSE_STATIC => {
+            let ca = webapi_url_static_parse_args(mut vm, mut web, args, mut dom, "URL.parse")?
+            return .Some(match try construct_url(mut vm, mut web, ca) { .Ok(v) => v, .Err(_) => .Null })
+        }
+        NAT_URL_CAN_PARSE_STATIC => {
+            let ca = webapi_url_static_parse_args(mut vm, mut web, args, mut dom, "URL.canParse")?
+            return .Some(.Bool((try construct_url(mut vm, mut web, ca)).ok().is_some()))
+        }
+        NAT_URL_TO_JSON => return .Some(vm.heap.get_prop(webapi_require_obj(mut vm, receiver, "Illegal invocation on URL.prototype.toJSON")?, "href"))
+        NAT_URL_SEARCH_PARAMS_CTOR_V2 => return .Some(construct_url_search_params_v2(mut vm, mut web, args, mut dom)?)
+        NAT_URL_PARAMS_ITER_NEXT => {
+            let (it_oid, raw_u, idx, kind) = webapi_read_iter_state(mut vm, receiver, "\0usp_id")?
+            let uidx = raw_u.to_u64()
+            if uidx >= vm.heap.url_params.len() || !vm.heap.url_params[uidx].alive || idx >= vm.heap.url_params[uidx].pairs.len() {
+                return .Some(web_js.new_iter_result(mut vm.heap, .Undefined, true))
+            }
+            let pk = vm.heap.url_params[uidx].pairs[idx].key.clone(); let pv = vm.heap.url_params[uidx].pairs[idx].value.clone()
+            vm.heap.set_prop(it_oid, "\0iter_idx", .Number((idx + 1).to_f64()))
+            return .Some(webapi_pair_iter_result(mut vm, kind, pk, pv))
+        }
+        _ => {}
+    }
+    let .Some(upid) = receiver_url_params(vm, web, receiver) else { fail webapi_idl_type_error(mut vm, "Illegal invocation") }
+    let uidx = upid.raw.to_u64()
+    match native_id {
+        NAT_URL_PARAMS_SIZE_GET => .Some(.Number((if uidx < vm.heap.url_params.len() && vm.heap.url_params[uidx].alive { vm.heap.url_params[uidx].pairs.len() } else { 0u64 }).to_f64()))
+        NAT_URL_PARAMS_SORT => {
+            if uidx < vm.heap.url_params.len() && vm.heap.url_params[uidx].alive { stable_sort_url_params(mut vm.heap.url_params[uidx].pairs); sync_owner_url_query(mut vm, mut web, upid) }
+            .Some(.Undefined)
+        }
+        NAT_URL_PARAMS_HAS_V2 | NAT_URL_PARAMS_DELETE_V2 => .Some(webapi_usp_has_or_delete(mut vm, mut web, upid, args, mut dom, native_id == NAT_URL_PARAMS_DELETE_V2)?)
+        NAT_URL_PARAMS_FOR_EACH => .Some(webapi_usp_for_each(mut vm, mut web, receiver, uidx, args, mut dom)?)
+        NAT_URL_PARAMS_ENTRIES | NAT_URL_PARAMS_KEYS | NAT_URL_PARAMS_VALUES => {
+            let kind: f64 = if native_id == NAT_URL_PARAMS_KEYS { 0.0 } else if native_id == NAT_URL_PARAMS_VALUES { 1.0 } else { 2.0 }
+            .Some(webapi_make_pair_iter(mut vm, "\0usp_iter_proto", "\0usp_id", upid.raw, kind))
+        }
+        _ => .None
+    }
+}
+
+priv fn webapi_usp_for_each(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value, uidx: u64, args: Vec<web_js.Value>, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if args.is_empty() || !web_js.is_callable_value(vm, args[0]) { fail webapi_idl_type_error(mut vm, "URLSearchParams.forEach callback must be callable") }
+    let cb = args[0]; let this_arg: web_js.Value = if args.len() >= 2 { args[1] } else { .Undefined }; let i: u64 = 0
+    while uidx < vm.heap.url_params.len() && vm.heap.url_params[uidx].alive && i < vm.heap.url_params[uidx].pairs.len() {
+        let k = webapi_idl_str_val(mut vm, vm.heap.url_params[uidx].pairs[i].key.clone())
+        let v = webapi_idl_str_val(mut vm, vm.heap.url_params[uidx].pairs[i].value.clone())
+        let _ = dom_invoke_value(mut vm, mut web, mut dom, cb, this_arg, [v, k, receiver])?; i += 1
+    }
+    .Undefined
+}
+
+priv fn webapi_headers_for_each(mut vm: web_js.Vm, mut web: WebState, receiver: web_js.Value, hid: web_js.HeadersId, args: Vec<web_js.Value>, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if args.is_empty() || !web_js.is_callable_value(vm, args[0]) { fail webapi_idl_type_error(mut vm, "Headers.forEach callback must be callable") }
+    let cb = args[0]; let this_arg: web_js.Value = if args.len() >= 2 { args[1] } else { .Undefined }; let i: u64 = 0
+    while true {
+        let pairs = headers_sorted_pairs(vm.heap, hid)
+        if i >= pairs.len() { break }
+        let k = webapi_idl_str_val(mut vm, pairs[i].0.clone()); let v = webapi_idl_str_val(mut vm, pairs[i].1.clone())
+        let _ = dom_invoke_value(mut vm, mut web, mut dom, cb, this_arg, [v, k, receiver])?; i += 1
+    }
+    .Undefined
+}
+
+priv fn webapi_headers_require_name(mut vm: web_js.Vm, mut web: WebState, args: Vec<web_js.Value>, mut dom: web_html.Arena, ctx: str) -> str needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    webapi_idl_require_args(mut vm, args, 1, ctx)?
+    let name = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?
+    let .Some(hname) = parse_http_header_name(name) else { fail webapi_idl_type_error(mut vm, "Invalid header name: '$name'") }
+    hname.as_str()
+}
+
+priv fn call_headers_v2_native(mut vm: web_js.Vm, mut web: WebState, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> Option<web_js.Value> needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id == NAT_HEADERS_CTOR_V2 { return .Some(construct_headers_v2(mut vm, mut web, args, mut dom, has_dom)?) }
+    if native_id == NAT_HEADERS_ITER_NEXT {
+        let (it_oid, raw_h, idx, kind) = webapi_read_iter_state(mut vm, receiver, "\0hdr_id")?
+        let pairs = headers_sorted_pairs(vm.heap, web_js.HeadersId { raw: raw_h })
+        if idx >= pairs.len() { return .Some(web_js.new_iter_result(mut vm.heap, .Undefined, true)) }
+        vm.heap.set_prop(it_oid, "\0iter_idx", .Number((idx + 1).to_f64()))
+        return .Some(webapi_pair_iter_result(mut vm, kind, pairs[idx].0.clone(), pairs[idx].1.clone()))
+    }
+    let .Some(hid) = receiver_headers_id(vm, web, receiver) else { fail webapi_idl_type_error(mut vm, "Illegal invocation") }
+    let hidx = hid.raw.to_u64()
+    match native_id {
+        NAT_HEADERS_GET_V2 | NAT_HEADERS_HAS_V2 => {
+            let norm = webapi_headers_require_name(mut vm, mut web, args, mut dom, "Headers")?
+            let val_opt = headers_get_value(vm.heap, hid, norm)
+            .Some(if native_id == NAT_HEADERS_HAS_V2 { .Bool(val_opt.is_some()) } else { match val_opt { .Some(v) => webapi_idl_str_val(mut vm, v), .None => .Null } })
+        }
+        NAT_HEADERS_DELETE_V2 => {
+            let norm = webapi_headers_require_name(mut vm, mut web, args, mut dom, "Headers.delete")?
+            let guard = headers_guard_kind(vm.heap, receiver)
+            if !headers_guard_blocks(mut vm, guard, norm, if guard == "request-no-cors" { "text/plain" } else { "" })? { headers_delete_norm(mut vm, hidx, norm) }
+            .Some(.Undefined)
+        }
+        NAT_HEADERS_SET_V2 | NAT_HEADERS_APPEND_V2 => {
+            webapi_idl_require_args(mut vm, args, 2, "Headers")?
+            let k = dom_to_string_vm(mut vm, mut web, mut dom, args[0])?; let v = dom_to_string_vm(mut vm, mut web, mut dom, args[1])?
+            let guard = headers_guard_kind(vm.heap, receiver)
+            if native_id == NAT_HEADERS_SET_V2 { headers_set_validated(mut vm, hid, k, v, guard)? } else { headers_append_validated(mut vm, mut web, hid, k, v, guard)? }
+            .Some(.Undefined)
+        }
+        NAT_HEADERS_GET_SET_COOKIE => {
+            let out: Vec<web_js.Value> = []
+            if hidx < vm.heap.headers_list.len() && vm.heap.headers_list[hidx].alive {
+                let vals: Vec<str> = []
+                for e in vm.heap.headers_list[hidx].entries { if e.name == "set-cookie" { vals.push(e.value.clone()) } }
+                for v in vals { out.push(webapi_idl_str_val(mut vm, v)) }
+            }
+            .Some(.Array(vm.heap.alloc_array_with(move out)))
+        }
+        NAT_HEADERS_ENTRIES_V2 | NAT_HEADERS_KEYS_V2 | NAT_HEADERS_VALUES_V2 => {
+            let kind: f64 = if native_id == NAT_HEADERS_KEYS_V2 { 0.0 } else if native_id == NAT_HEADERS_VALUES_V2 { 1.0 } else { 2.0 }
+            .Some(webapi_make_pair_iter(mut vm, "\0headers_iter_proto", "\0hdr_id", hid.raw, kind))
+        }
+        NAT_HEADERS_FOR_EACH_V2 => .Some(webapi_headers_for_each(mut vm, mut web, receiver, hid, args, mut dom)?)
+        _ => .None
+    }
+}
+
+// --- HTMLTable* Native Helpers ---
+
+priv fn table_cached_collection(mut vm: web_js.Vm, mut web: WebState, nid: web_html.NodeId, cache_key: str, col_tag: str) -> web_js.Value {
+    let ep = ce_ensure_extra_props(mut vm, mut web, nid)
+    if vm.heap.get_own_prop(ep, cache_key) is .Some(v) { return v }
+    let col = make_html_collection(mut vm, mut web, nid, .TagName, col_tag, "")
+    vm.heap.set_prop(ep, cache_key, col); col
+}
+
+priv fn table_section_insert_ref(dom: web_html.Arena, nid: web_html.NodeId, tag: str) -> Option<web_html.NodeId> {
+    if tag == "caption" { return dom.nodes[nid.index()].first_child }
+    if tag != "thead" { return .None }
+    let last_cc: Option<web_html.NodeId> = .None
+    for cid in dom.children_ids(nid) { if is_html_elem_tag(dom, cid, "caption") || is_html_elem_tag(dom, cid, "colgroup") { last_cc = .Some(cid) } }
+    match last_cc { .Some(lc) => dom.nodes[lc.index()].next_sibling, .None => dom.nodes[nid.index()].first_child }
+}
+
+priv fn table_set_caption_or_section(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, nid: web_html.NodeId, args: Vec<web_js.Value>, tag: str, prop_name: str, is_section: bool) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let v = if args.is_empty() { web_js.Value.Null } else { args[0] }
+    if v is .Null {
+        if table_first_child_with_tag(dom, nid, tag) is .Some(old) { table_remove_child_with_notify(mut vm, mut web, mut dom, nid, old)? }
+        return .Undefined
+    }
+    let expected = if is_section { "HTMLTableSectionElement" } else { "HTMLTableCaptionElement" }
+    let .Some(new_el) = js_value_to_dom_node(vm, web, v) else { fail webapi_idl_type_error(mut vm, "Failed to set '$prop_name': value is not an $expected") }
+    if is_section {
+        if !(is_html_elem_tag(dom, new_el, "thead") || is_html_elem_tag(dom, new_el, "tbody") || is_html_elem_tag(dom, new_el, "tfoot")) {
+            fail webapi_idl_type_error(mut vm, "Failed to set '$prop_name': value is not an $expected")
+        }
+        if !is_html_elem_tag(dom, new_el, tag) { fail web_dom_ex_err(mut vm, mut web, "HierarchyRequestError", "Element is not a $tag element") }
+    } else if !is_html_elem_tag(dom, new_el, "caption") { fail webapi_idl_type_error(mut vm, "Failed to set 'caption': value is not an HTMLTableCaptionElement") }
+    if dom_is_ancestor_or_self(dom, new_el, nid) { fail web_dom_ex_err(mut vm, mut web, "HierarchyRequestError", "Cannot insert an ancestor $tag into table") }
+    if !is_section { web.node_owner_doc.insert(new_el.raw, dom_owner_doc_oid(vm, web, nid)) }
+    if table_first_child_with_tag(dom, nid, tag) is .Some(old) { table_remove_child_with_notify(mut vm, mut web, mut dom, nid, old)? }
+    table_insert_before_with_notify(mut vm, mut web, mut dom, nid, new_el, table_section_insert_ref(dom, nid, tag))
+    if dom_is_shadow_connected(vm, web, dom, nid) { ce_upgrade_subtree(mut vm, mut web, mut dom, new_el, true)? }
+    .Undefined
+}
+
+priv fn table_delete_indexed_child(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, parent_override: Option<web_html.NodeId>, items: Vec<web_html.NodeId>, args: Vec<web_js.Value>, fn_name: str, item_kind: str) -> web_js.Value needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    webapi_idl_require_args(mut vm, args, 1, fn_name)?
+    let idx = web_js.js_to_int32(dom_to_number_vm(mut vm, mut web, mut dom, args[0])?)
+    if idx == -1 && items.is_empty() { return .Undefined }
+    if idx.to_i64() < -1 || idx.to_i64() >= items.len().to_i64() || items.is_empty() { fail web_dom_ex_err(mut vm, mut web, "IndexSizeError", "$item_kind index $idx out of bounds") }
+    let target = if idx == -1 { items[items.len() - 1] } else { items[idx.to_u64()] }
+    let parent_opt: Option<web_html.NodeId> = match parent_override { .Some(p) => .Some(p), .None => dom.nodes[target.index()].parent }
+    if parent_opt is .Some(p) { table_remove_child_with_notify(mut vm, mut web, mut dom, p, target)? }
+    .Undefined
+}
+
+priv fn table_insert_row_in_table(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, nid: web_html.NodeId, args: Vec<web_js.Value>) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let idx = table_parse_opt_index(mut vm, mut web, args, mut dom)?
+    let rows = table_collect_rows(dom, nid); let rlen = rows.len().to_i64()
+    if idx.to_i64() < -1 || idx.to_i64() > rlen { fail web_dom_ex_err(mut vm, mut web, "IndexSizeError", "Row index $idx out of bounds") }
+    let tr = table_create_html_el(mut vm, mut web, mut dom, nid, "tr")
+    if rows.is_empty() {
+        let bodies = table_direct_children_with_tag(dom, nid, "tbody")
+        let target_body = if bodies.is_empty() {
+            let new_tb = table_create_html_el(mut vm, mut web, mut dom, nid, "tbody")
+            table_insert_before_with_notify(mut vm, mut web, mut dom, nid, new_tb, .None); new_tb
+        } else { bodies[bodies.len() - 1] }
+        table_insert_before_with_notify(mut vm, mut web, mut dom, target_body, tr, .None)
+    } else if idx == -1 || idx.to_i64() == rlen {
+        table_insert_before_with_notify(mut vm, mut web, mut dom, dom.nodes[rows[rows.len() - 1].index()].parent ?? nid, tr, .None)
+    } else {
+        let ref_row = rows[idx.to_u64()]
+        table_insert_before_with_notify(mut vm, mut web, mut dom, dom.nodes[ref_row.index()].parent ?? nid, tr, .Some(ref_row))
+    }
+    dom_node_value(tr)
+}
+
+priv fn table_insert_direct_child(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, nid: web_html.NodeId, existing: Vec<web_html.NodeId>, args: Vec<web_js.Value>, tag: str, item_kind: str) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let idx = table_parse_opt_index(mut vm, mut web, args, mut dom)?; let n = existing.len().to_i64()
+    if idx.to_i64() < -1 || idx.to_i64() > n { fail web_dom_ex_err(mut vm, mut web, "IndexSizeError", "$item_kind index $idx out of bounds") }
+    let child = table_create_html_el(mut vm, mut web, mut dom, nid, tag)
+    table_insert_before_with_notify(mut vm, mut web, mut dom, nid, child, if idx == -1 || idx.to_i64() == n { .None } else { .Some(existing[idx.to_u64()]) })
+    dom_node_value(child)
+}
+
+priv fn table_find_index(items: Vec<web_html.NodeId>, nid: web_html.NodeId) -> web_js.Value {
+    for i in 0..items.len() { if items[i] == nid { return .Number(i.to_f64()) } }
+    .Number(-1.0)
+}
+
+priv fn table_row_index_get(dom: web_html.Arena, nid: web_html.NodeId, section_only: bool) -> web_js.Value {
+    let .Some(parent) = dom.nodes[nid.index()].parent else { return .Number(-1.0) }
+    let is_sec = is_html_elem_tag(dom, parent, "thead") || is_html_elem_tag(dom, parent, "tbody") || is_html_elem_tag(dom, parent, "tfoot")
+    if section_only {
+        if !is_html_elem_tag(dom, parent, "table") && !is_sec { return .Number(-1.0) }
+        return table_find_index(table_direct_children_with_tag(dom, parent, "tr"), nid)
+    }
+    let tbl_opt: Option<web_html.NodeId> = if is_html_elem_tag(dom, parent, "table") { .Some(parent) }
+        else if is_sec && dom.nodes[parent.index()].parent is .Some(gp) && is_html_elem_tag(dom, gp, "table") { .Some(gp) } else { .None }
+    match tbl_opt { .Some(tbl) => table_find_index(table_collect_rows(dom, tbl), nid), .None => .Number(-1.0) }
+}
+
+priv fn call_table_core_native(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, native_id: u32, nid: web_html.NodeId, args: Vec<web_js.Value>) -> Option<web_js.Value> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let (tag, prop, is_sec, op): (str, str, bool, u8) = match native_id {
+        NAT_TABLE_CAPTION_GET => ("caption", "caption", false, 0u8)
+        NAT_TABLE_CAPTION_SET => ("caption", "caption", false, 1u8)
+        NAT_TABLE_CREATE_CAPTION => ("caption", "caption", false, 2u8)
+        NAT_TABLE_DELETE_CAPTION => ("caption", "caption", false, 3u8)
+        NAT_TABLE_THEAD_GET => ("thead", "tHead", true, 0u8)
+        NAT_TABLE_THEAD_SET => ("thead", "tHead", true, 1u8)
+        NAT_TABLE_CREATE_THEAD => ("thead", "tHead", true, 2u8)
+        NAT_TABLE_DELETE_THEAD => ("thead", "tHead", true, 3u8)
+        NAT_TABLE_TFOOT_GET => ("tfoot", "tFoot", true, 0u8)
+        NAT_TABLE_TFOOT_SET => ("tfoot", "tFoot", true, 1u8)
+        NAT_TABLE_CREATE_TFOOT => ("tfoot", "tFoot", true, 2u8)
+        NAT_TABLE_DELETE_TFOOT => ("tfoot", "tFoot", true, 3u8)
+        _ => return .None
+    }
+    .Some(match op {
+        0u8 => match table_first_child_with_tag(dom, nid, tag) { .Some(c) => dom_node_value(c), .None => .Null }
+        1u8 => table_set_caption_or_section(mut vm, mut web, mut dom, nid, args, tag, prop, is_sec)?
+        2u8 => {
+            if table_first_child_with_tag(dom, nid, tag) is .Some(e) { dom_node_value(e) } else {
+                let el = table_create_html_el(mut vm, mut web, mut dom, nid, tag)
+                table_insert_before_with_notify(mut vm, mut web, mut dom, nid, el, table_section_insert_ref(dom, nid, tag))
+                dom_node_value(el)
+            }
+        }
+        _ => { if table_first_child_with_tag(dom, nid, tag) is .Some(old) { table_remove_child_with_notify(mut vm, mut web, mut dom, nid, old)? }; .Undefined }
+    })
+}
+
+priv fn call_html_table_native(mut vm: web_js.Vm, mut web: WebState, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> Option<web_js.Value> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if !has_dom { return .Some(.Undefined) }
+    let .Some(nid) = js_value_to_dom_node(vm, web, receiver) else { fail webapi_idl_type_error(mut vm, "Illegal invocation on HTML table element") }
+    if call_table_core_native(mut vm, mut web, mut dom, native_id, nid, args)? is .Some(v) { return .Some(v) }
+    match native_id {
+        NAT_TABLE_TBODIES_GET => .Some(table_cached_collection(mut vm, mut web, nid, "\0cached_table_tbodies", "\0table_tbodies"))
+        NAT_TABLE_ROWS_GET => .Some(table_cached_collection(mut vm, mut web, nid, "\0cached_table_rows", "\0table_rows"))
+        NAT_TABLE_CREATE_TBODY => {
+            let tb = table_create_html_el(mut vm, mut web, mut dom, nid, "tbody")
+            let bodies = table_direct_children_with_tag(dom, nid, "tbody")
+            let ref_opt: Option<web_html.NodeId> = if bodies.is_empty() { .None } else { dom.nodes[bodies[bodies.len() - 1].index()].next_sibling }
+            table_insert_before_with_notify(mut vm, mut web, mut dom, nid, tb, ref_opt); .Some(dom_node_value(tb))
+        }
+        NAT_TABLE_INSERT_ROW => .Some(table_insert_row_in_table(mut vm, mut web, mut dom, nid, args)?)
+        NAT_TABLE_DELETE_ROW => .Some(table_delete_indexed_child(mut vm, mut web, mut dom, .None, table_collect_rows(dom, nid), args, "deleteRow", "Row")?)
+        NAT_TSECTION_ROWS_GET => .Some(table_cached_collection(mut vm, mut web, nid, "\0cached_section_rows", "\0section_rows"))
+        NAT_TSECTION_INSERT_ROW => .Some(table_insert_direct_child(mut vm, mut web, mut dom, nid, table_direct_children_with_tag(dom, nid, "tr"), args, "tr", "Row")?)
+        NAT_TSECTION_DELETE_ROW => .Some(table_delete_indexed_child(mut vm, mut web, mut dom, .Some(nid), table_direct_children_with_tag(dom, nid, "tr"), args, "deleteRow", "Row")?)
+        NAT_TROW_CELLS_GET => .Some(make_html_collection(mut vm, mut web, nid, .TagName, "\0row_cells", ""))
+        NAT_TROW_ROW_INDEX_GET | NAT_TROW_SECTION_ROW_INDEX_GET => .Some(table_row_index_get(dom, nid, native_id == NAT_TROW_SECTION_ROW_INDEX_GET))
+        NAT_TROW_INSERT_CELL => .Some(table_insert_direct_child(mut vm, mut web, mut dom, nid, table_row_collect_cells(dom, nid), args, "td", "Cell")?)
+        NAT_TROW_DELETE_CELL => .Some(table_delete_indexed_child(mut vm, mut web, mut dom, .Some(nid), table_row_collect_cells(dom, nid), args, "deleteCell", "Cell")?)
+        NAT_TCELL_CELL_INDEX_GET => {
+            if dom.nodes[nid.index()].parent is .Some(parent) && is_html_elem_tag(dom, parent, "tr") { .Some(table_find_index(table_row_collect_cells(dom, parent), nid)) }
+            else { .Some(.Number(-1.0)) }
+        }
+        NAT_TCELL_HEADERS_GET => .Some(webapi_idl_str_val(mut vm, dom.get_element_attr(nid, "headers") ?? ""))
+        NAT_TCELL_HEADERS_SET => { let hv = webapi_idl_to_str_arg(mut vm, mut web, mut dom, args, 0)?; dom_attrs_set_simple(mut vm, mut web, mut dom, nid, "headers", hv); .Some(.Undefined) }
+        _ => .None
+    }
+}
+
+priv fn headers_delete_norm(mut vm: web_js.Vm, hidx: u64, norm: str) {
+    if hidx < vm.heap.headers_list.len() && vm.heap.headers_list[hidx].alive {
+        let next: Vec<web_js.HeaderEntry> = []
+        for e in vm.heap.headers_list[hidx].entries { if e.name != norm { next.push(web_js.HeaderEntry { name: e.name.clone(), value: e.value.clone() }) } }
+        vm.heap.headers_list[hidx].entries = move next
+    }
+}
+
+priv fn call_wpt_webapi_ext(mut vm: web_js.Vm, mut web: WebState, fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> Option<web_js.Value> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id >= 2560 && native_id <= 2999 { return call_s6_webapi_native(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)? }
+    if native_id >= 2000 && native_id < 2100 { return call_s12_web_native(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)? }
+    if native_id >= 2300 && native_id < 2400 { return call_fetch_v2_native(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)? }
+    if (native_id >= 2400 && native_id < 2450) || (native_id >= 2550 && native_id < 2560) { return call_web_crypto_native(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)? }
+    if native_id >= 2500 && native_id < 2520 { return call_web_streams_native(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)? }
+    if native_id >= NAT_S12_MIN && native_id <= NAT_S12_MAX { return call_s12_dom_native(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)? }
+    if native_id >= NAT_S13A_MIN && native_id <= NAT_S13A_MAX { return call_s13_cssom_anim_native(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)? }
+    if native_id >= NAT_S13B_MIN && native_id <= NAT_S13B_MAX { return call_s13_dom_native(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)? }
+    .None
+}
+
+priv fn call_wpt_webapi_native(mut vm: web_js.Vm, mut web: WebState, _fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> Option<web_js.Value> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id >= 1500 && native_id < 1520 { return call_url_params_native(mut vm, mut web, native_id, receiver, args, mut dom)? }
+    if native_id >= 1520 && native_id < 1540 { return call_headers_v2_native(mut vm, mut web, native_id, receiver, args, mut dom, has_dom)? }
+    if native_id >= NAT_TABLE_CAPTION_GET && native_id <= NAT_TCELL_HEADERS_SET { return call_html_table_native(mut vm, mut web, native_id, receiver, args, mut dom, has_dom)? }
+    if native_id == NAT_TEXT_DECODER_CTOR_V2 { return .Some(construct_text_decoder_v2(mut vm, mut web, args, mut dom, has_dom)?) }
+    if native_id == NAT_TEXT_DECODER_DECODE_V2 { return .Some(text_decoder_decode_v2(mut vm, mut web, receiver, args, mut dom, has_dom)?) }
+    if native_id == NAT_TEXT_ENCODER_ENCODE_INTO { return .Some(text_encoder_encode_into(mut vm, mut web, receiver, args, mut dom, has_dom)?) }
+    if native_id >= NAT_RANGE_COMPARE_POINT && native_id <= NAT_SEL_DIRECTION_GET { return call_range_selection_native(mut vm, mut web, _fid, native_id, receiver, args, mut dom, has_dom)? }
+    if native_id >= NAT_GET_COMPUTED_STYLE && native_id <= NAT_CSS_STYLE_GET_PRIORITY { return call_css_webapi_native(mut vm, mut web, native_id, receiver, args, mut dom, has_dom)? }
+    if native_id >= NAT_ABORT_SIGNAL_TIMEOUT_STATIC && native_id <= NAT_S6_MAX { return call_s5_webapi_native(mut vm, mut web, _fid, native_id, receiver, args, mut dom, has_dom)? }
+    call_wpt_webapi_ext(mut vm, mut web, _fid, native_id, receiver, args, mut dom, has_dom)?
+}
+
+// --- Sprint 5 & 6 Web APIs ---
+
+priv fn is_abort_signal_obj(vm: web_js.Vm, web: WebState, v: web_js.Value) -> Option<web_js.ObjId> {
+    let .Object(oid) = v else { return .None }
+    let cur = vm.heap.get_proto(oid); let depth: u32 = 0
+    while cur is .Some(p) && depth < 16 {
+        if p.raw == web.abort_signal_proto.raw { return .Some(oid) }
+        cur = vm.heap.get_proto(p); depth += 1
+    }
+    .None
+}
+
+priv fn anchor_parse_url(dom: web_html.Arena, nid: web_html.NodeId) -> Option<web_cap.Url> {
+    let raw = dom.get_element_attr(nid, "href") ?? ""
+    if raw.is_empty() { return .None }
+    if (try web_cap.Url.parse(raw)).ok() is .Some(u) { return .Some(u) }
+    if (try web_cap.Url.parse("http://localhost/")).ok() is .Some(base) { return (try base.resolve(raw)).ok() }
+    .None
+}
+
+priv fn s5_abort_signal_timeout(mut vm: web_js.Vm, mut web: WebState, fid: web_js.FnId, args: Vec<web_js.Value>, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    webapi_idl_require_args(mut vm, args, 1, "AbortSignal.timeout")?
+    let n = dom_to_number_vm(mut vm, mut web, mut dom, args[0])?
+    if !std.f64.is_finite(n) || n < 0.0 || n > 9007199254740991.0 { fail webapi_idl_type_error(mut vm, "AbortSignal.timeout argument out of range") }
+    let delay_ms = std.f64.trunc(n).to_u64()
+    let sig_oid = construct_abort_signal(mut vm, mut web, false, .Undefined)
+    let cb_fid = vm.heap.alloc_native_fn_meta(NAT_ABORT_SIGNAL_TIMEOUT_CB, "", 0, false)
+    let cb_props = vm.heap.ensure_fn_props(cb_fid)
+    vm.heap.set_prop(cb_props, "\0sig", .Object(sig_oid))
+    let tfidx = fid.raw.to_u64()
+    if tfidx < vm.heap.functions.len() && vm.heap.functions[tfidx].props is .Some(tpoid) && vm.heap.get_own_prop(tpoid, "\0owner_iframe") is .Some(ifv) {
+        vm.heap.set_prop(cb_props, "\0owner_iframe", ifv)
+    }
+    let _ = web_queue_timer(mut web, cb_fid, delay_ms, vm.now_ms + delay_ms)
+    .Object(sig_oid)
+}
+
+priv fn s5_abort_signal_any(mut vm: web_js.Vm, mut web: WebState, args: Vec<web_js.Value>, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    webapi_idl_require_args(mut vm, args, 1, "AbortSignal.any")?
+    let sources: Vec<web_js.ObjId> = []; let first_aborted: Option<web_js.Value> = .None
+    for item in dom_iterable_to_values(mut vm, mut web, mut dom, args[0])? {
+        let .Some(soid) = is_abort_signal_obj(vm, web, item) else { fail webapi_idl_type_error(mut vm, "AbortSignal.any argument must be an iterable of AbortSignal objects") }
+        if first_aborted.is_none() && vm.heap.get_prop(soid, "aborted").is_truthy(vm.heap) { first_aborted = .Some(vm.heap.get_prop(soid, "reason")) }
+        let dup = for ex in sources { if ex.raw == soid.raw { break true } } else { false }
+        if !dup { sources.push(soid) }
+    }
+    if first_aborted is .Some(reason) { return .Object(construct_abort_signal(mut vm, mut web, true, reason)) }
+    let dep_oid = construct_abort_signal(mut vm, mut web, false, .Undefined)
+    for src_oid in sources {
+        if vm.heap.get_own_prop(src_oid, "\0dependents") is .Some(.Array(daid)) { let _ = vm.heap.array_push(daid, .Object(dep_oid)) }
+        else { vm.heap.set_prop(src_oid, "\0dependents", .Array(vm.heap.alloc_array_with([.Object(dep_oid)]))) }
+    }
+    .Object(dep_oid)
+}
+
+priv fn s5_construct_static_range(mut vm: web_js.Vm, mut web: WebState, args: Vec<web_js.Value>, mut dom: web_html.Arena) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if args.is_empty() || !(args[0] is .Object(_)) { fail webapi_idl_type_error(mut vm, "StaticRange constructor requires a StaticRangeInit dictionary") }
+    let sc = dom_get_member(mut vm, mut web, mut dom, args[0], "startContainer")?
+    let so_v = dom_get_member(mut vm, mut web, mut dom, args[0], "startOffset")?
+    let ec = dom_get_member(mut vm, mut web, mut dom, args[0], "endContainer")?
+    let eo_v = dom_get_member(mut vm, mut web, mut dom, args[0], "endOffset")?
+    if (sc is .Undefined) || (so_v is .Undefined) || (ec is .Undefined) || (eo_v is .Undefined) {
+        fail webapi_idl_type_error(mut vm, "StaticRangeInit requires startContainer, startOffset, endContainer, and endOffset")
+    }
+    if !range_node_is_valid(vm, web, sc) || !range_node_is_valid(vm, web, ec) { fail webapi_idl_type_error(mut vm, "StaticRange containers must be Node objects") }
+    let sc_t = range_node_type(vm, web, dom, sc); let ec_t = range_node_type(vm, web, dom, ec)
+    if sc_t == .Some(10) || sc_t == .Some(2) || ec_t == .Some(10) || ec_t == .Some(2) {
+        fail web_dom_ex_err(mut vm, mut web, "InvalidNodeTypeError", "StaticRange container cannot be DocumentType or Attr")
+    }
+    let so = web_js.js_to_uint32(dom_to_number_vm(mut vm, mut web, mut dom, so_v)?).to_u64()
+    let eo = web_js.js_to_uint32(dom_to_number_vm(mut vm, mut web, mut dom, eo_v)?).to_u64()
+    let sr = vm.heap.alloc_object_with_proto(heap_own_obj(vm.heap, vm.global_obj, "\0static_range_proto"))
+    vm.heap.set_prop(sr, "startContainer", sc); vm.heap.set_prop(sr, "startOffset", .Number(so.to_f64()))
+    vm.heap.set_prop(sr, "endContainer", ec); vm.heap.set_prop(sr, "endOffset", .Number(eo.to_f64()))
+    vm.heap.set_prop(sr, "collapsed", .Bool(sc.strict_eq(ec, vm.heap) && so == eo))
+    .Object(sr)
+}
+
+priv fn s5_anchor_search_get(dom: web_html.Arena, nid: web_html.NodeId, u: web_cap.Url) -> str {
+    let doc_enc = dom_document_charset(dom)
+    if doc_enc != "gb18030" && doc_enc != "gbk" && doc_enc != "big5" && doc_enc != "iso-2022-jp" { return match u.query { .Some(q) if !q.is_empty() => "?$q", _ => "" } }
+    let raw_href = dom.get_element_attr(nid, "href") ?? ""
+    let .Ok(qpos) = (try raw_href.find("?")) else { return "" }
+    let after_q = { let v: view str = raw_href[(qpos + 1)..raw_href.len()]; v.to_owned() }
+    let (raw_q, _) = history_split_hash(after_q)
+    if raw_q.is_empty() { "" } else { "?${url_encode_query_with_charset(raw_q, doc_enc, u.is_special())}" }
+}
+
+priv fn s5_anchor_url_native(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, has_dom: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if !has_dom { return webapi_idl_str_val(mut vm, "") }
+    let .Some(nid) = js_value_to_dom_node(vm, web, receiver) else { return webapi_idl_str_val(mut vm, "") }
+    match native_id {
+        NAT_ANCHOR_HREF_SET => { dom.set_element_attr(nid, "href", webapi_idl_to_str_arg(mut vm, mut web, mut dom, args, 0)?); return .Undefined }
+        NAT_ANCHOR_HREF_GET => return webapi_idl_str_val(mut vm, match anchor_parse_url(dom, nid) { .Some(u) => u.to_string(), .None => dom.get_element_attr(nid, "href") ?? "" })
+        NAT_ANCHOR_SEARCH_SET => {
+            let val = webapi_idl_to_str_arg(mut vm, mut web, mut dom, args, 0)?
+            if anchor_parse_url(dom, nid) is .Some(u) {
+                let q = if val.starts_with("?") { let v: view str = val[1..]; v.to_owned() } else { val }
+                dom.set_element_attr(nid, "href", (web_cap.Url { query: if q.is_empty() { .None } else { .Some(move q) }, ..u }).to_string())
+            }
+            return .Undefined
+        }
+        _ => {}
+    }
+    let .Some(u) = anchor_parse_url(dom, nid) else { return webapi_idl_str_val(mut vm, "") }
+    let res = match native_id {
+        NAT_ANCHOR_SEARCH_GET => s5_anchor_search_get(dom, nid, u)
+        NAT_ANCHOR_PATHNAME_GET => u.path
+        NAT_ANCHOR_PROTOCOL_GET => "${u.scheme}:"
+        NAT_ANCHOR_HOSTNAME_GET => u.host
+        NAT_ANCHOR_PORT_GET => match u.port { .Some(p) => "$p", .None => "" }
+        NAT_ANCHOR_HOST_GET => match u.port { .Some(p) => "${u.host}:$p", .None => u.host }
+        NAT_ANCHOR_HASH_GET => match u.fragment { .Some(f) if !f.is_empty() => "#$f", _ => "" }
+        _ => u.origin()
+    }
+    webapi_idl_str_val(mut vm, res)
+}
+
+priv fn s5_el_translate_get(vm: web_js.Vm, web: WebState, dom: web_html.Arena, receiver: web_js.Value, has_dom: bool) -> web_js.Value {
+    if !has_dom { return .Bool(true) }
+    let cur = js_value_to_dom_node(vm, web, receiver); let steps: u32 = 0
+    while cur is .Some(cn) && steps < 256 {
+        steps += 1
+        if cn.index() >= dom.nodes.len() { break }
+        if dom.nodes[cn.index()].kind is .Element(_) && dom.get_element_attr(cn, "translate") is .Some(tv) {
+            let lw = std.text.ascii_lower_str(tv)
+            if lw.is_empty() || lw == "yes" { return .Bool(true) }
+            if lw == "no" { return .Bool(false) }
+        }
+        cur = dom.nodes[cn.index()].parent
+    }
+    .Bool(true)
+}
+
+priv fn s5_doc_dir_native(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, is_set: bool, receiver: web_js.Value, args: Vec<web_js.Value>, has_dom: bool) -> web_js.Value needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if !has_dom { return if is_set { .Undefined } else { webapi_idl_str_val(mut vm, "") } }
+    let doc_root = match receiver { .Object(oid) => is_js_document_obj(vm, web, oid) ?? web_html.ROOT_NODE, _ => web_html.ROOT_NODE }
+    let html_el = css.dom_find_first_tag_in(dom, doc_root, "html")
+    if is_set {
+        let val = webapi_idl_to_str_arg(mut vm, mut web, mut dom, args, 0)?
+        if html_el is .Some(hn) { dom_attrs_set_simple(mut vm, mut web, mut dom, hn, "dir", val) }
+        return .Undefined
+    }
+    let val = match html_el { .Some(hn) => { let r = std.text.ascii_lower_str(dom.get_element_attr(hn, "dir") ?? ""); if r == "ltr" || r == "rtl" || r == "auto" { r } else { "" } }, .None => "" }
+    webapi_idl_str_val(mut vm, val)
+}
+
+priv fn call_s5_webapi_native(mut vm: web_js.Vm, mut web: WebState, fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> Option<web_js.Value> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if native_id >= NAT_ANCHOR_HREF_GET && native_id <= NAT_ANCHOR_ORIGIN_GET { return .Some(s5_anchor_url_native(mut vm, mut web, mut dom, native_id, receiver, args, has_dom)?) }
+    if native_id >= NAT_URL_CTOR_V2 && native_id <= NAT_S6_MAX { return call_s6_webapi_native(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)? }
+    match native_id {
+        NAT_CONSOLE_NOOP => .Some(.Undefined)
+        NAT_ABORT_SIGNAL_THROW_IF_ABORTED => {
+            let .Some(soid) = is_abort_signal_obj(vm, web, receiver) else { fail webapi_idl_type_error(mut vm, "Illegal invocation on AbortSignal.prototype.throwIfAborted") }
+            if vm.heap.get_prop(soid, "aborted").is_truthy(vm.heap) { fail web_js.ExecError.JsThrow(vm.heap.get_prop(soid, "reason")) }
+            .Some(.Undefined)
+        }
+        NAT_ABORT_SIGNAL_TIMEOUT_STATIC => .Some(s5_abort_signal_timeout(mut vm, mut web, fid, args, mut dom)?)
+        NAT_ABORT_SIGNAL_TIMEOUT_CB => {
+            let fidx = fid.raw.to_u64()
+            if fidx < vm.heap.functions.len() && vm.heap.functions[fidx].props is .Some(poid) {
+                let inactive = has_dom && vm.heap.get_own_prop(poid, "\0owner_iframe") is .Some(.Number(if_raw))
+                    && !dom_is_document_node(vm, web, dom, dom_get_root_node(vm, web, dom, web_html.NodeId { raw: if_raw.to_u32() }, true))
+                if !inactive && heap_own_obj(vm.heap, poid, "\0sig") is .Some(sig_oid) {
+                    let reason = make_dom_exception(mut vm, mut web, "TimeoutError", "signal timed out")
+                    abort_signal_fire(mut vm, mut web, sig_oid, reason, mut dom, has_dom)?
+                }
+            }
+            .Some(.Undefined)
+        }
+        NAT_ABORT_SIGNAL_ANY_STATIC => .Some(s5_abort_signal_any(mut vm, mut web, args, mut dom)?)
+        NAT_STATIC_RANGE_CTOR => .Some(s5_construct_static_range(mut vm, mut web, args, mut dom)?)
+        NAT_DOC_DIR_GET | NAT_DOC_DIR_SET => .Some(s5_doc_dir_native(mut vm, mut web, mut dom, native_id == NAT_DOC_DIR_SET, receiver, args, has_dom)?)
+        NAT_EL_TRANSLATE_GET => .Some(s5_el_translate_get(vm, web, dom, receiver, has_dom))
+        NAT_EL_TRANSLATE_SET => {
+            if has_dom && js_value_to_dom_node(vm, web, receiver) is .Some(nid) {
+                dom_attrs_set_simple(mut vm, mut web, mut dom, nid, "translate", if !args.is_empty() && args[0].is_truthy(vm.heap) { "yes" } else { "no" })
+            }
+            .Some(.Undefined)
+        }
+        _ => .None
+    }
+}
+
+priv fn alloc_form_data_obj(mut vm: web_js.Vm, mut web: WebState, pairs: Vec<(str, str)>) -> web_js.ObjId {
+    let _ = web
+    let oid = vm.heap.alloc_object_with_proto(heap_own_obj(vm.heap, vm.global_obj, "\0form_data_proto"))
+    let entries_arr = vm.heap.alloc_array()
+    for (k, v) in pairs { let _ = vm.heap.array_push(entries_arr, .Array(vm.heap.alloc_array_with([webapi_idl_str_val(mut vm, k), webapi_idl_str_val(mut vm, v)]))) }
+    vm.heap.set_prop(oid, "\0fd_entries", .Array(entries_arr))
+    oid
+}
+
+priv fn make_fulfilled_promise(mut vm: web_js.Vm, mut web: WebState, v: web_js.Value) -> web_js.Value {
+    let _ = web; let pid = vm.heap.alloc_promise(); web_js.fulfill_promise(mut vm, pid, v); .Promise(pid)
+}
+
+priv fn make_rejected_promise(mut vm: web_js.Vm, mut web: WebState, err: web_js.Value) -> web_js.Value {
+    let _ = web; let pid = vm.heap.alloc_promise(); web_js.reject_promise(mut vm, pid, err); .Promise(pid)
+}
+
+priv fn call_s6_webapi_native(mut vm: web_js.Vm, mut web: WebState, fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, mut dom: web_html.Arena, has_dom: bool) -> Option<web_js.Value> needs { Fetch, web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    if webapi_s6_streams_dispatch(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)? is .Some(v) { return .Some(v) }
+    if webapi_s6_cssom_dispatch(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)? is .Some(v) { return .Some(v) }
+    if webapi_s6_anim_dispatch(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)? is .Some(v) { return .Some(v) }
+    webapi_s6_dom_dispatch(mut vm, mut web, fid, native_id, receiver, args, mut dom, has_dom)?
+}
+
+// --- Shared Parsers, Encoders & Layout/CSS Helpers ---
+
+priv fn parse_html_non_neg_int(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let i: u64 = if t.byte(0) == '+' { 1 } else { 0 }
+    let acc: i64 = 0; let digits: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { break }
+        digits += 1
+        if acc < 10_000_000 { acc = acc * 10 + (b - '0').to_i64() }
+        i += 1
+    }
+    if digits == 0 { .None } else { .Some(acc) }
+}
+
+
+
+
+priv fn s16_compute_highlight_metrics(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, el_nid: web_html.NodeId, el_root: web_html.NodeId, is_sr: bool) -> layout.ElementBoxMetrics {
+    let m = dom_compute_element_metrics_mut(mut vm, mut web, dom, el_nid)
+    if m.offset_width <= 0.0f32 && is_sr && web.shadow_root_hosts.lookup(el_root.raw) is .Some(host_nid) {
+        let hm = dom_compute_element_metrics(vm, web, dom, host_nid)
+        let sib_off: f32 = if dom.nodes[el_nid.index()].parent is .Some(sp) { dom_child_index(dom, sp, el_nid).to_f32() * 45.0f32 } else { 0.0f32 }
+        m.offset_left = hm.offset_left; m.offset_top = hm.offset_top + sib_off; m.offset_width = 200.0f32; m.offset_height = 40.0f32
+    }
+    m
+}
+
+priv fn css_parse_insert_rule_index(mut vm: web_js.Vm, mut web: WebState, mut dom: web_html.Arena, rules_aid: web_js.ArrId, args: Vec<web_js.Value>) -> (u64, u64) needs { web_js.HostBridge, WebHostSlot } fails { web_js.ExecError } {
+    let cur_len = vm.heap.array_len(rules_aid)
+    if args.len() < 2 || args[1] is .Undefined { return (cur_len, 0) }
+    let n = dom_to_number_vm(mut vm, mut web, mut dom, args[1])?
+    if !std.f64.is_finite(n) || n < 0.0 || std.f64.trunc(n).to_u64() > cur_len { fail web_dom_ex_err(mut vm, mut web, "IndexSizeError", "Index out of range") }
+    (cur_len, std.f64.trunc(n).to_u64())
+}

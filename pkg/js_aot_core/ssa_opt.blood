@@ -1,0 +1,474 @@
+namespace js_aot_core
+
+// ============================================================================
+// RegIR (`FnSpec`) -> SSA `T2Fn` Lifter (with Explicit Loop/Merge Phis)
+// ============================================================================
+
+priv fn is_op_liftable_to_t2(op: Op) -> bool {
+    match op {
+        .ConstI32 { .. } | .ConstF64 { .. } | .ConstTagged { .. } | .Move { .. } | .MoveI32 { .. } | .MoveF64 { .. }
+        | .Int32ToF64 { .. } | .GuardInt32 { .. } | .GuardFloat64 { .. } | .GuardShape { .. } | .BoxInt32 { .. }
+        | .UnboxInt32 { .. } | .BoxFloat64 { .. } | .UnboxFloat64 { .. } | .AddI32Ovf { .. } | .SubI32Ovf { .. }
+        | .MulI32Ovf { .. } | .NegI32Ovf { .. } | .AddI32Wrap { .. } | .SubI32Wrap { .. } | .MulI32Wrap { .. }
+        | .AddF64 { .. } | .SubF64 { .. } | .MulF64 { .. } | .DivF64 { .. } | .BitAnd { .. } | .BitOr { .. }
+        | .BitXor { .. } | .Shl { .. } | .Shr { .. } | .Ushr { .. } | .BitNotI32 { .. } | .NotI32 { .. }
+        | .LtI32 { .. } | .LeI32 { .. } | .EqI32 { .. } | .NeI32 { .. } | .LtF64 { .. } | .LeF64 { .. }
+        | .EqF64 { .. } | .NeF64 { .. } | .NotF64 { .. } | .RemI32Ovf { .. } | .RemI32Unchecked { .. }
+        | .RemF64 { .. } | .NegF64 { .. } | .AbsI32Ovf { .. } | .AbsF64 { .. } | .FloorF64 { .. } | .CeilF64 { .. }
+        | .TruncF64 { .. } | .SqrtF64 { .. } | .MinI32 { .. } | .MaxI32 { .. } | .MinF64 { .. } | .MaxF64 { .. }
+        | .Clz32 { .. } | .F64ToI32Wrap { .. } | .FloorF64ToI32 { .. } | .LoadSlot { .. } | .StoreSlot { .. }
+        | .LoadSlotIndexed { .. } | .StoreSlotIndexed { .. } | .LoadTypedF64 { .. } | .StoreTypedF64 { .. }
+        | .AllocObjSlots { .. } | .WriteBackReg { .. } | .CallHostDirect { .. } => true
+        _ => false
+    }
+}
+
+priv fn lane_key(kind: u32, reg: u32) -> u32 { (kind << 16u32) | (reg & 0xFFFFu32) }
+priv fn lane_repr(kind: u32) -> Repr { if kind == 1u32 { .I32 } else if kind == 2u32 { .F64 } else { .Tagged } }
+priv fn li(env: Map<u32, u32>, r: u32, fb: u32) -> u32 { env.get_cloned(lane_key(1u32, r)) ?? fb }
+priv fn lf(env: Map<u32, u32>, r: u32, fb: u32) -> u32 { env.get_cloned(lane_key(2u32, r)) ?? fb }
+priv fn lt(env: Map<u32, u32>, r: u32, fb: u32) -> u32 { env.get_cloned(lane_key(0u32, r)) ?? fb }
+priv fn rm(m: Map<u32, u32>, v: u32) -> u32 { m.get_cloned(v) ?? v }
+priv fn rm_opt(m: Map<u32, u32>, v: Option<u32>) -> Option<u32> { match v { .Some(x) => .Some(rm(m, x)), .None => .None } }
+
+priv fn collect_fn_spec_written_lanes(spec: FnSpec) -> Set<u32> {
+    let w: Set<u32> = Set.new()
+    for b in spec.blocks {
+        for op in b.ops {
+            if op is .CallHostDirect { .. } { continue }
+            match op_write_dst_lane(op) {
+                .I32 { dst } => w.insert(lane_key(1u32, dst))
+                .F64 { dst } => w.insert(lane_key(2u32, dst))
+                .Tagged { dst } => w.insert(lane_key(0u32, dst))
+                .None => {}
+            }
+        }
+    }
+    w
+}
+
+priv fn build_deopt_recipes_from_env(env: Map<u32, u32>, f: T2Fn) -> Vec<ValRecipe> {
+    let recipes: Vec<ValRecipe> = []
+    for lk in env.keys_view() {
+        if env.get_cloned(lk) is .Some(vid) {
+            let repr = if vid.to_u64() < f.values.len() { f.values[vid.to_u64()].repr } else { Repr.Tagged }
+            recipes.push(ValRecipe { bytecode_reg: lk & 0xFFFFu32, val_id: vid, repr })
+        }
+    }
+    recipes
+}
+
+priv fn copy_u32_map_into(src: Map<u32, u32>, mut dst: Map<u32, u32>) {
+    for k in src.keys_view() { if src.get_cloned(k) is .Some(v) { dst.insert(k, v) } }
+}
+
+priv fn phi_single_non_self(pid: u32, inputs: [(u32, u32)]) -> Option<u32> {
+    let first: Option<u32> = .None
+    for (_, iv) in inputs {
+        if iv == pid { continue }
+        if first is .Some(prev) { if prev != iv { return .None } } else { first = .Some(iv) }
+    }
+    first
+}
+
+priv fn lift_order_blocks(spec: FnSpec) -> Option<Vec<Block>> {
+    if spec.blocks.is_empty() { return .None }
+    for b in spec.blocks { for op in b.ops { if !is_op_liftable_to_t2(op) { return .None } } }
+    let n = spec.blocks.len()
+    let ordered: Vec<Block> = []
+    for _ in 0u64..n { ordered.push(Block { id: 0u32, ops: [], term: .Deopt { pc: 0u32 } }) }
+    for b in spec.blocks {
+        if b.id.to_u64() >= n { return .None }
+        ordered[b.id.to_u64()] = b.clone()
+    }
+    .Some(ordered)
+}
+
+priv fn lift_build_reg_cfg(ordered: [Block]) -> (Vec<Vec<u32>>, Vec<u32>) {
+    let n = ordered.len
+    let (preds, succs): (Vec<Vec<u32>>, Vec<Vec<u32>>) = ([], [])
+    for _ in 0u64..n { preds.push([]); succs.push([]) }
+    for b in ordered {
+        let bu = b.id.to_u64()
+        match b.term {
+            .Jump { target } => if target.to_u64() < n { preds[target.to_u64()].push(b.id); succs[bu].push(target) }
+            .Branch { then_bb, else_bb, .. } => {
+                if then_bb.to_u64() < n { preds[then_bb.to_u64()].push(b.id); succs[bu].push(then_bb) }
+                if else_bb != then_bb && else_bb.to_u64() < n { preds[else_bb.to_u64()].push(b.id); succs[bu].push(else_bb) }
+            }
+            .Return { .. } | .Deopt { .. } => {}
+        }
+    }
+    let (_, rpo) = t2_compute_rpo(0u32, n, succs)
+    (preds, rpo)
+}
+
+priv fn lift_deopt(mut f: T2Fn, env: Map<u32, u32>, pc: u32, side_fx: bool) -> u32 {
+    t2_add_deopt(mut f, pc, .Eager, build_deopt_recipes_from_env(env, f), side_fx)
+}
+
+priv fn lift_emit(mut f: T2Fn, bu: u64, mut env: Map<u32, u32>, lane: u32, dst: u32, repr: Repr, op: T2Op, pc: u32) {
+    let v = t2_push(mut f, bu, repr, op, pc, .Some(dst))
+    env.insert(lane_key(lane, dst), v)
+}
+
+priv fn lift_block_term(mut f: T2Fn, term: Term, env: Map<u32, u32>, z_i: u32, z_f: u32, z_t: u32) -> T2Term {
+    match term {
+        .Jump { target } => .Jump { target }
+        .Branch { cond_reg, cond_is_i32, then_bb, else_bb } => {
+            let cond = if cond_is_i32 { li(env, cond_reg, z_i) } else { lt(env, cond_reg, z_t) }
+            .Branch { cond, then_bb, else_bb }
+        }
+        .Return { reg, kind } => match kind {
+            .Int32 => .Return { val: li(env, reg, z_i), repr: .I32 }
+            .Float64 => .Return { val: lf(env, reg, z_f), repr: .F64 }
+            .Tagged => .Return { val: lt(env, reg, z_t), repr: .Tagged }
+        }
+        .Deopt { pc } => .Deopt { deopt_id: lift_deopt(mut f, env, pc, false) }
+    }
+}
+
+priv fn lift_wire_block_phis(mut f: T2Fn, bi: u64, preds_bi: [u32], phis_bi: Map<u32, u32>, out_envs: [Map<u32, u32>], visited_env: [bool], z_i: u32, z_f: u32, z_t: u32) {
+    let kept_phis: Vec<u32> = []
+    for lk in phis_bi.keys_view() {
+        let .Some(pid) = phis_bi.get_cloned(lk) else { continue }
+        let kind = lk >> 16u32
+        let fb = if kind == 1u32 { z_i } else if kind == 2u32 { z_f } else { z_t }
+        let inputs: Vec<(u32, u32)> = []
+        for p in preds_bi { if visited_env[p.to_u64()] { inputs.push((p, out_envs[p.to_u64()].get_cloned(lk) ?? fb)) } }
+        if phi_single_non_self(pid, inputs) is .Some(sv) {
+            f.values[pid.to_u64()].op = .Copy { src: sv }; f.values[pid.to_u64()].dead = true
+        } else {
+            f.values[pid.to_u64()].op = .Phi { inputs }; kept_phis.push(pid)
+        }
+    }
+    f.blocks[bi].phis = kept_phis
+}
+
+/// Lift a RegIR `FnSpec` into an SSA `T2Fn` with explicit `Phi` nodes at all multi-predecessor
+/// blocks (including loop headers) and exact-PC `DeoptInfo` frame states.
+pub fn lift_fn_spec_to_t2fn(spec: FnSpec) -> Option<T2Fn> {
+    let .Some(ordered) = lift_order_blocks(spec) else { return .None }
+    let n = ordered.len()
+    let (preds, rpo) = lift_build_reg_cfg(ordered)
+    let f = T2Fn { name: spec.name.clone(), arg_count: spec.arg_count, orig_reg_count: spec.reg_count, values: [], blocks: [], entry: 0u32, deopt_table: [], osr_sites: [], vec_plans: [], source_hash: spec.source_hash, feedback_hash: spec.ic_profile_hash, entry_guards: spec.ic_guards.clone() }
+    for i in 0u64..n { f.blocks.push(T2Block { id: i.to_u32(), phis: [], ops: [], term: .Deopt { deopt_id: 0u32 }, frame_state_deopt_id: .None }) }
+
+    let entry_env: Map<u32, u32> = Map.new()
+    for r in 0u32..spec.reg_count { entry_env.insert(lane_key(0u32, r), t2_push(mut f, 0u64, .Tagged, .Param { idx: r, reg_hint: r }, 0u32, .Some(r))) }
+    let written = collect_fn_spec_written_lanes(spec)
+    let block_phis: Vec<Map<u32, u32>> = []
+    for bi in 0u64..preds.len() {
+        let pm: Map<u32, u32> = Map.new()
+        if preds[bi].len() >= 2u64 {
+            for lk in written.items_view() {
+                let pid = t2_add_val(mut f, lane_repr(lk >> 16u32), .Phi { inputs: [] }, 0u32, .Some(lk & 0xFFFFu32))
+                f.blocks[bi].phis.push(pid); pm.insert(lk, pid)
+            }
+        }
+        block_phis.push(pm)
+    }
+
+    let z_i = t2_push(mut f, 0u64, .I32, .ConstI32 { val: 0i32 }, 0u32, .None)
+    let z_f = t2_push(mut f, 0u64, .F64, .ConstF64 { bits: 0u64 }, 0u32, .None)
+    let z_t = t2_push(mut f, 0u64, .Tagged, .ConstTagged { bits: VAL_UNDEFINED }, 0u32, .None)
+    let (out_envs, visited_env): (Vec<Map<u32, u32>>, Vec<bool>) = ([], [])
+    for _ in 0u64..n { out_envs.push(Map.new()); visited_env.push(false) }
+
+    for b_id in rpo {
+        let bu = b_id.to_u64()
+        let env: Map<u32, u32> = Map.new()
+        if b_id == 0u32 { copy_u32_map_into(entry_env, mut env) }
+        else {
+            for p in preds[bu] { if visited_env[p.to_u64()] { copy_u32_map_into(out_envs[p.to_u64()], mut env); break } }
+            if preds[bu].len() >= 2u64 { copy_u32_map_into(block_phis[bu], mut env) }
+        }
+        for op in ordered[bu].ops { lift_single_reg_op(mut f, bu, op, mut env, z_i, z_f, z_t) }
+        f.blocks[bu].term = lift_block_term(mut f, ordered[bu].term, env, z_i, z_f, z_t)
+        out_envs[bu] = env; visited_env[bu] = true
+    }
+    for bi in 0u64..n { if preds[bi].len() >= 2u64 { lift_wire_block_phis(mut f, bi, preds[bi], block_phis[bi], out_envs, visited_env, z_i, z_f, z_t) } }
+    t2_cleanup_phis(mut f)
+    .Some(f)
+}
+
+priv fn lift_single_reg_op(mut f: T2Fn, bu: u64, op: Op, mut env: Map<u32, u32>, z_i: u32, z_f: u32, z_t: u32) {
+    match op {
+        .ConstI32 { dst, val } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .ConstI32 { val }, 0u32)
+        .ConstF64 { dst, bits } => lift_emit(mut f, bu, mut env, 2u32, dst, .F64, .ConstF64 { bits }, 0u32)
+        .ConstTagged { dst, bits } => lift_emit(mut f, bu, mut env, 0u32, dst, .Tagged, .ConstTagged { bits }, 0u32)
+        .Move { dst, src } => env.insert(lane_key(0u32, dst), lt(env, src, z_t))
+        .MoveI32 { dst, src } => env.insert(lane_key(1u32, dst), li(env, src, z_i))
+        .MoveF64 { dst, src } => env.insert(lane_key(2u32, dst), lf(env, src, z_f))
+        .Int32ToF64 { dst, src } => lift_emit(mut f, bu, mut env, 2u32, dst, .F64, .Int32ToF64 { src: li(env, src, z_i) }, 0u32)
+        .GuardInt32 { reg, deopt_pc } => { let _ = t2_push(mut f, bu, .Tagged, .Guard { kind: .IsInt32, src: lt(env, reg, z_t), deopt_id: lift_deopt(mut f, env, deopt_pc, false), proof: .Unproved }, deopt_pc, .Some(reg)) }
+        .GuardFloat64 { reg, deopt_pc } => { let _ = t2_push(mut f, bu, .Tagged, .Guard { kind: .IsFloat64, src: lt(env, reg, z_t), deopt_id: lift_deopt(mut f, env, deopt_pc, false), proof: .Unproved }, deopt_pc, .Some(reg)) }
+        .GuardShape { obj_reg, expected_shape, deopt_pc } => { let _ = t2_push(mut f, bu, .Tagged, .Guard { kind: .Shape { expected_shape }, src: lt(env, obj_reg, z_t), deopt_id: lift_deopt(mut f, env, deopt_pc, false), proof: .Unproved }, deopt_pc, .Some(obj_reg)) }
+        .BoxInt32 { dst, src } => lift_emit(mut f, bu, mut env, 0u32, dst, .Tagged, .Box { src: li(env, src, z_i) }, 0u32)
+        .UnboxInt32 { dst, src, deopt_pc } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .Unbox { src: lt(env, src, z_t), to: .I32, deopt_id: lift_deopt(mut f, env, deopt_pc, false) }, deopt_pc)
+        .BoxFloat64 { dst, src } => lift_emit(mut f, bu, mut env, 0u32, dst, .Tagged, .Box { src: lf(env, src, z_f) }, 0u32)
+        .UnboxFloat64 { dst, src, deopt_pc } => lift_emit(mut f, bu, mut env, 2u32, dst, .F64, .Unbox { src: lt(env, src, z_t), to: .F64, deopt_id: lift_deopt(mut f, env, deopt_pc, false) }, deopt_pc)
+        .AddI32Ovf { dst, lhs, rhs, deopt_pc } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .AddI32Ovf { lhs: li(env, lhs, z_i), rhs: li(env, rhs, z_i), deopt_id: lift_deopt(mut f, env, deopt_pc, false) }, deopt_pc)
+        .SubI32Ovf { dst, lhs, rhs, deopt_pc } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .SubI32Ovf { lhs: li(env, lhs, z_i), rhs: li(env, rhs, z_i), deopt_id: lift_deopt(mut f, env, deopt_pc, false) }, deopt_pc)
+        .MulI32Ovf { dst, lhs, rhs, deopt_pc } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .MulI32Ovf { lhs: li(env, lhs, z_i), rhs: li(env, rhs, z_i), deopt_id: lift_deopt(mut f, env, deopt_pc, false) }, deopt_pc)
+        .NegI32Ovf { dst, src, deopt_pc } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .NegI32Ovf { src: li(env, src, z_i), deopt_id: lift_deopt(mut f, env, deopt_pc, false) }, deopt_pc)
+        .AddI32Wrap { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .AddI32Wrap { lhs: li(env, lhs, z_i), rhs: li(env, rhs, z_i) }, 0u32)
+        .SubI32Wrap { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .SubI32Wrap { lhs: li(env, lhs, z_i), rhs: li(env, rhs, z_i) }, 0u32)
+        .MulI32Wrap { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .MulI32Wrap { lhs: li(env, lhs, z_i), rhs: li(env, rhs, z_i) }, 0u32)
+        .AddF64 { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 2u32, dst, .F64, .AddF64 { lhs: lf(env, lhs, z_f), rhs: lf(env, rhs, z_f) }, 0u32)
+        .SubF64 { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 2u32, dst, .F64, .SubF64 { lhs: lf(env, lhs, z_f), rhs: lf(env, rhs, z_f) }, 0u32)
+        .MulF64 { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 2u32, dst, .F64, .MulF64 { lhs: lf(env, lhs, z_f), rhs: lf(env, rhs, z_f) }, 0u32)
+        .DivF64 { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 2u32, dst, .F64, .DivF64 { lhs: lf(env, lhs, z_f), rhs: lf(env, rhs, z_f) }, 0u32)
+        .BitAnd { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .BitAnd { lhs: li(env, lhs, z_i), rhs: li(env, rhs, z_i) }, 0u32)
+        .BitOr { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .BitOr { lhs: li(env, lhs, z_i), rhs: li(env, rhs, z_i) }, 0u32)
+        .BitXor { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .BitXor { lhs: li(env, lhs, z_i), rhs: li(env, rhs, z_i) }, 0u32)
+        .Shl { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .Shl { lhs: li(env, lhs, z_i), rhs: li(env, rhs, z_i) }, 0u32)
+        .Shr { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .Shr { lhs: li(env, lhs, z_i), rhs: li(env, rhs, z_i) }, 0u32)
+        .Ushr { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .Ushr { lhs: li(env, lhs, z_i), rhs: li(env, rhs, z_i) }, 0u32)
+        .BitNotI32 { dst, src } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .BitNot { src: li(env, src, z_i) }, 0u32)
+        .NotI32 { dst, src } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .NotI32 { src: li(env, src, z_i) }, 0u32)
+        .LtI32 { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .LtI32 { lhs: li(env, lhs, z_i), rhs: li(env, rhs, z_i) }, 0u32)
+        .LeI32 { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .LeI32 { lhs: li(env, lhs, z_i), rhs: li(env, rhs, z_i) }, 0u32)
+        .EqI32 { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .EqI32 { lhs: li(env, lhs, z_i), rhs: li(env, rhs, z_i) }, 0u32)
+        .NeI32 { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .NeI32 { lhs: li(env, lhs, z_i), rhs: li(env, rhs, z_i) }, 0u32)
+        .LtF64 { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .LtF64 { lhs: lf(env, lhs, z_f), rhs: lf(env, rhs, z_f) }, 0u32)
+        .LeF64 { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .LeF64 { lhs: lf(env, lhs, z_f), rhs: lf(env, rhs, z_f) }, 0u32)
+        .EqF64 { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .EqF64 { lhs: lf(env, lhs, z_f), rhs: lf(env, rhs, z_f) }, 0u32)
+        .NeF64 { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .NeF64 { lhs: lf(env, lhs, z_f), rhs: lf(env, rhs, z_f) }, 0u32)
+        .NotF64 { dst, src } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .NotF64 { src: lf(env, src, z_f) }, 0u32)
+        .FloorF64ToI32 { dst, src, deopt_pc } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .FloorF64ToI32 { src: lf(env, src, z_f), deopt_id: lift_deopt(mut f, env, deopt_pc, false) }, deopt_pc)
+        .RemI32Ovf { dst, lhs, rhs, deopt_pc } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .RemI32Ovf { lhs: li(env, lhs, z_i), rhs: li(env, rhs, z_i), deopt_id: lift_deopt(mut f, env, deopt_pc, false) }, deopt_pc)
+        .RemI32Unchecked { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .RemI32Unchecked { lhs: li(env, lhs, z_i), rhs: li(env, rhs, z_i) }, 0u32)
+        .RemF64 { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 2u32, dst, .F64, .RemF64 { lhs: lf(env, lhs, z_f), rhs: lf(env, rhs, z_f) }, 0u32)
+        .NegF64 { dst, src } => lift_emit(mut f, bu, mut env, 2u32, dst, .F64, .NegF64 { src: lf(env, src, z_f) }, 0u32)
+        .AbsI32Ovf { dst, src, deopt_pc } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .AbsI32Ovf { src: li(env, src, z_i), deopt_id: lift_deopt(mut f, env, deopt_pc, false) }, deopt_pc)
+        .AbsF64 { dst, src } => lift_emit(mut f, bu, mut env, 2u32, dst, .F64, .AbsF64 { src: lf(env, src, z_f) }, 0u32)
+        .FloorF64 { dst, src } => lift_emit(mut f, bu, mut env, 2u32, dst, .F64, .FloorF64 { src: lf(env, src, z_f) }, 0u32)
+        .CeilF64 { dst, src } => lift_emit(mut f, bu, mut env, 2u32, dst, .F64, .CeilF64 { src: lf(env, src, z_f) }, 0u32)
+        .TruncF64 { dst, src } => lift_emit(mut f, bu, mut env, 2u32, dst, .F64, .TruncF64 { src: lf(env, src, z_f) }, 0u32)
+        .SqrtF64 { dst, src } => lift_emit(mut f, bu, mut env, 2u32, dst, .F64, .SqrtF64 { src: lf(env, src, z_f) }, 0u32)
+        .MinI32 { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .MinI32 { lhs: li(env, lhs, z_i), rhs: li(env, rhs, z_i) }, 0u32)
+        .MaxI32 { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .MaxI32 { lhs: li(env, lhs, z_i), rhs: li(env, rhs, z_i) }, 0u32)
+        .MinF64 { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 2u32, dst, .F64, .MinF64 { lhs: lf(env, lhs, z_f), rhs: lf(env, rhs, z_f) }, 0u32)
+        .MaxF64 { dst, lhs, rhs } => lift_emit(mut f, bu, mut env, 2u32, dst, .F64, .MaxF64 { lhs: lf(env, lhs, z_f), rhs: lf(env, rhs, z_f) }, 0u32)
+        .Clz32 { dst, src } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .Clz32 { src: li(env, src, z_i) }, 0u32)
+        .F64ToI32Wrap { dst, src } => lift_emit(mut f, bu, mut env, 1u32, dst, .I32, .F64ToI32Wrap { src: lf(env, src, z_f) }, 0u32)
+        .LoadSlot { dst, obj_reg, slot_offset, deopt_pc } => lift_emit(mut f, bu, mut env, 0u32, dst, .Tagged, .LoadSlot { obj: lt(env, obj_reg, z_t), shape: 0u64, slot: slot_offset, deopt_id: lift_deopt(mut f, env, deopt_pc, false), shape_checked: false }, deopt_pc)
+        .StoreSlot { obj_reg, slot_offset, src, deopt_pc } => { let _ = t2_push(mut f, bu, .Undef, .StoreSlot { obj: lt(env, obj_reg, z_t), shape: 0u64, slot: slot_offset, val: lt(env, src, z_t), deopt_id: lift_deopt(mut f, env, deopt_pc, true), shape_checked: false }, deopt_pc, .None) }
+        .LoadSlotIndexed { dst, idx_reg, base_offset, deopt_pc } => lift_emit(mut f, bu, mut env, 0u32, dst, .Tagged, .LoadElem { arr: z_t, idx: li(env, idx_reg, z_i), base_offset, deopt_id: lift_deopt(mut f, env, deopt_pc, false), bounds_checked: true }, deopt_pc)
+        .StoreSlotIndexed { idx_reg, base_offset, src, deopt_pc } => { let _ = t2_push(mut f, bu, .Undef, .StoreElem { arr: z_t, idx: li(env, idx_reg, z_i), val: lt(env, src, z_t), base_offset, deopt_id: lift_deopt(mut f, env, deopt_pc, true), bounds_checked: true }, deopt_pc, .None) }
+        .LoadTypedF64 { dst, idx_reg, base_offset, deopt_pc } => lift_emit(mut f, bu, mut env, 2u32, dst, .F64, .LoadTyped { base_offset, idx: li(env, idx_reg, z_i), kind: .F64, len_val: .None, deopt_id: lift_deopt(mut f, env, deopt_pc, false), bounds_checked: true }, deopt_pc)
+        .StoreTypedF64 { idx_reg, base_offset, src, deopt_pc } => { let _ = t2_push(mut f, bu, .Undef, .StoreTyped { base_offset, idx: li(env, idx_reg, z_i), val: lf(env, src, z_f), kind: .F64, len_val: .None, deopt_id: lift_deopt(mut f, env, deopt_pc, true), bounds_checked: true }, deopt_pc, .None) }
+        .AllocObjSlots { dst, shape, n_slots, deopt_pc } => lift_emit(mut f, bu, mut env, 0u32, dst, .Obj { shape }, .AllocObj { shape, n_slots, deopt_id: lift_deopt(mut f, env, deopt_pc, false) }, deopt_pc)
+        .WriteBackReg { reg, kind } => {
+            let vv = match kind { .Int32 => li(env, reg, z_i), .Float64 => lf(env, reg, z_f), .Tagged => lt(env, reg, z_t) }
+            let _ = t2_push(mut f, bu, .Undef, .WriteBack { reg, val: vv, kind }, 0u32, .None)
+        }
+        .CallHostDirect { dst, native_id, member_name, receiver_reg, arg_regs, brand_min, brand_max, inline_slot, deopt_pc } => {
+            let avs: Vec<u32> = []
+            for a in arg_regs { avs.push(lt(env, a, z_t)) }
+            lift_emit(mut f, bu, mut env, 0u32, dst, .Tagged, .CallHostDirect { receiver: lt(env, receiver_reg, z_t), args: avs, native_id, member_name: member_name.clone(), brand_min, brand_max, inline_slot, deopt_id: lift_deopt(mut f, env, deopt_pc, false) }, deopt_pc)
+        }
+        _ => {}
+    }
+}
+
+priv fn t2_simplify_phi(mut f: T2Fn, pid: u32) -> (bool, bool) {
+    let pv = f.values[pid.to_u64()].clone()
+    if pv.dead { return (false, true) }
+    let .Phi { inputs } = pv.op else { return (false, true) }
+    let resolved: Vec<(u32, u32)> = []
+    for (pb, iv) in inputs { resolved.push((pb, t2_resolve_copy(f, iv))) }
+    if phi_single_non_self(pid, resolved) is .Some(sv) {
+        f.values[pid.to_u64()].op = .Copy { src: sv }; f.values[pid.to_u64()].dead = true; return (false, true)
+    }
+    f.values[pid.to_u64()].op = .Phi { inputs: resolved }
+    (true, false)
+}
+
+/// Fixed-point trivial-phi collapse followed by live-value dead-phi pruning and copy propagation.
+pub fn t2_cleanup_phis(mut f: T2Fn) {
+    let changed = true
+    while changed {
+        changed = false
+        for bi in 0u64..f.blocks.len() {
+            let (phis, kept): (Vec<u32>, Vec<u32>) = (f.blocks[bi].phis.clone(), [])
+            for pid in phis {
+                let (keep, did) = t2_simplify_phi(mut f, pid)
+                if keep { kept.push(pid) }
+                if did { changed = true }
+            }
+            f.blocks[bi].phis = kept
+        }
+    }
+    t2_rewrite_collapsed_copies(mut f)
+    let live = compute_live_t2_values(f, false)
+    for bi in 0u64..f.blocks.len() {
+        let kept: Vec<u32> = []
+        for pid in f.blocks[bi].phis {
+            if pid.to_u64() < live.len() && live[pid.to_u64()] && !f.values[pid.to_u64()].dead { kept.push(pid) }
+            else { f.values[pid.to_u64()].dead = true }
+        }
+        f.blocks[bi].phis = kept
+    }
+}
+
+priv fn t2_remap_op(move op: T2Op, m: Map<u32, u32>) -> T2Op {
+    match move op {
+        .Phi { inputs } => { let ni: Vec<(u32, u32)> = []; for (pb, iv) in inputs { ni.push((pb, rm(m, iv))) }; T2Op.Phi { inputs: ni } }
+        .Int32ToF64 { src } => .Int32ToF64 { src: rm(m, src) }
+        .FloorF64ToI32 { src, deopt_id } => .FloorF64ToI32 { src: rm(m, src), deopt_id }
+        .Guard { kind, src, deopt_id, proof } => {
+            let nk = match kind { .TypedF64Range { base_offset, len_val } => GuardKind.TypedF64Range { base_offset, len_val: rm(m, len_val) }, other => other }
+            .Guard { kind: nk, src: rm(m, src), deopt_id, proof }
+        }
+        .Unbox { src, to, deopt_id } => .Unbox { src: rm(m, src), to, deopt_id }
+        .Box { src } => .Box { src: rm(m, src) }
+        .AddI32Ovf { lhs, rhs, deopt_id } => .AddI32Ovf { lhs: rm(m, lhs), rhs: rm(m, rhs), deopt_id }
+        .SubI32Ovf { lhs, rhs, deopt_id } => .SubI32Ovf { lhs: rm(m, lhs), rhs: rm(m, rhs), deopt_id }
+        .MulI32Ovf { lhs, rhs, deopt_id } => .MulI32Ovf { lhs: rm(m, lhs), rhs: rm(m, rhs), deopt_id }
+        .NegI32Ovf { src, deopt_id } => .NegI32Ovf { src: rm(m, src), deopt_id }
+        .AddI32Wrap { lhs, rhs } => .AddI32Wrap { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .SubI32Wrap { lhs, rhs } => .SubI32Wrap { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .MulI32Wrap { lhs, rhs } => .MulI32Wrap { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .AddF64 { lhs, rhs } => .AddF64 { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .SubF64 { lhs, rhs } => .SubF64 { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .MulF64 { lhs, rhs } => .MulF64 { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .DivF64 { lhs, rhs } => .DivF64 { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .BitAnd { lhs, rhs } => .BitAnd { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .BitOr { lhs, rhs } => .BitOr { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .BitXor { lhs, rhs } => .BitXor { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .Shl { lhs, rhs } => .Shl { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .Shr { lhs, rhs } => .Shr { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .Ushr { lhs, rhs } => .Ushr { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .BitNot { src } => .BitNot { src: rm(m, src) }
+        .LtI32 { lhs, rhs } => .LtI32 { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .LeI32 { lhs, rhs } => .LeI32 { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .EqI32 { lhs, rhs } => .EqI32 { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .NeI32 { lhs, rhs } => .NeI32 { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .LtF64 { lhs, rhs } => .LtF64 { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .LeF64 { lhs, rhs } => .LeF64 { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .EqF64 { lhs, rhs } => .EqF64 { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .NeF64 { lhs, rhs } => .NeF64 { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .NotI32 { src } => .NotI32 { src: rm(m, src) }
+        .NotF64 { src } => .NotF64 { src: rm(m, src) }
+        .RemI32Ovf { lhs, rhs, deopt_id } => .RemI32Ovf { lhs: rm(m, lhs), rhs: rm(m, rhs), deopt_id }
+        .RemI32Unchecked { lhs, rhs } => .RemI32Unchecked { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .RemF64 { lhs, rhs } => .RemF64 { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .NegF64 { src } => .NegF64 { src: rm(m, src) }
+        .AbsI32Ovf { src, deopt_id } => .AbsI32Ovf { src: rm(m, src), deopt_id }
+        .AbsF64 { src } => .AbsF64 { src: rm(m, src) }
+        .FloorF64 { src } => .FloorF64 { src: rm(m, src) }
+        .CeilF64 { src } => .CeilF64 { src: rm(m, src) }
+        .TruncF64 { src } => .TruncF64 { src: rm(m, src) }
+        .SqrtF64 { src } => .SqrtF64 { src: rm(m, src) }
+        .MinI32 { lhs, rhs } => .MinI32 { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .MaxI32 { lhs, rhs } => .MaxI32 { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .MinF64 { lhs, rhs } => .MinF64 { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .MaxF64 { lhs, rhs } => .MaxF64 { lhs: rm(m, lhs), rhs: rm(m, rhs) }
+        .Clz32 { src } => .Clz32 { src: rm(m, src) }
+        .F64ToI32Wrap { src } => .F64ToI32Wrap { src: rm(m, src) }
+        .MaterializeObj { alloc_val, shape, n_slots, fields, deopt_id } => {
+            let nf: Vec<(u32, u32)> = []; for (sl, fv) in fields { nf.push((sl, rm(m, fv))) }
+            .MaterializeObj { alloc_val: rm(m, alloc_val), shape, n_slots, fields: nf, deopt_id }
+        }
+        .LoadSlot { obj, shape, slot, deopt_id, shape_checked } => .LoadSlot { obj: rm(m, obj), shape, slot, deopt_id, shape_checked }
+        .StoreSlot { obj, shape, slot, val, deopt_id, shape_checked } => .StoreSlot { obj: rm(m, obj), shape, slot, val: rm(m, val), deopt_id, shape_checked }
+        .LoadElem { arr, idx, base_offset, deopt_id, bounds_checked } => .LoadElem { arr: rm(m, arr), idx: rm(m, idx), base_offset, deopt_id, bounds_checked }
+        .StoreElem { arr, idx, val, base_offset, deopt_id, bounds_checked } => .StoreElem { arr: rm(m, arr), idx: rm(m, idx), val: rm(m, val), base_offset, deopt_id, bounds_checked }
+        .LoadTyped { base_offset, idx, kind, len_val, deopt_id, bounds_checked } => .LoadTyped { base_offset, idx: rm(m, idx), kind, len_val: rm_opt(m, len_val), deopt_id, bounds_checked }
+        .StoreTyped { base_offset, idx, val, kind, len_val, deopt_id, bounds_checked } => .StoreTyped { base_offset, idx: rm(m, idx), val: rm(m, val), kind, len_val: rm_opt(m, len_val), deopt_id, bounds_checked }
+        .WriteBack { reg, val, kind } => .WriteBack { reg, val: rm(m, val), kind }
+        .SlpF64x4 { op_kind, dst_base, lhs_base, rhs_base, idx, deopt_id } => .SlpF64x4 { op_kind, dst_base, lhs_base, rhs_base, idx: rm(m, idx), deopt_id }
+        other => other
+    }
+}
+
+priv fn t2_remap_uses_in_blocks(mut f: T2Fn, skip_block: Option<u32>, remap: Map<u32, u32>) {
+    if remap.is_empty() { return }
+    for bi in 0u64..f.blocks.len() {
+        if skip_block == .Some(f.blocks[bi].id) { continue }
+        for pid in f.blocks[bi].phis { let cur = f.values[pid.to_u64()].op.clone(); f.values[pid.to_u64()].op = t2_remap_op(move cur, remap) }
+        for oid in f.blocks[bi].ops { let cur = f.values[oid.to_u64()].op.clone(); f.values[oid.to_u64()].op = t2_remap_op(move cur, remap) }
+        f.blocks[bi].term = match f.blocks[bi].term {
+            .Branch { cond, then_bb, else_bb } => .Branch { cond: rm(remap, cond), then_bb, else_bb }
+            .Return { val, repr } => .Return { val: rm(remap, val), repr }
+            other => other
+        }
+    }
+}
+
+/// Propagate `T2Op.Copy` chains into all operands, terminators, and deopt recipes.
+pub fn t2_rewrite_collapsed_copies(mut f: T2Fn) {
+    let remap: Map<u32, u32> = Map.new()
+    for i in 0u64..f.values.len() {
+        let id = i.to_u32(); let root = t2_resolve_copy(f, id)
+        if root != id { remap.insert(id, root) }
+    }
+    t2_remap_uses_in_blocks(mut f, .None, remap)
+}
+
+priv fn t2_val_is_f64(f: T2Fn, vid: u32) -> bool { vid.to_u64() < f.values.len() && f.values[vid.to_u64()].repr == .F64 }
+
+priv fn t2_ensure_f64_val(mut f: T2Fn, vid: u32, pc: u32, mut new_ops: Vec<u32>) -> u32 {
+    if t2_val_is_f64(f, vid) { return vid }
+    let c = t2_add_val(mut f, .F64, .Int32ToF64 { src: vid }, pc, .None); new_ops.push(c); c
+}
+
+priv fn t2_reconcile_op_f64(mut f: T2Fn, oid: u32, mut new_ops: Vec<u32>) -> bool {
+    let v = f.values[oid.to_u64()].clone()
+    if v.dead { new_ops.push(oid); return false }
+    match v.op {
+        .Int32ToF64 { src } => {
+            let rsrc = t2_resolve_copy(f, src)
+            if t2_val_is_f64(f, rsrc) { f.values[oid.to_u64()].op = .Copy { src: rsrc }; f.values[oid.to_u64()].dead = true; return true }
+            new_ops.push(oid); false
+        }
+        .AddI32Ovf { lhs, rhs, .. } | .SubI32Ovf { lhs, rhs, .. } | .MulI32Ovf { lhs, rhs, .. } => {
+            let (rl, rr) = (t2_resolve_copy(f, lhs), t2_resolve_copy(f, rhs))
+            if !t2_val_is_f64(f, rl) && !t2_val_is_f64(f, rr) { new_ops.push(oid); return false }
+            let fl = t2_ensure_f64_val(mut f, rl, v.pc, mut new_ops)
+            let fr = t2_ensure_f64_val(mut f, rr, v.pc, mut new_ops)
+            f.values[oid.to_u64()].repr = .F64
+            f.values[oid.to_u64()].op = match v.op { .AddI32Ovf { .. } => .AddF64 { lhs: fl, rhs: fr }, .SubI32Ovf { .. } => .SubF64 { lhs: fl, rhs: fr }, _ => .MulF64 { lhs: fl, rhs: fr } }
+            new_ops.push(oid); true
+        }
+        _ => { new_ops.push(oid); false }
+    }
+}
+
+priv fn t2_reconcile_promoted_f64(mut f: T2Fn) {
+    let (changed, rounds) = (true, 0u32)
+    while changed && rounds < 16u32 {
+        changed = false; rounds += 1u32
+        for bi in 0u64..f.blocks.len() {
+            let (new_ops, orig_ops): (Vec<u32>, Vec<u32>) = ([], f.blocks[bi].ops.clone())
+            for oid in orig_ops { if t2_reconcile_op_f64(mut f, oid, mut new_ops) { changed = true } }
+            f.blocks[bi].ops = new_ops
+        }
+    }
+}
+
+priv fn t2_try_fold_unbox_val(mut f: T2Fn, vi: u64, src: u32, to: Repr) -> bool {
+    let (n, rsrc) = (f.values.len(), t2_resolve_copy(f, src))
+    if rsrc.to_u64() >= n { return false }
+    let rval = f.values[rsrc.to_u64()]
+    let (cand, crepr, boxed) = if rval.op is .Box { src: inner_raw } {
+        let inner = t2_resolve_copy(f, inner_raw)
+        if inner.to_u64() >= n { return false }
+        (inner, f.values[inner.to_u64()].repr, true)
+    } else { (rsrc, rval.repr, false) }
+    if to == .I32 && (crepr == .I32 || crepr == .Bool) { f.values[vi].op = .Copy { src: cand }; f.values[vi].repr = .I32; return true }
+    if to == .F64 && crepr == .F64 { f.values[vi].op = .Copy { src: cand }; f.values[vi].repr = .F64; return true }
+    if boxed && to == .F64 && (crepr == .I32 || crepr == .Bool) { f.values[vi].op = .Int32ToF64 { src: cand }; f.values[vi].repr = .F64; return true }
+    false
+}
+
+/// Fold redundant `Unbox(Box(x))` and identity `Unbox(x)` patterns exposed after PEA scalar replacement.
+pub fn t2_fold_unbox_box(mut f: T2Fn) -> u32 {
+    let folded = 0u32
+    for vi in 0u64..f.values.len() {
+        if !f.values[vi].dead && f.values[vi].op is .Unbox { src, to, .. } && t2_try_fold_unbox_val(mut f, vi, src, to) { folded += 1u32 }
+    }
+    folded
+}

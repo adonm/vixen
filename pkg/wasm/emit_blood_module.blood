@@ -1,0 +1,473 @@
+namespace wasm
+
+@derive(Copy)
+priv struct CtorFlags {
+    priv new_can_trap: bool, priv start_is_imported: bool,
+    priv start_local_idx: u32, priv start_needs_host: bool,
+}
+
+priv fn wrap_wasm_val_expr(ty: ValType, expr: str) -> str {
+    match ty {
+        .I32 => ".I32($expr)", .I64 => ".I64($expr)", .F32 => ".F32($expr)",
+        .F64 => ".F64($expr)", .V128 => ".V128($expr)",
+        .FuncRef => ".FuncRef(if $expr == 0xFFFF_FFFF_FFFF_FFFFu64 { .None } else { .Some($expr.to_u32()) })",
+        .ExternRef => ".ExternRef(if $expr == 0xFFFF_FFFF_FFFF_FFFFu64 { .None } else { .Some($expr.to_u32()) })",
+    }
+}
+
+priv fn format_wrapped_results(results: [ValType]) -> str {
+    if results.is_empty() { return "" }
+    if results.len() == 1 { return wrap_wasm_val_expr(results[0], "r") }
+    let items = std.bytes.Bytes.with_capacity(64)
+    for ri in 0..results.len() {
+        if ri > 0 { items.push_str(", ") }
+        items.push_str(wrap_wasm_val_expr(results[ri], "r.$ri"))
+    }
+    items.into_str_lossy()
+}
+
+priv fn collect_indirect_types(instrs: [RawInstr], mut used_indirect_types: Map<u32, bool>) {
+    for ins in instrs {
+        match ins {
+            .CallIndirect { type_idx, .. } | .ReturnCallIndirect { type_idx, .. } => used_indirect_types.insert(type_idx, true),
+            _ => (),
+        }
+    }
+}
+
+priv fn emit_local_func_signature(
+    mut funcs_buf: std.bytes.Bytes, i: u64, ft: FuncType, meta: FuncMeta,
+    fn_can_trap: bool, body_str: str, config: EmitConfig,
+) {
+    if meta.needs_wrap { funcs_buf.push_str("@overflow(wrap)\n") }
+    funcs_buf.push_str("priv fn wasm_fn_$i(")
+    let first = true
+    if meta.uses_inst {
+        let p = if text_uses_ident(body_str, "inst") { "mut inst" } else { "_inst" }
+        funcs_buf.push_str("$p: ${config.instance_name}"); first = false
+    }
+    if meta.uses_depth { if !first { funcs_buf.push_str(", ") }; funcs_buf.push_str("depth: u32"); first = false }
+    if meta.uses_host {
+        if !first { funcs_buf.push_str(", ") }
+        funcs_buf.push_str("host: fn(u32, [WasmVal]) -> Result<Vec<WasmVal>, WasmTrap>"); first = false
+    }
+    for pi in 0..ft.params.len() {
+        if !first { funcs_buf.push_str(", ") }
+        let pname = if text_uses_ident(body_str, "l$pi") { "p$pi" } else { "_p$pi" }
+        funcs_buf.push_str("$pname: ${valtype_blood_name(ft.params[pi], .Generic)}"); first = false
+    }
+    let fails_clause = if fn_can_trap { " fails { WasmTrap }" } else { "" }
+    funcs_buf.push_str(")${format_ret_type(ft.results)}$fails_clause {\n")
+}
+
+priv fn emit_local_func_decls(mut funcs_buf: std.bytes.Bytes, fctx: FuncLowerCtx, param_count: u64, body_str: str) {
+    for li in 0..fctx.local_types.len() {
+        let lname = "l$li"
+        if !text_uses_ident(body_str, lname) { continue }
+        let lty = fctx.local_types[li]; let lfl = fctx.local_flavors[li]
+        let rhs = if li < param_count { "p$li" } else { valtype_zero_lit(lty, lfl) }
+        funcs_buf.push_str("    let $lname: ${valtype_blood_name(lty, lfl)} = $rhs\n")
+    }
+    for sd in fctx.slot_decls {
+        if !text_uses_ident(body_str, sd.0) { continue }
+        funcs_buf.push_str("    let ${sd.0}: ${valtype_blood_name(sd.1, sd.2)} = ${valtype_zero_lit(sd.1, sd.2)}\n")
+    }
+}
+
+priv fn emit_local_wasm_func(
+    mut funcs_buf: std.bytes.Bytes, m: Module, i: u64, mut metas: Vec<FuncMeta>,
+    all_ftypes: [u32], all_globals: [GlobalType], imported_funcs: u32, config: EmitConfig,
+) -> (bool, u32) fails { Error } {
+    let fctx = lower_func_body(m, i, metas, all_ftypes, all_globals, imported_funcs)?
+    let simd_ops = fctx.simd_op_count
+    simplify_cfg_jumps(mut fctx.blocks)
+    let body_buf = std.bytes.Bytes.with_capacity(1024)
+    let trial = std.bytes.Bytes.with_capacity(1024)
+    let is_structured = try_emit_structured_region(fctx.blocks, mut trial, 0, .None, .None, .None, 1, 256)
+    if is_structured { body_buf.push_str(trial.into_str_lossy()) } else { emit_state_machine_body(fctx.blocks, mut body_buf, 1) }
+    let body_str = body_buf.into_str_lossy()
+    let ft = m.types[m.funcs[i].to_u64()]; let meta = metas[i]
+    let fn_can_trap = meta.can_trap || !is_structured || body_str.contains("fail .") || body_str.contains("?")
+    metas[i].can_trap = fn_can_trap
+    emit_local_func_signature(mut funcs_buf, i, ft, meta, fn_can_trap, body_str, config)
+    if meta.uses_depth { funcs_buf.push_str("    if depth >= 1024u32 { fail .CallStackExhausted }\n") }
+    emit_local_func_decls(mut funcs_buf, fctx, ft.params.len(), body_str)
+    funcs_buf.push_str(body_str); funcs_buf.push_str("}\n\n")
+    (is_structured, simd_ops)
+}
+
+priv fn emit_import_trampoline(mut funcs_buf: std.bytes.Bytes, fi: u64, ft: FuncType) {
+    funcs_buf.push_str("priv fn wasm_import_$fi(host: fn(u32, [WasmVal]) -> Result<Vec<WasmVal>, WasmTrap>")
+    for pi in 0u64..ft.params.len() { funcs_buf.push_str(", p$pi: ${valtype_blood_name(ft.params[pi], .Generic)}") }
+    funcs_buf.push_str(")${format_ret_type(ft.results)} fails { WasmTrap } {\n    let hargs: [WasmVal; ${ft.params.len()}] = [")
+    for pi in 0u64..ft.params.len() {
+        if pi > 0u64 { funcs_buf.push_str(", ") }
+        funcs_buf.push_str(wrap_wasm_val_expr(ft.params[pi], "p$pi"))
+    }
+    funcs_buf.push_str("]\n    let hres = host(${fi}u32, hargs)?\n    if hres.len() != ${ft.results.len()}u64 { fail .HostError }\n")
+    for ri in 0u64..ft.results.len() {
+        let bt = valtype_blood_name(ft.results[ri], .Generic)
+        let (pat, ve) = match ft.results[ri] {
+            .I32 => (".I32(v)", "v"), .I64 => (".I64(v)", "v"), .F32 => (".F32(v)", "v"),
+            .F64 => (".F64(v)", "v"), .V128 => (".V128(v)", "v"),
+            .FuncRef => (".FuncRef(opt)", "match opt { .Some(id) => id.to_u64(), .None => 0xFFFF_FFFF_FFFF_FFFFu64 }"),
+            .ExternRef => (".ExternRef(opt)", "match opt { .Some(id) => id.to_u64(), .None => 0xFFFF_FFFF_FFFF_FFFFu64 }"),
+        }
+        funcs_buf.push_str("    let r$ri: $bt = match hres[$ri] { $pat => $ve, _ => fail .HostError }\n")
+    }
+    if ft.results.is_empty() { funcs_buf.push_str("    return\n") }
+    else if ft.results.len() == 1u64 { funcs_buf.push_str("    return r0\n") }
+    else {
+        funcs_buf.push_str("    return (")
+        for ri in 0u64..ft.results.len() { if ri > 0u64 { funcs_buf.push_str(", ") }; funcs_buf.push_str("r$ri") }
+        funcs_buf.push_str(")\n")
+    }
+    funcs_buf.push_str("}\n\n")
+}
+
+priv fn format_indirect_local_args(cmeta: FuncMeta, param_count: u64) -> str {
+    let cargs = std.bytes.Bytes.with_capacity(64); let first = true
+    if cmeta.uses_inst { cargs.push_str("mut inst"); first = false }
+    if cmeta.uses_depth { if !first { cargs.push_str(", ") }; cargs.push_str("depth + 1u32"); first = false }
+    if cmeta.uses_host { if !first { cargs.push_str(", ") }; cargs.push_str("host"); first = false }
+    for pi in 0..param_count { if !first { cargs.push_str(", ") }; cargs.push_str("p$pi"); first = false }
+    cargs.into_str_lossy()
+}
+
+priv fn emit_indirect_dispatcher(
+    mut funcs_buf: std.bytes.Bytes, m: Module, tidx: u32,
+    imported_funcs: u32, imported_types: [u32], metas: [FuncMeta], inst_name: str,
+) {
+    let ft = m.types[tidx.to_u64()]
+    let any_imp = false
+    for ift in imported_types { if ift == tidx || m.types[ift.to_u64()] == ft { any_imp = true } }
+    let host_p = if any_imp { "host" } else { "_host" }
+    funcs_buf.push_str("priv fn wasm_call_indirect_t$tidx(mut inst: $inst_name, depth: u32")
+    if imported_funcs > 0u32 { funcs_buf.push_str(", $host_p: fn(u32, [WasmVal]) -> Result<Vec<WasmVal>, WasmTrap>") }
+    funcs_buf.push_str(", tbl_idx: u64, elem_idx: i32")
+    for pi in 0..ft.params.len() { funcs_buf.push_str(", p$pi: ${valtype_blood_name(ft.params[pi], .Generic)}") }
+    funcs_buf.push_str(")${format_ret_type(ft.results)} fails { WasmTrap } {\n")
+    funcs_buf.push_str("    if depth >= 1024u32 { fail .CallStackExhausted }\n    let idx = elem_idx.cast_unsigned().to_u64()\n")
+    funcs_buf.push_str("    if tbl_idx >= inst.tables.len() || idx >= inst.tables[tbl_idx].len() { fail .UndefinedElement }\n")
+    funcs_buf.push_str("    let raw = inst.tables[tbl_idx][idx]\n    if raw == 0xFFFF_FFFF_FFFF_FFFFu64 { fail .UninitializedElement }\n    match raw {\n")
+    for ifi in 0u64..imported_types.len() {
+        let ift = imported_types[ifi]
+        if ift == tidx || m.types[ift.to_u64()] == ft {
+            let ca = std.bytes.Bytes.with_capacity(64); ca.push_str("host")
+            for pi in 0..ft.params.len() { ca.push_str(", p$pi") }
+            funcs_buf.push_str("        ${ifi}u64 => wasm_import_$ifi(${ca.into_str_lossy()})?,\n")
+        }
+    }
+    for fi in 0..m.codes.len() {
+        let ft_i = m.funcs[fi]
+        if ft_i == tidx || m.types[ft_i.to_u64()] == ft {
+            let cm = metas[fi]; let cq = if cm.can_trap { "?" } else { "" }
+            funcs_buf.push_str("        ${fi + imported_funcs.to_u64()}u64 => wasm_fn_$fi(${format_indirect_local_args(cm, ft.params.len())})$cq,\n")
+        }
+    }
+    funcs_buf.push_str("        _ => fail .IndirectCallTypeMismatch,\n    }\n}\n\n")
+}
+
+priv fn compute_ctor_flags(m: Module, imported_funcs: u32, metas: [FuncMeta]) -> CtorFlags {
+    let new_can_trap = false
+    for seg in m.datas { if seg.mode is .Active { .. } { new_can_trap = true } }
+    for seg in m.elems { if seg.mode is .Active { .. } { new_can_trap = true } }
+    let start_is_imported = false; let start_local_idx: u32 = 0u32; let start_needs_host = false
+    if m.start is .Some(sidx) {
+        if sidx < imported_funcs { start_is_imported = true; start_needs_host = true; new_can_trap = true }
+        else {
+            let sl = sidx - imported_funcs; start_local_idx = sl
+            start_needs_host = metas[sl.to_u64()].uses_host
+            if metas[sl.to_u64()].can_trap { new_can_trap = true }
+        }
+    }
+    CtorFlags { new_can_trap, start_is_imported, start_local_idx, start_needs_host }
+}
+
+priv fn opt_u32_lit(opt: Option<u32>) -> str {
+    match opt { .None => ".None", .Some(v) => ".Some(${v}u32)" }
+}
+
+priv fn emit_ctor_memories(mut b: std.bytes.Bytes, memories: [MemType]) {
+    if memories.is_empty() {
+        b.push_str("    let mem: Vec<u8> = []\n    let mem_max_pages: Option<u32> = .None\n")
+    } else {
+        let mt = memories[0]
+        b.push_str("    let mem: Vec<u8> = Vec.zeroed_u8(${mt.limits.min.to_u64() * WASM_PAGE_SIZE}u64)\n")
+        b.push_str("    let mem_max_pages: Option<u32> = ${opt_u32_lit(mt.limits.max)}\n")
+    }
+    if memories.len() > 1 {
+        b.push_str("    let extra_mems: Vec<Vec<u8>> = []\n    let extra_mem_max_pages: Vec<Option<u32>> = []\n")
+        for mi in 1..memories.len() {
+            let mt = memories[mi]
+            b.push_str("    extra_mems.push(Vec.zeroed_u8(${mt.limits.min.to_u64() * WASM_PAGE_SIZE}u64))\n")
+            b.push_str("    extra_mem_max_pages.push(${opt_u32_lit(mt.limits.max)})\n")
+        }
+    }
+}
+
+priv fn emit_ctor_globals(mut b: std.bytes.Bytes, globals: [GlobalDef]) -> Vec<u64> {
+    let gs: Vec<u64> = []; let gv: Vec<V128> = []
+    for g in globals {
+        if g.ty.val_type.is_v128() { gs.push(0); gv.push(eval_init_expr_to_v128(g.init, gv)) }
+        else { gs.push(eval_init_expr_to_scalar(g.init, gs)); gv.push(V128.zero()) }
+    }
+    b.push_str("    let globals_s: Vec<u64> = [")
+    for i in 0..gs.len() { if i > 0 { b.push_str(", ") }; b.push_str(fmt_u64_hex(gs[i])) }
+    b.push_str("]\n    let globals_v: Vec<WasmV128> = [")
+    for i in 0..gv.len() {
+        if i > 0 { b.push_str(", ") }
+        b.push_str("WasmV128 { lo: ${fmt_u64_hex(gv[i].lo)}, hi: ${fmt_u64_hex(gv[i].hi)} }")
+    }
+    b.push_str("]\n")
+    gs
+}
+
+priv fn emit_ctor_tables(mut b: std.bytes.Bytes, tables: [TableType]) {
+    b.push_str("    let tables: Vec<Vec<u64>> = []\n    let table_maxs: Vec<Option<u32>> = []\n")
+    for tt in tables {
+        b.push_str("    tables.push(Vec.filled(${tt.limits.min}u64, 0xFFFF_FFFF_FFFF_FFFFu64))\n")
+        b.push_str("    table_maxs.push(${opt_u32_lit(tt.limits.max)})\n")
+    }
+}
+
+priv fn emit_ctor_datas(mut b: std.bytes.Bytes, datas: [DataSegment], g_scalars: [u64]) {
+    b.push_str("    let data_segments: Vec<Vec<u8>> = []\n    let dropped_datas: Vec<bool> = []\n")
+    for di in 0..datas.len() {
+        let seg = datas[di]
+        b.push_str("    let dseg_$di: Vec<u8> = [")
+        for bi in 0..seg.bytes.len() { if bi > 0 { b.push_str(", ") }; b.push_str("${seg.bytes[bi]}u8") }
+        b.push_str("]\n")
+        match seg.mode {
+            .Active { mem_idx, offset } => {
+                let off = eval_init_expr_to_scalar(offset, g_scalars) & 0xFFFF_FFFFu64
+                let tm = if mem_idx == 0u32 { "mem" } else { "extra_mems[${mem_idx - 1u32}u64]" }
+                b.push_str("    if ${off}u64 + dseg_$di.len() > $tm.len() { fail .OutOfBoundsMemory }\n")
+                if !seg.bytes.is_empty() { b.push_str("    $tm.copy_from_slice(${off}u64, dseg_$di, 0u64, dseg_$di.len())\n") }
+                b.push_str("    data_segments.push([])\n    dropped_datas.push(true)\n")
+            },
+            .Passive => b.push_str("    data_segments.push(move dseg_$di)\n    dropped_datas.push(false)\n"),
+        }
+    }
+}
+
+priv fn emit_ctor_elems(mut b: std.bytes.Bytes, elems: [ElemSegment], g_scalars: [u64]) {
+    b.push_str("    let elem_segments: Vec<Vec<u64>> = []\n    let dropped_elems: Vec<bool> = []\n")
+    for ei in 0..elems.len() {
+        let seg = elems[ei]
+        b.push_str("    let eseg_$ei: Vec<u64> = [")
+        for ji in 0..seg.items.len() {
+            if ji > 0 { b.push_str(", ") }
+            b.push_str(fmt_u64_hex(eval_init_expr_to_scalar(seg.items[ji], g_scalars)))
+        }
+        b.push_str("]\n")
+        match seg.mode {
+            .Active { table_idx, offset } => {
+                let off = eval_init_expr_to_scalar(offset, g_scalars) & 0xFFFF_FFFFu64
+                b.push_str("    if ${off}u64 + eseg_$ei.len() > tables[${table_idx}u64].len() { fail .UndefinedElement }\n")
+                b.push_str("    for k in 0u64..eseg_$ei.len() { tables[${table_idx}u64][${off}u64 + k] = eseg_$ei[k] }\n")
+                b.push_str("    elem_segments.push([])\n    dropped_elems.push(true)\n")
+            },
+            .Passive => b.push_str("    elem_segments.push(move eseg_$ei)\n    dropped_elems.push(false)\n"),
+            .Declarative => b.push_str("    let _ = eseg_$ei\n    elem_segments.push([])\n    dropped_elems.push(true)\n"),
+        }
+    }
+}
+
+priv fn emit_ctor_start_call(mut b: std.bytes.Bytes, start: Option<u32>, flags: CtorFlags, metas: [FuncMeta], host_n: str) {
+    let .Some(sidx) = start else { return }
+    if flags.start_is_imported { b.push_str("    wasm_import_$sidx($host_n)?\n"); return }
+    let sl = flags.start_local_idx.to_u64(); let sm = metas[sl]
+    let sa = std.bytes.Bytes.with_capacity(32); let first = true
+    if sm.uses_inst { sa.push_str("mut inst"); first = false }
+    if sm.uses_depth { if !first { sa.push_str(", ") }; sa.push_str("0u32"); first = false }
+    if sm.uses_host { if !first { sa.push_str(", ") }; sa.push_str(host_n) }
+    let sq = if sm.can_trap { "?" } else { "" }
+    b.push_str("    wasm_fn_$sl(${sa.into_str_lossy()})$sq\n")
+}
+
+priv fn emit_instance_constructor(mut b: std.bytes.Bytes, m: Module, imported_funcs: u32, metas: [FuncMeta], inst_name: str) {
+    let flags = compute_ctor_flags(m, imported_funcs, metas)
+    let hn = if flags.start_needs_host { "host" } else { "_host" }
+    let nf = if flags.new_can_trap { " fails { WasmTrap }" } else { "" }
+    b.push_str("priv fn wasm_construct_$inst_name($hn: fn(u32, [WasmVal]) -> Result<Vec<WasmVal>, WasmTrap>) -> $inst_name$nf {\n")
+    emit_ctor_memories(mut b, m.memories)
+    let gs = emit_ctor_globals(mut b, m.globals)
+    emit_ctor_tables(mut b, m.tables)
+    emit_ctor_datas(mut b, m.datas, gs)
+    emit_ctor_elems(mut b, m.elems, gs)
+    let extra = if m.memories.len() > 1 { "        extra_mems: move extra_mems, extra_mem_max_pages: move extra_mem_max_pages,\n" } else { "" }
+    b.push_str("    let inst = $inst_name {\n        mem: move mem, mem_max_pages,\n${extra}        globals_s: move globals_s, globals_v: move globals_v,\n        tables: move tables, table_maxs: move table_maxs,\n        data_segments: move data_segments, dropped_datas: move dropped_datas,\n        elem_segments: move elem_segments, dropped_elems: move dropped_elems,\n    }\n")
+    emit_ctor_start_call(mut b, m.start, flags, metas, hn)
+    let nq = if nf.is_empty() { "" } else { "?" }
+    b.push_str("    inst\n}\n\npub fn $inst_name.new() -> $inst_name$nf {\n    wasm_construct_$inst_name(wasm_missing_import)$nq\n}\n\n")
+    b.push_str("pub fn $inst_name.new_with_host($hn: fn(u32, [WasmVal]) -> Result<Vec<WasmVal>, WasmTrap>) -> $inst_name$nf {\n    wasm_construct_$inst_name($hn)$nq\n}\n\n")
+}
+
+priv fn emit_typed_exports(
+    mut b: std.bytes.Bytes, m: Module, imported_funcs: u32, imported_types: [u32], metas: [FuncMeta], inst_name: str,
+) -> (Vec<str>, Vec<(str, str, u32)>) {
+    let export_names: Vec<str> = []; let used: Map<str, bool> = Map.new(); let func_exports: Vec<(str, str, u32)> = []
+    for exp in m.exports {
+        export_names.push(exp.name.clone())
+        if !(exp.kind is .Func) { continue }
+        let mname = sanitize_export_method_name(exp.name, used)
+        used.insert(mname.clone(), true); func_exports.push((exp.name.clone(), mname.clone(), exp.idx))
+        let (tidx, meta, target) = resolve_export_func(m, imported_funcs, imported_types, metas, exp.idx.to_u64())
+        let ft = m.types[tidx]
+        let sp = if meta.uses_inst { "mut inst: $inst_name" } else { "_inst: $inst_name" }
+        let ef = if meta.can_trap { " fails { WasmTrap }" } else { "" }
+        b.push_str("pub fn $inst_name.$mname($sp")
+        for pi in 0..ft.params.len() { b.push_str(", p$pi: ${valtype_blood_name(ft.params[pi], .Generic)}") }
+        if meta.uses_host { b.push_str(", host: fn(u32, [WasmVal]) -> Result<Vec<WasmVal>, WasmTrap>") }
+        let eq = if meta.can_trap { "?" } else { "" }
+        b.push_str(")${format_ret_type(ft.results)}$ef {\n    $target(${format_export_call_args(meta, ft.params.len(), "p")})$eq\n}\n\n")
+    }
+    (export_names, func_exports)
+}
+
+priv fn emit_call_export_arm(
+    mut b: std.bytes.Bytes, m: Module, imported_funcs: u32, imported_types: [u32], metas: [FuncMeta], fe: (str, str, u32),
+) {
+    let raw_name = escape_blood_str(fe.0)
+    let (tidx, meta, target) = resolve_export_func(m, imported_funcs, imported_types, metas, fe.2.to_u64())
+    let ft = m.types[tidx]
+    b.push_str("        \"$raw_name\" => {\n            if args.len() != ${ft.params.len()}u64 { return .Err(.InvalidArgCount) }\n")
+    for pi in 0..ft.params.len() {
+        let pat = match ft.params[pi] {
+            .I32 => ".I32(a$pi)", .I64 => ".I64(a$pi)", .F32 => ".F32(a$pi)", .F64 => ".F64(a$pi)",
+            .V128 => ".V128(a$pi)", .FuncRef => ".FuncRef(a${pi}_opt)", .ExternRef => ".ExternRef(a${pi}_opt)",
+        }
+        b.push_str("            let $pat = args[${pi}u64] else { return .Err(.InvalidArgType) }\n")
+        if ft.params[pi].is_ref() {
+            b.push_str("            let a$pi: u64 = match a${pi}_opt { .Some(v) => v.to_u64(), .None => 0xFFFF_FFFF_FFFF_FFFFu64 }\n")
+        }
+    }
+    let cargs = format_export_call_args(meta, ft.params.len(), "a"); let wrapped = format_wrapped_results(ft.results)
+    if meta.can_trap {
+        let ok_arm = if ft.results.is_empty() { ".Ok(_) => .Ok([])," } else { ".Ok(r) => .Ok([$wrapped])," }
+        b.push_str("            match try $target($cargs) { .Err(e) => .Err(e), $ok_arm }\n")
+    } else if ft.results.is_empty() {
+        b.push_str("            $target($cargs)\n            .Ok([])\n")
+    } else {
+        b.push_str("            let r = $target($cargs)\n            .Ok([$wrapped])\n")
+    }
+    b.push_str("        },\n")
+}
+
+priv fn emit_call_export_dispatcher(
+    mut b: std.bytes.Bytes, m: Module, imported_funcs: u32, imported_types: [u32],
+    metas: [FuncMeta], func_exports: [(str, str, u32)], inst_name: str,
+) {
+    let uses_inst = false; let uses_host = false
+    for fe in func_exports {
+        if fe.2.to_u64() < imported_funcs.to_u64() { uses_host = true }
+        else {
+            let fm = metas[fe.2.to_u64() - imported_funcs.to_u64()]
+            if fm.uses_inst { uses_inst = true }
+            if fm.uses_host { uses_host = true }
+        }
+    }
+    let ds = if uses_inst { "mut inst: $inst_name" } else { "_inst: $inst_name" }
+    let da = if func_exports.is_empty() { "_args: [WasmVal]" } else { "args: [WasmVal]" }
+    let dh = if uses_host { ", host: fn(u32, [WasmVal]) -> Result<Vec<WasmVal>, WasmTrap>" } else { "" }
+    b.push_str("pub fn $inst_name.call_export($ds, name: str, $da$dh) -> Result<Vec<WasmVal>, WasmTrap> {\n    match name {\n")
+    for fe in func_exports { emit_call_export_arm(mut b, m, imported_funcs, imported_types, metas, fe) }
+    b.push_str("        _ => .Err(.UnknownExport),\n    }\n}\n")
+}
+
+priv fn emit_module_header_types(mut out: std.bytes.Bytes, config: EmitConfig, has_extra_mems: bool) {
+    let extra = if has_extra_mems { "    pub extra_mems: Vec<Vec<u8>>\n    pub extra_mem_max_pages: Vec<Option<u32>>\n" } else { "" }
+    out.push_str("""
+namespace ${config.namespace_name}
+
+@derive(Copy, Eq, Show)
+pub enum WasmTrap {
+    Unreachable, OutOfBoundsMemory, IntegerDivideByZero, IntegerOverflow, InvalidConversionToInteger,
+    UndefinedElement, UninitializedElement, IndirectCallTypeMismatch, CallStackExhausted,
+    UnknownExport, InvalidArgCount, InvalidArgType, MissingHostImport, HostError,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WasmV128 { pub lo: u64, pub hi: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum WasmVal {
+    I32(i32), I64(i64), F32(f32), F64(f64), V128(WasmV128),
+    FuncRef(Option<u32>), ExternRef(Option<u32>),
+}
+
+pub struct ${config.instance_name} {
+    pub mem: Vec<u8>
+    pub mem_max_pages: Option<u32>
+${extra}    pub globals_s: Vec<u64>
+    pub globals_v: Vec<WasmV128>
+    pub tables: Vec<Vec<u64>>
+    pub table_maxs: Vec<Option<u32>>
+    pub data_segments: Vec<Vec<u8>>
+    pub dropped_datas: Vec<bool>
+    pub elem_segments: Vec<Vec<u64>>
+    pub dropped_elems: Vec<bool>
+}
+
+priv fn wasm_missing_import(idx: u32, args: [WasmVal]) -> Result<Vec<WasmVal>, WasmTrap> {
+    let _ = idx; let _ = args; .Err(.MissingHostImport)
+}
+
+""")
+}
+
+/// Compiles a decoded and validated Wasm `Module` into a self-contained pure safe
+/// Blood (`caps: []`, zero `unsafe`, 0 lint findings) AOT module.
+pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails { Error } {
+    for imp in m.imports {
+        if !(imp.desc is .Func(_)) {
+            fail .Link("AOT emit: imported functions are supported, but non-function import ${imp.module}.${imp.name} is not")
+        }
+    }
+    let imported_funcs = count_imported_funcs(m)
+    let all_ftypes = all_func_type_indices(m); let all_globals = all_global_types(m)
+    let metas = analyze_func_metas(m)
+    let imported_types: Vec<u32> = Vec.with_capacity(imported_funcs.to_u64())
+    for imp in m.imports { if imp.desc is .Func(tidx) { imported_types.push(tidx) } }
+    let inst_name = config.instance_name
+    let funcs_buf = std.bytes.Bytes.with_capacity(8192)
+    let structured_funcs: u32 = 0; let total_simd_ops: u32 = 0
+    let used_indirect_types: Map<u32, bool> = Map.new()
+    for i in 0..m.codes.len() {
+        collect_indirect_types(m.codes[i].instrs, mut used_indirect_types)
+        let (is_s, sops) = emit_local_wasm_func(mut funcs_buf, m, i, mut metas, all_ftypes, all_globals, imported_funcs, config)?
+        if is_s { structured_funcs += 1 }
+        total_simd_ops += sops
+    }
+    for fi in 0u64..imported_types.len() { emit_import_trampoline(mut funcs_buf, fi, m.types[imported_types[fi].to_u64()]) }
+    for tidx in used_indirect_types.keys_view() {
+        emit_indirect_dispatcher(mut funcs_buf, m, tidx, imported_funcs, imported_types, metas, inst_name)
+    }
+    let inst_buf = std.bytes.Bytes.with_capacity(4096)
+    emit_instance_constructor(mut inst_buf, m, imported_funcs, metas, inst_name)
+    let (export_names, func_exports) = emit_typed_exports(mut inst_buf, m, imported_funcs, imported_types, metas, inst_name)
+    emit_call_export_dispatcher(mut inst_buf, m, imported_funcs, imported_types, metas, func_exports, inst_name)
+    let funcs_str = funcs_buf.into_str_lossy(); let inst_str = inst_buf.into_str_lossy()
+    let combined = "$funcs_str\n$inst_str"
+    let out = std.bytes.Bytes.with_capacity(combined.len() + 2048)
+    emit_module_header_types(mut out, config, m.memories.len() > 1)
+    emit_needed_runtime_helpers(mut out, combined)
+    out.push_str(funcs_str); out.push_str(inst_str)
+    let manifest = "Package {\n    name: \"${config.package_name}\"\n    version: \"0.1.0\"\n    caps: []\n    deps: []\n}\n"
+    EmittedModule {
+        package_name: config.package_name.clone(), namespace_name: config.namespace_name.clone(),
+        manifest, source: out.into_str_lossy(), func_count: m.codes.len().to_u32(),
+        export_names: move export_names, structured_funcs, simd_op_count: total_simd_ops,
+    }
+}
+
+/// Strictly validates raw `.wasm` bytes and emits a pure safe Blood AOT module.
+pub fn emit_blood_from_bytes(bytes: [u8], config: EmitConfig) -> EmittedModule fails { Error } {
+    let _ = compile(bytes)?; let raw = decode(bytes)?; emit_blood_module(raw, config)?
+}
+
+/// Emits a pure safe Blood AOT module directly from a validated `JsModule`.
+pub fn JsModule.emit_blood(m: JsModule, config: EmitConfig) -> EmittedModule fails { Error } {
+    emit_blood_from_bytes(m.bytes(), config)?
+}

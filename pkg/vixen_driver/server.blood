@@ -1,0 +1,817 @@
+namespace vixen_driver
+
+@derive(Eq, Show)
+pub enum WsProtocol {
+    Bidi(Option<str>)
+    Cdp(Option<str>)
+    Mcp
+}
+
+@derive(Eq, Show)
+pub enum RouteAction {
+    Http(HttpResponse)
+    Upgrade { proto: WsProtocol, sec_key: str }
+}
+
+pub struct DriverState {
+    pub pool: automation.SessionPool
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 4444u16
+    pub browser_id: str = "blood-1"
+    pub identity: automation.BrowserIdentity = automation.BrowserIdentity {}
+    priv wd_sessions: Vec<WdSessionState> = []
+}
+
+pub fn DriverState.new(host: str, port: u16) -> DriverState {
+    DriverState { pool: automation.SessionPool.new(), host: host.clone(), port, browser_id: "blood-1", identity: automation.BrowserIdentity {} }
+}
+
+pub fn DriverState.new_with_identity(host: str, port: u16, identity: automation.BrowserIdentity) -> DriverState {
+    let pool = automation.SessionPool.new()
+    pool.identity = identity.clone()
+    DriverState { pool, host: host.clone(), port, browser_id: identity.browser_id.clone(), identity: identity.clone() }
+}
+
+pub fn write_devtools_active_port(user_data_dir: str, port: u16, browser_id: str) -> Result<str, str> needs { std.sys.Fs } {
+    let dir = user_data_dir.trim()
+    if dir.is_empty() { return .Err("empty user-data-dir") }
+    if (try std.sys.Fs.make_dir_all(dir)).ok().is_none() { return .Err("failed to create user-data-dir '$dir'") }
+    let path = std.path.join(dir, "DevToolsActivePort")
+    if (try std.sys.write_text(path, "$port\n/devtools/browser/$browser_id")).ok().is_none() {
+        return .Err("failed to write '$path'")
+    }
+    .Ok(move path)
+}
+
+// ---------------------------------------------------------------------------
+// Loopback Security Guards (Host & Origin)
+// ---------------------------------------------------------------------------
+
+pub fn is_loopback_host_header(host: str) -> bool {
+    (try LoopbackAuthority.parse_host_header(host)).is_ok()
+}
+
+pub fn is_loopback_origin_header(origin: str) -> bool {
+    (try automation.LoopbackOrigin.parse(origin)).is_ok()
+}
+
+pub fn validate_loopback_request(req: HttpRequest) -> Result<(), str> {
+    let .Some(host) = req.header("Host") else { return .Err("Missing Host header") }
+    if !is_loopback_host_header(host) { return .Err("Rejected non-loopback Host header: $host") }
+    if req.header("Origin") is .Some(origin) && !is_loopback_origin_header(origin) {
+        return .Err("Rejected non-loopback Origin header: $origin")
+    }
+    .Ok(())
+}
+
+pub fn resolve_loopback_bind_addr(host: str, port: u16) -> Result<std.sys.SocketAddr, str> {
+    let bh = match (try LoopbackBindHost.parse(host)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("Refusing non-loopback bind host '$host' (use 127.0.0.1, localhost, or ::1)"),
+    }
+    match bh.kind() {
+        .V4Localhost | .LocalhostName => .Ok(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }),
+        .V6Localhost => .Ok(std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port, scope_id: 0u32 }),
+    }
+}
+
+priv fn format_authority(host: str, port: u16) -> str {
+    let h = host.trim()
+    if h == "::1" { "[::1]:$port" } else if h.is_empty() { "127.0.0.1:$port" } else { "$h:$port" }
+}
+
+priv fn request_authority(state: DriverState, req: HttpRequest) -> str {
+    let .Some(raw_host) = req.header("Host") else { return format_authority(state.host, state.port) }
+    let host = raw_host.trim()
+    if host.is_empty() { return format_authority(state.host, state.port) }
+    let has_port = if host.starts_with("[") { host.contains("]:") } else { host.contains(":") }
+    if has_port { host.clone() } else { format_authority(host, state.port) }
+}
+
+priv fn webdriver_error_json(code: str, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_object("value") { mut w =>
+            w.field_str("error", code); w.field_str("message", message); w.field_str("stacktrace", "")
+        }
+    }
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 & WebSocket Router
+// ---------------------------------------------------------------------------
+
+priv fn extract_session_id_from_path(path: str, prefix: str) -> Option<str> {
+    if !path.starts_with(prefix) { return .None }
+    let rest = path[prefix.len()..path.len()].trim()
+    if rest.is_empty() || rest.contains("/") { return .None }
+    let .Some(pid) = (try PageId.parse(rest)).ok() else { return .None }
+    .Some(pid.as_str())
+}
+
+priv fn page_title_from_pool(pool: automation.SessionPool, sid: str) -> str {
+    if pool.extract_json(sid) is .Some(raw) {
+        if (try std.json.Value.parse(raw)).ok() is .Some(v) {
+            if v.get_view("title") is .Some(tv) && tv.as_str() is .Some(t) { return t }
+        }
+    }
+    ""
+}
+
+priv fn page_url_from_pool(pool: automation.SessionPool, sid: str) -> str {
+    if pool.find_page_index(sid) is .Some(idx) {
+        let hist = pool.pages[idx].nav_history
+        let hidx = pool.pages[idx].nav_history_index
+        if hidx < hist.len() { return hist[hidx].clone() }
+        if !hist.is_empty() { return hist[hist.len() - 1u64].clone() }
+    }
+    "about:blank"
+}
+
+priv fn create_initial_page(mut state: DriverState, initial_url: str) -> str needs { automation.PageNavigator } {
+    let target = initial_url.trim()
+    let sid = state.pool.create_page("about:blank")
+    if target.is_empty() || target == "about:blank" { return sid }
+    if automation.local_navigation(mut state.pool, sid, target) is .Some(_) { return sid }
+    if state.pool.find_page_index(sid) is .Some(idx) {
+        let policy = state.pool.pages[idx].state.policy.clone()
+        let _ = automation.PageNavigator.navigate(mut state.pool, sid, target, mut policy)
+    }
+    sid
+}
+
+pub fn route_http_request(mut state: DriverState, req: HttpRequest) -> RouteAction {
+    provide { automation.PageNavigator.Offline, automation.PageCapture.Basic } {
+        route_http_request_hosted(mut state, req)
+    }
+}
+
+priv fn route_ws_upgrade_request(state: DriverState, req: HttpRequest) -> RouteAction {
+    let sec_key = req.header("Sec-WebSocket-Key") ?? ""
+    if req.path == "/session" { return .Upgrade { proto: .Bidi(.None), sec_key } }
+    if extract_session_id_from_path(req.path, "/session/") is .Some(sid) {
+        if state.pool.find_page_index(sid).is_none() {
+            return .Http(HttpResponse.json(404u16, "Not Found", webdriver_error_json("invalid session id", "Unknown WebDriver session: $sid")))
+        }
+        return .Upgrade { proto: .Bidi(.Some(move sid)), sec_key }
+    }
+    if req.path == "/devtools" || req.path == "/devtools/browser" || req.path.starts_with("/devtools/") {
+        return .Upgrade { proto: .Cdp(extract_session_id_from_path(req.path, "/devtools/page/")), sec_key }
+    }
+    if req.path == "/mcp" { return .Upgrade { proto: .Mcp, sec_key } }
+    .Http(HttpResponse.json(404u16, "Not Found", webdriver_error_json("unknown command", "Unknown WebSocket endpoint: ${req.path}")))
+}
+
+priv fn parse_session_initial_url(body_raw: str) -> str {
+    let body = body_raw.trim()
+    if body.is_empty() { return "about:blank" }
+    let .Some(root) = (try std.json.Value.parse(body)).ok() else { return "about:blank" }
+    let .Some(uv) = root.get_view("url") else { return "about:blank" }
+    let .Some(u) = uv.as_str() else { return "about:blank" }
+    if !u.trim().is_empty() { u } else { "about:blank" }
+}
+
+priv fn write_cdp_page_target_obj(mut w: std.json.Writer, pool: automation.SessionPool, authority: str, sid: str) {
+    w.object() { mut w =>
+        w.field_str("id", sid); w.field_str("type", "page")
+        w.field_str("title", page_title_from_pool(pool, sid))
+        w.field_str("url", page_url_from_pool(pool, sid))
+        w.field_str("webSocketDebuggerUrl", "ws://$authority/devtools/page/$sid")
+    }
+}
+
+priv fn handle_webdriver_http(mut state: DriverState, req: HttpRequest, authority: str) -> Option<HttpResponse> needs { automation.PageNavigator } {
+    handle_webdriver_classic(mut state, req, WdText { value: authority.clone() })
+}
+
+priv fn handle_cdp_discovery_http(mut state: DriverState, req: HttpRequest, authority: str) -> Option<HttpResponse> needs { automation.PageNavigator } {
+    let ident = state.identity
+    if req.method == "GET" && req.path == "/json/version" {
+        let browser_field = if ident.product.trim().is_empty() { "blood-headless/0.1.0" } else { ident.product.clone() }
+        let w = std.json.Writer.new()
+        w.object() { mut w =>
+            w.field_str("Browser", browser_field); w.field_str("Protocol-Version", "1.3")
+            w.field_str("User-Agent", ident.user_agent); w.field_str("V8-Version", ident.js_version)
+            w.field_str("webSocketDebuggerUrl", "ws://$authority/devtools/browser/${state.browser_id}")
+        }
+        return .Some(HttpResponse.json(200u16, "OK", w.finish()))
+    }
+    if req.method == "GET" && (req.path == "/json/list" || req.path == "/json") {
+        let ids = state.pool.page_ids()
+        let w = std.json.Writer.with_capacity(ids.len() * 192u64 + 32u64)
+        w.array() { mut w => for sid in ids { write_cdp_page_target_obj(mut w, state.pool, authority, sid) } }
+        return .Some(HttpResponse.json(200u16, "OK", w.finish()))
+    }
+    if (req.method == "PUT" || req.method == "GET") && req.path == "/json/new" {
+        let initial_url = if !req.query.trim().is_empty() { req.query.trim() } else { "about:blank" }
+        let sid = create_initial_page(mut state, initial_url)
+        let w = std.json.Writer.new()
+        write_cdp_page_target_obj(mut w, state.pool, authority, sid)
+        return .Some(HttpResponse.json(200u16, "OK", w.finish()))
+    }
+    if (req.method == "GET" || req.method == "PUT") && req.path.starts_with("/json/close/") {
+        let .Some(sid) = extract_session_id_from_path(req.path, "/json/close/") else {
+            return .Some(HttpResponse.text(404u16, "Not Found", "No such target id"))
+        }
+        return if state.pool.close_page(sid) { .Some(HttpResponse.text(200u16, "OK", "Target is closing")) } else { .Some(HttpResponse.text(404u16, "Not Found", "No such target id")) }
+    }
+    if req.method == "GET" && req.path == "/json/protocol" {
+        return .Some(HttpResponse.json(200u16, "OK", "{\"version\":{\"major\":\"1\",\"minor\":\"3\"},\"domains\":[]}"))
+    }
+    .None
+}
+
+priv fn handle_mcp_http_post(mut state: DriverState, body: str) -> HttpResponse needs { automation.PageNavigator, automation.PageCapture } {
+    let frames = automation.handle_mcp_frames_hosted(mut state.pool, body)
+    if frames.is_empty() { return HttpResponse.text(204u16, "No Content", "") }
+    if frames.len() == 1u64 { return HttpResponse.json(200u16, "OK", frames[0].clone()) }
+    HttpResponse.json(200u16, "OK", "[${std.text.join(frames, ",")}]")
+}
+
+pub fn route_http_request_hosted(mut state: DriverState, req: HttpRequest) -> RouteAction needs { automation.PageNavigator, automation.PageCapture } {
+    if validate_loopback_request(req) is .Err(msg) {
+        return .Http(HttpResponse.json(403u16, "Forbidden", webdriver_error_json("unknown error", msg)))
+    }
+    if is_ws_upgrade_request(req) { return route_ws_upgrade_request(state, req) }
+    let authority = request_authority(state, req)
+    if handle_webdriver_http(mut state, req, authority) is .Some(resp) { return .Http(move resp) }
+    if handle_cdp_discovery_http(mut state, req, authority) is .Some(resp) { return .Http(move resp) }
+    if req.method == "POST" && req.path == "/mcp" { return .Http(handle_mcp_http_post(mut state, req.body_str())) }
+    .Http(HttpResponse.json(404u16, "Not Found", webdriver_error_json("unknown command", "No route for ${req.method} ${req.path}")))
+}
+
+pub fn dispatch_ws_text_with_events(mut state: DriverState, proto: WsProtocol, text: str) -> (str, Vec<str>) {
+    provide { automation.PageNavigator.Offline, automation.PageCapture.Basic } {
+        dispatch_ws_text_with_events_hosted(mut state, proto, text)
+    }
+}
+
+pub fn dispatch_ws_text_with_events_hosted(
+    mut state: DriverState,
+    proto: WsProtocol,
+    text: str,
+) -> (str, Vec<str>) needs { automation.PageNavigator, automation.PageCapture } {
+    match proto {
+        .Bidi(opt_sid) => {
+            if opt_sid is .Some(sid) && state.pool.find_page_index(sid).is_some() {
+                state.pool.active_session_id = .Some(sid.clone())
+            }
+            automation.handle_bidi_json_with_events_hosted(mut state.pool, text)
+        }
+        .Cdp(opt_sid) => {
+            if opt_sid is .Some(sid) && state.pool.find_page_index(sid).is_some() {
+                state.pool.active_session_id = .Some(sid.clone())
+            }
+            automation.handle_cdp_json_with_events_hosted(mut state.pool, text)
+        }
+        .Mcp => {
+            let frames = automation.handle_mcp_frames_hosted(mut state.pool, text)
+            if frames.is_empty() { return ("", []) }
+            let extra: Vec<str> = []
+            for i in 1..frames.len() { extra.push(frames[i].clone()) }
+            (frames[0].clone(), extra)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Non-Blocking `std.sys.Poll` + Optional Linux `std.sys.Uring` Server
+// ---------------------------------------------------------------------------
+
+const LISTENER_TOKEN: u64 = 0u64
+const MAX_RX_BUFFER_BYTES: u64 = 17000000u64
+priv const URING_TIMEOUT_TOKEN: u64 = 0x1fff_ffff_ffff_fffeu64
+priv const URING_CANCEL_TOKEN: u64 = 0x1fff_ffff_ffff_fffdu64
+
+@derive(Eq, Show)
+priv enum ConnMode {
+    Http
+    Ws(WsProtocol)
+}
+
+priv linear struct ClientConn {
+    token: u64
+    fd: std.os.Fd
+    mode: ConnMode
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    tx_offset: u64
+    close_after_flush: bool
+    frag_active: bool
+    frag_opcode: u8
+    frag_payload: std.bytes.Bytes
+    want_write: bool
+}
+
+priv fn consume_prefix(mut buf: std.bytes.Bytes, n: u64) {
+    let total = buf.len()
+    if n == 0u64 { return }
+    if n >= total { buf.clear(); return }
+    let rest = std.bytes.Bytes.with_capacity(total - n)
+    rest.push_bytes(buf.view_of()[n..total])
+    buf = move rest
+}
+
+priv fn enqueue_tx(mut conn: ClientConn, bytes: [u8]) {
+    if bytes.len > 0u64 { conn.tx.push_bytes(bytes) }
+}
+
+priv fn enqueue_ws_events(mut conn: ClientConn, events: Vec<str>) {
+    for ev in events {
+        if !ev.is_empty() { enqueue_tx(mut conn, encode_ws_text(ev).view_of()) }
+    }
+}
+
+priv fn enqueue_ws_dispatch(
+    mut state: DriverState,
+    mut conn: ClientConn,
+    proto: WsProtocol,
+    text: str,
+) needs { automation.PageNavigator, automation.PageCapture } {
+    let events_first = proto is .Bidi(_)
+    let (primary, events) = dispatch_ws_text_with_events_hosted(mut state, proto, text)
+    if events_first { enqueue_ws_events(mut conn, events) }
+    if !primary.is_empty() { enqueue_tx(mut conn, encode_ws_text(primary).view_of()) }
+    if !events_first { enqueue_ws_events(mut conn, events) }
+}
+
+priv fn close_ws_conn(mut conn: ClientConn, code: u16, msg: str) {
+    enqueue_tx(mut conn, encode_ws_close(code, msg).view_of())
+    conn.close_after_flush = true
+}
+
+priv fn handle_ws_data_frame(
+    mut state: DriverState,
+    mut conn: ClientConn,
+    proto: WsProtocol,
+    frame: WsFrame,
+) needs { automation.PageNavigator, automation.PageCapture } {
+    let msg_opcode = frame.opcode
+    if frame.opcode == WS_OP_CONTINUATION {
+        if !conn.frag_active { close_ws_conn(mut conn, 1002u16, "Unexpected continuation frame"); return }
+        if conn.frag_payload.len() + frame.payload.len() > MAX_WS_PAYLOAD_BYTES {
+            close_ws_conn(mut conn, 1009u16, "Fragmented message exceeds maximum size"); return
+        }
+        conn.frag_payload.push_bytes(frame.payload.view_of())
+        msg_opcode = conn.frag_opcode
+    } else if !frame.fin {
+        conn.frag_active = true
+        conn.frag_opcode = frame.opcode
+        conn.frag_payload.clear()
+        conn.frag_payload.push_bytes(frame.payload.view_of())
+        return
+    } else if conn.frag_active {
+        close_ws_conn(mut conn, 1002u16, "Interleaved data frame"); return
+    }
+    if !frame.fin { return }
+    let text_opt: Option<str> = if conn.frag_active {
+        conn.frag_active = false
+        let s = (try conn.frag_payload.to_str()).ok()
+        conn.frag_payload.clear()
+        s
+    } else {
+        (try std.text.from_utf8_slice(frame.payload.view_of())).ok()
+    }
+    if msg_opcode == WS_OP_BINARY { close_ws_conn(mut conn, 1003u16, "Binary frames not supported"); return }
+    let .Some(text) = text_opt else { close_ws_conn(mut conn, 1007u16, "Invalid UTF-8 payload"); return }
+    enqueue_ws_dispatch(mut state, mut conn, proto, text)
+}
+
+priv fn process_ws_buffer(
+    mut state: DriverState,
+    mut conn: ClientConn,
+    proto: WsProtocol,
+) needs { automation.PageNavigator, automation.PageCapture } {
+    while !conn.close_after_flush {
+        match decode_ws_frame(conn.rx.view_of()) {
+            .Incomplete => break
+            .Invalid(msg) => { close_ws_conn(mut conn, 1002u16, msg); return }
+            .Frame { frame, consumed } => {
+                consume_prefix(mut conn.rx, consumed)
+                if frame.opcode == WS_OP_PING {
+                    enqueue_tx(mut conn, encode_ws_pong(frame.payload.view_of()).view_of())
+                } else if frame.opcode == WS_OP_PONG {
+                } else if frame.opcode == WS_OP_CLOSE {
+                    close_ws_conn(mut conn, 1000u16, ""); return
+                } else if frame.opcode == WS_OP_TEXT || frame.opcode == WS_OP_BINARY || frame.opcode == WS_OP_CONTINUATION {
+                    handle_ws_data_frame(mut state, mut conn, proto, frame)
+                } else {
+                    close_ws_conn(mut conn, 1002u16, "Unsupported opcode"); return
+                }
+            }
+        }
+    }
+}
+
+priv fn process_conn_rx(mut state: DriverState, mut conn: ClientConn) needs { automation.PageNavigator, automation.PageCapture } {
+    if conn.close_after_flush { return }
+    match conn.mode {
+        .Http => match parse_http_request(conn.rx.view_of()) {
+            .Incomplete => {}
+            .Invalid(msg) => {
+                enqueue_tx(mut conn, HttpResponse.json(400u16, "Bad Request", webdriver_error_json("invalid argument", msg)).encode().view_of())
+                conn.close_after_flush = true
+            }
+            .Complete { req, consumed } => {
+                consume_prefix(mut conn.rx, consumed)
+                match route_http_request_hosted(mut state, req) {
+                    .Http(resp) => { enqueue_tx(mut conn, resp.encode().view_of()); conn.close_after_flush = true }
+                    .Upgrade { proto, sec_key } => {
+                        enqueue_tx(mut conn, encode_ws_handshake_response(sec_key).view_of())
+                        conn.mode = .Ws(proto.clone())
+                        if !conn.rx.is_empty() { process_ws_buffer(mut state, mut conn, proto) }
+                    }
+                }
+            }
+        }
+        .Ws(proto) => process_ws_buffer(mut state, mut conn, proto)
+    }
+}
+
+priv fn flush_conn_tx(mut conn: ClientConn) -> bool needs { std.sys.Net } {
+    while conn.tx_offset < conn.tx.len() {
+        match try std.sys.Net.send_from(conn.fd, conn.tx, conn.tx_offset) {
+            .Ok(0u64) => return false
+            .Ok(sent) => conn.tx_offset += sent
+            .Err(err) => if err.kind == .WouldBlock { break } else { return false }
+        }
+    }
+    if conn.tx_offset >= conn.tx.len() {
+        conn.tx.clear()
+        conn.tx_offset = 0u64
+        if conn.close_after_flush { return false }
+    }
+    true
+}
+
+priv fn drain_conn_rx(mut conn: ClientConn) -> bool needs { std.sys.Net } {
+    while true {
+        if conn.rx.len() > MAX_RX_BUFFER_BYTES { return false }
+        match try std.sys.Net.recv_upto(conn.fd, mut conn.rx, 65536u64) {
+            .Ok(0u64) => return false
+            .Ok(_) => {}
+            .Err(err) => return err.kind == .WouldBlock
+        }
+    }
+    true
+}
+
+priv fn find_conn_index(conns: Vec<ClientConn>, token_raw: u64) -> Option<u64> {
+    for i in 0..conns.len() { if conns[i].token == token_raw { return .Some(i) } }
+    .None
+}
+
+priv fn close_conn_at(mut poller: std.sys.Poller, mut conns: Vec<ClientConn>, idx: u64) needs { std.sys.Net, std.sys.Poll } {
+    if (try conns.swap_remove(idx)).ok() is .Some(conn) {
+        let _ = (try std.sys.Poll.deregister_fd(mut poller, conn.fd.borrow())).ok()
+        let ClientConn { fd, .. } = move conn
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn update_conn_interest(mut poller: std.sys.Poller, mut conn: ClientConn) -> bool needs { std.sys.Poll } {
+    let need_write = conn.tx_offset < conn.tx.len()
+    if need_write == conn.want_write { return true }
+    let interest = if need_write { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    if (try std.sys.Poll.modify_fd(mut poller, conn.fd.borrow(), std.sys.Token { raw: conn.token }, interest)).ok().is_none() {
+        return false
+    }
+    conn.want_write = need_write
+    true
+}
+
+pub fn announce_driver_ready(state: DriverState, user_data_dir: Option<str>) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio } {
+    if user_data_dir is .Some(dir) {
+        if write_devtools_active_port(dir, state.port, state.browser_id) is .Err(msg) { return .Err(move msg) }
+    }
+    let auth = format_authority(state.host, state.port)
+    std.sys.Stdio.eprintln("DevTools listening on ws://$auth/devtools/browser/${state.browser_id}")
+    let _ = (try std.sys.Stdio.write_out("${state.identity.browser_name} driver listening on http://$auth\n")).ok()
+    .Ok(())
+}
+
+priv fn new_client_conn(token: u64, move fd: std.os.Fd) -> ClientConn {
+    ClientConn {
+        token, fd: move fd, mode: .Http, rx: std.bytes.Bytes.with_capacity(4096u64),
+        tx: std.bytes.Bytes.new(), tx_offset: 0u64, close_after_flush: false,
+        frag_active: false, frag_opcode: 0u8, frag_payload: std.bytes.Bytes.new(), want_write: false,
+    }
+}
+
+priv fn accept_pending_conns(
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ClientConn>,
+    mut next_token: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    while true {
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(cfd) => {
+                let tok = next_token; next_token += 1u64
+                if (try std.sys.Poll.register_fd(mut poller, cfd.borrow(), std.sys.Token { raw: tok }, std.sys.Interest.of(.Readable))).ok().is_some() {
+                    conns.push(new_client_conn(tok, move cfd))
+                } else {
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+pub fn run_driver_server(host: str, port: u16, user_data_dir: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let state = DriverState.new(host, port)
+    provide { automation.PageNavigator.Offline, automation.PageCapture.Basic } {
+        run_driver_server_with(mut state, user_data_dir, .None)
+    }
+}
+
+pub fn run_driver_server_config(config: ServeConfig) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let state = DriverState.new(config.host, config.port)
+    let initial: Option<str> = if config.no_startup_window { .None } else { .Some(match config.initial_url { .Some(u) => u.clone(), .None => "about:blank" }) }
+    provide { automation.PageNavigator.Offline, automation.PageCapture.Basic } {
+        if config.pipe { run_driver_pipe(mut state, initial) } else { run_driver_server_with(mut state, config.user_data_dir, initial) }
+    }
+}
+
+priv fn write_pipe_frame(out_fd: std.os.Fd, text: str) -> bool needs { std.sys.Fs } {
+    let frame = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    frame.push_str(text); frame.push_byte(0u8)
+    (try std.sys.Fs.write_all(out_fd, frame.view_of())).ok().is_some()
+}
+
+priv fn process_pipe_buffer(mut state: DriverState, out_fd: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { automation.PageNavigator, automation.PageCapture, std.sys.Fs } {
+    while rx.len() > 0u64 {
+        let nul_pos: Option<u64> = for i in 0..rx.len() { if rx.view_of()[i] == 0u8 { break .Some(i) } } else { .None }
+        let .Some(n) = nul_pos else { break }
+        let msg_opt = (try std.text.from_utf8_slice(rx.view_of()[0..n])).ok()
+        consume_prefix(mut rx, n + 1u64)
+        let .Some(msg) = msg_opt else { continue }
+        let trimmed = msg.trim()
+        if trimmed.is_empty() { continue }
+        let (primary, events) = automation.handle_cdp_json_with_events_hosted(mut state.pool, trimmed)
+        if !primary.is_empty() && !write_pipe_frame(out_fd, primary) { return false }
+        for ev in events { if !ev.is_empty() && !write_pipe_frame(out_fd, ev) { return false } }
+    }
+    true
+}
+
+pub fn run_driver_pipe(mut state: DriverState, initial_url: Option<str>) -> u8 needs { automation.PageNavigator, automation.PageCapture, std.os.Libc, std.sys.Fs } {
+    if initial_url is .Some(url) { let _ = create_initial_page(mut state, url) }
+    let (in_fd, out_fd) = (std.os.from_raw(3i32), std.os.from_raw(4i32))
+    let rx = std.bytes.Bytes.with_capacity(65536u64)
+    let ok = true
+    while true {
+        let .Some(n) = (try std.sys.Fs.read_some(in_fd, mut rx)).ok() else { ok = false; break }
+        if !process_pipe_buffer(mut state, out_fd, mut rx) { ok = false; break }
+        if n == 0u64 { break }
+    }
+    std.sys.Fs.close_quiet(move in_fd)
+    std.sys.Fs.close_quiet(move out_fd)
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn open_driver_listener(host: str, port: u16) -> Result<std.os.Fd, u8> needs { std.sys.Net, std.sys.Stdio } {
+    let addr = match resolve_loopback_bind_addr(host, port) {
+        .Ok(a) => a
+        .Err(msg) => { std.sys.Stdio.eprintln("driver: $msg"); return .Err(2u8) }
+    }
+    let .Some(listener) = (try std.sys.Net.listen(addr, std.sys.ListenOptions {})).ok() else {
+        std.sys.Stdio.eprintln("driver: failed to listen on $host:$port"); return .Err(1u8)
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)).ok().is_none() {
+        std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.eprintln("driver: failed to set listener non-blocking"); return .Err(1u8)
+    }
+    .Ok(move listener)
+}
+
+priv fn open_driver_poller(listener: std.os.Fd) -> Result<std.sys.Poller, u8> needs { std.sys.Poll, std.sys.Stdio } {
+    let .Some(poller) = (try std.sys.Poll.open()).ok() else { std.sys.Stdio.eprintln("driver: failed to open poller"); return .Err(1u8) }
+    if (try std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))).ok().is_none() {
+        let _ = (try std.sys.Poll.close(mut poller)).ok()
+        std.sys.Stdio.eprintln("driver: failed to register listener"); return .Err(1u8)
+    }
+    .Ok(move poller)
+}
+
+priv fn handle_client_poll_event(
+    mut state: DriverState,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ClientConn>,
+    idx: u64,
+    ev: std.sys.PollEvent,
+) needs { automation.PageNavigator, automation.PageCapture, std.sys.Net, std.sys.Poll } {
+    let alive = !ev.error
+    if alive && (ev.readable || ev.hangup) {
+        let read_ok = drain_conn_rx(mut conns[idx])
+        process_conn_rx(mut state, mut conns[idx])
+        if !read_ok && conns[idx].tx_offset >= conns[idx].tx.len() { alive = false }
+        else if !read_ok { conns[idx].close_after_flush = true }
+    }
+    if alive && (ev.writable || conns[idx].tx_offset < conns[idx].tx.len()) && !flush_conn_tx(mut conns[idx]) { alive = false }
+    if alive && !update_conn_interest(mut poller, mut conns[idx]) { alive = false }
+    if !alive { close_conn_at(mut poller, mut conns, idx) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DriverMuxBackend {
+    Uring
+    Poll
+}
+
+priv linear struct UringRetiringFd {
+    token: u64
+    fd: std.os.Fd
+}
+
+pub fn try_open_driver_uring(listener: std.os.Fd) -> Option<std.sys.Uring> needs { std.sys.Net } {
+    let .Some(nat) = std.sys.Net.native_fd(listener) else { return .None }
+    std.sys.Uring.open(nat)
+}
+
+pub fn probe_driver_mux_backend(listener: std.os.Fd) -> DriverMuxBackend needs { std.sys.Net } {
+    match try_open_driver_uring(listener) {
+        .Some(ring) => { std.sys.Uring.close(move ring); .Uring }
+        .None => .Poll
+    }
+}
+
+priv fn uring_arm_accept(listener: std.os.Fd, mut ring: std.sys.Uring, mut accept_armed: bool) needs { std.sys.Net } {
+    if !accept_armed && std.sys.Net.native_fd(listener) is .Some(nat) && ring.push_accept(nat, LISTENER_TOKEN) {
+        accept_armed = true
+    }
+}
+
+priv fn uring_register_accepted_fd(mut ring: std.sys.Uring, mut conns: Vec<ClientConn>, mut next_token: u64) needs { std.sys.Net } {
+    let .Some(cfd) = ring.take_accepted_fd() else { return }
+    let tok = next_token; next_token += 1u64
+    let queued = match std.sys.Net.native_fd(cfd) {
+        .Some(cnat) => { ring.tune_tcp(cnat); ring.push_poll_mshot(cnat, tok) }
+        .None => false
+    }
+    if queued { conns.push(new_client_conn(tok, move cfd)) } else { std.sys.Net.close_quiet(move cfd) }
+}
+
+priv fn uring_retire_conn_at(
+    mut ring: std.sys.Uring,
+    mut conns: Vec<ClientConn>,
+    mut retiring: Vec<UringRetiringFd>,
+    idx: u64,
+    poll_active: bool,
+) needs { std.sys.Net } {
+    if (try conns.swap_remove(idx)).ok() is .Some(conn) {
+        let ClientConn { token: tok, fd, .. } = move conn
+        if !poll_active { std.sys.Net.close_quiet(move fd); return }
+        if std.sys.Net.native_fd(fd) is .Some(cnat) { ring.shutdown_rdwr(cnat) }
+        let _ = ring.push_cancel_raw(tok, URING_CANCEL_TOKEN)
+        retiring.push(UringRetiringFd { token: tok, fd: move fd })
+    }
+}
+
+priv fn uring_reap_retiring_fd(mut retiring: Vec<UringRetiringFd>, token: u64) needs { std.sys.Net } {
+    for i in 0..retiring.len() {
+        if retiring[i].token == token {
+            if (try retiring.swap_remove(i)).ok() is .Some(entry) {
+                let UringRetiringFd { fd, .. } = move entry
+                std.sys.Net.close_quiet(move fd)
+            }
+            return
+        }
+    }
+}
+
+priv fn handle_client_uring_cqe(
+    mut state: DriverState,
+    mut ring: std.sys.Uring,
+    mut conns: Vec<ClientConn>,
+    mut retiring: Vec<UringRetiringFd>,
+    idx: u64,
+    cqe: std.sys.UringCqe,
+) needs { automation.PageNavigator, automation.PageCapture, std.sys.Net } {
+    let poll_active = (cqe.flags & std.sys.URING_CQE_F_MORE) != 0u32
+    let alive = cqe.res >= 0i32
+    if alive {
+        let read_ok = drain_conn_rx(mut conns[idx])
+        process_conn_rx(mut state, mut conns[idx])
+        if conns[idx].tx_offset < conns[idx].tx.len() && !flush_conn_tx(mut conns[idx]) { alive = false }
+        if alive && !read_ok {
+            if conns[idx].tx_offset >= conns[idx].tx.len() { alive = false } else { conns[idx].close_after_flush = true }
+        }
+    }
+    if alive && !poll_active {
+        if std.sys.Net.native_fd(conns[idx].fd) is .Some(cnat) && ring.push_poll_mshot(cnat, conns[idx].token) {
+            poll_active = true
+        } else {
+            alive = false
+        }
+    }
+    if !alive { uring_retire_conn_at(mut ring, mut conns, mut retiring, idx, poll_active) }
+}
+
+priv fn pump_driver_uring_once(
+    mut state: DriverState,
+    listener: std.os.Fd,
+    mut ring: std.sys.Uring,
+    mut conns: Vec<ClientConn>,
+    mut retiring: Vec<UringRetiringFd>,
+    mut next_token: u64,
+    mut accept_armed: bool,
+    timeout_ns: Option<u64>,
+) -> bool needs { automation.PageNavigator, automation.PageCapture, std.sys.Net } {
+    uring_arm_accept(listener, mut ring, mut accept_armed)
+    let min_complete: u32 = match timeout_ns {
+        .Some(0u64) => 0u32
+        .Some(ns) => { let _ = ring.push_timeout(ns, URING_TIMEOUT_TOKEN); 1u32 }
+        .None => 1u32
+    }
+    if ring.submit_and_wait(min_complete) < 0i32 { return false }
+    loop {
+        let cqe = ring.pop_cqe()
+        if !cqe.ok { break }
+        if cqe.user_data == LISTENER_TOKEN {
+            accept_armed = false
+            uring_register_accepted_fd(mut ring, mut conns, mut next_token)
+            uring_arm_accept(listener, mut ring, mut accept_armed)
+        } else if cqe.user_data == URING_TIMEOUT_TOKEN || cqe.user_data == URING_CANCEL_TOKEN {
+            let _ = cqe.res
+        } else if find_conn_index(conns, cqe.user_data) is .Some(idx) {
+            handle_client_uring_cqe(mut state, mut ring, mut conns, mut retiring, idx, cqe)
+        } else if (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 {
+            uring_reap_retiring_fd(mut retiring, cqe.user_data)
+        }
+    }
+    ring.commit_cq()
+    true
+}
+
+priv fn close_driver_uring_resources(move ring: std.sys.Uring, move conns: Vec<ClientConn>, move retiring: Vec<UringRetiringFd>) needs { std.sys.Net } {
+    std.sys.Uring.close(move ring)
+    for conn in move conns { let ClientConn { fd, .. } = move conn; std.sys.Net.close_quiet(move fd) }
+    for entry in move retiring { let UringRetiringFd { fd, .. } = move entry; std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn run_driver_uring_loop(mut state: DriverState, listener: std.os.Fd, move ring: std.sys.Uring) needs { automation.PageNavigator, automation.PageCapture, std.sys.Net } {
+    let conns: Vec<ClientConn> = []
+    let retiring: Vec<UringRetiringFd> = []
+    let next_token: u64 = 1u64
+    let accept_armed = false
+    while pump_driver_uring_once(mut state, listener, mut ring, mut conns, mut retiring, mut next_token, mut accept_armed, .None) {}
+    close_driver_uring_resources(move ring, move conns, move retiring)
+}
+
+priv fn run_driver_poll_loop(mut state: DriverState, listener: std.os.Fd, mut poller: std.sys.Poller) needs { automation.PageNavigator, automation.PageCapture, std.sys.Net, std.sys.Poll } {
+    let conns: Vec<ClientConn> = []
+    let next_token: u64 = 1u64
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
+    while (try std.sys.Poll.wait(mut poller, mut events, .None)).ok().is_some() {
+        for ev in events {
+            if ev.token.raw == LISTENER_TOKEN {
+                accept_pending_conns(listener, mut poller, mut conns, mut next_token)
+            } else if find_conn_index(conns, ev.token.raw) is .Some(idx) {
+                handle_client_poll_event(mut state, mut poller, mut conns, idx, ev)
+            }
+        }
+    }
+    for conn in move conns {
+        let _ = (try std.sys.Poll.deregister_fd(mut poller, conn.fd.borrow())).ok()
+        let ClientConn { fd, .. } = move conn
+        std.sys.Net.close_quiet(move fd)
+    }
+    let _ = (try std.sys.Poll.deregister_fd(mut poller, listener.borrow())).ok()
+    let _ = (try std.sys.Poll.close(mut poller)).ok()
+}
+
+pub fn run_driver_server_with(
+    mut state: DriverState,
+    user_data_dir: Option<str>,
+    initial_url: Option<str>,
+) -> u8 needs { automation.PageNavigator, automation.PageCapture, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let listener = match open_driver_listener(state.host, state.port) { .Ok(fd) => move fd, .Err(rc) => return rc }
+    state.port = (try std.sys.Net.local_port(listener)).ok() ?? state.port
+    if initial_url is .Some(url) { let _ = create_initial_page(mut state, url) }
+    match try_open_driver_uring(listener) {
+        .Some(ring) => {
+            if announce_driver_ready(state, user_data_dir) is .Err(msg) {
+                std.sys.Uring.close(move ring); std.sys.Net.close_quiet(move listener)
+                std.sys.Stdio.eprintln("driver: $msg"); return 1u8
+            }
+            run_driver_uring_loop(mut state, listener, move ring)
+            std.sys.Net.close_quiet(move listener)
+            0u8
+        }
+        .None => {
+            let poller = match open_driver_poller(listener) { .Ok(p) => move p, .Err(rc) => { std.sys.Net.close_quiet(move listener); return rc } }
+            if announce_driver_ready(state, user_data_dir) is .Err(msg) {
+                let _ = (try std.sys.Poll.deregister_fd(mut poller, listener.borrow())).ok()
+                let _ = (try std.sys.Poll.close(mut poller)).ok()
+                std.sys.Net.close_quiet(move listener)
+                std.sys.Stdio.eprintln("driver: $msg"); return 1u8
+            }
+            run_driver_poll_loop(mut state, listener, mut poller)
+            std.sys.Net.close_quiet(move listener)
+            0u8
+        }
+    }
+}

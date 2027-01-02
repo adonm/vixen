@@ -1,0 +1,487 @@
+/// Formal model checking, conformance, mutation gates, property tests, and fuzzing for `asym` and `x509` (`caps: []`).
+namespace x509
+
+priv const CP_V_MOD: u64 = 1_000_000_007u64
+
+@derive(Copy, Eq, Hash)
+priv struct CpModState { pub acc: u64, pub steps: u8 }
+
+@derive(Copy, Eq)
+priv enum CpModAct { Add { delta: u64 }, Mul { factor: u64 }, Square, Invert }
+
+@derive(Copy)
+priv struct CpModModel { pub max_steps: u8, pub omit_invert_bug: bool }
+
+priv fn cp_v_u64_mod_pow(base: u64, exp: u64, m: u64) -> u64 {
+    let res: u64 = 1u64; let cur = base % m; let e = exp
+    while e > 0u64 {
+        if (e & 1u64) == 1u64 { res = (res * cur) % m }
+        cur = (cur * cur) % m; e = e >> 1u64
+    }
+    res
+}
+
+impl verify.Model<CpModState, CpModAct> for CpModModel {
+    fn init(_m: Self, mut out: Vec<CpModState>) { out.push(CpModState { acc: 1u64, steps: 0u8 }) }
+
+    fn actions(m: Self, s: CpModState, mut out: Vec<CpModAct>) {
+        if s.steps >= m.max_steps { return }
+        out.push(.Add { delta: 7u64 }); out.push(.Mul { factor: 13u64 }); out.push(.Square)
+        if s.acc != 0u64 { out.push(.Invert) }
+    }
+
+    fn step(m: Self, s: CpModState, a: CpModAct) -> Option<CpModState> {
+        if s.steps >= m.max_steps { return .None }
+        let next_acc = match a {
+            .Add { delta } => (s.acc + delta) % CP_V_MOD,
+            .Mul { factor } => (s.acc * factor) % CP_V_MOD,
+            .Square => (s.acc * s.acc) % CP_V_MOD,
+            .Invert => {
+                if s.acc == 0u64 { return .None }
+                if m.omit_invert_bug { s.acc } else { cp_v_u64_mod_pow(s.acc, CP_V_MOD - 2u64, CP_V_MOD) }
+            },
+        }
+        .Some(CpModState { acc: next_acc, steps: s.steps + 1u8 })
+    }
+
+    fn check(_m: Self, s: CpModState, mut broken: Vec<verify.FailureId>) {
+        if s.acc >= CP_V_MOD { broken.push(verify.FailureId.invariant("mod_range", .Custom("acc_out_of_range"))) }
+    }
+}
+
+impl verify.Named<CpModAct> for CpModModel {
+    fn action_name(_m: Self, a: CpModAct) -> str {
+        match a { .Add { .. } => "ModAdd", .Mul { .. } => "ModMul", .Square => "ModSquare", .Invert => "ModInvert" }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum CpSutFault { None, CorruptInvert, DropAdd }
+
+priv struct CpModSut { pub acc: std.bigint.BigInt, pub steps: u8, pub fault: CpSutFault }
+
+impl verify.Sut<CpModState, CpModAct> for CpModSut {
+    fn reset(mut sut: Self) { sut.acc = std.bigint.BigInt.one(); sut.steps = 0u8 }
+
+    fn apply(mut sut: Self, a: CpModAct) fails { verify.Refused } {
+        let m = std.bigint.BigInt.from_u64(CP_V_MOD)
+        match a {
+            .Add { delta } => if !(sut.fault is .DropAdd) { sut.acc = asym.bigint_mod_add(sut.acc, std.bigint.BigInt.from_u64(delta), m) },
+            .Mul { factor } => sut.acc = asym.bigint_mod_mul(sut.acc, std.bigint.BigInt.from_u64(factor), m),
+            .Square => sut.acc = asym.bigint_mod_pow(sut.acc, std.bigint.BigInt.from_u64(2u64), m),
+            .Invert => {
+                let .Some(inv) = asym.bigint_mod_inv(sut.acc, m) else { fail verify.Refused {} }
+                if asym.bigint_mod_mul(sut.acc, inv, m) != std.bigint.BigInt.one() { fail verify.Refused {} }
+                sut.acc = if sut.fault is .CorruptInvert { asym.bigint_mod_add(inv, std.bigint.BigInt.one(), m) } else { inv }
+            },
+        }
+        let der = asym.der_integer(sut.acc)
+        let .Some((decoded, next_pos)) = asym.der_read_nonneg_int(der, 0u64) else { fail verify.Refused {} }
+        if decoded != sut.acc || next_pos != der.len() { fail verify.Refused {} }
+        sut.steps += 1u8
+    }
+
+    fn observe(sut: Self) -> CpModState { CpModState { acc: sut.acc.to_u64_wrapping(), steps: sut.steps } }
+}
+
+test "crypto_prim verify model explore conform and mutation gate" {
+    let sp = verify.spec<CpModModel, CpModState, CpModAct>(CpModModel { max_steps: 3u8, omit_invert_bug: false })
+    let explored = sp.try_explore(.{ name: "cp_mod_field" })
+    explored.verdict.assert_proved()
+
+    let sut = CpModSut { acc: std.bigint.BigInt.one(), steps: 0u8, fault: .None }
+    sp.conform(explored.space, mut sut, .{ name: "cp_mod_conform" })
+
+    let m_inv = CpModSut { acc: std.bigint.BigInt.one(), steps: 0u8, fault: .CorruptInvert }
+    let m_add = CpModSut { acc: std.bigint.BigInt.one(), steps: 0u8, fault: .DropAdd }
+    let sp_bad = verify.spec<CpModModel, CpModState, CpModAct>(CpModModel { max_steps: 3u8, omit_invert_bug: true })
+    let g_bad = sp_bad.explore(.{ name: "cp_bad_model" })
+    let real_vs_bad = CpModSut { acc: std.bigint.BigInt.one(), steps: 0u8, fault: .None }
+    verify.assert_all_break([
+        verify.breaks("corrupt_mod_inv", sp.try_conform(explored.space, mut m_inv, .{ name: "cp_mut_inv" }), .{ kind: .Some(.ConformDrift) }),
+        verify.breaks("drop_mod_add", sp.try_conform(explored.space, mut m_add, .{ name: "cp_mut_add" }), .{ kind: .Some(.ConformDrift) }),
+        verify.breaks("model_omits_invert", sp_bad.try_conform(g_bad, mut real_vs_bad, .{ name: "cp_mut_model" }), .{ kind: .Some(.ConformDrift) }),
+    ])
+}
+
+priv fn cp_v_draw_big(mut t: std.Tape, max_bytes: u64) -> std.bigint.BigInt { asym.bigint_from_be_bytes(t.bytes(max_bytes)) }
+
+test "crypto_prim property bigint algebraic and modular laws" {
+    verify.property(name: "cp_bigint_laws", seed: 301u64, trials: 48u64) { mut t =>
+        let a = cp_v_draw_big(mut t, 12u64); let b = cp_v_draw_big(mut t, 12u64); let c = cp_v_draw_big(mut t, 8u64)
+        if a.add(b) != b.add(a) || a.mul(b) != b.mul(a) { return false }
+        if a.add(b).add(c) != a.add(b.add(c)) || a.mul(b).mul(c) != a.mul(b.mul(c)) { return false }
+        if a.mul(b.add(c)) != a.mul(b).add(a.mul(c)) { return false }
+
+        let d = b.add(std.bigint.BigInt.one())
+        let (q, r) = a.div_rem(d) catch { std.DivByZero => return false }
+        if q.mul(d).add(r) != a || r.is_neg() || !(r.cmp(d) is .Less) { return false }
+        if asym.bigint_from_be_bytes(asym.bigint_to_be_bytes(a, 0u64)) != a { return false }
+
+        let p = std.bigint.BigInt.from_u64(CP_V_MOD)
+        let e1 = std.bigint.BigInt.from_u64(t.uint_span(0u64, 40u64)); let e2 = std.bigint.BigInt.from_u64(t.uint_span(0u64, 40u64))
+        if asym.bigint_mod_pow(a, e1.add(e2), p) != asym.bigint_mod_mul(asym.bigint_mod_pow(a, e1, p), asym.bigint_mod_pow(a, e2, p), p) { return false }
+
+        let nz = std.bigint.BigInt.from_u64(t.uint_span(1u64, CP_V_MOD - 1u64))
+        let .Some(inv) = asym.bigint_mod_inv(nz, p) else { return false }
+        asym.bigint_mod_mul(nz, inv, p) == std.bigint.BigInt.one() && asym.bigint_mod_sub(asym.bigint_mod_add(nz, inv, p), inv, p) == nz
+    }
+}
+
+test "crypto_prim property der tlv signature and pem roundtrip" {
+    verify.property(name: "cp_der_pem_roundtrip", seed: 302u64, trials: 48u64) { mut t =>
+        let tags: Vec<u8> = [0x04u8, 0x30u8, 0x31u8, 0xA0u8]
+        let tag = tags[t.pick(tags.len())]; let body = t.bytes(160u64)
+        let wrapped = asym.der_wrap(tag, body)
+        let .Some(tlv) = asym.der_read_tlv(wrapped, 0u64) else { return false }
+        if tlv.tag != tag || web_crypto.wc_slice_vec(wrapped, tlv.val_start, tlv.val_end) != body || tlv.next_pos != wrapped.len() { return false }
+
+        let r = cp_v_draw_big(mut t, 16u64).add(std.bigint.BigInt.one())
+        let s = cp_v_draw_big(mut t, 16u64).add(std.bigint.BigInt.one())
+        let sig_der = web_crypto.der_sequence([asym.der_integer(r), asym.der_integer(s)])
+        let .Some((dr, ds)) = asym.der_parse_sig_rs(sig_der) else { return false }
+        if dr != r || ds != s { return false }
+
+        let trailing = sig_der.clone(); trailing.push(0x00u8)
+        if asym.der_parse_sig_rs(trailing) is .Some(_) { return false }
+
+        let .Some((lbl, dec)) = pem_decode_first(pem_encode("VERIFY DER", sig_der)) else { return false }
+        lbl == "VERIFY DER" && dec == sig_der
+    }
+}
+
+test "crypto_prim property ecdsa p256 and secp256k1 sign verify and tamper rejection" {
+    let seed = std.bytes.of_str("blood-crypto-verify-ecdsa-seed-01")
+    let p256_pub = asym.ecc_spki_der_from_seed("ECC_NIST_P256", seed)
+    let k1_pub = asym.ecc_spki_der_from_seed("ECC_SECG_P256K1", seed)
+
+    verify.property(name: "cp_ecdsa_roundtrip", seed: 303u64, trials: 4u64) { mut t =>
+        let msg = t.bytes(32u64); let use_k1 = t.bool()
+        let spec = if use_k1 { "ECC_SECG_P256K1" } else { "ECC_NIST_P256" }
+        let pub_der = if use_k1 { k1_pub } else { p256_pub }
+        let sig = asym.ecdsa_sign(spec, seed, "ECDSA_SHA_256", "RAW", msg)
+        if !asym.ecdsa_verify(spec, pub_der, "ECDSA_SHA_256", "RAW", msg, sig) { return false }
+
+        let bad_msg = msg.clone()
+        if bad_msg.is_empty() { bad_msg.push(0x01u8) } else { let idx = t.pick(bad_msg.len()); bad_msg[idx] = bad_msg[idx] ^ 0xFFu8 }
+        if asym.ecdsa_verify(spec, pub_der, "ECDSA_SHA_256", "RAW", bad_msg, sig) { return false }
+
+        let bad_sig = sig.clone(); let sidx = t.pick(bad_sig.len()); bad_sig[sidx] = bad_sig[sidx] ^ 0x01u8
+        !asym.ecdsa_verify(spec, pub_der, "ECDSA_SHA_256", "RAW", msg, bad_sig)
+    }
+}
+
+test "fuzz crypto_prim der asn1 and x509 decoders" (seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(96u64)
+    assert asym.der_read_tlv(asym.der_wrap(0x04u8, raw), 0u64) is .Some(_)
+    if asym.der_read_tlv(raw, 0u64) is .Some(tlv) {
+        assert tlv.next_pos > 0u64 && tlv.next_pos <= raw.len()
+        let val = web_crypto.wc_slice_vec(raw, tlv.val_start, tlv.val_end)
+        let re = asym.der_wrap(tlv.tag, val)
+        let .Some(tlv2) = asym.der_read_tlv(re, 0u64) else { assert false; return }
+        assert tlv2.tag == tlv.tag && web_crypto.wc_slice_vec(re, tlv2.val_start, tlv2.val_end) == val
+    }
+    let _ = asym.der_read_nonneg_int(raw, 0u64)
+    let _ = asym.der_parse_sig_rs(raw)
+    let _ = asym.der_parse_spki_bit_string(raw, [0x30u8, 0x03u8, 0x05u8, 0x00u8])
+
+    let pos: u64 = 0u64; let steps: u64 = 0u64
+    while pos < raw.len() && steps < 8u64 {
+        let .Some(tlv) = asym.der_read_tlv(raw, pos) else { break }
+        assert tlv.next_pos > pos && tlv.next_pos <= raw.len()
+        pos = tlv.next_pos; steps += 1u64
+    }
+    let pem_txt = if (seed & 1u64) == 0u64 { pem_encode("CERTIFICATE", raw) } else { t.utf8(96u64) }
+    let _ = pem_decode_first(pem_txt); let _ = parse_x509_cert_pem(pem_txt); let _ = parse_private_key_pem(pem_txt)
+}
+
+// --- Parse-don't-validate PBT, reachability, and mutation gates ---
+
+priv fn x509v_make_cert(family: str, fp: Vec<u8>) -> ParsedX509Cert {
+    ParsedX509Cert {
+        domain_name: "x.example", sans: ["x.example"], serial_hex: "01", subject: "CN=x.example",
+        issuer: "CN=CA", not_before: 0i64, not_after: 1i64, key_algorithm: "EC_prime256v1",
+        key_family: family.clone(), key_fingerprint: fp.clone(),
+    }
+}
+
+priv fn x509v_make_key(family: str, fp: Vec<u8>) -> ParsedPrivateKey {
+    ParsedPrivateKey { key_family: family.clone(), key_fingerprint: fp.clone(), pkcs8_der: [] }
+}
+
+priv fn x509v_old_fail_open_match(cert: ParsedX509Cert, key: ParsedPrivateKey) -> bool {
+    if cert.key_family == "UNKNOWN" || key.key_family == "OTHER" { return true }
+    if cert.key_fingerprint.is_empty() || key.key_fingerprint.is_empty() { return true }
+    if cert.key_family != key.key_family { return false }
+    cert.key_fingerprint == key.key_fingerprint
+}
+
+priv fn x509v_match_contract(mut t: std.Tape, mutant: bool) -> bool {
+    let raw_fp = t.bytes(8u64)
+    let fp: Vec<u8> = []
+    for b in raw_fp { fp.push(b) }
+    if fp.is_empty() { fp.push(0x01u8) }
+    let diff = fp.clone()
+    diff[0u64] = diff[0u64] ^ 0xFFu8
+    let case = t.pick(7u64)
+    let cert_key: (ParsedX509Cert, ParsedPrivateKey, bool) = if case == 0u64 {
+        (x509v_make_cert("UNKNOWN", fp), x509v_make_key("EC", fp), false)
+    } else if case == 1u64 {
+        (x509v_make_cert("EC", fp), x509v_make_key("OTHER", []), false)
+    } else if case == 2u64 {
+        (x509v_make_cert("EC", []), x509v_make_key("EC", fp), false)
+    } else if case == 3u64 {
+        (x509v_make_cert("EC", fp), x509v_make_key("EC", []), false)
+    } else if case == 4u64 {
+        (x509v_make_cert("RSA", fp), x509v_make_key("EC", fp), false)
+    } else if case == 5u64 {
+        (x509v_make_cert("EC", fp), x509v_make_key("EC", diff), false)
+    } else {
+        (x509v_make_cert("EC", fp), x509v_make_key("EC", fp), true)
+    }
+    let (cert, key, expected) = cert_key
+    let actual = if mutant { x509v_old_fail_open_match(cert, key) } else { cert_and_key_match(cert, key) }
+    actual == expected
+}
+
+priv fn x509v_asn1_reject_contract(mut t: std.Tape, mutant: bool) -> bool {
+    let bad_times: [str; 10] = [
+        "250001010000Z", "251301010000Z", "250132010000Z", "250431000000Z",
+        "230229000000Z", "250101240000Z", "250101006000Z", "250101000060Z",
+        "25O101000000Z", "250101000000X",
+    ]
+    let s = bad_times[t.pick(bad_times.len())]
+    let bytes = std.bytes.of_str(s)
+    let accepted = if mutant {
+        true
+    } else {
+        let .Ok(_) = try Asn1Time.parse_der(0x17u8, bytes) else { return true }
+        false
+    }
+    !accepted
+}
+
+priv fn x509v_parse_cert_der_accepts(der: [u8], mutant: bool) -> bool {
+    if mutant { return true }
+    let .Ok(_) = try parse_x509_cert_der(der) else { return false }
+    true
+}
+
+priv fn x509v_asn1_accepts(tag: u8, bytes: [u8]) -> bool {
+    let .Ok(_) = try Asn1Time.parse_der(tag, bytes) else { return false }
+    true
+}
+
+priv fn x509v_name_accepts(der: [u8]) -> bool {
+    let .Ok(_) = try X509Name.parse_der(der) else { return false }
+    true
+}
+
+priv fn x509v_spki_accepts(der: [u8]) -> bool {
+    let .Ok(_) = try SubjectPublicKey.parse_der(der) else { return false }
+    true
+}
+
+priv fn x509v_chain_accepts(pem: str) -> bool {
+    let .Ok(_) = try CertChain.parse_pem(pem) else { return false }
+    true
+}
+
+priv fn x509v_jwk_accepts(text: str) -> bool {
+    let .Ok(_) = try web_crypto.Jwk.parse_json(text) else { return false }
+    true
+}
+
+priv fn x509v_pqc_pub_accepts(alg: web_crypto.PqcAlgorithm, bytes: [u8]) -> bool {
+    let .Ok(_) = try web_crypto.PqcPublicKey.from_alg(alg, bytes) else { return false }
+    true
+}
+
+priv fn x509v_token_accepts(bytes: [u8]) -> bool {
+    let .Ok(_) = try web_crypto.Token.from_bytes(bytes) else { return false }
+    true
+}
+
+priv fn x509v_try_alg_roundtrip(name: str) -> bool {
+    let .Ok(a) = try web_crypto.Algorithm.parse(name) else { return false }
+    let .Ok(b) = try web_crypto.Algorithm.parse(a.name()) else { return false }
+    a == b
+}
+
+test "parse_dont_validate property parsing totality, reachability, and rejection completeness" {
+    let rng = Rng64.new(9091u64)
+    let bundle = generate_cert_bundle(mut rng, "pbt.example", ["pbt.example"], "EC_prime256v1", 1_767_052_800i64)?
+    let other = generate_cert_bundle(mut rng, "other.example", [], "EC_prime256v1", 1_767_052_800i64)?
+    let .Some(leaf) = parse_x509_cert_pem(bundle.leaf_pem) else { assert false; return }
+    let .Some(leaf_key) = parse_private_key_pem(bundle.leaf_key_pem) else { assert false; return }
+    let .Some(other_key) = parse_private_key_pem(other.leaf_key_pem) else { assert false; return }
+    let .Some((_, leaf_der)) = pem_decode_first(bundle.leaf_pem) else { assert false; return }
+    let chain_pem = "${bundle.leaf_pem}${bundle.ca_pem}"
+    let leaf_name = X509Name.from_cn("pbt.example", .None)?
+    let leaf_name_der = leaf_name.der()
+    let trailing_der = leaf_der.clone()
+    trailing_der.push(0u8)
+
+    let scalar = rng.next_bytes(32u64)
+    scalar[0u64] = 0u8
+    scalar[31u64] = scalar[31u64] | 1u8
+    let pub_raw = p256_public_key_uncompressed(scalar)
+    let .Ok(valid_spki) = try web_crypto.der_encode_ec_spki("P-256", pub_raw) else { assert false; return }
+    let jwk_pub = "{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\""
+    jwk_pub.push(web_crypto.wc_b64url_encode(web_crypto.wc_slice_vec(pub_raw, 1u64, 33u64)))
+    jwk_pub.push("\",\"y\":\"")
+    jwk_pub.push(web_crypto.wc_b64url_encode(web_crypto.wc_slice_vec(pub_raw, 33u64, 65u64)))
+    jwk_pub.push("\"}")
+
+    let valid_utc = std.bytes.of_str("250101000000Z")
+    let valid_gen = std.bytes.of_str("20500101000000Z")
+    let bad_utc = std.bytes.of_str("251301010000Z")
+
+    let seed64 = Vec.filled(64u64, 0x42u8)
+    let .Ok((ek, _dk)) = try web_crypto.mlkem_keygen_from_seed("ML-KEM-768", seed64) else { assert false; return }
+    let bad_ek = web_crypto.wc_slice_vec(ek, 0u64, 10u64)
+    let token_bytes = Vec.filled(32u64, 0x5Au8)
+    token_bytes[0u64] = 0x5Bu8
+    let bad_token = Vec.filled(16u64, 0x00u8)
+
+    let illegal_json = "{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"AA\"}"
+    let bad_spki = [0x30u8, 0x03u8, 0x05u8, 0x00u8]
+    let bad_chain_pem = "not a certificate chain"
+    let bad_name_der = [0x30u8, 0x03u8, 0x05u8, 0x00u8]
+    let invalid_alg = "MD5"
+
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Always, "der_cursor_no_trap")
+    let sites: [str; 12] = [
+        "x509_cert_der_accepted", "x509_cert_der_rejected",
+        "asn1_time_accepted", "asn1_time_rejected",
+        "x509_name_accepted", "x509_name_rejected",
+        "spki_accepted", "spki_rejected",
+        "chain_accepted", "chain_rejected",
+        "jwk_accepted", "jwk_rejected",
+    ]
+    for name in sites { reach.expect(.Sometimes, name) }
+    reach.expect(.Sometimes, "pqc_pub_accepted")
+    reach.expect(.Sometimes, "pqc_pub_rejected")
+    reach.expect(.Sometimes, "token_accepted")
+    reach.expect(.Sometimes, "token_rejected")
+    reach.expect(.Always, "bundle_key_matches")
+    reach.expect(.Always, "bundle_cross_key_rejected")
+    reach.expect(.Always, "invalid_algorithm_rejected")
+
+    verify.property(.{ name: "x509_parse_dont_validate_total", seed: 4101u64, trials: 64u64, shrink_replays: 24u64 }) { mut t =>
+        let raw = t.bytes(96u64)
+        let cur = web_crypto.DerCursor.from_bytes(raw)
+        let _ = cur.try_read_element()
+        let _ = web_crypto.der_read_tlv_span(raw, t.pick(raw.len() + 4u64))
+        let _ = asym.der_parse_sig_rs(raw)
+        let _ = asym.der_parse_spki_bit_string(raw, [0x30u8, 0x03u8, 0x05u8, 0x00u8])
+        let _ = reach.always("der_cursor_no_trap", true)
+        let cert_rand = x509v_parse_cert_der_accepts(raw, false)
+        let _ = reach.sometimes("x509_cert_der_accepted", x509v_parse_cert_der_accepts(leaf_der, false))
+        let _ = reach.sometimes("x509_cert_der_rejected", !cert_rand && !x509v_parse_cert_der_accepts(trailing_der, false))
+        if cert_rand && x509v_parse_cert_der_accepts(trailing_der, false) && raw == leaf_der { return false }
+        let _ = parse_x509_cert_pem(t.utf8(64u64))
+        let _ = parse_private_key_pem(t.utf8(64u64))
+        let _ = pem_decode_first(t.utf8(64u64))
+
+        let nb = x509v_asn1_accepts(0x17u8, valid_utc)
+        let ng = x509v_asn1_accepts(0x18u8, valid_gen)
+        let nbad = x509v_asn1_accepts(0x17u8, bad_utc)
+        let _ = reach.sometimes("asn1_time_accepted", nb && ng)
+        let _ = reach.sometimes("asn1_time_rejected", !nbad)
+        if !(nb && ng) || nbad { return false }
+        let _ = x509v_asn1_accepts(0x17u8, raw)
+
+        let _ = reach.sometimes("x509_name_accepted", x509v_name_accepts(leaf_name_der))
+        let _ = reach.sometimes("x509_name_rejected", !x509v_name_accepts(bad_name_der))
+        if x509v_name_accepts(bad_name_der) { return false }
+
+        let _ = reach.sometimes("spki_accepted", x509v_spki_accepts(valid_spki))
+        let _ = reach.sometimes("spki_rejected", !x509v_spki_accepts(bad_spki))
+        let _ = x509v_spki_accepts(raw)
+        if x509v_spki_accepts(bad_spki) { return false }
+
+        let _ = reach.sometimes("chain_accepted", x509v_chain_accepts(chain_pem))
+        let _ = reach.sometimes("chain_rejected", !x509v_chain_accepts(bad_chain_pem))
+        let _ = x509v_chain_accepts(t.utf8(48u64))
+        if x509v_chain_accepts(bad_chain_pem) { return false }
+
+        let _ = reach.sometimes("jwk_accepted", x509v_jwk_accepts(jwk_pub))
+        let _ = reach.sometimes("jwk_rejected", !x509v_jwk_accepts(illegal_json))
+        let _ = x509v_jwk_accepts(t.utf8(64u64))
+        if x509v_jwk_accepts(illegal_json) { return false }
+
+        let _ = reach.sometimes("pqc_pub_accepted", x509v_pqc_pub_accepts(.MlKem768, ek))
+        let _ = reach.sometimes("pqc_pub_rejected", !x509v_pqc_pub_accepts(.MlKem768, bad_ek))
+        let _ = x509v_pqc_pub_accepts(.MlKem768, raw)
+        if x509v_pqc_pub_accepts(.MlKem768, bad_ek) { return false }
+
+        let _ = reach.sometimes("token_accepted", x509v_token_accepts(token_bytes))
+        let _ = reach.sometimes("token_rejected", !x509v_token_accepts(bad_token))
+        let _ = x509v_token_accepts(raw)
+        if x509v_token_accepts(bad_token) { return false }
+
+        let _ = reach.always("bundle_key_matches", cert_and_key_match(leaf, leaf_key))
+        let _ = reach.always("bundle_cross_key_rejected", !cert_and_key_match(leaf, other_key))
+        let _ = reach.always("invalid_algorithm_rejected", !x509v_try_alg_roundtrip(invalid_alg))
+        let _ = x509v_try_alg_roundtrip(t.utf8(16u64))
+        if !cert_and_key_match(leaf, leaf_key) || cert_and_key_match(leaf, other_key) { return false }
+        x509v_try_alg_roundtrip("RSA_2048") && x509v_try_alg_roundtrip("ECDSA_SHA_256")
+    }
+    reach.assert_all()
+}
+
+test "parse_dont_validate verify.check mutation gates catch fail-open and malformed acceptance" {
+    let rng = Rng64.new(9191u64)
+    let bundle = generate_cert_bundle(mut rng, "gate.example", [], "EC_prime256v1", 1_767_052_800i64)?
+    let other = generate_cert_bundle(mut rng, "gate-other.example", [], "EC_prime256v1", 1_767_052_800i64)?
+    let .Some(leaf) = parse_x509_cert_pem(bundle.leaf_pem) else { assert false; return }
+    let .Some(leaf_key) = parse_private_key_pem(bundle.leaf_key_pem) else { assert false; return }
+    let .Some(other_key) = parse_private_key_pem(other.leaf_key_pem) else { assert false; return }
+    let .Some((_, leaf_der)) = pem_decode_first(bundle.leaf_pem) else { assert false; return }
+    let trailing = leaf_der.clone()
+    trailing.push(0u8)
+
+    let match_ok = verify.check(name: "x509_match_contract", seed: 8101u64, trials: 64u64, shrink_replays: 32u64) { mut t =>
+        x509v_match_contract(mut t, false)
+    }
+    match_ok.assert_ok()
+    let match_mut = verify.check(name: "x509_match_mutant", seed: 8101u64, trials: 64u64, shrink_replays: 32u64) { mut t =>
+        x509v_match_contract(mut t, true)
+    }
+    let asn1_ok = verify.check(name: "x509_asn1_contract", seed: 8102u64, trials: 32u64, shrink_replays: 16u64) { mut t =>
+        x509v_asn1_reject_contract(mut t, false)
+    }
+    asn1_ok.assert_ok()
+    let asn1_mut = verify.check(name: "x509_asn1_mutant", seed: 8102u64, trials: 32u64, shrink_replays: 16u64) { mut t =>
+        x509v_asn1_reject_contract(mut t, true)
+    }
+    let trailing_ok = verify.check(name: "x509_trailing_contract", seed: 8103u64, trials: 16u64, shrink_replays: 8u64) { mut t =>
+        let _ = t.bool()
+        !x509v_parse_cert_der_accepts(trailing, false)
+    }
+    trailing_ok.assert_ok()
+    let trailing_mut = verify.check(name: "x509_trailing_mutant", seed: 8103u64, trials: 16u64, shrink_replays: 8u64) { mut t =>
+        let _ = t.bool()
+        !x509v_parse_cert_der_accepts(trailing, true)
+    }
+    let bundle_ok = verify.check(name: "x509_bundle_contract", seed: 8104u64, trials: 8u64, shrink_replays: 4u64) { mut t =>
+        let _ = t.bool()
+        bundle.issuer == "O=Blood,CN=Blood Issuing CA"
+            && cert_and_key_match(leaf, leaf_key)
+            && !cert_and_key_match(leaf, other_key)
+    }
+    bundle_ok.assert_ok()
+    let bundle_mut = verify.check(name: "x509_bundle_mutant", seed: 8104u64, trials: 8u64, shrink_replays: 4u64) { mut t =>
+        let _ = t.bool()
+        bundle.issuer == "O=Amazon,CN=Blood Issuing CA"
+            || cert_and_key_match(leaf, other_key)
+    }
+    verify.assert_all_break([
+        verify.breaks("fail_open_cert_key_match", match_mut, .{}),
+        verify.breaks("accepts_malformed_asn1_time", asn1_mut, .{}),
+        verify.breaks("accepts_trailing_cert_bytes", trailing_mut, .{}),
+        verify.breaks("wrong_issuer_or_key_mismatch", bundle_mut, .{}),
+    ])
+}

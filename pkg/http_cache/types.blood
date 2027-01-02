@@ -1,0 +1,626 @@
+namespace http_cache
+
+@inline
+priv fn slice_owned(s: str, a: u64, b: u64) -> str { if a >= b { "" } else { s[a..b].clone() } }
+
+@inline
+priv fn is_ows(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+
+priv fn trim_ows(s: str) -> str { std.text.trim_bytes(s, { b => is_ows(b) }) }
+
+priv fn parse_u64_token(s: str) -> Option<u64> {
+    let t = trim_ows(s)
+    let bs: [u8] = t
+    if bs.is_empty() { return .None }
+    let val: u64 = 0u64
+    for i in 0..bs.len() {
+        let ch = bs[i]
+        if ch < '0' || ch > '9' { return .None }
+        let d = (ch - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10u64 { return .Some(std.u64.MAX) }
+        val = val * 10u64 + d
+    }
+    .Some(val)
+}
+
+// ---------------------------------------------------------------------------
+// EntityTag (RFC 9110 §8.8.3)
+// ---------------------------------------------------------------------------
+
+/// Structured failure when parsing an HTTP entity-tag.
+@derive(Copy, Eq, Show)
+pub enum EntityTagError {
+    Empty
+    MissingQuotes
+    Unterminated
+    InvalidByte
+    TrailingData
+}
+
+pub fn EntityTagError.message(e: EntityTagError) -> str {
+    match e {
+        .Empty => "empty entity-tag"
+        .MissingQuotes => "entity-tag must be enclosed in double quotes"
+        .Unterminated => "unterminated entity-tag"
+        .InvalidByte => "invalid byte in entity-tag"
+        .TrailingData => "trailing data after entity-tag"
+    }
+}
+
+/// Validated HTTP entity-tag: Strong(opaque) or Weak(opaque), without the surrounding quotes.
+@derive(Eq, Show)
+pub enum EntityTag {
+    Strong(str)
+    Weak(str)
+}
+
+@inline
+priv fn is_etagc(b: u8) -> bool { b == '!' || (b >= '#' && b <= '~') || b >= 0x80u8 }
+
+pub fn EntityTag.parse(raw: str) -> EntityTag fails { EntityTagError } {
+    let t = trim_ows(raw)
+    if t.is_empty() { fail .Empty }
+    let bs: [u8] = t
+    let n = bs.len()
+    let weak = false
+    let i: u64 = 0u64
+    if n >= 2u64 && bs[0u64] == 'W' && bs[1u64] == '/' {
+        weak = true
+        i = 2u64
+    }
+    if i >= n || bs[i] != '"' { fail .MissingQuotes }
+    i += 1u64
+    let start = i
+    while i < n && bs[i] != '"' {
+        if !is_etagc(bs[i]) { fail .InvalidByte }
+        i += 1u64
+    }
+    if i >= n { fail .Unterminated }
+    let tag = slice_owned(t, start, i)
+    i += 1u64
+    if i != n { fail .TrailingData }
+    if weak { EntityTag.Weak(move tag) } else { EntityTag.Strong(move tag) }
+}
+
+pub fn EntityTag.try_parse(raw: str) -> Option<EntityTag> {
+    match try EntityTag.parse(raw) {
+        .Ok(tag) => .Some(move tag)
+        .Err(_) => .None
+    }
+}
+
+pub fn EntityTag.is_weak(tag: EntityTag) -> bool {
+    match tag { .Weak(_) => true, .Strong(_) => false }
+}
+
+pub fn EntityTag.opaque(tag: EntityTag) -> str {
+    match tag {
+        .Strong(v) => v.clone()
+        .Weak(v) => v.clone()
+    }
+}
+
+pub fn EntityTag.to_header(tag: EntityTag) -> str {
+    match tag {
+        .Strong(v) => "\"$v\""
+        .Weak(v) => "W/\"$v\""
+    }
+}
+
+pub fn EntityTag.weak_eq(a: EntityTag, b: EntityTag) -> bool { a.opaque() == b.opaque() }
+
+pub fn EntityTag.strong_eq(a: EntityTag, b: EntityTag) -> bool {
+    match a {
+        .Strong(x) => match b {
+            .Strong(y) => x == y
+            _ => false
+        }
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HttpDate (RFC 9110 §5.6.7)
+// ---------------------------------------------------------------------------
+
+/// Structured failure when parsing an HTTP-date.
+@derive(Copy, Eq, Show)
+pub enum HttpDateError {
+    Empty
+    InvalidFormat
+    InvalidWeekday
+    InvalidMonth
+    InvalidDay
+    InvalidTime
+    InvalidYear
+    WeekdayMismatch
+}
+
+pub fn HttpDateError.message(e: HttpDateError) -> str {
+    match e {
+        .Empty => "empty HTTP-date"
+        .InvalidFormat => "unrecognized HTTP-date format"
+        .InvalidWeekday => "invalid HTTP-date weekday"
+        .InvalidMonth => "invalid HTTP-date month"
+        .InvalidDay => "invalid HTTP-date day"
+        .InvalidTime => "invalid HTTP-date time"
+        .InvalidYear => "invalid HTTP-date year"
+        .WeekdayMismatch => "HTTP-date weekday does not match date"
+    }
+}
+
+/// Validated HTTP-date stored as UTC Unix seconds.
+@derive(Copy, Eq, Ord, Show)
+pub struct HttpDate {
+    priv secs: u64
+}
+
+@inline
+priv fn is_digit_b(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn parse_fixed_digits(bs: [u8], start: u64, count: u64) -> Option<u64> {
+    if start + count > bs.len() { return .None }
+    let v: u64 = 0u64
+    for i in start..(start + count) {
+        let b = bs[i]
+        if !is_digit_b(b) { return .None }
+        v = v * 10u64 + (b - '0').to_u64()
+    }
+    .Some(v)
+}
+
+priv fn parse_weekday_short(tok: str) -> Option<u8> {
+    match std.text.ascii_lower_str(tok) {
+        "sun" => .Some(0u8)
+        "mon" => .Some(1u8)
+        "tue" => .Some(2u8)
+        "wed" => .Some(3u8)
+        "thu" => .Some(4u8)
+        "fri" => .Some(5u8)
+        "sat" => .Some(6u8)
+        _ => .None
+    }
+}
+
+priv fn parse_weekday_long(tok: str) -> Option<u8> {
+    match std.text.ascii_lower_str(tok) {
+        "sunday" => .Some(0u8)
+        "monday" => .Some(1u8)
+        "tuesday" => .Some(2u8)
+        "wednesday" => .Some(3u8)
+        "thursday" => .Some(4u8)
+        "friday" => .Some(5u8)
+        "saturday" => .Some(6u8)
+        _ => .None
+    }
+}
+
+priv fn parse_month_token(tok: str) -> Option<u64> {
+    match std.text.ascii_lower_str(tok) {
+        "jan" => .Some(1u64)
+        "feb" => .Some(2u64)
+        "mar" => .Some(3u64)
+        "apr" => .Some(4u64)
+        "may" => .Some(5u64)
+        "jun" => .Some(6u64)
+        "jul" => .Some(7u64)
+        "aug" => .Some(8u64)
+        "sep" => .Some(9u64)
+        "oct" => .Some(10u64)
+        "nov" => .Some(11u64)
+        "dec" => .Some(12u64)
+        _ => .None
+    }
+}
+
+priv fn is_leap_year(y: u64) -> bool {
+    (y % 4u64 == 0u64 && y % 100u64 != 0u64) || y % 400u64 == 0u64
+}
+
+priv fn days_in_month(y: u64, m: u64) -> u64 {
+    match m {
+        1u64 | 3u64 | 5u64 | 7u64 | 8u64 | 10u64 | 12u64 => 31u64
+        4u64 | 6u64 | 9u64 | 11u64 => 30u64
+        2u64 => if is_leap_year(y) { 29u64 } else { 28u64 }
+        _ => 0u64
+    }
+}
+
+priv fn days_from_civil_u(y: u64, m: u64, d: u64) -> i64 {
+    let yy: i64 = if m <= 2u64 { y.to_i64() - 1i64 } else { y.to_i64() }
+    let era: i64 = yy / 400i64
+    let yoe: i64 = yy - era * 400i64
+    let mp: i64 = if m > 2u64 { m.to_i64() - 3i64 } else { m.to_i64() + 9i64 }
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + d.to_i64() - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+priv fn weekday_from_days(days: i64) -> u8 {
+    let rem = days % 7i64
+    let r = if rem < 0i64 { rem + 7i64 } else { rem }
+    ((r + 4i64) % 7i64).to_u8()
+}
+
+priv fn finalize_http_date(year: u64, month: u64, day: u64, weekday: u8, hh: u64, mm: u64, ss: u64) -> HttpDate fails { HttpDateError } {
+    if year < 1601u64 || year > 9999u64 { fail .InvalidYear }
+    let dim = days_in_month(year, month)
+    if dim == 0u64 { fail .InvalidMonth }
+    if day < 1u64 || day > dim { fail .InvalidDay }
+    if hh > 23u64 || mm > 59u64 || ss > 59u64 { fail .InvalidTime }
+    let days = days_from_civil_u(year, month, day)
+    if weekday_from_days(days) != weekday { fail .WeekdayMismatch }
+    let secs: u64 = if days < 0i64 { 0u64 } else { days.to_u64() * 86400u64 + hh * 3600u64 + mm * 60u64 + ss }
+    HttpDate { secs }
+}
+
+priv fn parse_time_at(t: str, bs: [u8], start: u64) -> (u64, u64, u64) fails { HttpDateError } {
+    if start + 8u64 > bs.len() { fail .InvalidFormat }
+    if bs[start + 2u64] != ':' || bs[start + 5u64] != ':' { fail .InvalidFormat }
+    let .Some(hh) = parse_fixed_digits(bs, start, 2u64) else { fail .InvalidTime }
+    let .Some(mm) = parse_fixed_digits(bs, start + 3u64, 2u64) else { fail .InvalidTime }
+    let .Some(ss) = parse_fixed_digits(bs, start + 6u64, 2u64) else { fail .InvalidTime }
+    if hh > 23u64 || mm > 59u64 || ss > 59u64 { fail .InvalidTime }
+    (hh, mm, ss)
+}
+
+priv fn slice_is_gmt(t: str, bs: [u8], start: u64) -> bool {
+    if start + 3u64 != bs.len() { return false }
+    std.text.eq_ignore_ascii_case(slice_owned(t, start, start + 3u64), "gmt")
+}
+
+priv fn parse_imf_fixdate(t: str, bs: [u8]) -> HttpDate fails { HttpDateError } {
+    let .Some(wd) = parse_weekday_short(slice_owned(t, 0u64, 3u64)) else { fail .InvalidWeekday }
+    if bs[3u64] != ',' || bs[4u64] != ' ' || bs[7u64] != ' ' || bs[11u64] != ' ' || bs[16u64] != ' ' || bs[25u64] != ' ' { fail .InvalidFormat }
+    let .Some(day) = parse_fixed_digits(bs, 5u64, 2u64) else { fail .InvalidDay }
+    let .Some(month) = parse_month_token(slice_owned(t, 8u64, 11u64)) else { fail .InvalidMonth }
+    let .Some(year) = parse_fixed_digits(bs, 12u64, 4u64) else { fail .InvalidYear }
+    let (hh, mm, ss) = parse_time_at(t, bs, 17u64)?
+    if !slice_is_gmt(t, bs, 26u64) { fail .InvalidFormat }
+    finalize_http_date(year, month, day, wd, hh, mm, ss)?
+}
+
+priv fn parse_rfc850_date(t: str, bs: [u8], comma: u64) -> HttpDate fails { HttpDateError } {
+    let .Some(wd) = parse_weekday_long(slice_owned(t, 0u64, comma)) else { fail .InvalidWeekday }
+    if comma + 2u64 >= bs.len() || bs[comma + 1u64] != ' ' { fail .InvalidFormat }
+    let rs = comma + 2u64
+    if bs.len() != rs + 22u64 { fail .InvalidFormat }
+    if bs[rs + 2u64] != '-' || bs[rs + 6u64] != '-' || bs[rs + 9u64] != ' ' || bs[rs + 18u64] != ' ' { fail .InvalidFormat }
+    let .Some(day) = parse_fixed_digits(bs, rs, 2u64) else { fail .InvalidDay }
+    let .Some(month) = parse_month_token(slice_owned(t, rs + 3u64, rs + 6u64)) else { fail .InvalidMonth }
+    let .Some(raw_year) = parse_fixed_digits(bs, rs + 7u64, 2u64) else { fail .InvalidYear }
+    let year = if raw_year < 70u64 { raw_year + 2000u64 } else { raw_year + 1900u64 }
+    let (hh, mm, ss) = parse_time_at(t, bs, rs + 10u64)?
+    if !slice_is_gmt(t, bs, rs + 19u64) { fail .InvalidFormat }
+    finalize_http_date(year, month, day, wd, hh, mm, ss)?
+}
+
+priv fn parse_asctime_date(t: str, bs: [u8]) -> HttpDate fails { HttpDateError } {
+    let .Some(wd) = parse_weekday_short(slice_owned(t, 0u64, 3u64)) else { fail .InvalidWeekday }
+    if bs[3u64] != ' ' || bs[7u64] != ' ' || bs[10u64] != ' ' || bs[19u64] != ' ' { fail .InvalidFormat }
+    let .Some(month) = parse_month_token(slice_owned(t, 4u64, 7u64)) else { fail .InvalidMonth }
+    let day: u64 = if bs[8u64] == ' ' {
+        if !is_digit_b(bs[9u64]) { fail .InvalidDay }
+        (bs[9u64] - '0').to_u64()
+    } else {
+        let .Some(d) = parse_fixed_digits(bs, 8u64, 2u64) else { fail .InvalidDay }
+        d
+    }
+    let .Some(year) = parse_fixed_digits(bs, 20u64, 4u64) else { fail .InvalidYear }
+    let (hh, mm, ss) = parse_time_at(t, bs, 11u64)?
+    finalize_http_date(year, month, day, wd, hh, mm, ss)?
+}
+
+pub fn HttpDate.parse(raw: str) -> HttpDate fails { HttpDateError } {
+    let t = trim_ows(raw)
+    let bs: [u8] = t
+    let n = bs.len()
+    if n == 0u64 { fail .Empty }
+    for i in 0..n {
+        if bs[i] >= 0x80u8 { fail .InvalidFormat }
+    }
+    let comma_at: Option<u64> = .None
+    let scan: u64 = 0u64
+    while scan < n {
+        if bs[scan] == ',' { comma_at = .Some(scan); break }
+        scan += 1u64
+    }
+    if comma_at is .Some(comma) {
+        if comma == 3u64 && n == 29u64 && bs[7u64] == ' ' && bs[11u64] == ' ' && bs[16u64] == ' ' && bs[25u64] == ' ' {
+            return parse_imf_fixdate(t, bs)?
+        }
+        return parse_rfc850_date(t, bs, comma)?
+    }
+    if n == 24u64 { return parse_asctime_date(t, bs)? }
+    fail .InvalidFormat
+}
+
+pub fn HttpDate.try_parse(raw: str) -> Option<HttpDate> {
+    match try HttpDate.parse(raw) {
+        .Ok(d) => .Some(d)
+        .Err(_) => .None
+    }
+}
+
+pub fn HttpDate.from_unix_secs(secs: u64) -> HttpDate { HttpDate { secs } }
+pub fn HttpDate.unix_secs(d: HttpDate) -> u64 { d.secs }
+
+priv fn civil_from_days_u64(days: u64) -> (u64, u64, u64) {
+    let z = days + 719468u64
+    let era = z / 146097u64
+    let doe = z % 146097u64
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y0 = yoe + era * 400u64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let d = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let m = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let y = if m <= 2u64 { y0 + 1u64 } else { y0 }
+    (y, m, d)
+}
+
+priv fn weekday_short_name(w: u8) -> str {
+    match w {
+        0u8 => "Sun", 1u8 => "Mon", 2u8 => "Tue", 3u8 => "Wed",
+        4u8 => "Thu", 5u8 => "Fri", 6u8 => "Sat", _ => "Sun"
+    }
+}
+
+priv fn month_short_name(m: u64) -> str {
+    match m {
+        1u64 => "Jan", 2u64 => "Feb", 3u64 => "Mar", 4u64 => "Apr",
+        5u64 => "May", 6u64 => "Jun", 7u64 => "Jul", 8u64 => "Aug",
+        9u64 => "Sep", 10u64 => "Oct", 11u64 => "Nov", 12u64 => "Dec",
+        _ => "Jan"
+    }
+}
+
+priv fn pad2(n: u64) -> str { if n < 10u64 { "0${n}" } else { "${n}" } }
+priv fn pad4(n: u64) -> str {
+    if n < 10u64 { "000${n}" } else if n < 100u64 { "00${n}" } else if n < 1000u64 { "0${n}" } else { "${n}" }
+}
+
+pub fn HttpDate.to_imf_fixdate(d: HttpDate) -> str {
+    let days = d.secs / 86400u64
+    let tod = d.secs % 86400u64
+    let hh = tod / 3600u64
+    let mm = (tod % 3600u64) / 60u64
+    let ss = tod % 60u64
+    let wd = ((days + 4u64) % 7u64).to_u8()
+    let (y, m, dd) = civil_from_days_u64(days)
+    "${weekday_short_name(wd)}, ${pad2(dd)} ${month_short_name(m)} ${pad4(y)} ${pad2(hh)}:${pad2(mm)}:${pad2(ss)} GMT"
+}
+
+pub fn HttpDate.format(d: HttpDate) -> str { d.to_imf_fixdate() }
+
+// ---------------------------------------------------------------------------
+// VarySpec / VaryKey (RFC 9111 §4.1)
+// ---------------------------------------------------------------------------
+
+/// Structured failure when parsing a Vary header or canonicalising a Vary key.
+@derive(Copy, Eq, Show)
+pub enum VaryError {
+    InvalidField(u8)
+}
+
+pub fn VaryError.message(e: VaryError) -> str {
+    match e {
+        .InvalidField(b) => "invalid Vary field-name byte ${b}"
+    }
+}
+
+@inline
+priv fn is_token_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\''
+        || b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_'
+        || b == 0x60u8 || b == '|' || b == '~'
+}
+
+priv fn validate_field_token(f: str) -> () fails { VaryError } {
+    let bs: [u8] = f
+    if bs.is_empty() { fail .InvalidField(0u8) }
+    for i in 0..bs.len() {
+        if !is_token_char(bs[i]) { fail .InvalidField(bs[i]) }
+    }
+}
+
+priv fn parse_vary_value_into(mut star: bool, mut fields: Vec<str>, raw: str) -> () fails { VaryError } {
+    for part in raw.split(",") {
+        let trimmed = trim_ows(part)
+        if trimmed.is_empty() { continue }
+        let f = std.text.ascii_lower_str(trimmed)
+        if f == "*" { star = true; continue }
+        validate_field_token(f)?
+        if !fields.contains(f) { fields.push(move f) }
+    }
+}
+
+/// Validated Vary header specification: either * or a sorted unique field-name set.
+@derive(Eq, Show)
+pub struct VarySpec {
+    priv star: bool
+    priv fields: Vec<str>
+}
+
+pub fn VarySpec.parse(headers: Vec<(str, str)>) -> VarySpec fails { VaryError } {
+    let star = false
+    let fields: Vec<str> = []
+    for (k, v) in headers {
+        if !std.text.eq_ignore_ascii_case(k, "vary") { continue }
+        parse_vary_value_into(mut star, mut fields, v)?
+    }
+    if star { fields.clear() } else { fields.sort() }
+    VarySpec { star, fields }
+}
+
+pub fn VarySpec.from_fields(fields: Vec<str>) -> VarySpec fails { VaryError } {
+    let star = false
+    let out: Vec<str> = []
+    for raw in fields {
+        let trimmed = trim_ows(raw)
+        if trimmed.is_empty() { continue }
+        let f = std.text.ascii_lower_str(trimmed)
+        if f == "*" { star = true; continue }
+        validate_field_token(f)?
+        if !out.contains(f) { out.push(move f) }
+    }
+    if star { out.clear() } else { out.sort() }
+    VarySpec { star, fields: move out }
+}
+
+pub fn VarySpec.is_star(spec: VarySpec) -> bool { spec.star }
+pub fn VarySpec.fields(spec: VarySpec) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(spec.fields.len())
+    for f in spec.fields { out.push(f.clone()) }
+    out
+}
+
+pub fn VarySpec.to_header(spec: VarySpec) -> str {
+    if spec.star { return "*" }
+    std.text.join(spec.fields, ", ")
+}
+
+pub fn VarySpec.key(spec: VarySpec, request_headers: Vec<(str, str)>) -> VaryKey {
+    if spec.star { return VaryKey { star: true, pairs: [] } }
+    let pairs: Vec<(str, str)> = Vec.with_capacity(spec.fields.len())
+    for field in spec.fields {
+        pairs.push((field.clone(), normalized_header_value(request_headers, field)))
+    }
+    VaryKey { star: false, pairs: move pairs }
+}
+
+/// Canonical request/response Vary key: sorted unique lowercase fields with normalized values.
+@derive(Eq, Show)
+pub struct VaryKey {
+    priv star: bool
+    priv pairs: Vec<(str, str)>
+}
+
+pub fn VaryKey.from_pairs(pairs: Vec<(str, str)>) -> VaryKey fails { VaryError } {
+    let star = false
+    let fields: Vec<str> = []
+    let vals: Vec<str> = []
+    for (field, value) in pairs {
+        let trimmed = trim_ows(field)
+        if trimmed.is_empty() { fail .InvalidField(0u8) }
+        let f = std.text.ascii_lower_str(trimmed)
+        if f == "*" { star = true; continue }
+        validate_field_token(f)?
+        let idx: Option<u64> = .None
+        for i in 0..fields.len() {
+            if fields[i] == f { idx = .Some(i); break }
+        }
+        match idx {
+            .Some(i) => { vals[i] = value.clone() }
+            .None => { fields.push(move f); vals.push(value.clone()) }
+        }
+    }
+    if star { return VaryKey { star: true, pairs: [] } }
+    let n = fields.len()
+    for i in 1..n {
+        let kf = fields[i].clone()
+        let kv = vals[i].clone()
+        let j = i
+        while j > 0u64 && std.text.cmp(fields[j - 1u64], kf) is .Greater {
+            fields[j] = fields[j - 1u64].clone()
+            vals[j] = vals[j - 1u64].clone()
+            j -= 1u64
+        }
+        fields[j] = move kf
+        vals[j] = move kv
+    }
+    let out: Vec<(str, str)> = Vec.with_capacity(n)
+    for i in 0..n { out.push((fields[i].clone(), vals[i].clone())) }
+    VaryKey { star: false, pairs: move out }
+}
+
+pub fn VaryKey.is_star(key: VaryKey) -> bool { key.star }
+
+pub fn VaryKey.pairs(key: VaryKey) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(key.pairs.len())
+    for (f, v) in key.pairs { out.push((f.clone(), v.clone())) }
+    out
+}
+
+pub fn VaryKey.fields(key: VaryKey) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(key.pairs.len())
+    for (f, _) in key.pairs { out.push(f.clone()) }
+    out
+}
+
+pub fn VaryKey.matches_request(key: VaryKey, request_headers: Vec<(str, str)>) -> bool {
+    if key.star { return false }
+    for (field, expected) in key.pairs {
+        if normalized_header_value(request_headers, field) != expected { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// CacheRequest
+// ---------------------------------------------------------------------------
+
+/// Structured failure when constructing a typed cache request.
+@derive(Copy, Eq, Show)
+pub enum CacheRequestError {
+    EmptyMethod
+    InvalidMethod
+    EmptyUrl
+    InvalidUrl
+}
+
+pub fn CacheRequestError.message(e: CacheRequestError) -> str {
+    match e {
+        .EmptyMethod => "HTTP request method is empty"
+        .InvalidMethod => "HTTP request method is not a valid token"
+        .EmptyUrl => "cache request URL is empty"
+        .InvalidUrl => "cache request URL contains invalid control bytes"
+    }
+}
+
+/// Validated cache request boundary type (method, URL, headers, parsed request directives).
+@derive(Eq, Show)
+pub struct CacheRequest {
+    priv method: str
+    priv url: str
+    priv headers: Vec<(str, str)>
+    priv cache_control: CacheControl
+}
+
+pub fn CacheRequest.parse(method: str, url: str, headers: Vec<(str, str)>) -> CacheRequest fails { CacheRequestError } {
+    if method.is_empty() { fail .EmptyMethod }
+    let mb: [u8] = method
+    for i in 0..mb.len() {
+        if !is_token_char(mb[i]) { fail .InvalidMethod }
+    }
+    if url.is_empty() { fail .EmptyUrl }
+    let ub: [u8] = url
+    for i in 0..ub.len() {
+        if ub[i] < 0x20u8 || ub[i] == 0x7Fu8 { fail .InvalidUrl }
+    }
+    let cc = parse_cache_control_headers(headers)
+    CacheRequest {
+        method: method.clone(), url: url.clone(), headers: headers.clone(), cache_control: cc,
+    }
+}
+
+pub fn CacheRequest.try_parse(method: str, url: str, headers: Vec<(str, str)>) -> Option<CacheRequest> {
+    match try CacheRequest.parse(method, url, headers) {
+        .Ok(r) => .Some(move r)
+        .Err(_) => .None
+    }
+}
+
+pub fn CacheRequest.method(r: CacheRequest) -> str { r.method.clone() }
+pub fn CacheRequest.url(r: CacheRequest) -> str { r.url.clone() }
+pub fn CacheRequest.headers(r: CacheRequest) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(r.headers.len())
+    for (k, v) in r.headers { out.push((k.clone(), v.clone())) }
+    out
+}
+pub fn CacheRequest.cache_control(r: CacheRequest) -> CacheControl { r.cache_control.clone() }
+pub fn CacheRequest.is_cacheable(r: CacheRequest) -> bool { is_cacheable_method(r.method) }
+pub fn CacheRequest.is_safe(r: CacheRequest) -> bool { is_safe_method(r.method) }
+pub fn CacheRequest.no_store(r: CacheRequest) -> bool { r.cache_control.no_store }
+pub fn CacheRequest.vary_key(r: CacheRequest, spec: VarySpec) -> VaryKey { spec.key(r.headers) }

@@ -1,0 +1,216 @@
+namespace web_js
+
+priv fn call_regexp_core_native(mut vm: Vm, native_id: u32, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let .RegExp(rid) = receiver else { fail es_type_err(mut vm.heap, "RegExp.prototype method called on non-RegExp") }
+    if native_id == NAT_REGEXP_TO_STRING { return .Str(vm.heap.alloc_str(Value.RegExp(rid).to_display(vm.heap))) }
+    let real_pua = !args.is_empty() && args[0] is .Str(sid0) && vm.heap.str_real_unicode.contains(sid0.raw)
+    regexp_builtin_exec_spec(mut vm, rid, es_arg_str(mut vm, args, 0)?, native_id == NAT_REGEXP_TEST, real_pua)?
+}
+
+priv fn set_regexp_last_index(mut vm: Vm, target: Value, val: Value) needs { HostBridge } fails { ExecError } {
+    if !set_member(mut vm, target, "lastIndex", val)? { fail es_type_err(mut vm.heap, "Cannot assign to read only property 'lastIndex'") }
+}
+
+priv fn regexp_species_ctor(mut vm: Vm, receiver: Value, check_ctor: bool) -> Value needs { HostBridge } fails { ExecError } {
+    let default_re = vm.heap.env_get(vm.global_env, "RegExp") ?? .Undefined
+    let ctor_v = get_member(mut vm, receiver, "constructor")?
+    if ctor_v is .Undefined { return default_re }
+    if !is_js_object_like(ctor_v) { fail es_type_err(mut vm.heap, "RegExp constructor is not an object") }
+    let sp = { let sym_id = vm.sym_species; get_member_sym(mut vm, ctor_v, sym_id)? }
+    if sp is .Undefined || sp is .Null { return default_re }
+    if check_ctor && !is_constructor_value(vm, sp) { fail es_type_err(mut vm.heap, "RegExp species is not a constructor") }
+    sp
+}
+
+priv const RE_FLAG_PROPS: [str; 8] = ["hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky"]
+priv const RE_FLAG_CHARS: [str; 8] = ["d", "g", "i", "m", "s", "u", "v", "y"]
+
+priv fn regexp_flags_getter(mut vm: Vm, receiver: Value) -> Value needs { HostBridge } fails { ExecError } {
+    if !is_js_object_like(receiver) { fail es_type_err(mut vm.heap, "RegExp.prototype.flags getter called on non-object") }
+    let out = ""
+    for i in 0u64..8u64 { if get_member(mut vm, receiver, RE_FLAG_PROPS[i])?.is_truthy(vm.heap) { out.push(RE_FLAG_CHARS[i]) } }
+    .Str(vm.heap.alloc_str(out))
+}
+
+priv fn regexp_flag_prop_getter(mut vm: Vm, fid: FnId, native_id: u32, receiver: Value) -> Value fails { ExecError } {
+    let fidx = fid.raw.to_u64()
+    let (expected_re_proto, getter_realm): (ObjId, Option<ObjId>) =
+        if fidx < vm.heap.functions.len() && vm.heap.functions[fidx].bound_data is .Some(.Object(r_rp)) {
+            let rg: Option<ObjId> = if vm.heap.get_own_prop(r_rp, "\0realm_global") is .Some(.Object(g)) { .Some(g) } else { .None }
+            (r_rp, rg)
+        } else { (vm.regexp_proto, .None) }
+    if !is_js_object_like(receiver) { fail es_realm_type_err(mut vm, getter_realm, "RegExp.prototype getter called on non-object") }
+    if receiver is .Object(oid) && oid == expected_re_proto {
+        return if native_id == NAT_RE_SOURCE_GET { .Str(vm.heap.alloc_str("(?:)")) } else { .Undefined }
+    }
+    let .RegExp(rid) = receiver else { fail es_realm_type_err(mut vm, getter_realm, "RegExp.prototype getter called on incompatible receiver") }
+    let idx = rid.raw.to_u64()
+    if idx >= vm.heap.regexps.len() || !vm.heap.regexps[idx].alive { return .Undefined }
+    if native_id == NAT_RE_SOURCE_GET { return .Str(vm.heap.alloc_str(escape_regexp_source(vm.heap.regexps[idx].pattern.clone()))) }
+    let opts = vm.heap.regexps[idx].options
+    .Bool(match native_id {
+        NAT_RE_GLOBAL_GET => opts.global, NAT_RE_IGNORE_CASE_GET => opts.ignore_case,
+        NAT_RE_MULTILINE_GET => opts.multiline, NAT_RE_DOT_ALL_GET => opts.dot_all,
+        NAT_RE_UNICODE_GET => opts.unicode, NAT_RE_UNICODE_SETS_GET => opts.unicode_sets,
+        NAT_RE_STICKY_GET => opts.sticky, _ => opts.has_indices
+    })
+}
+
+priv fn regexp_sym_match(mut vm: Vm, receiver: Value, s: str) -> Value needs { HostBridge } fails { ExecError } {
+    let flags_s = to_string_vm(mut vm, get_member(mut vm, receiver, "flags")?)?
+    if !flags_s.contains("g") { return regexp_exec_vm(mut vm, receiver, s)? }
+    let full_u = flags_s.contains("u") || flags_s.contains("v")
+    set_regexp_last_index(mut vm, receiver, .Number(0.0))?
+    let matches: Vec<Value> = []
+    loop {
+        tick(mut vm)?
+        let res = regexp_exec_vm(mut vm, receiver, s)?
+        if res is .Null { return if matches.is_empty() { .Null } else { .Array(vm.heap.alloc_array_with(move matches)) } }
+        let match_str = to_string_vm(mut vm, get_index(mut vm, res, .Number(0.0))?)?
+        matches.push(.Str(vm.heap.alloc_str(match_str)))
+        if match_str.is_empty() {
+            let li = to_length_vm(mut vm, get_member(mut vm, receiver, "lastIndex")?)?
+            set_regexp_last_index(mut vm, receiver, .Number(advance_string_index_u16(s, li, full_u).to_f64()))?
+        }
+    }
+}
+
+priv fn regexp_sym_search(mut vm: Vm, receiver: Value, s: str) -> Value needs { HostBridge } fails { ExecError } {
+    let prev_li = get_member(mut vm, receiver, "lastIndex")?
+    if !prev_li.same_value(.Number(0.0), vm.heap) { set_regexp_last_index(mut vm, receiver, .Number(0.0))? }
+    let res = regexp_exec_vm(mut vm, receiver, s)?
+    if !get_member(mut vm, receiver, "lastIndex")?.same_value(prev_li, vm.heap) { set_regexp_last_index(mut vm, receiver, prev_li)? }
+    if res is .Null { .Number(-1.0) } else { get_member(mut vm, res, "index")? }
+}
+
+priv fn regexp_sym_split(mut vm: Vm, receiver: Value, s: str, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let ctor = regexp_species_ctor(mut vm, receiver, true)?
+    let flags_s = to_string_vm(mut vm, get_member(mut vm, receiver, "flags")?)?
+    let unicode_matching = flags_s.contains("u") || flags_s.contains("v")
+    let new_flags = if flags_s.contains("y") { flags_s } else { "${flags_s}y" }
+    let splitter = construct_value(mut vm, ctor, [receiver, .Str(vm.heap.alloc_str(new_flags))])?
+    let lim: u64 = if args.len() < 2 || args[1] is .Undefined { 4294967295u64 } else { js_to_uint32(to_number_vm(mut vm, args[1])?).to_u64() }
+    if lim == 0 { return .Array(vm.heap.alloc_array()) }
+    let s_u16 = utf16_units_of_str(s); let size = s_u16.len()
+    if size == 0 {
+        let z = regexp_exec_vm(mut vm, splitter, s)?
+        return if !(z is .Null) { .Array(vm.heap.alloc_array()) } else { .Array(vm.heap.alloc_array_with([.Str(vm.heap.alloc_str(s))])) }
+    }
+    let out: Vec<Value> = []; let p: u64 = 0; let q: u64 = 0
+    while q < size {
+        tick(mut vm)?
+        set_regexp_last_index(mut vm, splitter, .Number(q.to_f64()))?
+        let z = regexp_exec_vm(mut vm, splitter, s)?
+        if z is .Null { q = advance_string_index_u16(s, q, unicode_matching); continue }
+        let e = std.num.min(to_length_vm(mut vm, get_member(mut vm, splitter, "lastIndex")?)?, size)
+        if e == p { q = advance_string_index_u16(s, q, unicode_matching); continue }
+        out.push(.Str(vm.heap.alloc_str(slice_u16_str(s_u16, p, q))))
+        if out.len() == lim { return .Array(vm.heap.alloc_array_with(move out)) }
+        p = e
+        let z_len = to_length_vm(mut vm, get_member(mut vm, z, "length")?)?
+        let num_caps = if z_len > 1 { z_len - 1 } else { 0u64 }
+        for ci in 1..=num_caps {
+            out.push(get_index(mut vm, z, .Number(ci.to_f64()))?)
+            if out.len() == lim { return .Array(vm.heap.alloc_array_with(move out)) }
+        }
+        q = p
+    }
+    out.push(.Str(vm.heap.alloc_str(slice_u16_str(s_u16, p, size))))
+    .Array(vm.heap.alloc_array_with(move out))
+}
+
+priv fn collect_regexp_replace_exec_results(mut vm: Vm, receiver: Value, s: str, is_global: bool, full_u: bool) -> Vec<Value> needs { HostBridge } fails { ExecError } {
+    if is_global { set_regexp_last_index(mut vm, receiver, .Number(0.0))? }
+    let results: Vec<Value> = []
+    loop {
+        tick(mut vm)?
+        let res = regexp_exec_vm(mut vm, receiver, s)?
+        if res is .Null { break }
+        results.push(res)
+        if !is_global { break }
+        if to_string_vm(mut vm, get_index(mut vm, res, .Number(0.0))?)?.is_empty() {
+            let li = to_length_vm(mut vm, get_member(mut vm, receiver, "lastIndex")?)?
+            set_regexp_last_index(mut vm, receiver, .Number(advance_string_index_u16(s, li, full_u).to_f64()))?
+        }
+    }
+    results
+}
+
+priv fn build_regexp_sym_replacement(mut vm: Vm, res: Value, s: str, s_u16: Vec<u16>, repl_arg: Value, is_fn: bool, repl_str: str) -> (u64, u64, str) needs { HostBridge } fails { ExecError } {
+    let s_len = s_u16.len()
+    let res_len = to_length_vm(mut vm, get_member(mut vm, res, "length")?)?
+    let n_caps = if res_len > 1 { res_len - 1 } else { 0u64 }
+    let matched = to_string_vm(mut vm, get_index(mut vm, res, .Number(0.0))?)?
+    let raw_pos = to_number_vm(mut vm, get_member(mut vm, res, "index")?)?
+    let pos_i = if std.f64.is_nan(raw_pos) || raw_pos <= 0.0 { 0u64 }
+        else if std.f64.is_infinite(raw_pos) { s_len }
+        else { std.num.min(std.f64.trunc(raw_pos).to_u64(), s_len) }
+    let caps: Vec<Value> = Vec.with_capacity(n_caps)
+    for ci in 1..=n_caps {
+        let cv = get_index(mut vm, res, .Number(ci.to_f64()))?
+        caps.push(if cv is .Undefined { .Undefined } else { .Str(vm.heap.alloc_str(to_string_vm(mut vm, cv)?)) })
+    }
+    let named_caps = get_member(mut vm, res, "groups")?
+    let m_len = utf16_units_of_str(matched).len()
+    let replacement: str = if is_fn {
+        let cb_args: Vec<Value> = [.Str(vm.heap.alloc_str(matched))]
+        for c in caps { cb_args.push(c) }
+        cb_args.push(.Number(pos_i.to_f64())); cb_args.push(.Str(vm.heap.alloc_str(s)))
+        if !(named_caps is .Undefined) { cb_args.push(named_caps) }
+        to_string_vm(mut vm, invoke_value(mut vm, repl_arg, .Undefined, cb_args)?)?
+    } else {
+        if named_caps is .Null { fail es_type_err(mut vm.heap, "Cannot convert null to object") }
+        let eff_groups = if !(named_caps is .Undefined) { es_to_obj(mut vm, named_caps) } else { named_caps }
+        get_substitution_regexp(mut vm, matched, s_u16, pos_i, caps, eff_groups, repl_str)?
+    }
+    (pos_i, m_len, move replacement)
+}
+
+priv fn regexp_sym_replace(mut vm: Vm, receiver: Value, s: str, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let repl_arg = es_arg(args, 1)
+    let is_fn = is_callable_value(vm, repl_arg)
+    let repl_str = if is_fn { "" } else { to_string_vm(mut vm, repl_arg)? }
+    let flags_s = to_string_vm(mut vm, get_member(mut vm, receiver, "flags")?)?
+    let results = collect_regexp_replace_exec_results(mut vm, receiver, s, flags_s.contains("g"), flags_s.contains("u") || flags_s.contains("v"))?
+    let s_u16 = utf16_units_of_str(s); let s_len = s_u16.len(); let acc = ""; let next_src_pos: u64 = 0
+    for res in results {
+        let (pos_i, m_len, replacement) = build_regexp_sym_replacement(mut vm, res, s, s_u16, repl_arg, is_fn, repl_str)?
+        if pos_i >= next_src_pos {
+            acc.push(slice_u16_str(s_u16, next_src_pos, pos_i)); acc.push(replacement)
+            next_src_pos = std.num.min(pos_i + m_len, s_len)
+        }
+    }
+    if next_src_pos < s_len { acc.push(slice_u16_str(s_u16, next_src_pos, s_len)) }
+    .Str(vm.heap.alloc_str(acc))
+}
+
+priv fn regexp_sym_match_all(mut vm: Vm, receiver: Value, s: str) -> Value needs { HostBridge } fails { ExecError } {
+    let ctor = regexp_species_ctor(mut vm, receiver, false)?
+    let flags_str = to_string_vm(mut vm, get_member(mut vm, receiver, "flags")?)?
+    let is_g = flags_str.contains("g"); let is_u = flags_str.contains("u") || flags_str.contains("v")
+    let matcher = construct_value(mut vm, ctor, [receiver, .Str(vm.heap.alloc_str(flags_str))])?
+    let li = to_length_vm(mut vm, get_member(mut vm, receiver, "lastIndex")?)?
+    set_regexp_last_index(mut vm, matcher, .Number(li.to_f64()))?
+    let iter_oid = vm.heap.alloc_object_with_proto(.Some(vm.regexp_string_iter_proto))
+    vm.heap.set_prop(iter_oid, "\0iter_brand", .Str(vm.heap.alloc_str("RegExpString")))
+    vm.heap.set_prop(iter_oid, "\0re_iter_regexp", matcher)
+    vm.heap.set_prop(iter_oid, "\0re_iter_str", .Str(vm.heap.alloc_str(s)))
+    vm.heap.set_prop(iter_oid, "\0re_iter_global", .Bool(is_g))
+    vm.heap.set_prop(iter_oid, "\0re_iter_unicode", .Bool(is_u))
+    vm.heap.set_prop(iter_oid, "\0re_iter_done", .Bool(false))
+    .Object(iter_oid)
+}
+
+priv fn call_regexp_ext_native(mut vm: Vm, fid: FnId, native_id: u32, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    if native_id == NAT_RE_FLAGS_GET { return regexp_flags_getter(mut vm, receiver)? }
+    if native_id >= NAT_RE_SOURCE_GET && native_id <= NAT_RE_HAS_INDICES_GET { return regexp_flag_prop_getter(mut vm, fid, native_id, receiver)? }
+    if !is_js_object_like(receiver) { fail es_type_err(mut vm.heap, "RegExp.prototype symbol method called on non-object") }
+    let s = es_arg_str(mut vm, args, 0)?
+    match native_id {
+        NAT_RE_SYM_MATCH => regexp_sym_match(mut vm, receiver, s)?,
+        NAT_RE_SYM_SEARCH => regexp_sym_search(mut vm, receiver, s)?,
+        NAT_RE_SYM_SPLIT => regexp_sym_split(mut vm, receiver, s, args)?,
+        NAT_RE_SYM_REPLACE => regexp_sym_replace(mut vm, receiver, s, args)?,
+        _ => regexp_sym_match_all(mut vm, receiver, s)?
+    }
+}

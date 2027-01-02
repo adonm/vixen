@@ -1,0 +1,1693 @@
+namespace layout
+
+priv fn parse_table_nonneg_attr(raw: str) -> Option<f32> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let stripped = if s.ends_with("px") || s.ends_with("PX") { let nv: view str = s[0..(s.len() - 2)]; nv.to_owned().trim() } else { s.clone() }
+    match (try std.num.parse_f64(stripped)).ok() { .Some(v) if v >= 0.0 && v < 100000.0 => .Some(v.to_f32()), _ => .None }
+}
+
+priv fn parse_table_span_attr(dom: web_html.Arena, id: web_html.NodeId, attr: str, allow_zero: bool, cap: u64) -> u64 {
+    let .Some(raw) = dom.get_element_attr(id, attr) else { return 1 }
+    let t = raw.trim()
+    if t.is_empty() { return 1 }
+    let v = (try std.num.parse_u64(t)).ok() ?? 1
+    if !allow_zero && v == 0 { 1 } else { std.num.min(v, cap) }
+}
+
+priv fn set_all_border_widths(mut st: css.ComputedStyle, w: f32) {
+    st.border_width = w; st.border_top_width = w; st.border_right_width = w; st.border_bottom_width = w; st.border_left_width = w
+}
+
+priv fn apply_table_cell_html_attrs(
+    tag: str, cex: LayoutExtra, cellpadding: Option<f32>, has_html_border: bool, keep_all: bool, mut st: css.ComputedStyle,
+) {
+    if tag != "td" && tag != "th" {
+        if cellpadding is .Some(cp) && !cex.has_author_padding { st.padding = css.Edges.all(cp) }
+        return
+    }
+    if !cex.has_author_padding {
+        if cellpadding is .Some(cp) { st.padding = css.Edges.all(cp) }
+        else if keep_all { st.padding = css.Edges.all(1.0) }
+    }
+    if has_html_border && !cex.has_author_border && !has_any_border(st) {
+        set_all_border_widths(mut st, 1.0); st.border_style = .Solid
+    }
+}
+
+priv fn scan_table_cell_fast_children(dom: web_html.Arena, styles: css.Tree, extras: LayoutExtras, id: web_html.NodeId) -> (bool, bool, bool) {
+    let (has_blk, saw_img, saw_other) = (false, false, false)
+    let cur = dom.nodes[id.index()].first_child
+    while cur is .Some(c) {
+        if !has_blk {
+            if subtree_has_embedded_block_fast(dom, styles, c) { has_blk = true }
+            else if dom.nodes[c.index()].kind is .Element(_)
+                && (get_layout_extra(extras, c).display_inline_block || styles.styles[c.index()].table_display == .InlineTable) { has_blk = true }
+        }
+        if !is_hidden_node(dom, styles, c) {
+            match dom.nodes[c.index()].kind {
+                .Element(cel) => if cel.tag == "img" { saw_img = true } else { saw_other = true }
+                .Text(t) => if !is_all_ws(t) { saw_other = true }
+                _ => {}
+            }
+        }
+        cur = dom.nodes[c.index()].next_sibling
+    }
+    (has_blk, saw_img, saw_other)
+}
+
+priv fn build_table_cell(
+    dom: web_html.Arena, styles: css.Tree, mut b: BuilderState, id: web_html.NodeId, cellpadding: Option<f32>, has_html_border: bool,
+) -> BlockId {
+    let st = styles.get(id)
+    apply_logical_override(b.extras, id, mut st)
+    let .Element(el) = dom.nodes[id.index()].kind else {
+        return alloc_block(mut b, BlockNode { id: BlockId { raw: 0 }, dom_id: id, tag: "td", element_id: .None, style: st, kind: .Paragraph { text: "", runs: [], links: [], list_marker: .None } })
+    }
+    let tag = el.tag.clone()
+    apply_table_cell_html_attrs(tag, get_layout_extra(b.extras, id), cellpadding, has_html_border, b.keep_all_elements, mut st)
+    let (element_id, interactive, fast) = (el.id(), is_interactive_element(el), !b.extras.has_any_shadow_or_slot)
+    let dom_kids: Vec<web_html.NodeId> = if fast { [] } else { flattened_children_ids(dom, styles, id) }
+    let has_blk_or_img = if fast {
+        let (hb, si, so) = scan_table_cell_fast_children(dom, styles, b.extras, id)
+        hb || (si && !so)
+    } else {
+        (for c in dom_kids { if subtree_has_embedded_block(dom, styles, c) { break true } } else { false }) || has_standalone_img(dom, styles, dom_kids)
+    }
+    if has_blk_or_img {
+        let kids = build_children(dom, styles, mut b, id, .None, false)
+        if !kids.is_empty() {
+            return alloc_block(mut b, BlockNode { id: BlockId { raw: 0 }, dom_id: id, tag, element_id, style: st, interactive, kind: .Container { children: move kids } })
+        }
+    }
+    let flushed = if fast { flush_inline_children_of(dom, styles, mut b, id, tag, element_id, st, id, .None, true, interactive) }
+        else { flush_inline_for_block(dom, styles, mut b, id, tag, element_id, st, dom_kids, .None, true, interactive) }
+    match flushed {
+        .Some(bid) => bid
+        .None => alloc_block(mut b, BlockNode { id: BlockId { raw: 0 }, dom_id: id, tag, element_id, style: st, interactive, kind: .Paragraph { text: "", runs: [], links: [], list_marker: .None } })
+    }
+}
+
+priv fn flush_anon_cell_buffers(
+    dom: web_html.Arena, styles: css.Tree, mut b: BuilderState, row_dom: web_html.NodeId, flush_replaced: bool,
+    mut inline_nodes: Vec<web_html.NodeId>, mut inline_replaced: Vec<BlockId>, mut cell_kids: Vec<BlockId>,
+) {
+    if flush_replaced && !inline_replaced.is_empty() { flush_inline_blocks(mut b, row_dom, styles.styles[row_dom.index()], mut inline_replaced, mut cell_kids) }
+    if !inline_nodes.is_empty() {
+        if flush_inline(dom, styles, mut b, row_dom, inline_nodes, .None) is .Some(ibid) { cell_kids.push(ibid) }
+        inline_nodes.clear()
+    }
+}
+
+priv fn push_anon_cell_pending_node(
+    dom: web_html.Arena, styles: css.Tree, mut b: BuilderState, row_dom: web_html.NodeId, nid: web_html.NodeId,
+    mut inline_nodes: Vec<web_html.NodeId>, mut inline_replaced: Vec<BlockId>, mut cell_kids: Vec<BlockId>,
+) {
+    let .Element(el) = dom.nodes[nid.index()].kind else {
+        if !inline_replaced.is_empty() && !is_ws_only_text_node(dom, nid) { flush_inline_blocks(mut b, row_dom, styles.styles[row_dom.index()], mut inline_replaced, mut cell_kids) }
+        if inline_replaced.is_empty() { inline_nodes.push(nid) }
+        return
+    }
+    let nst = styles.styles[nid.index()]
+    if nst.display == .Inline && nst.position != .Absolute && nst.position != .Fixed && nst.float_mode == .None && (el.tag == "img" || is_embedded_block_tag(el.tag)) {
+        flush_anon_cell_buffers(dom, styles, mut b, row_dom, false, mut inline_nodes, mut inline_replaced, mut cell_kids)
+        let built = build_block_in(dom, styles, mut b, nid, .None, true)
+        inline_replaced.append_move(move built)
+    } else if nst.display == .Block || nst.display == .Flex || is_table_el(el.tag, nst) || el.tag == "img" || is_embedded_block_tag(el.tag) {
+        flush_anon_cell_buffers(dom, styles, mut b, row_dom, true, mut inline_nodes, mut inline_replaced, mut cell_kids)
+        let built = build_block(dom, styles, mut b, nid, .None)
+        cell_kids.append_move(move built)
+    } else {
+        if !inline_replaced.is_empty() { flush_inline_blocks(mut b, row_dom, styles.styles[row_dom.index()], mut inline_replaced, mut cell_kids) }
+        inline_nodes.push(nid)
+    }
+}
+
+priv fn flush_anon_cell_into_row(
+    dom: web_html.Arena, styles: css.Tree, mut b: BuilderState, row_dom: web_html.NodeId,
+    mut pending: Vec<web_html.NodeId>, mut cells: Vec<BlockId>,
+) {
+    if pending.is_empty() { return }
+    let has_non_ws = for nid in pending {
+        match dom.nodes[nid.index()].kind { .Element(_) => break true, .Text(t) => if !is_all_ws(t) { break true }, _ => {} }
+    } else { false }
+    if !has_non_ws { pending.clear(); return }
+    let (cell_kids, inline_nodes, inline_replaced): (Vec<BlockId>, Vec<web_html.NodeId>, Vec<BlockId>) = ([], [], [])
+    for nid in pending { push_anon_cell_pending_node(dom, styles, mut b, row_dom, nid, mut inline_nodes, mut inline_replaced, mut cell_kids) }
+    flush_anon_cell_buffers(dom, styles, mut b, row_dom, true, mut inline_nodes, mut inline_replaced, mut cell_kids)
+    pending.clear()
+    if cell_kids.is_empty() { return }
+    cells.push(alloc_block(mut b, BlockNode {
+        id: BlockId { raw: 0 }, dom_id: row_dom, tag: "__anon_td", element_id: .None
+        style: css.ComputedStyle { display: .Block, table_display: .TableCell }, kind: .Container { children: move cell_kids }
+    }))
+}
+
+priv fn build_table_row(
+    dom: web_html.Arena, styles: css.Tree, mut b: BuilderState, id: web_html.NodeId, cellpadding: Option<f32>,
+    has_html_border: bool, mut oof_out: Vec<BlockId>,
+) -> Option<BlockId> {
+    if is_hidden_node(dom, styles, id) { return .None }
+    let st = styles.get(id)
+    apply_logical_override(b.extras, id, mut st)
+    let .Element(el) = dom.nodes[id.index()].kind else { return .None }
+    let (cells, pending_non_cells): (Vec<BlockId>, Vec<web_html.NodeId>) = ([], [])
+    for c in flattened_children_ids(dom, styles, id) {
+        if is_hidden_node(dom, styles, c) { continue }
+        let cs = styles.styles[c.index()]
+        if dom.nodes[c.index()].kind is .Element(cel) {
+            if cs.position == .Absolute || cs.position == .Fixed {
+                let built = build_block(dom, styles, mut b, c, .None)
+                oof_out.append_move(move built)
+            } else if is_table_cell_el(cs) || cel.tag == "td" || cel.tag == "th" {
+                flush_anon_cell_into_row(dom, styles, mut b, id, mut pending_non_cells, mut cells)
+                cells.push(build_table_cell(dom, styles, mut b, c, cellpadding, has_html_border))
+            } else { pending_non_cells.push(c) }
+        } else if dom.nodes[c.index()].kind is .Text(t) && (!is_all_ws(t) || !pending_non_cells.is_empty()) {
+            pending_non_cells.push(c)
+        }
+    }
+    flush_anon_cell_into_row(dom, styles, mut b, id, mut pending_non_cells, mut cells)
+    if cells.is_empty() && !b.keep_all_elements && st.height.is_none() && st.min_height.is_none() { return .None }
+    .Some(alloc_block(mut b, BlockNode {
+        id: BlockId { raw: 0 }, dom_id: id, tag: "tr", element_id: el.id(), style: st
+        interactive: is_interactive_element(el), kind: .FlexRow { children: move cells }
+    }))
+}
+
+priv fn flush_anon_row_cells(mut b: BuilderState, parent_dom: web_html.NodeId, mut pending_cells: Vec<BlockId>, mut rows_out: Vec<BlockId>) {
+    if pending_cells.is_empty() { return }
+    let cells = std.mem.take(mut pending_cells)
+    rows_out.push(alloc_block(mut b, BlockNode {
+        id: BlockId { raw: 0 }, dom_id: parent_dom, tag: "__anon_tr", element_id: .None
+        style: css.ComputedStyle { display: .Flex, flex_direction: .Row, table_display: .TableRow }, kind: .FlexRow { children: move cells }
+    }))
+}
+
+priv fn collect_row_group_rows(
+    dom: web_html.Arena, styles: css.Tree, mut b: BuilderState, grp_id: web_html.NodeId,
+    cellpadding: Option<f32>, has_html_border: bool, mut rows_out: Vec<BlockId>, mut oof_out: Vec<BlockId>,
+) {
+    let (sec_id, anchored) = (dom.get_element_attr(grp_id, "id"), false)
+    let (pending_cells, pending_non_cells): (Vec<BlockId>, Vec<web_html.NodeId>) = ([], [])
+    for r in flattened_children_ids(dom, styles, grp_id) {
+        if is_hidden_node(dom, styles, r) { continue }
+        let rs = styles.styles[r.index()]
+        if dom.nodes[r.index()].kind is .Element(rel) {
+            if rs.position == .Absolute || rs.position == .Fixed {
+                let built = build_block(dom, styles, mut b, r, .None); oof_out.append_move(move built)
+            } else if is_table_row_el(rs) || rel.tag == "tr" {
+                flush_anon_cell_into_row(dom, styles, mut b, grp_id, mut pending_non_cells, mut pending_cells)
+                flush_anon_row_cells(mut b, grp_id, mut pending_cells, mut rows_out)
+                if build_table_row(dom, styles, mut b, r, cellpadding, has_html_border, mut oof_out) is .Some(rbid) {
+                    if !anchored { if sec_id is .Some(sid) { b.anchors.push(AnchorEntry { name: sid.clone(), block: rbid }) }; anchored = true }
+                    rows_out.push(rbid)
+                }
+            } else if is_table_cell_el(rs) || rel.tag == "td" || rel.tag == "th" {
+                flush_anon_cell_into_row(dom, styles, mut b, grp_id, mut pending_non_cells, mut pending_cells)
+                pending_cells.push(build_table_cell(dom, styles, mut b, r, cellpadding, has_html_border))
+            } else { pending_non_cells.push(r) }
+        } else if dom.nodes[r.index()].kind is .Text(t) && !is_all_ws(t) { pending_non_cells.push(r) }
+    }
+    flush_anon_cell_into_row(dom, styles, mut b, grp_id, mut pending_non_cells, mut pending_cells)
+    flush_anon_row_cells(mut b, grp_id, mut pending_cells, mut rows_out)
+}
+
+priv fn parse_table_html_attrs(dom: web_html.Arena, id: web_html.NodeId, is_anon: bool) -> (Option<f32>, Option<f32>, Option<f32>, bool) {
+    if is_anon { return (.None, .None, .None, false) }
+    let cellspacing: Option<f32> = match dom.get_element_attr(id, "cellspacing") { .Some(r) => parse_table_nonneg_attr(r), .None => .None }
+    let cellpadding: Option<f32> = match dom.get_element_attr(id, "cellpadding") { .Some(r) => parse_table_nonneg_attr(r), .None => .None }
+    let html_border_w: Option<f32> = match dom.get_element_attr(id, "border") {
+        .Some(raw) => {
+            let t = raw.trim()
+            if t.is_empty() { .Some(1.0) }
+            else { match parse_table_nonneg_attr(t) { .Some(bw) if bw > 0.0 => .Some(bw), .Some(_) => .Some(0.0), .None => .Some(1.0) } }
+        }
+        .None => .None
+    }
+    (cellspacing, cellpadding, html_border_w, match html_border_w { .Some(bw) => bw > 0.0, .None => false })
+}
+
+priv fn collect_table_colgroup_specs(
+    dom: web_html.Arena, styles: css.Tree, c: web_html.NodeId, cs: css.ComputedStyle,
+    mut cols: Vec<TableColSpec>, mut colgroups: Vec<TableColGroupSpec>, mut col_cursor: u64,
+) {
+    let (cg_start, cg_w_pct, found_col) = (col_cursor, style_width_pct(cs), false)
+    for cc in flattened_children_ids(dom, styles, c) {
+        if is_hidden_node(dom, styles, cc) { continue }
+        let ccs = styles.styles[cc.index()]
+        if dom.nodes[cc.index()].kind is .Element(ccel) && (is_table_col_el(ccs) || ccel.tag == "col") {
+            found_col = true
+            let span = parse_table_span_attr(dom, cc, "span", false, 1000)
+            let w_pct = style_width_pct(ccs)
+            cols.push(TableColSpec {
+                dom_id: cc, col_start: col_cursor, span, width_px: if ccs.width.is_some() { ccs.width } else { cs.width }
+                width_pct: if w_pct.is_some() { w_pct } else { cg_w_pct }, visibility_collapse: ccs.visibility_collapse || cs.visibility_collapse
+            })
+            col_cursor += span
+        }
+    }
+    if !found_col { col_cursor += parse_table_span_attr(dom, c, "span", false, 1000) }
+    colgroups.push(TableColGroupSpec { dom_id: c, col_start: cg_start, col_end: col_cursor, width_px: cs.width, width_pct: cg_w_pct, visibility_collapse: cs.visibility_collapse })
+}
+
+priv fn append_table_row_group_specs(styles: css.Tree, groups: Vec<(web_html.NodeId, u64, u64)>, kind: u8, row_offset: u64, mut out: Vec<TableRowGroupSpec>) {
+    for (gid, r0, r1) in groups {
+        let gst = styles.styles[gid.index()]
+        out.push(TableRowGroupSpec { dom_id: gid, kind, row_start: row_offset + r0, row_end: row_offset + r1, height_px: gst.height, height_pct: style_height_pct(gst), visibility_collapse: gst.visibility_collapse })
+    }
+}
+
+@derive(Copy, Eq)
+priv struct ActiveRowSpan { col_start: u64, col_end: u64, row_end: u64, grp: u32, until_group_end: bool }
+
+priv fn prune_active_rowspans(mut active: Vec<ActiveRowSpan>, r: u64, grp: u32) -> u64 {
+    let (max_col_end, write_i): (u64, u64) = (0, 0)
+    for ai in 0..active.len() {
+        let sp = active[ai]
+        if (if sp.until_group_end { sp.grp == grp } else { sp.row_end > r }) {
+            if sp.col_end > max_col_end { max_col_end = sp.col_end }
+            active[write_i] = sp; write_i += 1
+        }
+    }
+    active.truncate(write_i)
+    max_col_end
+}
+
+priv fn advance_col_past_active_rowspans(active: Vec<ActiveRowSpan>, start_col: u64) -> u64 {
+    let (col_cur, advanced) = (start_col, !active.is_empty())
+    while advanced {
+        advanced = false
+        for sp in active { if col_cur >= sp.col_start && col_cur < sp.col_end { col_cur = sp.col_end; advanced = true } }
+    }
+    col_cur
+}
+
+priv fn table_col_border_at(cols: Vec<TableColSpec>, styles: css.Tree, col_idx: u64) -> (f32, f32) {
+    let (bl, br): (f32, f32) = (0.0, 0.0)
+    for cs in cols {
+        if col_idx >= cs.col_start && col_idx < cs.col_start + cs.span {
+            let cst = styles.styles[cs.dom_id.index()]
+            bl = f32_max(bl, style_border_left(cst)); br = f32_max(br, style_border_right(cst))
+        }
+    }
+    (bl, br)
+}
+
+priv fn compute_bc_row_borders(
+    dom: web_html.Arena, styles: css.Tree, r: u64, nr_bc: u64, row_block: BlockNode, row_groups: Vec<TableRowGroupSpec>,
+) -> (f32, f32, f32, f32, u32, u64) {
+    let rst = row_block.style
+    let (r_bt, r_bb, r_bl, r_br) = (style_border_top(rst), style_border_bottom(rst), style_border_left(rst), style_border_right(rst))
+    let r_grp: u32 = match dom.nodes[row_block.dom_id.index()].parent { .Some(p) => p.raw, .None => 0u32 }
+    let r_grp_end = nr_bc
+    for rg in row_groups {
+        if r < rg.row_start || r >= rg.row_end { continue }
+        r_grp = rg.dom_id.raw; r_grp_end = std.num.min(rg.row_end, nr_bc)
+        let gst = styles.styles[rg.dom_id.index()]
+        if r == rg.row_start { r_bt = f32_max(r_bt, style_border_top(gst)) }
+        if r + 1 == rg.row_end { r_bb = f32_max(r_bb, style_border_bottom(gst)) }
+        r_bl = f32_max(r_bl, style_border_left(gst)); r_br = f32_max(r_br, style_border_right(gst))
+    }
+    (r_bt, r_bb, r_bl, r_br, r_grp, r_grp_end)
+}
+
+priv fn apply_bc_cell_borders(
+    mut blocks: Vec<BlockNode>, styles: css.Tree, cols: Vec<TableColSpec>, has_cols_bc: bool, tbl_bl: f32, tbl_br: f32,
+    r_bt: f32, r_bb: f32, r_bl: f32, r_br: f32, cbi: u64, c0: u64, c1: u64, is_last: bool,
+) {
+    let (c_bt, c_bb, c_bl, c_br) = (style_border_top(blocks[cbi].style), style_border_bottom(blocks[cbi].style), style_border_left(blocks[cbi].style), style_border_right(blocks[cbi].style))
+    let (eff_bt, eff_bb, eff_bl, eff_br) = (f32_max(c_bt, r_bt), f32_max(c_bb, r_bb), if c0 == 0 { f32_max(c_bl, r_bl) } else { c_bl }, if is_last { f32_max(c_br, r_br) } else { c_br })
+    if has_cols_bc {
+        let (col_bl_c0, _) = table_col_border_at(cols, styles, c0)
+        eff_bl = if c0 == 0 { f32_max(eff_bl, f32_max(col_bl_c0 - tbl_bl, 0.0)) }
+            else { let (_, col_br_prev) = table_col_border_at(cols, styles, c0 - 1); f32_max(eff_bl, f32_max(col_br_prev, col_bl_c0)) }
+        if is_last && c1 > 0 {
+            let (_, col_br_end) = table_col_border_at(cols, styles, c1 - 1)
+            eff_br = f32_max(eff_br, f32_max(col_br_end - tbl_br, 0.0))
+        }
+    }
+    if eff_bt > c_bt || eff_bb > c_bb || eff_bl > c_bl || eff_br > c_br {
+        blocks[cbi].style.border_top_width = eff_bt; blocks[cbi].style.border_bottom_width = eff_bb
+        blocks[cbi].style.border_left_width = eff_bl; blocks[cbi].style.border_right_width = eff_br
+        if blocks[cbi].style.border_style == .None { blocks[cbi].style.border_style = .Solid }
+    }
+}
+
+priv fn fold_border_collapse_table_borders(
+    dom: web_html.Arena, styles: css.Tree, mut b: BuilderState, id: web_html.NodeId, table_tag: str,
+    st: css.ComputedStyle, is_anon: bool, html_border_w: Option<f32>, cols: Vec<TableColSpec>,
+    row_groups: Vec<TableRowGroupSpec>, header_rows: Vec<BlockId>, body_rows: Vec<BlockId>, footer_rows: Vec<BlockId>,
+) {
+    let all_rows: Vec<BlockId> = []
+    for r in header_rows { all_rows.push(r) }
+    for r in body_rows { all_rows.push(r) }
+    for r in footer_rows { all_rows.push(r) }
+    let nr = all_rows.len()
+    if nr == 0 { return }
+    let use_author = is_anon || get_layout_extra(b.extras, id).has_author_border || table_tag != "table"
+    let (tbl_bl, tbl_br) = if use_author { (style_border_left(st), style_border_right(st)) } else { let w = html_border_w ?? 0.0; (w, w) }
+    let active: Vec<ActiveRowSpan> = []
+    for r in 0..nr {
+        let rbid = all_rows[r]
+        let (r_bt, r_bb, r_bl, r_br, r_grp, r_grp_end) = compute_bc_row_borders(dom, styles, r, nr, b.blocks[rbid.index()], row_groups)
+        let _ = prune_active_rowspans(mut active, r, r_grp)
+        let row_cells: Vec<BlockId> = match b.blocks[rbid.index()].kind { .FlexRow { children } => children.clone(), _ => [] }
+        let col_cur: u64 = 0
+        for ci in 0..row_cells.len() {
+            col_cur = advance_col_past_active_rowspans(active, col_cur)
+            let cbi = row_cells[ci].index()
+            let (cdom, is_anon_c) = (b.blocks[cbi].dom_id, b.blocks[cbi].tag == "__anon_td")
+            let cspan = if is_anon_c { 1 } else { parse_table_span_attr(dom, cdom, "colspan", false, 1000) }
+            let raw_rs = if is_anon_c { 1 } else { parse_table_span_attr(dom, cdom, "rowspan", true, 65534) }
+            let (c0, c1) = (col_cur, col_cur + cspan)
+            let r_end = if raw_rs == 0 { r_grp_end } else { std.num.min(r + raw_rs, r_grp_end) }
+            if raw_rs == 0 || r_end > r + 1 {
+                active.push(ActiveRowSpan { col_start: c0, col_end: c1, row_end: if r_end > r { r_end } else { r + 1 }, grp: r_grp, until_group_end: raw_rs == 0 })
+            }
+            col_cur = c1
+            apply_bc_cell_borders(mut b.blocks, styles, cols, !cols.is_empty(), tbl_bl, tbl_br, r_bt, r_bb, r_bl, r_br, cbi, c0, c1, ci + 1 == row_cells.len())
+        }
+    }
+}
+
+priv fn apply_table_box_html_border_and_margins(
+    extras: LayoutExtras, id: web_html.NodeId, table_tag: str, html_border_w: Option<f32>, keep_all: bool, mut st: css.ComputedStyle,
+) {
+    let tex = get_layout_extra(extras, id)
+    if !(st.border_collapse || tex.border_collapse || keep_all) { return }
+    if !tex.has_author_border && table_tag == "table" {
+        if html_border_w is .Some(bw) && bw > 0.0 { set_all_border_widths(mut st, bw); st.border_style = .Solid; st.border_radius = 0.0 }
+        else { set_all_border_widths(mut st, 0.0); st.border_color = .None; st.border_radius = 0.0 }
+    }
+    if (tex.author_margin_mask & 1) == 0 { st.margin.top = 0.0 }
+    if (tex.author_margin_mask & 2) == 0 { st.margin.right = 0.0 }
+    if (tex.author_margin_mask & 4) == 0 { st.margin.bottom = 0.0 }
+    if (tex.author_margin_mask & 8) == 0 { st.margin.left = 0.0 }
+}
+
+priv struct TableBuildAcc {
+    top_captions: Vec<BlockId> = [], bottom_captions: Vec<BlockId> = [], caption_bids: Vec<BlockId> = []
+    cols: Vec<TableColSpec> = [], colgroups: Vec<TableColGroupSpec> = [], col_cursor: u64 = 0
+    header_rows: Vec<BlockId> = [], header_groups: Vec<(web_html.NodeId, u64, u64)> = []
+    body_rows: Vec<BlockId> = [], body_groups: Vec<(web_html.NodeId, u64, u64)> = []
+    footer_rows: Vec<BlockId> = [], footer_groups: Vec<(web_html.NodeId, u64, u64)> = []
+    oof_kids: Vec<BlockId> = [], pending_cells: Vec<BlockId> = [], pending_non_cells: Vec<web_html.NodeId> = []
+}
+
+priv fn dispatch_table_direct_element(
+    dom: web_html.Arena, styles: css.Tree, mut b: BuilderState, id: web_html.NodeId, c: web_html.NodeId,
+    cs: css.ComputedStyle, tag: str, cellpadding: Option<f32>, has_html_border: bool, mut acc: TableBuildAcc,
+) {
+    if cs.position == .Absolute || cs.position == .Fixed {
+        let built = build_block(dom, styles, mut b, c, .None); acc.oof_kids.append_move(move built); return
+    }
+    if is_table_cell_el(cs) || tag == "td" || tag == "th" {
+        flush_anon_cell_into_row(dom, styles, mut b, id, mut acc.pending_non_cells, mut acc.pending_cells)
+        acc.pending_cells.push(build_table_cell(dom, styles, mut b, c, cellpadding, has_html_border)); return
+    }
+    let (is_cap, is_cg, is_col) = (is_table_caption_el(cs) || tag == "caption", is_table_col_group_el(cs) || tag == "colgroup", is_table_col_el(cs) || tag == "col")
+    let (is_rg, is_tr) = (is_table_row_group_el(cs) || tag == "thead" || tag == "tbody" || tag == "tfoot", is_table_row_el(cs) || tag == "tr")
+    if !(is_cap || is_cg || is_col || is_rg || is_tr) { acc.pending_non_cells.push(c); return }
+    flush_anon_cell_into_row(dom, styles, mut b, id, mut acc.pending_non_cells, mut acc.pending_cells)
+    flush_anon_row_cells(mut b, id, mut acc.pending_cells, mut acc.body_rows)
+    if is_cap {
+        let built = build_block(dom, styles, mut b, c, .None)
+        for cbid in built { acc.caption_bids.push(cbid) }
+        if cs.caption_side_bottom { acc.bottom_captions.append_move(move built) } else { acc.top_captions.append_move(move built) }
+    } else if is_cg {
+        collect_table_colgroup_specs(dom, styles, c, cs, mut acc.cols, mut acc.colgroups, mut acc.col_cursor)
+    } else if is_col {
+        let span = parse_table_span_attr(dom, c, "span", false, 1000)
+        acc.cols.push(TableColSpec { dom_id: c, col_start: acc.col_cursor, span, width_px: cs.width, width_pct: style_width_pct(cs), visibility_collapse: cs.visibility_collapse })
+        acc.col_cursor += span
+    } else if is_rg {
+        if cs.table_display == .TableHeaderGroup || (cs.table_display == .None && tag == "thead") {
+            let r0 = acc.header_rows.len(); collect_row_group_rows(dom, styles, mut b, c, cellpadding, has_html_border, mut acc.header_rows, mut acc.oof_kids); acc.header_groups.push((c, r0, acc.header_rows.len()))
+        } else if cs.table_display == .TableFooterGroup || (cs.table_display == .None && tag == "tfoot") {
+            let r0 = acc.footer_rows.len(); collect_row_group_rows(dom, styles, mut b, c, cellpadding, has_html_border, mut acc.footer_rows, mut acc.oof_kids); acc.footer_groups.push((c, r0, acc.footer_rows.len()))
+        } else {
+            let r0 = acc.body_rows.len(); collect_row_group_rows(dom, styles, mut b, c, cellpadding, has_html_border, mut acc.body_rows, mut acc.oof_kids); acc.body_groups.push((c, r0, acc.body_rows.len()))
+        }
+    } else if build_table_row(dom, styles, mut b, c, cellpadding, has_html_border, mut acc.oof_kids) is .Some(rbid) {
+        acc.body_rows.push(rbid)
+    }
+}
+
+priv fn build_table_from_children(
+    dom: web_html.Arena, styles: css.Tree, mut b: BuilderState, id: web_html.NodeId, direct: Vec<web_html.NodeId>,
+    table_tag: str, move element_id: Option<str>, move st: css.ComputedStyle, is_anon: bool,
+) -> Vec<BlockId> {
+    let (cellspacing, cellpadding, html_border_w, has_html_border) = parse_table_html_attrs(dom, id, is_anon)
+    let acc = TableBuildAcc {}
+    for c in direct {
+        if is_hidden_node(dom, styles, c) { continue }
+        let .Element(cel) = dom.nodes[c.index()].kind else {
+            if dom.nodes[c.index()].kind is .Text(t) && (!is_all_ws(t) || !acc.pending_non_cells.is_empty()) { acc.pending_non_cells.push(c) }
+            continue
+        }
+        dispatch_table_direct_element(dom, styles, mut b, id, c, styles.styles[c.index()], cel.tag, cellpadding, has_html_border, mut acc)
+    }
+    flush_anon_cell_into_row(dom, styles, mut b, id, mut acc.pending_non_cells, mut acc.pending_cells)
+    flush_anon_row_cells(mut b, id, mut acc.pending_cells, mut acc.body_rows)
+    let (h_len, b_len) = (acc.header_rows.len(), acc.body_rows.len())
+    let row_groups: Vec<TableRowGroupSpec> = []
+    append_table_row_group_specs(styles, acc.header_groups, 0, 0, mut row_groups)
+    append_table_row_group_specs(styles, acc.body_groups, 1, h_len, mut row_groups)
+    append_table_row_group_specs(styles, acc.footer_groups, 2, h_len + b_len, mut row_groups)
+    if st.border_collapse || (!is_anon && get_layout_extra(b.extras, id).border_collapse) {
+        fold_border_collapse_table_borders(dom, styles, mut b, id, table_tag, st, is_anon, html_border_w, acc.cols, row_groups, acc.header_rows, acc.body_rows, acc.footer_rows)
+    }
+    let table_kids: Vec<BlockId> = Vec.with_capacity(acc.top_captions.len() + h_len + b_len + acc.footer_rows.len() + acc.bottom_captions.len() + acc.oof_kids.len())
+    table_kids.append_move(move acc.top_captions); table_kids.append_move(move acc.header_rows); table_kids.append_move(move acc.body_rows)
+    table_kids.append_move(move acc.footer_rows); table_kids.append_move(move acc.bottom_captions); table_kids.append_move(move acc.oof_kids)
+    if table_kids.is_empty() && !b.keep_all_elements && st.width.is_none() && st.height.is_none() { return [] }
+    if !is_anon { apply_table_box_html_border_and_margins(b.extras, id, table_tag, html_border_w, b.keep_all_elements, mut st) }
+    let slot = (b.extras.tables.len() + 1).to_u32()
+    b.extras.tables.push(TableStructure { cols: move acc.cols, colgroups: move acc.colgroups, row_groups: move row_groups, caption_bids: move acc.caption_bids, cellspacing, cellpadding, has_html_border })
+    if !is_anon { b.extras.table_by_dom.insert(id.raw, slot) }
+    let bid = alloc_block(mut b, BlockNode {
+        id: BlockId { raw: 0 }, dom_id: id, tag: table_tag.clone(), element_id, style: st
+        interactive: !is_anon && is_interactive_dom_node(dom, id), kind: .Container { children: move table_kids }
+    })
+    if is_anon { b.extras.table_by_dom.insert(0x80000000u32 | bid.raw, slot) }
+    [bid]
+}
+
+priv fn build_table(dom: web_html.Arena, styles: css.Tree, mut b: BuilderState, id: web_html.NodeId, move element_id: Option<str>, move st: css.ComputedStyle) -> Vec<BlockId> {
+    build_table_from_children(dom, styles, mut b, id, flattened_children_ids(dom, styles, id), dom.tag_of(id) ?? "table", move element_id, move st, false)
+}
+
+priv fn build_anon_table(dom: web_html.Arena, styles: css.Tree, mut b: BuilderState, parent_id: web_html.NodeId, direct: Vec<web_html.NodeId>) -> Vec<BlockId> {
+    let ps = styles.styles[parent_id.index()]
+    let st = css.ComputedStyle { display: .Block, table_display: .Table, border_collapse: ps.border_collapse, border_spacing_h: ps.border_spacing_h, border_spacing_v: ps.border_spacing_v }
+    build_table_from_children(dom, styles, mut b, parent_id, direct, "__anon_table", .None, move st, true)
+}
+
+priv fn is_empty_table_cell(blocks: Vec<BlockNode>, bid: BlockId) -> bool {
+    let b = blocks[bid.index()]
+    if b.image.is_some() || b.svg_markup.is_some() || b.is_canvas || b.form_control.is_some() || b.style.width.is_some() || b.style.min_width.is_some() { return false }
+    match b.kind {
+        .Paragraph { text, list_marker, .. } => is_all_ws(text) && list_marker.is_none()
+        .CodeBlock { text } => is_all_ws(text)
+        .Rule => false
+        .Container { children } | .FlexRow { children } => b.tag != "table" && for c in children { if !is_empty_table_cell(blocks, c) { break false } } else { true }
+    }
+}
+
+priv fn get_table_structure_idx_for_block(extras: LayoutExtras, bid: BlockId, dom_id: web_html.NodeId, tag: str) -> Option<u64> {
+    let key = if tag == "__anon_table" { 0x80000000u32 | bid.raw } else { dom_id.raw }
+    match extras.table_by_dom.lookup(key) { .Some(slot) if slot > 0 => .Some((slot - 1).to_u64()), _ => .None }
+}
+
+@derive(Copy, Eq)
+priv struct TablePlacedCell { cell_bid: BlockId, row_idx: u64, col_start: u64, col_span: u64, orig_col_span: u64 = 1, row_span: u64, row_end: u64 }
+
+priv struct TableGridData {
+    top_captions: Vec<BlockId>, rows: Vec<BlockId>, bottom_captions: Vec<BlockId>
+    oof_kids: Vec<BlockId>, placed: Vec<TablePlacedCell>, num_cols: u64, num_rows: u64
+}
+
+priv fn is_caption_block_in_table(blocks: Vec<BlockNode>, extras: LayoutExtras, ts_idx_opt: Option<u64>, cid: BlockId) -> bool {
+    let b = blocks[cid.index()]
+    if b.tag == "caption" || b.style.table_display == .TableCaption { return true }
+    if ts_idx_opt is .Some(ti) { for cb in extras.tables[ti].caption_bids { if cb.raw == cid.raw { return true } } }
+    false
+}
+
+priv fn mark_table_explicit_cols(ts: TableStructure, nc: u64, mut exp_c: Vec<bool>, mut exp_w: Vec<bool>) {
+    for cs in ts.cols {
+        let hw = (cs.width_px is .Some(w) && w > 0.0) || (cs.width_pct is .Some(p) && p > 0.0) || cs.visibility_collapse
+        for k in cs.col_start..std.num.min(cs.col_start + cs.span, nc) { exp_c[k] = true; if hw { exp_w[k] = true } }
+    }
+    for cg in ts.colgroups {
+        let hw = (cg.width_px is .Some(w) && w > 0.0) || (cg.width_pct is .Some(p) && p > 0.0) || cg.visibility_collapse
+        for k in cg.col_start..std.num.min(cg.col_end, nc) { exp_c[k] = true; if hw { exp_w[k] = true } }
+    }
+}
+
+priv fn merge_redundant_table_cols(extras: LayoutExtras, ts_idx_opt: Option<u64>, mut placed: Vec<TablePlacedCell>, init_cols: u64) -> u64 {
+    let num_cols = init_cols
+    let (explicit_col, explicit_col_w, has_boundary): (Vec<bool>, Vec<bool>, Vec<bool>) = (Vec.with_capacity(num_cols), Vec.with_capacity(num_cols), Vec.with_capacity(num_cols))
+    for _ in 0..num_cols { explicit_col.push(false); explicit_col_w.push(false); has_boundary.push(false) }
+    if ts_idx_opt is .Some(ti) { mark_table_explicit_cols(extras.tables[ti], num_cols, mut explicit_col, mut explicit_col_w) }
+    let max_cell_col: u64 = 0
+    for pc in placed {
+        if pc.col_start < num_cols { has_boundary[pc.col_start] = true }
+        let ce = pc.col_start + pc.col_span
+        if ce > max_cell_col { max_cell_col = ce }
+        if ce < num_cols { has_boundary[ce] = true }
+    }
+    while num_cols > max_cell_col && num_cols > 0 && !explicit_col_w[num_cols - 1] { num_cols -= 1 }
+    let (col_map, merged_nc): (Vec<u64>, u64) = (Vec.with_capacity(num_cols), 0)
+    for c in 0..num_cols {
+        if c > 0 && !explicit_col[c] && !has_boundary[c] { col_map.push(merged_nc - 1) } else { col_map.push(merged_nc); merged_nc += 1 }
+    }
+    if merged_nc < num_cols {
+        for pi in 0..placed.len() {
+            let (os, oe) = (placed[pi].col_start, std.num.min(placed[pi].col_start + placed[pi].col_span, num_cols))
+            if os < num_cols && oe > os {
+                let (ns, ne) = (col_map[os], col_map[oe - 1] + 1)
+                placed[pi].col_start = ns; placed[pi].col_span = if ne > ns { ne - ns } else { 1 }
+            }
+        }
+        num_cols = merged_nc
+    }
+    num_cols
+}
+
+priv fn place_table_grid_row_cells(
+    blocks: Vec<BlockNode>, dom: web_html.Arena, r: u64, grp: u32, grp_end: u64, children: Vec<BlockId>,
+    mut active_spans: Vec<ActiveRowSpan>, mut placed: Vec<TablePlacedCell>,
+) -> u64 {
+    let col_cur: u64 = 0
+    for cell_id in children {
+        col_cur = advance_col_past_active_rowspans(active_spans, col_cur)
+        let cidx = cell_id.index()
+        let (cdom, is_anon_c) = (blocks[cidx].dom_id, blocks[cidx].tag == "__anon_td")
+        let cspan = if is_anon_c { 1 } else { parse_table_span_attr(dom, cdom, "colspan", false, 1000) }
+        let raw_rs = if is_anon_c { 1 } else { parse_table_span_attr(dom, cdom, "rowspan", true, 65534) }
+        let end_c = col_cur + cspan
+        let r_end = if raw_rs == 0 { grp_end } else { std.num.min(r + raw_rs, grp_end) }
+        let (eff_rs, clamped_re) = (if r_end > r { r_end - r } else { 1 }, if r_end > r { r_end } else { r + 1 })
+        if raw_rs == 0 || eff_rs > 1 {
+            active_spans.push(ActiveRowSpan { col_start: col_cur, col_end: end_c, row_end: clamped_re, grp, until_group_end: raw_rs == 0 })
+        }
+        placed.push(TablePlacedCell { cell_bid: cell_id, row_idx: r, col_start: col_cur, col_span: cspan, orig_col_span: cspan, row_span: eff_rs, row_end: clamped_re })
+        col_cur = end_c
+    }
+    col_cur
+}
+
+priv fn build_table_grid(
+    blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, ts_idx_opt: Option<u64>, kids: Vec<BlockId>, table_layout_fixed: bool,
+) -> TableGridData {
+    let (top_captions, rows, bottom_captions, oof_kids): (Vec<BlockId>, Vec<BlockId>, Vec<BlockId>, Vec<BlockId>) = ([], [], [], [])
+    let seen_row = false
+    for child in kids {
+        let cidx = child.index()
+        let cst = blocks[cidx].style
+        if cst.position == .Absolute || cst.position == .Fixed { oof_kids.push(child); continue }
+        if is_caption_block_in_table(blocks, extras, ts_idx_opt, child) {
+            if cst.caption_side_bottom || seen_row { bottom_captions.push(child) } else { top_captions.push(child) }
+        } else if blocks[cidx].kind is .FlexRow { .. } && (blocks[cidx].tag == "tr" || blocks[cidx].tag == "__anon_tr" || cst.table_display == .TableRow) {
+            seen_row = true; rows.push(child)
+        } else if seen_row { bottom_captions.push(child) } else { top_captions.push(child) }
+    }
+    let (num_rows, num_cols): (u64, u64) = (rows.len(), 0)
+    if ts_idx_opt is .Some(ti) {
+        for cs in extras.tables[ti].cols { num_cols = std.num.max(num_cols, cs.col_start + cs.span) }
+        for cgs in extras.tables[ti].colgroups { num_cols = std.num.max(num_cols, cgs.col_end) }
+    }
+    let (row_grp_id, row_grp_end): (Vec<u32>, Vec<u64>) = (Vec.with_capacity(num_rows), Vec.with_capacity(num_rows))
+    for r in 0..num_rows {
+        let p_raw: u32 = match dom.nodes[blocks[rows[r].index()].dom_id.index()].parent { .Some(p) => p.raw, .None => 0u32 }
+        row_grp_id.push(p_raw); row_grp_end.push(num_rows)
+    }
+    if ts_idx_opt is .Some(ti) {
+        for rg in extras.tables[ti].row_groups {
+            let (r0, r1) = (std.num.min(rg.row_start, num_rows), std.num.min(rg.row_end, num_rows))
+            for r in r0..r1 { row_grp_id[r] = rg.dom_id.raw; row_grp_end[r] = r1 }
+        }
+    }
+    let (placed, active_spans): (Vec<TablePlacedCell>, Vec<ActiveRowSpan>) = (Vec.with_capacity(num_rows), [])
+    for r in 0..num_rows {
+        let grp = row_grp_id[r]
+        num_cols = std.num.max(num_cols, prune_active_rowspans(mut active_spans, r, grp))
+        if blocks[rows[r].index()].kind is .FlexRow { children } {
+            num_cols = std.num.max(num_cols, place_table_grid_row_cells(blocks, dom, r, grp, row_grp_end[r], children, mut active_spans, mut placed))
+        }
+    }
+    if num_cols > 1 && !placed.is_empty() && !table_layout_fixed { num_cols = merge_redundant_table_cols(extras, ts_idx_opt, mut placed, num_cols) }
+    TableGridData { top_captions: move top_captions, rows: move rows, bottom_captions: move bottom_captions, oof_kids: move oof_kids, placed: move placed, num_cols, num_rows }
+}
+
+@derive(Copy)
+priv struct TableColMetric { min_w: f32 = 0.0, max_w: f32 = 0.0, fixed_max_w: f32 = 0.0, pct: f32 = 0.0, is_fixed: bool = false, has_content: bool = false, collapsed: bool = false }
+
+priv fn apply_table_col_metric_range(c0: u64, c1: u64, vis_col: bool, w_px: Option<f32>, w_pct: Option<f32>, overwrite: bool, mut cols: Vec<TableColMetric>) {
+    for k in c0..c1 {
+        if vis_col { cols[k].collapsed = true }
+        if w_px is .Some(w) && w > 0.0 {
+            cols[k].is_fixed = true
+            if overwrite || w > cols[k].max_w { cols[k].max_w = w }
+            if overwrite || w > cols[k].fixed_max_w { cols[k].fixed_max_w = w }
+        } else if w_pct is .Some(p) && p > 0.0 {
+            let cp = f32_min(p, 100.0)
+            if overwrite || cp > cols[k].pct { cols[k].pct = cp }
+        }
+    }
+}
+
+priv fn measure_table_cell_width_inputs(
+    blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, cell_bid: BlockId, skip_empty: bool, metrics: FontMetricsSpec, mut cache: Cache,
+) -> (f32, f32, Option<f32>, Option<f32>, Option<f32>, Option<f32>) {
+    let cidx = cell_bid.index()
+    let cst = blocks[cidx].style
+    let cextra = get_layout_extra(extras, blocks[cidx].dom_id)
+    let hm = f32_max(cst.margin.left, 0.0) + f32_max(cst.margin.right, 0.0)
+    let iw = if skip_empty { IntrinsicWidths { min_w: 0.0, max_w: 0.0 } } else { measure_intrinsic_widths_opts(blocks, dom, extras, cell_bid, metrics, true, true, mut cache) }
+    let c_min = if skip_empty { 0.0 } else { f32_max(iw.min_w - hm, style_h_extras(cst)) }
+    let c_max = f32_max(iw.max_w - hm, c_min)
+    if cst.nowrap && c_max > c_min { c_min = c_max }
+    (c_min, c_max, opt_or_f32(eval_ex_math(extras, cextra.str_slot, 2, .None, cst.font_size), cst.min_width),
+     opt_or_f32(eval_ex_math(extras, cextra.str_slot, 3, .None, cst.font_size), cst.max_width),
+     opt_or_f32(eval_ex_math(extras, cextra.str_slot, 1, .None, cst.font_size), cst.width), style_width_pct(cst))
+}
+
+priv fn measure_table_single_col_cell(
+    blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, pc: TablePlacedCell, metrics: FontMetricsSpec, mut cache: Cache, mut cols: Vec<TableColMetric>,
+) {
+    let (c, cidx) = (pc.col_start, pc.cell_bid.index())
+    let non_empty = !is_empty_table_cell(blocks, pc.cell_bid)
+    if non_empty { cols[c].has_content = true }
+    let (c_min, c_max, min_s, max_s, exp_s, w_pct) = measure_table_cell_width_inputs(blocks, dom, extras, pc.cell_bid, !non_empty && !extras.keep_all_elements, metrics, mut cache)
+    let ctag = blocks[cidx].tag; let cst = blocks[cidx].style; let ka = extras.keep_all_elements
+    if max_s is .Some(mx) && mx >= 0.0 { let r = resolve_box_width_in(ctag, cst, mx, ka); c_min = f32_min(c_min, r); c_max = f32_min(c_max, r) }
+    if min_s is .Some(mn) && mn > 0.0 { c_min = f32_max(c_min, resolve_box_width_in(ctag, cst, mn, ka)); c_max = f32_max(c_max, c_min) }
+    if exp_s is .Some(w) && w >= 0.0 {
+        let cl = resolve_box_width_in(ctag, cst, w, ka)
+        if max_s is .Some(mx) && mx >= 0.0 { cl = f32_min(cl, resolve_box_width_in(ctag, cst, mx, ka)) }
+        if min_s is .Some(mn) && mn > 0.0 { cl = f32_max(cl, resolve_box_width_in(ctag, cst, mn, ka)) }
+        c_max = f32_max(c_min, cl)
+        if pc.orig_col_span <= 1 { cols[c].is_fixed = true; cols[c].fixed_max_w = f32_max(cols[c].fixed_max_w, cl) }
+        cols[c].has_content = true
+    } else if w_pct is .Some(wp) && wp > 0.0 { cols[c].pct = f32_max(cols[c].pct, f32_min(wp, 100.0)); cols[c].has_content = true }
+    else if max_s is .Some(mx) && mx >= 0.0 { c_max = f32_max(c_min, f32_min(c_max, resolve_box_width_in(ctag, cst, mx, ka))) }
+    cols[c].min_w = f32_max(cols[c].min_w, c_min); cols[c].max_w = f32_max(cols[c].max_w, c_max)
+}
+
+priv fn distribute_colspan_min_to_targets(c0: u64, c1: u64, amount: f32, use_auto: bool, target_max_sum: f32, target_cnt: u64, mut cols: Vec<TableColMetric>) {
+    if amount <= 0.001 || target_cnt == 0 { return }
+    let add = amount / target_cnt.to_f32()
+    for k in c0..c1 {
+        if !use_auto || (!cols[k].is_fixed && cols[k].pct <= 0.0) {
+            cols[k].min_w += if target_max_sum > 0.001 { amount * (cols[k].max_w / target_max_sum) } else { add }
+        }
+    }
+}
+
+priv fn distribute_colspan_min_general(c0: u64, c1: u64, init_excess: f32, auto_cnt: u64, mut cols: Vec<TableColMetric>) {
+    let (excess, fixed_room) = (init_excess, 0.0f32)
+    for k in c0..c1 { if cols[k].is_fixed && cols[k].pct <= 0.0 { fixed_room += f32_max(cols[k].max_w - cols[k].min_w, 0.0) } }
+    if fixed_room > 0.001 && excess > 0.001 {
+        let give_f = f32_min(excess, fixed_room)
+        for k in c0..c1 {
+            if cols[k].is_fixed && cols[k].pct <= 0.0 {
+                let g = f32_max(cols[k].max_w - cols[k].min_w, 0.0)
+                if g > 0.0 { cols[k].min_w += give_f * (g / fixed_room) }
+            }
+        }
+        excess -= give_f
+    }
+    if excess <= 0.001 { return }
+    let (use_auto, w_sum, t_max_sum, t_cnt): (bool, f32, f32, u64) = (auto_cnt > 0, 0.0, 0.0, 0)
+    for k in c0..c1 {
+        if !use_auto || (!cols[k].is_fixed && cols[k].pct <= 0.0) {
+            w_sum += f32_max(cols[k].max_w - cols[k].min_w, 0.0); t_max_sum += cols[k].max_w; t_cnt += 1
+        }
+    }
+    if w_sum > 0.001 {
+        let p1 = f32_min(excess, w_sum)
+        for k in c0..c1 {
+            if !use_auto || (!cols[k].is_fixed && cols[k].pct <= 0.0) { cols[k].min_w += p1 * (f32_max(cols[k].max_w - cols[k].min_w, 0.0) / w_sum) }
+        }
+        distribute_colspan_min_to_targets(c0, c1, excess - p1, use_auto, t_max_sum, t_cnt, mut cols)
+    } else { distribute_colspan_min_to_targets(c0, c1, excess, use_auto, t_max_sum, t_cnt, mut cols) }
+}
+
+priv fn distribute_colspan_min_pct_fixed(c0: u64, c1: u64, c_min: f32, inner_bsp: f32, tgt: f32, fixed_cnt: u64, mut cols: Vec<TableColMetric>) {
+    for k in c0..c1 { if cols[k].pct > 0.0 { cols[k].min_w = f32_max(cols[k].min_w, tgt * cols[k].pct / 100.0) } }
+    let new_s = inner_bsp
+    for k in c0..c1 { new_s += cols[k].min_w }
+    let rem = c_min - new_s
+    if rem <= 0.001 { return }
+    let f_max: f32 = 0.0
+    for k in c0..c1 { if cols[k].pct <= 0.0 { f_max += cols[k].max_w } }
+    let add = rem / fixed_cnt.to_f32()
+    for k in c0..c1 { if cols[k].pct <= 0.0 { cols[k].min_w += if f_max > 0.001 { rem * (cols[k].max_w / f_max) } else { add } } }
+}
+
+priv fn distribute_colspan_min_width(
+    c0: u64, c1: u64, c_min: f32, sum_min: f32, inner_bsp: f32, auto_cnt: u64, fixed_cnt: u64, pct_cnt: u64, sum_pct: f32, mut cols: Vec<TableColMetric>,
+) {
+    let tgt = f32_max(c_min - inner_bsp, 0.0)
+    if auto_cnt == 0 && fixed_cnt == 0 && pct_cnt > 0 && sum_pct > 0.001 {
+        let b_sum: f32 = 0.0
+        for k in c0..c1 { let b = f32_max(cols[k].min_w, tgt * cols[k].pct / 100.0); cols[k].min_w = b; b_sum += b }
+        if tgt - b_sum > 0.001 { for k in c0..c1 { cols[k].min_w += (tgt - b_sum) * (cols[k].pct / sum_pct) } }
+    } else if auto_cnt == 0 && pct_cnt > 0 && fixed_cnt > 0 {
+        distribute_colspan_min_pct_fixed(c0, c1, c_min, inner_bsp, tgt, fixed_cnt, mut cols)
+    } else { distribute_colspan_min_general(c0, c1, c_min - sum_min, auto_cnt, mut cols) }
+    for k in c0..c1 { if cols[k].min_w > cols[k].max_w { cols[k].max_w = cols[k].min_w } }
+}
+
+priv fn distribute_colspan_max_width(
+    c0: u64, c1: u64, c_max: f32, sum_max2: f32, inner_bsp: f32, auto_cnt: u64, fixed_cnt: u64,
+    pct_cnt: u64, sum_pct: f32, cell_is_constrained: bool, mut cols: Vec<TableColMetric>,
+) {
+    let use_auto = auto_cnt > 0
+    if !use_auto && pct_cnt == 0 && !cell_is_constrained { return }
+    if !use_auto && pct_cnt > 0 && sum_pct > 0.001 {
+        let tgt = f32_max(c_max - inner_bsp, 0.0)
+        let cur: f32 = 0.0
+        for k in c0..c1 {
+            if fixed_cnt == 0 || cols[k].pct > 0.0 { cols[k].max_w = f32_max(cols[k].max_w, tgt * cols[k].pct / 100.0) }
+            cur += cols[k].max_w
+        }
+        if tgt - cur > 0.001 {
+            for k in c0..c1 { if fixed_cnt == 0 || cols[k].pct > 0.0 { cols[k].max_w += (tgt - cur) * (cols[k].pct / sum_pct) } }
+        }
+        return
+    }
+    let (excess, w_sum, t_cnt): (f32, f32, u64) = (c_max - sum_max2, 0.0, 0)
+    for k in c0..c1 { if !use_auto || (!cols[k].is_fixed && cols[k].pct <= 0.0) { w_sum += cols[k].max_w; t_cnt += 1 } }
+    if t_cnt == 0 { return }
+    let add = excess / t_cnt.to_f32()
+    for k in c0..c1 {
+        if !use_auto || (!cols[k].is_fixed && cols[k].pct <= 0.0) {
+            cols[k].max_w += if w_sum > 0.001 { excess * (cols[k].max_w / w_sum) } else { add }
+        }
+    }
+}
+
+priv fn distribute_colspan_pct(c0: u64, c1: u64, wp: f32, sum_pct: f32, mut cols: Vec<TableColMetric>) {
+    let tgt_p = f32_min(wp, 100.0)
+    if tgt_p <= sum_pct + 0.001 { return }
+    let (za, zany): (u64, u64) = (0, 0)
+    for k in c0..c1 { if cols[k].pct <= 0.0 { zany += 1; if !cols[k].is_fixed { za += 1 } } }
+    let cnt_p = if za > 0 { za } else { zany }
+    if cnt_p == 0 { return }
+    let add_p = (tgt_p - sum_pct) / cnt_p.to_f32()
+    for k in c0..c1 { if cols[k].pct <= 0.0 && (za == 0 || !cols[k].is_fixed) { cols[k].pct += add_p } }
+}
+
+priv fn distribute_table_colspan_cell(
+    blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, pc: TablePlacedCell,
+    nc: u64, bsp_h: f32, metrics: FontMetricsSpec, mut cache: Cache, mut cols: Vec<TableColMetric>,
+) {
+    let (c0, c1) = (std.num.min(pc.col_start, nc), std.num.min(pc.col_start + pc.col_span, nc))
+    if c1 <= c0 { return }
+    let cidx = pc.cell_bid.index()
+    let cst = blocks[cidx].style; let ctag = blocks[cidx].tag
+    if !is_empty_table_cell(blocks, pc.cell_bid) { for k in c0..c1 { cols[k].has_content = true } }
+    let (c_min, c_max, min_s, max_s, exp_s, w_pct) = measure_table_cell_width_inputs(blocks, dom, extras, pc.cell_bid, false, metrics, mut cache)
+    if min_s is .Some(mn) && mn > 0.0 { c_min = f32_max(c_min, resolve_box_width(ctag, cst, mn)); c_max = f32_max(c_max, c_min) }
+    if exp_s is .Some(w) && w >= 0.0 {
+        let cl = resolve_box_width(ctag, cst, w)
+        if max_s is .Some(mx) && mx >= 0.0 { cl = f32_min(cl, resolve_box_width(ctag, cst, mx)) }
+        c_max = f32_max(c_min, cl)
+    } else if max_s is .Some(mx) && mx >= 0.0 { c_max = f32_max(c_min, f32_min(c_max, resolve_box_width(ctag, cst, mx))) }
+    let inner_bsp = (c1 - c0 - 1).to_f32() * bsp_h
+    let (sum_min, sum_pct, auto_cnt, fixed_cnt, pct_cnt): (f32, f32, u64, u64, u64) = (inner_bsp, 0.0, 0, 0, 0)
+    for k in c0..c1 {
+        sum_min += cols[k].min_w; sum_pct += cols[k].pct
+        if cols[k].pct > 0.0 { pct_cnt += 1 } else if cols[k].is_fixed { fixed_cnt += 1 } else { auto_cnt += 1 }
+    }
+    if c_min > sum_min + 0.001 { distribute_colspan_min_width(c0, c1, c_min, sum_min, inner_bsp, auto_cnt, fixed_cnt, pct_cnt, sum_pct, mut cols) }
+    let sum_max2 = inner_bsp
+    for k in c0..c1 { sum_max2 += cols[k].max_w }
+    if c_max > sum_max2 + 0.001 { distribute_colspan_max_width(c0, c1, c_max, sum_max2, inner_bsp, auto_cnt, fixed_cnt, pct_cnt, sum_pct, exp_s.is_some() || w_pct.is_some(), mut cols) }
+    if w_pct is .Some(wp) && wp > 0.0 { distribute_colspan_pct(c0, c1, wp, sum_pct, mut cols) }
+}
+
+priv fn compute_table_col_metrics(
+    blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, ts_idx_opt: Option<u64>,
+    grid: TableGridData, bsp_h: f32, metrics: FontMetricsSpec, mut cache: Cache,
+) -> Vec<TableColMetric> {
+    let nc = grid.num_cols
+    let cols: Vec<TableColMetric> = Vec.with_capacity(nc)
+    for _ in 0..nc { cols.push(TableColMetric {}) }
+    if nc == 0 { return cols }
+    if ts_idx_opt is .Some(ti) {
+        for cg in extras.tables[ti].colgroups { apply_table_col_metric_range(std.num.min(cg.col_start, nc), std.num.min(cg.col_end, nc), cg.visibility_collapse, cg.width_px, cg.width_pct, false, mut cols) }
+        for cs in extras.tables[ti].cols { apply_table_col_metric_range(std.num.min(cs.col_start, nc), std.num.min(cs.col_start + cs.span, nc), cs.visibility_collapse, cs.width_px, cs.width_pct, true, mut cols) }
+    }
+    let span_cells: Vec<u64> = []
+    for pi in 0..grid.placed.len() {
+        let pc = grid.placed[pi]
+        if pc.col_span > 1 { span_cells.push(pi) }
+        else if pc.col_start < nc { measure_table_single_col_cell(blocks, dom, extras, pc, metrics, mut cache, mut cols) }
+    }
+    for c in 0..nc { if cols[c].is_fixed && cols[c].pct <= 0.0 { cols[c].max_w = f32_max(cols[c].min_w, cols[c].fixed_max_w) } }
+    for i in 1..span_cells.len() {
+        let key = span_cells[i]
+        let (ks, k0, j) = (grid.placed[key].col_span, grid.placed[key].col_start, i)
+        while j > 0 {
+            let prev = span_cells[j - 1]
+            let ps = grid.placed[prev].col_span
+            if ps > ks || (ps == ks && grid.placed[prev].col_start > k0) { span_cells[j] = prev; j -= 1 } else { break }
+        }
+        span_cells[j] = key
+    }
+    for si in 0..span_cells.len() { distribute_table_colspan_cell(blocks, dom, extras, grid.placed[span_cells[si]], nc, bsp_h, metrics, mut cache, mut cols) }
+    let total_pct: f32 = 0.0
+    for c in 0..nc {
+        if cols[c].min_w > cols[c].max_w { cols[c].max_w = cols[c].min_w }
+        if cols[c].pct > 0.0 { cols[c].pct = f32_min(cols[c].pct, f32_max(100.0 - total_pct, 0.0)); total_pct += cols[c].pct }
+    }
+    cols
+}
+
+priv fn is_table_nested_in_cell(dom: web_html.Arena, table_dom_id: web_html.NodeId) -> bool {
+    let (cur, steps) = (dom.nodes[table_dom_id.index()].parent, 0u64)
+    while cur is .Some(pid) && steps < 64 {
+        steps += 1
+        if dom.nodes[pid.index()].kind is .Element(pel) {
+            if pel.tag == "td" || pel.tag == "th" { return true }
+            if pel.tag == "body" || pel.tag == "html" { return false }
+        }
+        cur = dom.nodes[pid.index()].parent
+    }
+    false
+}
+
+priv fn apply_fixed_first_row_cell_span(
+    c0: u64, c1: u64, cw: f32, cell_is_pct: bool, bsp_h: f32, mut col_widths: Vec<f32>, mut is_set: Vec<bool>, mut is_pct: Vec<bool>,
+) {
+    if c1 - c0 == 1 {
+        if !is_set[c0] { col_widths[c0] = cw; is_set[c0] = true; is_pct[c0] = cell_is_pct }
+        return
+    }
+    let (unset_cnt, already_w): (u64, f32) = (0, if cell_is_pct { 0.0 } else { (c1 - c0 - 1).to_f32() * bsp_h })
+    for k in c0..c1 { if is_set[k] { already_w += col_widths[k] } else { unset_cnt += 1 } }
+    if unset_cnt > 0 {
+        let share = f32_max(cw - already_w, 0.0) / unset_cnt.to_f32()
+        for k in c0..c1 { if !is_set[k] { col_widths[k] = share; is_set[k] = true; is_pct[k] = cell_is_pct } }
+    }
+}
+
+priv fn apply_fixed_col_specs_range(
+    c0: u64, c1: u64, vis_col: bool, w_px: Option<f32>, w_pct: Option<f32>, avail_w: Option<f32>,
+    mut col_widths: Vec<f32>, mut col_collapsed: Vec<bool>, mut is_set: Vec<bool>, mut is_pct: Vec<bool>,
+) {
+    for k in c0..c1 {
+        if vis_col && k < col_collapsed.len() { col_collapsed[k] = true }
+        if w_px is .Some(w) && w >= 0.0 { col_widths[k] = w; is_set[k] = true; is_pct[k] = false }
+        else if avail_w is .Some(aw) && w_pct is .Some(p) && p >= 0.0 { col_widths[k] = aw * p / 100.0; is_set[k] = true; is_pct[k] = true }
+    }
+}
+
+priv fn measure_table_fixed_min_width(
+    blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, table_bid: BlockId,
+    table_dom_id: web_html.NodeId, tag: str, st: css.ComputedStyle, extra: LayoutExtra, kids: Vec<BlockId>,
+) -> f32 {
+    let ts_idx_opt = get_table_structure_idx_for_block(extras, table_bid, table_dom_id, tag)
+    let cellspacing: Option<f32> = match ts_idx_opt { .Some(ti) => extras.tables[ti].cellspacing, .None => .None }
+    let (bsp_h, _) = table_border_spacing(tag, st, extra, cellspacing, extras.keep_all_elements)
+    let grid = build_table_grid(blocks, dom, extras, ts_idx_opt, kids, st.table_layout_fixed)
+    let nc = grid.num_cols
+    if nc == 0 { return 0.0 }
+    let (col_w, is_set, is_pct, no_col): (Vec<f32>, Vec<bool>, Vec<bool>, Vec<bool>) = (Vec.with_capacity(nc), Vec.with_capacity(nc), Vec.with_capacity(nc), [])
+    for _ in 0..nc { col_w.push(0.0); is_set.push(false); is_pct.push(false) }
+    if ts_idx_opt is .Some(ti) {
+        for cg in extras.tables[ti].colgroups { apply_fixed_col_specs_range(std.num.min(cg.col_start, nc), std.num.min(cg.col_end, nc), false, cg.width_px, .None, .None, mut col_w, mut no_col, mut is_set, mut is_pct) }
+        for cs in extras.tables[ti].cols { apply_fixed_col_specs_range(std.num.min(cs.col_start, nc), std.num.min(cs.col_start + cs.span, nc), false, cs.width_px, .None, .None, mut col_w, mut no_col, mut is_set, mut is_pct) }
+    }
+    for pc in grid.placed {
+        if pc.row_idx != 0 { continue }
+        let (c0, c1) = (std.num.min(pc.col_start, nc), std.num.min(pc.col_start + pc.col_span, nc))
+        if c1 <= c0 { continue }
+        let cidx = pc.cell_bid.index()
+        let cst = blocks[cidx].style; let cextra = get_layout_extra(extras, blocks[cidx].dom_id)
+        if opt_or_f32(eval_ex_math(extras, cextra.str_slot, 1, .None, cst.font_size), cst.width) is .Some(w) && w >= 0.0 {
+            apply_fixed_first_row_cell_span(c0, c1, resolve_box_width_in(blocks[cidx].tag, cst, w, extras.keep_all_elements), false, bsp_h, mut col_w, mut is_set, mut is_pct)
+        }
+    }
+    let total = (nc + 1).to_f32() * bsp_h
+    for c in 0..nc { total += col_w[c] }
+    total
+}
+
+priv fn measure_table_intrinsic_widths(
+    blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, table_bid: BlockId,
+    table_dom_id: web_html.NodeId, tag: str, st: css.ComputedStyle, extra: LayoutExtra, kids: Vec<BlockId>,
+    metrics: FontMetricsSpec, mut cache: Cache,
+) -> IntrinsicWidths {
+    measure_table_intrinsic_widths_opts(blocks, dom, extras, table_bid, table_dom_id, tag, st, extra, kids, metrics, 0u8, mut cache)
+}
+
+priv fn compute_table_grid_intrinsic_bounds(cm: Vec<TableColMetric>, nc: u64, is_empty: bool, fixed: bool, bsp_h: f32, suppress_pct: bool) -> (f32, f32) {
+    if is_empty { return (0.0, 0.0) }
+    let total_bsp_h = (nc + 1).to_f32() * bsp_h
+    let (grid_min, grid_max, total_pct, non_pct_max, pct_implied): (f32, f32, f32, f32, f32) = (total_bsp_h, total_bsp_h, 0.0, 0.0, 0.0)
+    for c in 0..nc {
+        let col = cm[c]
+        let cmax = f32_max(col.max_w, col.min_w)
+        grid_min += if fixed && col.is_fixed { cmax } else { col.min_w }
+        grid_max += cmax
+        if col.pct > 0.0 { total_pct += col.pct; pct_implied = f32_max(pct_implied, cmax / (col.pct / 100.0)) }
+        else { non_pct_max += cmax }
+    }
+    if total_pct > 0.001 && !suppress_pct {
+        let rem_pct = 100.0 - f32_min(total_pct, 100.0)
+        if rem_pct > 0.001 && non_pct_max > 0.0 { pct_implied = f32_max(pct_implied, non_pct_max / (rem_pct / 100.0)) }
+        else if rem_pct <= 0.001 && non_pct_max > 0.0 { pct_implied = 100000.0 }
+        grid_max = f32_max(grid_max, pct_implied + total_bsp_h)
+    }
+    (grid_min, grid_max)
+}
+
+priv fn measure_table_intrinsic_widths_opts(
+    blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, table_bid: BlockId,
+    table_dom_id: web_html.NodeId, tag: str, st: css.ComputedStyle, extra: LayoutExtra, kids: Vec<BlockId>,
+    metrics: FontMetricsSpec, pct_mode: u8, mut cache: Cache,
+) -> IntrinsicWidths {
+    let ts_idx_opt = get_table_structure_idx_for_block(extras, table_bid, table_dom_id, tag)
+    let cellspacing: Option<f32> = match ts_idx_opt { .Some(ti) => extras.tables[ti].cellspacing, .None => .None }
+    let (bsp_h, _) = table_border_spacing(tag, st, extra, cellspacing, extras.keep_all_elements)
+    let grid = build_table_grid(blocks, dom, extras, ts_idx_opt, kids, st.table_layout_fixed)
+    let cm = compute_table_col_metrics(blocks, dom, extras, ts_idx_opt, grid, bsp_h, metrics, mut cache)
+    let suppress_pct = st.width_mode == .MaxContent || pct_mode == 2u8 || (pct_mode == 1u8 && is_table_nested_in_cell(dom, table_dom_id))
+    let (grid_min, grid_max) = compute_table_grid_intrinsic_bounds(cm, grid.num_cols, grid.num_rows == 0 || grid.num_cols == 0, st.table_layout_fixed, bsp_h, suppress_pct)
+    let cap_min: f32 = 0.0
+    for cap in grid.top_captions { cap_min = f32_max(cap_min, measure_intrinsic_widths(blocks, dom, extras, cap, metrics, mut cache).min_w) }
+    for cap in grid.bottom_captions { cap_min = f32_max(cap_min, measure_intrinsic_widths(blocks, dom, extras, cap, metrics, mut cache).min_w) }
+    let inner_min = f32_max(grid_min, f32_max(cap_min - style_h_extras(st), 0.0))
+    let inner_max = f32_max(grid_max, inner_min)
+    if st.table_layout_fixed && st.width_mode == .Percent && st.width_percent is .Some(wp) && wp > 0.0 { inner_max = f32_max(inner_max, 100000.0) }
+    IntrinsicWidths { min_w: inner_min, max_w: inner_max }
+}
+
+@derive(Copy, Eq)
+priv struct TableRowState {
+    height: f32 = 0.0, is_constrained: bool = false, pct: Option<f32> = .None, is_empty: bool = true
+    originates_rowspan: bool = false, is_tbody: bool = true, rg_h_px: Option<f32> = .None, collapsed: bool = false, in_pct_rg: bool = false
+}
+
+priv fn distribute_rows_pct_range(
+    mut rows: Vec<TableRowState>, r0: u64, r1: u64, basis: f32, excess: f32, prio_tbody: bool, clear_empty: bool,
+) -> f32 {
+    let gap_sum: f32 = 0.0
+    for r in r0..r1 {
+        if prio_tbody && !rows[r].is_tbody { continue }
+        if rows[r].pct is .Some(p) && p > 0.0 {
+            let tgt = basis * p / 100.0
+            if tgt > rows[r].height + 0.001 { gap_sum += tgt - rows[r].height }
+        }
+    }
+    if gap_sum <= 0.001 { return excess }
+    let dist = f32_min(excess, gap_sum)
+    for r in r0..r1 {
+        if prio_tbody && !rows[r].is_tbody { continue }
+        if rows[r].pct is .Some(p) && p > 0.0 {
+            let tgt = basis * p / 100.0
+            if tgt > rows[r].height + 0.001 {
+                rows[r].height += dist * ((tgt - rows[r].height) / gap_sum)
+                if clear_empty && rows[r].height > 0.001 { rows[r].is_empty = false }
+            }
+        }
+    }
+    excess - dist
+}
+
+priv fn distribute_rowspan_orig_bucket(mut rows: Vec<TableRowState>, r0: u64, r1: u64, excess: f32) -> bool {
+    let cnt: u64 = 0
+    for r in (r0 + 1)..r1 { if rows[r].originates_rowspan && rows[r].height <= 0.001 { cnt += 1 } }
+    if cnt == 0 { return false }
+    let add = excess / cnt.to_f32()
+    for r in (r0 + 1)..r1 { if rows[r].originates_rowspan && rows[r].height <= 0.001 { rows[r].height += add; rows[r].is_empty = false } }
+    true
+}
+
+priv fn distribute_rowspan_one_cell(mut rows: Vec<TableRowState>, r0: u64, r1: u64, needed: f32, bsp_v: f32, pct_basis: Option<f32>) {
+    let span_r = r1 - r0
+    let cur_sum = (span_r - 1).to_f32() * bsp_v
+    for r in r0..r1 { cur_sum += rows[r].height }
+    let excess = needed - cur_sum
+    if excess <= 0.001 { return }
+    if pct_basis is .Some(pb) && pb > 0.0 {
+        excess = distribute_rows_pct_range(mut rows, r0, r1, pb, excess, false, true)
+        if excess <= 0.001 { return }
+    }
+    if distribute_rowspan_orig_bucket(mut rows, r0, r1, excess) { return }
+    let (unc_sum, all_sum): (f32, f32) = (0.0, 0.0)
+    for r in r0..r1 {
+        all_sum += rows[r].height
+        if !rows[r].is_constrained && rows[r].height > 0.001 { unc_sum += rows[r].height }
+    }
+    if unc_sum > 0.001 {
+        for r in r0..r1 { if !rows[r].is_constrained && rows[r].height > 0.001 { rows[r].height += excess * (rows[r].height / unc_sum) } }
+    } else if all_sum <= 0.001 {
+        if bsp_v > 0.001 && span_r > 1 {
+            let add = excess / span_r.to_f32()
+            for r in r0..r1 { rows[r].height += add; rows[r].is_empty = false }
+        } else { rows[r1 - 1].height += excess; rows[r1 - 1].is_empty = false }
+    } else {
+        for r in r0..r1 { if rows[r].height > 0.001 { rows[r].height += excess * (rows[r].height / all_sum) } }
+    }
+}
+
+priv fn distribute_rowspan_cells(
+    mut rows: Vec<TableRowState>, placed: Vec<TablePlacedCell>, cell_natural_h: Vec<f32>, rspan_cells: Vec<u64>, bsp_v: f32, pct_basis: Option<f32>,
+) {
+    let nr = rows.len()
+    if rspan_cells.is_empty() || nr == 0 { return }
+    let sorted = rspan_cells.clone()
+    for i in 1..sorted.len() {
+        let (key, kc, kh, j) = (sorted[i], placed[sorted[i]], cell_natural_h[sorted[i]], i)
+        while j > 0 {
+            let (prev, pc, ph) = (sorted[j - 1], placed[sorted[j - 1]], cell_natural_h[sorted[j - 1]])
+            let swap = if pc.row_end != kc.row_end { pc.row_end > kc.row_end } else if pc.row_idx != kc.row_idx { pc.row_idx < kc.row_idx } else { ph < kh }
+            if !swap { break }
+            sorted[j] = prev; j -= 1
+        }
+        sorted[j] = key
+    }
+    for pi in sorted {
+        let (r0, r1) = (std.num.min(placed[pi].row_idx, nr), std.num.min(placed[pi].row_end, nr))
+        if r1 > r0 { distribute_rowspan_one_cell(mut rows, r0, r1, cell_natural_h[pi], bsp_v, pct_basis) }
+    }
+}
+
+priv fn layout_table_captions(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, captions: Vec<BlockId>,
+    content_x: f32, start_y: f32, avail_w: f32, metrics: FontMetricsSpec, mut cache: Cache,
+    mut abs_queue: Vec<DeferredPos>, mut fixed_queue: Vec<DeferredPos>,
+) -> f32 {
+    let cur_y = start_y
+    for cap in captions {
+        let (mt, mb) = (blocks[cap.index()].style.margin.top, blocks[cap.index()].style.margin.bottom)
+        cur_y = solve_block_at(mut blocks, dom, extras, cap, content_x, cur_y + mt, f32_max(avail_w, 0.0), .None, metrics, mut cache, mut abs_queue, mut fixed_queue) + mb
+    }
+    cur_y
+}
+
+priv fn distribute_fixed_col_excess(nc: u64, excess: f32, fixed_sum: f32, set_sum: f32, is_pct: Vec<bool>, mut col_widths: Vec<f32>) {
+    if fixed_sum > 0.001 { for c in 0..nc { if !is_pct[c] { col_widths[c] += excess * (col_widths[c] / fixed_sum) } } }
+    else if set_sum > 0.001 { for c in 0..nc { col_widths[c] += excess * (col_widths[c] / set_sum) } }
+    else { let add = excess / nc.to_f32(); for c in 0..nc { col_widths[c] += add } }
+}
+
+priv fn finalize_fixed_table_col_widths(nc: u64, avail_cols_w: f32, is_set: Vec<bool>, is_pct: Vec<bool>, mut col_widths: Vec<f32>) {
+    let (auto_cnt, set_sum, fixed_sum, pct_sum): (u64, f32, f32, f32) = (0, 0.0, 0.0, 0.0)
+    for c in 0..nc {
+        if is_set[c] { set_sum += col_widths[c]; if is_pct[c] { pct_sum += col_widths[c] } else { fixed_sum += col_widths[c] } }
+        else { auto_cnt += 1 }
+    }
+    if pct_sum > 0.001 {
+        let rem = f32_max(avail_cols_w - fixed_sum, 0.0)
+        if pct_sum > rem + 0.001 {
+            let scale = rem / pct_sum
+            for c in 0..nc { if is_set[c] && is_pct[c] { col_widths[c] = col_widths[c] * scale } }
+            set_sum = fixed_sum + rem
+        }
+    }
+    if auto_cnt > 0 {
+        let share = f32_max(avail_cols_w - set_sum, 0.0) / auto_cnt.to_f32()
+        for c in 0..nc { if !is_set[c] { col_widths[c] = share } }
+        return
+    }
+    if set_sum < avail_cols_w - 0.001 { distribute_fixed_col_excess(nc, avail_cols_w - set_sum, fixed_sum, set_sum, is_pct, mut col_widths) }
+}
+
+priv fn solve_fixed_table_col_widths(
+    blocks: Vec<BlockNode>, extras: LayoutExtras, ts_idx_opt: Option<u64>, placed: Vec<TablePlacedCell>,
+    nc: u64, avail_cols_w: f32, bsp_h: f32, mut col_widths: Vec<f32>, mut col_collapsed: Vec<bool>,
+) {
+    let (is_set, is_pct): (Vec<bool>, Vec<bool>) = (Vec.with_capacity(nc), Vec.with_capacity(nc))
+    for _ in 0..nc { is_set.push(false); is_pct.push(false) }
+    if ts_idx_opt is .Some(ti) {
+        for cg in extras.tables[ti].colgroups { apply_fixed_col_specs_range(std.num.min(cg.col_start, nc), std.num.min(cg.col_end, nc), cg.visibility_collapse, cg.width_px, cg.width_pct, .Some(avail_cols_w), mut col_widths, mut col_collapsed, mut is_set, mut is_pct) }
+        for cs in extras.tables[ti].cols { apply_fixed_col_specs_range(std.num.min(cs.col_start, nc), std.num.min(cs.col_start + cs.span, nc), cs.visibility_collapse, cs.width_px, cs.width_pct, .Some(avail_cols_w), mut col_widths, mut col_collapsed, mut is_set, mut is_pct) }
+    }
+    for pc in placed {
+        if pc.row_idx != 0 { continue }
+        let (c0, c1) = (std.num.min(pc.col_start, nc), std.num.min(pc.col_start + pc.col_span, nc))
+        if c1 <= c0 { continue }
+        let cidx = pc.cell_bid.index()
+        let cst = blocks[cidx].style; let ctag = blocks[cidx].tag
+        let cextra = get_layout_extra(extras, blocks[cidx].dom_id)
+        let exp_w = opt_or_f32(eval_ex_math(extras, cextra.str_slot, 1, .Some(avail_cols_w), cst.font_size), cst.width)
+        let (cell_is_pct, cw_opt): (bool, Option<f32>) = if exp_w is .Some(w) && w >= 0.0 { (false, .Some(resolve_box_width(ctag, cst, w))) }
+            else if style_width_pct(cst) is .Some(wp) && wp >= 0.0 { (true, .Some(if c1 - c0 > 1 { avail_cols_w * wp / 100.0 } else { resolve_box_width(ctag, cst, avail_cols_w * wp / 100.0) })) }
+            else { (false, .None) }
+        if cw_opt is .Some(cw) { apply_fixed_first_row_cell_span(c0, c1, cw, cell_is_pct, bsp_h, mut col_widths, mut is_set, mut is_pct) }
+    }
+    finalize_fixed_table_col_widths(nc, avail_cols_w, is_set, is_pct, mut col_widths)
+}
+
+priv fn distribute_auto_col_tier(nc: u64, cm: Vec<TableColMetric>, tier: u8, avail_cols_w: f32, excess: f32, mut col_widths: Vec<f32>) -> f32 {
+    // tier 0: pct, 1: fixed max_w, 2: auto max_w
+    let need_sum: f32 = 0.0
+    for c in 0..nc {
+        let want = if tier == 0 { cm[c].pct > 0.0 } else { cm[c].pct <= 0.0 && cm[c].is_fixed == (tier == 1) }
+        if want { need_sum += f32_max((if tier == 0 { avail_cols_w * cm[c].pct / 100.0 } else { cm[c].max_w }) - col_widths[c], 0.0) }
+    }
+    if need_sum <= 0.001 || excess <= 0.001 { return excess }
+    let give = f32_min(excess, need_sum)
+    for c in 0..nc {
+        let want = if tier == 0 { cm[c].pct > 0.0 } else { cm[c].pct <= 0.0 && cm[c].is_fixed == (tier == 1) }
+        if want {
+            let need = f32_max((if tier == 0 { avail_cols_w * cm[c].pct / 100.0 } else { cm[c].max_w }) - col_widths[c], 0.0)
+            if need > 0.0 { col_widths[c] += give * (need / need_sum) }
+        }
+    }
+    excess - give
+}
+
+priv fn summarize_auto_col_buckets(nc: u64, cm: Vec<TableColMetric>) -> (f32, u64, u64, f32, u64, f32) {
+    let (am, acc, ac, fm, fc, ps): (f32, u64, u64, f32, u64, f32) = (0.0, 0, 0, 0.0, 0, 0.0)
+    for c in 0..nc {
+        if cm[c].pct > 0.0 { ps += cm[c].pct }
+        else if cm[c].is_fixed { fc += 1; fm += cm[c].max_w }
+        else { ac += 1; if cm[c].has_content { acc += 1 }; am += cm[c].max_w }
+    }
+    (am, acc, ac, fm, fc, ps)
+}
+
+priv fn add_uniform_auto_cols(nc: u64, cm: Vec<TableColMetric>, excess: f32, cnt_c: u64, cnt: u64, mut w: Vec<f32>) {
+    let only_c = cnt_c > 0
+    let add = excess / (if only_c { cnt_c } else { cnt }).to_f32()
+    for c in 0..nc { if !cm[c].is_fixed && cm[c].pct <= 0.0 && (!only_c || cm[c].has_content) { w[c] += add } }
+}
+
+priv fn add_fixed_excess_cols(nc: u64, cm: Vec<TableColMetric>, excess: f32, fixed_max: f32, fixed_cnt: u64, mut w: Vec<f32>) {
+    let add = excess / fixed_cnt.to_f32()
+    for c in 0..nc { if cm[c].is_fixed && cm[c].pct <= 0.0 { w[c] += if fixed_max > 0.001 { excess * (cm[c].max_w / fixed_max) } else { add } } }
+}
+
+priv fn distribute_auto_table_col_excess(nc: u64, cm: Vec<TableColMetric>, excess: f32, mut col_widths: Vec<f32>) {
+    let (auto_max, auto_cnt_c, auto_cnt, fixed_max, fixed_cnt, pct_sum) = summarize_auto_col_buckets(nc, cm)
+    if auto_max > 0.001 {
+        for c in 0..nc { if !cm[c].is_fixed && cm[c].pct <= 0.0 && cm[c].max_w > 0.0 { col_widths[c] += excess * (cm[c].max_w / auto_max) } }
+    } else if auto_cnt_c > 0 || auto_cnt > 0 {
+        add_uniform_auto_cols(nc, cm, excess, auto_cnt_c, auto_cnt, mut col_widths)
+    } else if fixed_cnt > 0 {
+        add_fixed_excess_cols(nc, cm, excess, fixed_max, fixed_cnt, mut col_widths)
+    } else if pct_sum > 0.001 {
+        for c in 0..nc { if cm[c].pct > 0.0 { col_widths[c] += excess * (cm[c].pct / pct_sum) } }
+    } else { let add = excess / nc.to_f32(); for c in 0..nc { col_widths[c] += add } }
+}
+
+priv fn solve_auto_table_col_widths(
+    blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, ts_idx_opt: Option<u64>,
+    grid: TableGridData, nc: u64, avail_cols_w: f32, bsp_h: f32, metrics: FontMetricsSpec,
+    mut cache: Cache, mut col_widths: Vec<f32>, mut col_collapsed: Vec<bool>,
+) {
+    let cm = compute_table_col_metrics(blocks, dom, extras, ts_idx_opt, grid, bsp_h, metrics, mut cache)
+    let sum_min: f32 = 0.0
+    for c in 0..nc { col_collapsed[c] = cm[c].collapsed; col_widths[c] = cm[c].min_w; sum_min += cm[c].min_w }
+    if avail_cols_w <= sum_min + 0.001 {
+        if !extras.keep_all_elements && sum_min > 0.001 && avail_cols_w > 0.0 {
+            let scale = avail_cols_w / sum_min
+            for c in 0..nc { col_widths[c] = cm[c].min_w * scale }
+        }
+        return
+    }
+    let excess = distribute_auto_col_tier(nc, cm, 0u8, avail_cols_w, avail_cols_w - sum_min, mut col_widths)
+    excess = distribute_auto_col_tier(nc, cm, 1u8, avail_cols_w, excess, mut col_widths)
+    excess = distribute_auto_col_tier(nc, cm, 2u8, avail_cols_w, excess, mut col_widths)
+    if excess > 0.001 { distribute_auto_table_col_excess(nc, cm, excess, mut col_widths) }
+}
+
+priv fn apply_rg_init_states(ts: TableStructure, nr: u64, mut row_states: Vec<TableRowState>) {
+    for rg in ts.row_groups {
+        for r in std.num.min(rg.row_start, nr)..std.num.min(rg.row_end, nr) {
+            if rg.height_px is .Some(h) && h > 0.0 { row_states[r].rg_h_px = .Some(h) }
+            if rg.kind != 1u8 { row_states[r].is_tbody = false }
+            if rg.visibility_collapse { row_states[r].collapsed = true }
+        }
+    }
+}
+
+priv fn init_table_row_states(
+    blocks: Vec<BlockNode>, extras: LayoutExtras, ts_idx_opt: Option<u64>, rows: Vec<BlockId>, nc: u64, has_def_w: bool, any_rg_def_h: bool,
+) -> Vec<TableRowState> {
+    let nr = rows.len()
+    let row_states: Vec<TableRowState> = Vec.with_capacity(nr)
+    for _ in 0..nr { row_states.push(TableRowState {}) }
+    if ts_idx_opt is .Some(ti) { apply_rg_init_states(extras.tables[ti], nr, mut row_states) }
+    let allow_h = nc > 0 || has_def_w || any_rg_def_h
+    for r in 0..nr {
+        let rst = blocks[rows[r].index()].style
+        let (rh, constrained, pct_opt): (f32, bool, Option<f32>) = (0.0, false, .None)
+        if allow_h {
+            if rst.height is .Some(h) && h >= 0.0 { rh = h; constrained = true }
+            else if rst.height_mode == .Percent && rst.height_percent is .Some(hp) { pct_opt = .Some(f32_min(f32_max(hp, 0.0), 100.0)) }
+            if rst.min_height is .Some(mh) && mh > rh { rh = mh }
+        }
+        row_states[r].height = rh; row_states[r].is_constrained = constrained; row_states[r].pct = pct_opt
+        row_states[r].is_empty = rh <= 0.001
+        if rst.visibility_collapse { row_states[r].collapsed = true }
+    }
+    row_states
+}
+
+priv struct TableSolveGeom {
+    nc: u64, nr: u64, table_box_x: f32, table_box_y: f32, content_x: f32, content_y: f32
+    grid_top_y: f32, top_cap_h: f32, uncollapsed_grid_w: f32, min_inner_h: f32, any_rg_def_h: bool
+    bsp_h: f32, bsp_v: f32, metrics: FontMetricsSpec
+}
+
+priv fn measure_table_cell_pass1(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, pc: TablePlacedCell, pi: u64,
+    g: TableSolveGeom, col_widths: Vec<f32>, init_col_x: Vec<f32>, mut cache: Cache,
+    mut row_states: Vec<TableRowState>, mut cell_natural_h: Vec<f32>, mut rspan_cells: Vec<u64>,
+) {
+    let cidx = pc.cell_bid.index()
+    let (c0, c1) = (std.num.min(pc.col_start, g.nc), std.num.min(pc.col_start + pc.col_span, g.nc))
+    let cw: f32 = if c1 > c0 { (c1 - c0 - 1).to_f32() * g.bsp_h } else { 0.0 }
+    for k in c0..c1 { cw += col_widths[k] }
+    let cx = if c0 < g.nc { init_col_x[c0] } else { g.content_x + g.bsp_h }
+    let cell_st = blocks[cidx].style
+    let cell_has_fixed_h = match cell_st.height { .Some(h) => h > 0.0, .None => false }
+    let cell_round_para = blocks[cidx].kind is .Paragraph { .. } && cell_st.height.is_none() && cell_st.line_height == 1.55
+    let cell_norm_lh = extras.keep_all_elements && cell_round_para
+    let cell_scroll_pct_h: Option<f32> = if cell_st.overflow != .Visible && cell_st.height_mode == .Percent && g.min_inner_h > 0.0 {
+        let hp = f32_min(f32_max(cell_st.height_percent ?? 100.0, 0.0), 100.0)
+        .Some(f32_max(g.min_inner_h - g.top_cap_h - (g.nr + 1).to_f32() * g.bsp_v, 0.0) * hp / 100.0)
+    } else { .None }
+    if cell_norm_lh { blocks[cidx].style.line_height = 1.2 }
+    let (da, df): (Vec<DeferredPos>, Vec<DeferredPos>) = ([], [])
+    let ch_res = solve_block_at_opts_ex(mut blocks, dom, extras, pc.cell_bid, cx, 0.0, f32_max(cw, 0.0), .Some(f32_max(cw, 0.0)), cell_scroll_pct_h, f32_max(g.uncollapsed_grid_w - 2.0 * g.bsp_h, cw), cell_scroll_pct_h, cell_scroll_pct_h.is_some(), g.metrics, mut cache, mut da, mut df)
+    if cell_norm_lh { blocks[cidx].style.line_height = 1.55 }
+    let nat_h = if cell_scroll_pct_h is .Some(fh) { fh } else { let nh = f32_max(blocks[cidx].rect.height, ch_res.bottom); if cell_round_para { std.f64.round(nh.to_f64()).to_f32() } else { nh } }
+    cell_natural_h[pi] = nat_h
+    if pc.row_span <= 1 {
+        if pc.row_idx < g.nr {
+            row_states[pc.row_idx].height = f32_max(row_states[pc.row_idx].height, nat_h)
+            if nat_h > 0.001 || !is_empty_table_cell(blocks, pc.cell_bid) { row_states[pc.row_idx].is_empty = false }
+            if cell_has_fixed_h { row_states[pc.row_idx].is_constrained = true }
+        }
+    } else {
+        if pc.row_idx < g.nr { row_states[pc.row_idx].originates_rowspan = true }
+        rspan_cells.push(pi)
+    }
+}
+
+priv fn distribute_rg_non_pct(r0: u64, r1: u64, excess: f32, mut row_states: Vec<TableRowState>) {
+    let (auto_cnt, auto_sum, all_sum): (u64, f32, f32) = (0, 0.0, 0.0)
+    for r in r0..r1 { all_sum += row_states[r].height; if !row_states[r].is_constrained && row_states[r].pct.is_none() { auto_cnt += 1; auto_sum += row_states[r].height } }
+    if auto_cnt > 0 {
+        let add = excess / auto_cnt.to_f32()
+        for r in r0..r1 { if !row_states[r].is_constrained && row_states[r].pct.is_none() { row_states[r].height += if auto_sum > 0.001 { excess * (row_states[r].height / auto_sum) } else { add } } }
+    } else if all_sum > 0.001 { for r in r0..r1 { row_states[r].height += excess * (row_states[r].height / all_sum) } }
+    else { let add = excess / (r1 - r0).to_f32(); for r in r0..r1 { row_states[r].height += add } }
+}
+
+priv fn distribute_row_group_heights(ts: TableStructure, nr: u64, min_inner_h: f32, top_cap_h: f32, bsp_v: f32, mut row_states: Vec<TableRowState>) {
+    for rg in ts.row_groups {
+        let (r0, r1) = (std.num.min(rg.row_start, nr), std.num.min(rg.row_end, nr))
+        if r1 <= r0 { continue }
+        let rg_is_pct = !(rg.height_px is .Some(h) && h > 0.0) && rg.height_pct is .Some(hp) && hp > 0.0 && min_inner_h > 0.0
+        let target_rgh: Option<f32> = if rg.height_px is .Some(h) && h > 0.0 { .Some(h) }
+            else if rg.height_pct is .Some(hp) && hp > 0.0 && min_inner_h > 0.0 { .Some(f32_max(min_inner_h - top_cap_h - (nr + 1).to_f32() * bsp_v, 0.0) * f32_min(hp, 100.0) / 100.0) }
+            else { .None }
+        let .Some(rgh) = target_rgh else { continue }
+        let cur_rg = (r1 - r0 - 1).to_f32() * bsp_v
+        for r in r0..r1 { cur_rg += row_states[r].height }
+        let excess = rgh - cur_rg
+        if excess > 0.001 {
+            excess = distribute_rows_pct_range(mut row_states, r0, r1, f32_max(rgh - (r1 - r0 - 1).to_f32() * bsp_v, 0.0), excess, false, false)
+            if excess > 0.001 { distribute_rg_non_pct(r0, r1, excess, mut row_states) }
+        }
+        for r in r0..r1 { row_states[r].is_constrained = true; if rg_is_pct { row_states[r].in_pct_rg = true } }
+    }
+}
+
+priv fn add_table_height_to_matching_rows(
+    nr: u64, prio_tbody: bool, skip_pct_rg: bool, mode: u8, excess: f32, sum_h: f32, cnt: u64, mut row_states: Vec<TableRowState>,
+) {
+    let add = if cnt > 0 { excess / cnt.to_f32() } else { 0.0 }
+    for r in 0..nr {
+        if (prio_tbody && !row_states[r].is_tbody) || (skip_pct_rg && row_states[r].in_pct_rg) { continue }
+        let m = if mode == 0u8 { !row_states[r].is_constrained && row_states[r].pct.is_none() } else if mode == 1u8 { row_states[r].is_constrained && row_states[r].pct.is_none() } else { true }
+        if m { row_states[r].height += if sum_h > 0.001 { excess * (row_states[r].height / sum_h) } else { add } }
+    }
+}
+
+priv fn distribute_table_definite_height(nr: u64, min_inner_h: f32, top_cap_h: f32, bot_cap_est_h: f32, bsp_v: f32, mut row_states: Vec<TableRowState>) -> f32 {
+    let total_bsp_v = (nr + 1).to_f32() * bsp_v
+    let (cur_grid_h, any_tbody, has_non_tbody_auto) = (total_bsp_v, false, false)
+    for r in 0..nr {
+        cur_grid_h += row_states[r].height
+        if row_states[r].is_tbody { any_tbody = true } else if !row_states[r].is_constrained && row_states[r].height > 0.001 { has_non_tbody_auto = true }
+    }
+    let prio_tbody = any_tbody && !has_non_tbody_auto
+    let avail_grid_h = f32_max(min_inner_h - top_cap_h - bot_cap_est_h, 0.0)
+    let avail_rows_h = f32_max(avail_grid_h - total_bsp_v, 0.0)
+    let excess = avail_grid_h - cur_grid_h
+    if excess <= 0.001 { return avail_rows_h }
+    excess = distribute_rows_pct_range(mut row_states, 0, nr, avail_rows_h, excess, prio_tbody, true)
+    if excess <= 0.001 { return avail_rows_h }
+    let has_non_pct = for r in 0..nr { if (!prio_tbody || row_states[r].is_tbody) && !row_states[r].in_pct_rg { break true } } else { false }
+    let (auto_cnt, auto_sum, fixed_cnt, fixed_sum, all_sum, elig_cnt): (u64, f32, u64, f32, f32, u64) = (0, 0.0, 0, 0.0, 0.0, 0)
+    for r in 0..nr {
+        if (prio_tbody && !row_states[r].is_tbody) || (has_non_pct && row_states[r].in_pct_rg) { continue }
+        elig_cnt += 1; all_sum += row_states[r].height
+        if row_states[r].pct.is_none() {
+            if !row_states[r].is_constrained { auto_cnt += 1; auto_sum += row_states[r].height }
+            else { fixed_cnt += 1; fixed_sum += row_states[r].height }
+        }
+    }
+    if auto_cnt > 0 { add_table_height_to_matching_rows(nr, prio_tbody, has_non_pct, 0u8, excess, auto_sum, auto_cnt, mut row_states) }
+    else if fixed_cnt > 0 { add_table_height_to_matching_rows(nr, prio_tbody, has_non_pct, 1u8, excess, fixed_sum, fixed_cnt, mut row_states) }
+    else if all_sum > 0.001 || elig_cnt > 0 { add_table_height_to_matching_rows(nr, prio_tbody, has_non_pct, 2u8, excess, all_sum, elig_cnt, mut row_states) }
+    avail_rows_h
+}
+
+priv struct TableCollapsedTracks { pos: Vec<f32>, size: Vec<f32>, collapsed: Vec<bool>, any_collapsed: bool, end: f32 }
+
+priv fn compute_table_collapsed_tracks(origin: f32, count: u64, sizes: Vec<f32>, move collapsed: Vec<bool>, bsp: f32) -> TableCollapsedTracks {
+    let (eff_pos, eff_size): (Vec<f32>, Vec<f32>) = (Vec.with_capacity(count), Vec.with_capacity(count))
+    let (any_col, cursor, started) = (false, origin, false)
+    for i in 0..count {
+        if collapsed[i] { any_col = true; eff_pos.push(cursor); eff_size.push(0.0) }
+        else {
+            if !started { cursor += bsp; started = true }
+            eff_pos.push(cursor); eff_size.push(sizes[i]); cursor += sizes[i] + bsp
+        }
+    }
+    TableCollapsedTracks { pos: move eff_pos, size: move eff_size, collapsed: move collapsed, any_collapsed: any_col, end: cursor }
+}
+
+priv fn compute_table_cell_axis_span(tr: TableCollapsedTracks, s0: u64, s1: u64, count: u64, bsp: f32, fallback_pos: f32) -> (f32, f32) {
+    let pos = if s0 < count { tr.pos[s0] } else { fallback_pos }
+    if !tr.any_collapsed {
+        return if s1 > s0 { (tr.pos[s0], f32_max((tr.pos[s1 - 1] + tr.size[s1 - 1]) - tr.pos[s0], 0.0)) } else { (pos, 0.0) }
+    }
+    let (first_v, vis_cnt, sum_s): (Option<u64>, u64, f64) = (.None, 0, 0.0)
+    for k in s0..s1 {
+        if !tr.collapsed[k] { if first_v.is_none() { first_v = .Some(k) }; sum_s += tr.size[k].to_f64(); vis_cnt += 1 }
+    }
+    if first_v is .Some(fv) {
+        if vis_cnt > 1 { sum_s += (vis_cnt - 1).to_f64() * bsp.to_f64() }
+        return (tr.pos[fv], f32_max(sum_s.to_f32(), 0.0))
+    }
+    (pos, 0.0)
+}
+
+priv fn layout_table_cells_pass2(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, placed: Vec<TablePlacedCell>,
+    g: TableSolveGeom, cols_tr: TableCollapsedTracks, rows_tr: TableCollapsedTracks, row_box_x: f32,
+    mut cache: Cache, mut abs_queue: Vec<DeferredPos>, mut fixed_queue: Vec<DeferredPos>,
+) {
+    for pc in placed {
+        let cidx = pc.cell_bid.index()
+        let (cell_x, cell_w) = compute_table_cell_axis_span(cols_tr, std.num.min(pc.col_start, g.nc), std.num.min(pc.col_start + pc.col_span, g.nc), g.nc, g.bsp_h, row_box_x)
+        let (cell_y, cell_h) = compute_table_cell_axis_span(rows_tr, std.num.min(pc.row_idx, g.nr), std.num.min(pc.row_end, g.nr), g.nr, g.bsp_v, g.grid_top_y)
+        let cst = blocks[cidx].style
+        let h_def = cst.height.is_some() || cst.height_mode == .Percent || cst.height_percent.is_some() || g.min_inner_h > 0.0 || g.any_rg_def_h
+        let norm_lh = extras.keep_all_elements && blocks[cidx].kind is .Paragraph { .. } && cst.height.is_none() && cst.line_height == 1.55
+        if norm_lh { blocks[cidx].style.line_height = 1.2 }
+        let (saved_tipm, saved_inc) = (cache.table_intrinsic_pct_mode, cache.inc_active)
+        cache.table_intrinsic_pct_mode = false; cache.inc_active = false
+        let _ = solve_block_at_opts_core(
+            mut blocks, dom, extras, pc.cell_bid, cell_x, cell_y, f32_max(cell_w, 0.0), .Some(f32_max(cell_w, 0.0)), .Some(f32_max(cell_h, 0.0)),
+            h_def, f32_max(g.uncollapsed_grid_w - 2.0 * g.bsp_h, cell_w), if h_def { .Some(f32_max(cell_h, 0.0)) } else { .None },
+            true, g.metrics, mut cache, mut abs_queue, mut fixed_queue,
+        )
+        cache.table_intrinsic_pct_mode = saved_tipm; cache.inc_active = saved_inc
+        if norm_lh { blocks[cidx].style.line_height = 1.55 }
+        blocks[cidx].rect.width = cell_w; blocks[cidx].rect.height = cell_h
+    }
+}
+
+priv fn push_table_col_dom_rect(
+    table_bid: BlockId, dom_id: web_html.NodeId, c0: u64, c1: u64, nc: u64, vis_col: bool,
+    row_box_x: f32, cols_tr: TableCollapsedTracks, table_box_x: f32, rel_y: f32, cells_total_h: f32, mut cache: Cache,
+) {
+    let (x_val, w_val): (f32, f32) = if !vis_col && c1 > c0 {
+        let (fvc, lvc): (Option<u64>, Option<u64>) = (.None, .None)
+        for k in c0..c1 { if !cols_tr.collapsed[k] { if fvc.is_none() { fvc = .Some(k) }; lvc = .Some(k) } }
+        if fvc is .Some(fc) && lvc is .Some(lc) { (cols_tr.pos[fc], f32_max((cols_tr.pos[lc] + cols_tr.size[lc]) - cols_tr.pos[fc], 0.0)) }
+        else { (row_box_x, 0.0) }
+    } else if c0 < nc { (cols_tr.pos[c0], 0.0) } else { (row_box_x, 0.0) }
+    cache.table_extra_rects.push(TableExtraDomRect { table_bid, dom_id, rel_x: x_val - table_box_x, rel_y, width: w_val, height: if vis_col { 0.0 } else { cells_total_h } })
+}
+
+priv fn record_table_extra_dom_rects(
+    ts: TableStructure, table_bid: BlockId, placed: Vec<TablePlacedCell>, g: TableSolveGeom,
+    cols_tr: TableCollapsedTracks, rows_tr: TableCollapsedTracks, row_box_x: f32, row_inner_span_w: f32,
+    bot_cap_est_h: f32, mut grid_end_y: f32, mut cache: Cache,
+) {
+    let cells_top_y = if g.nr > 0 { rows_tr.pos[0] } else { g.grid_top_y }
+    let cells_bot_y = if g.nr > 0 { rows_tr.pos[g.nr - 1] + rows_tr.size[g.nr - 1] } else { g.grid_top_y }
+    let cells_total_h = f32_max(cells_bot_y - cells_top_y, 0.0)
+    let empty_rg_cnt: u64 = 0
+    if g.nr == 0 && g.min_inner_h > 0.0 { for rg in ts.row_groups { if !rg.visibility_collapse { empty_rg_cnt += 1 } } }
+    let empty_rg_share: f32 = if empty_rg_cnt > 0 { f32_max(g.min_inner_h - g.top_cap_h - bot_cap_est_h - 2.0 * g.bsp_v, 0.0) / empty_rg_cnt.to_f32() } else { 0.0 }
+    let empty_rg_y = g.grid_top_y + g.bsp_v
+    for rg in ts.row_groups {
+        let (r0, r1) = (std.num.min(rg.row_start, g.nr), std.num.min(rg.row_end, g.nr))
+        let rg_y = if r0 < g.nr { rows_tr.pos[r0] } else { empty_rg_y }
+        let rg_h: f32 = if rg.visibility_collapse { 0.0 }
+            else if r1 <= r0 { f32_max(empty_rg_share, if rg.height_px is .Some(eh) && eh > 0.0 { eh } else { 0.0 }) }
+            else { f32_max((rows_tr.pos[r1 - 1] + rows_tr.size[r1 - 1]) - rg_y, 0.0) }
+        if r1 <= r0 && !rg.visibility_collapse { empty_rg_y += rg_h; grid_end_y = f32_max(grid_end_y, empty_rg_y) }
+        cache.table_extra_rects.push(TableExtraDomRect { table_bid, dom_id: rg.dom_id, rel_x: row_box_x - g.table_box_x, rel_y: rg_y - g.table_box_y, width: if r1 <= r0 && rg_h == 0.0 { 0.0 } else { row_inner_span_w }, height: rg_h })
+    }
+    let max_cell_col: u64 = 0
+    for pc in placed { max_cell_col = std.num.max(max_cell_col, std.num.min(pc.col_start + pc.col_span, g.nc)) }
+    let col_bound = if max_cell_col > 0 { max_cell_col } else { g.nc }
+    for cs in ts.cols { push_table_col_dom_rect(table_bid, cs.dom_id, std.num.min(cs.col_start, col_bound), std.num.min(cs.col_start + cs.span, col_bound), g.nc, cs.visibility_collapse, row_box_x, cols_tr, g.table_box_x, cells_top_y - g.table_box_y, cells_total_h, mut cache) }
+    for cg in ts.colgroups { push_table_col_dom_rect(table_bid, cg.dom_id, std.num.min(cg.col_start, col_bound), std.num.min(cg.col_end, col_bound), g.nc, cg.visibility_collapse, row_box_x, cols_tr, g.table_box_x, cells_top_y - g.table_box_y, cells_total_h, mut cache) }
+}
+
+priv fn table_uses_fixed_layout(extras: LayoutExtras, st: css.ComputedStyle, extra: LayoutExtra, has_def_w: bool) -> bool {
+    if !st.table_layout_fixed { return false }
+    let has_cs = ex_math_is_calc_size(extras, extra.str_slot, 1)
+    if st.width_mode == .MaxContent && !has_cs { return false }
+    has_def_w || st.width_mode == .MinContent || st.width_mode == .FitContent || has_cs
+}
+
+priv fn queue_table_oof_kids(blocks: Vec<BlockNode>, oof_kids: Vec<BlockId>, cx: f32, cy: f32, mut abs_q: Vec<DeferredPos>, mut fix_q: Vec<DeferredPos>) {
+    for oof in oof_kids {
+        let dp = DeferredPos { bid: oof, static_x: cx, static_y: cy }
+        if blocks[oof.index()].style.position == .Absolute { abs_q.push(dp) } else { fix_q.push(dp) }
+    }
+}
+
+priv fn table_has_def_rg_h(extras: LayoutExtras, ts_idx_opt: Option<u64>) -> bool {
+    let .Some(ti) = ts_idx_opt else { return false }
+    for rg in extras.tables[ti].row_groups { if !rg.visibility_collapse && rg.height_px is .Some(h) && h > 0.0 { return true } }
+    false
+}
+
+priv fn estimate_table_captions_h(blocks: Vec<BlockNode>, caps: Vec<BlockId>) -> f32 {
+    let est: f32 = 0.0
+    for cap in caps { let cst = blocks[cap.index()].style; if cst.height is .Some(ch) { est += ch + cst.margin.top + cst.margin.bottom } }
+    est
+}
+
+priv fn sync_table_fragments(blocks: Vec<BlockNode>, placed: Vec<TablePlacedCell>, rows: Vec<BlockId>, mut cache: Cache) {
+    if !cache.record_fragments || cache.table_intrinsic_pct_mode { return }
+    for pc in placed { record_oof_fragment(blocks, mut cache, pc.cell_bid) }
+    for rbid in rows { record_oof_fragment(blocks, mut cache, rbid) }
+}
+
+priv fn solve_table_children(
+    mut blocks: Vec<BlockNode>, dom: web_html.Arena, extras: LayoutExtras, table_bid: BlockId,
+    table_dom_id: web_html.NodeId, table_tag: str, table_st: css.ComputedStyle, table_extra: LayoutExtra,
+    has_definite_table_width: bool, kids: Vec<BlockId>, table_box_x: f32, table_box_y: f32, content_x: f32,
+    content_y: f32, inner_w: f32, min_inner_h: f32, metrics: FontMetricsSpec, mut cache: Cache,
+    mut abs_queue: Vec<DeferredPos>, mut fixed_queue: Vec<DeferredPos>,
+) -> (f32, f32, bool) {
+    let ts_idx_opt = get_table_structure_idx_for_block(extras, table_bid, table_dom_id, table_tag)
+    let cellspacing: Option<f32> = match ts_idx_opt { .Some(ti) => extras.tables[ti].cellspacing, .None => .None }
+    let (bsp_h, bsp_v) = table_border_spacing(table_tag, table_st, table_extra, cellspacing, extras.keep_all_elements)
+    let grid = build_table_grid(blocks, dom, extras, ts_idx_opt, kids, table_st.table_layout_fixed)
+    queue_table_oof_kids(blocks, grid.oof_kids, content_x, content_y, mut abs_queue, mut fixed_queue)
+    let grid_top_y = layout_table_captions(mut blocks, dom, extras, grid.top_captions, content_x, content_y, inner_w, metrics, mut cache, mut abs_queue, mut fixed_queue)
+    let (top_cap_h, nc, nr) = (f32_max(grid_top_y - content_y, 0.0), grid.num_cols, grid.num_rows)
+    let any_rg_def_h = table_has_def_rg_h(extras, ts_idx_opt)
+    if (nc == 0 || nr == 0) && !has_definite_table_width && min_inner_h <= 0.0 && !any_rg_def_h {
+        let cur_bot_y = layout_table_captions(mut blocks, dom, extras, grid.bottom_captions, content_x, grid_top_y, inner_w, metrics, mut cache, mut abs_queue, mut fixed_queue)
+        let bl_off = (grid_top_y + bsp_v) - table_box_y
+        blocks[table_bid.index()].table_baseline = .Some(if table_tag == "__anon_table" || nr == 0 { TableBaselineInfo { has_baseline: false, first_baseline_offset: 0.0, last_baseline_offset: 0.0 } } else { TableBaselineInfo { has_baseline: true, first_baseline_offset: bl_off, last_baseline_offset: bl_off } })
+        return (f32_max(cur_bot_y - content_y, 0.0), inner_w, false)
+    }
+    let (col_widths, col_collapsed): (Vec<f32>, Vec<bool>) = (Vec.with_capacity(nc), Vec.with_capacity(nc))
+    for _ in 0..nc { col_widths.push(0.0); col_collapsed.push(false) }
+    if nc > 0 {
+        let avail_cols_w = f32_max(inner_w - (nc + 1).to_f32() * bsp_h, 0.0)
+        if table_uses_fixed_layout(extras, table_st, table_extra, has_definite_table_width) {
+            solve_fixed_table_col_widths(blocks, extras, ts_idx_opt, grid.placed, nc, avail_cols_w, bsp_h, mut col_widths, mut col_collapsed)
+        } else {
+            solve_auto_table_col_widths(blocks, dom, extras, ts_idx_opt, grid, nc, avail_cols_w, bsp_h, metrics, mut cache, mut col_widths, mut col_collapsed)
+        }
+    }
+    let (init_col_x, cx_run): (Vec<f32>, f32) = (Vec.with_capacity(nc), content_x + bsp_h)
+    for c in 0..nc { init_col_x.push(cx_run); cx_run += col_widths[c] + bsp_h }
+    let uncollapsed_grid_w = if nc > 0 { f32_max(cx_run - content_x, inner_w) } else { inner_w }
+    let g = TableSolveGeom { nc, nr, table_box_x, table_box_y, content_x, content_y, grid_top_y, top_cap_h, uncollapsed_grid_w, min_inner_h, any_rg_def_h, bsp_h, bsp_v, metrics }
+    let row_states = init_table_row_states(blocks, extras, ts_idx_opt, grid.rows, nc, has_definite_table_width, any_rg_def_h)
+    let (cell_nat_h, rspan_cells): (Vec<f32>, Vec<u64>) = (Vec.with_capacity(grid.placed.len()), [])
+    for _ in 0..grid.placed.len() { cell_nat_h.push(0.0) }
+    let saved_tipm = cache.table_intrinsic_pct_mode
+    cache.table_intrinsic_pct_mode = true
+    for pi in 0..grid.placed.len() { measure_table_cell_pass1(mut blocks, dom, extras, grid.placed[pi], pi, g, col_widths, init_col_x, mut cache, mut row_states, mut cell_nat_h, mut rspan_cells) }
+    cache.table_intrinsic_pct_mode = saved_tipm
+    distribute_rowspan_cells(mut row_states, grid.placed, cell_nat_h, rspan_cells, bsp_v, .None)
+    if ts_idx_opt is .Some(ti) && nr > 0 { distribute_row_group_heights(extras.tables[ti], nr, min_inner_h, top_cap_h, bsp_v, mut row_states) }
+    let bot_cap_est = if min_inner_h > 0.0 { estimate_table_captions_h(blocks, grid.bottom_captions) } else { 0.0 }
+    let table_pct_basis: Option<f32> = if nr > 0 && min_inner_h > 0.0 { .Some(distribute_table_definite_height(nr, min_inner_h, top_cap_h, bot_cap_est, bsp_v, mut row_states)) } else { .None }
+    distribute_rowspan_cells(mut row_states, grid.placed, cell_nat_h, rspan_cells, bsp_v, table_pct_basis)
+    let (row_h, row_collapsed): (Vec<f32>, Vec<bool>) = (Vec.with_capacity(nr), Vec.with_capacity(nr))
+    for r in 0..nr { row_h.push(row_states[r].height); row_collapsed.push(row_states[r].collapsed) }
+    let cols_tr = compute_table_collapsed_tracks(content_x, nc, col_widths, move col_collapsed, bsp_h)
+    let final_grid_w = if nc == 0 { inner_w } else if cols_tr.any_collapsed { f32_max(cols_tr.end - content_x, 0.0) } else { uncollapsed_grid_w }
+    let rows_tr = compute_table_collapsed_tracks(grid_top_y, nr, row_h, move row_collapsed, bsp_v)
+    let (row_inner_w, row_box_x) = (f32_max(if nc == 0 { final_grid_w } else { final_grid_w - 2.0 * bsp_h }, 0.0), if nc == 0 { content_x } else { content_x + bsp_h })
+    for r in 0..nr { blocks[grid.rows[r].index()].rect = Rect { x: row_box_x, y: rows_tr.pos[r], width: row_inner_w, height: rows_tr.size[r] } }
+    layout_table_cells_pass2(mut blocks, dom, extras, grid.placed, g, cols_tr, rows_tr, row_box_x, mut cache, mut abs_queue, mut fixed_queue)
+    let tbi = if table_tag == "__anon_table" || nr == 0 { TableBaselineInfo { has_baseline: false, first_baseline_offset: 0.0, last_baseline_offset: 0.0 } }
+        else { apply_table_cell_vertical_align(mut blocks, extras, grid.placed, nr, rows_tr, table_box_y, table_st.table_display == .InlineTable, uncollapsed_grid_w, bsp_h, metrics) }
+    blocks[table_bid.index()].table_baseline = .Some(tbi)
+    sync_table_fragments(blocks, grid.placed, grid.rows, mut cache)
+    let grid_end_y = rows_tr.end
+    if cache.record_table_rects && ts_idx_opt is .Some(ti) {
+        record_table_extra_dom_rects(extras.tables[ti], table_bid, grid.placed, g, cols_tr, rows_tr, row_box_x, row_inner_w, bot_cap_est, mut grid_end_y, mut cache)
+    }
+    let end_y = layout_table_captions(mut blocks, dom, extras, grid.bottom_captions, content_x, grid_end_y, final_grid_w, metrics, mut cache, mut abs_queue, mut fixed_queue)
+    (f32_max(end_y - content_y, 0.0), final_grid_w, rows_tr.any_collapsed)
+}
+
+@derive(Copy)
+priv struct TableRowBaselineAcc { bl: f32 = 0.0, has_bl: bool = false, any_bl: f32 = 0.0, has_any_bl: bool = false, cb_end: f32 = 0.0, has_cb_end: bool = false, cell_cnt: u64 = 0 }
+
+@derive(Copy)
+priv struct TableCellVaInfo { valign: u8, bl: f32, ctop: f32, ch: f32 }
+
+priv fn resolve_table_cell_pad_v(pad_cb: f32, pct: Option<f32>, px: f32) -> f32 {
+    match pct { .Some(p) => f32_max(pad_cb * p / 100.0, 0.0), .None => f32_max(px, 0.0) }
+}
+
+priv fn shift_table_cell_contents(mut blocks: Vec<BlockNode>, cidx: u64, shift_y: f32) {
+    let kids: Vec<BlockId> = match blocks[cidx].kind { .Container { children } | .FlexRow { children } => children.clone(), _ => [] }
+    if !kids.is_empty() {
+        for ck in kids { if blocks[ck.index()].style.position != .Absolute && blocks[ck.index()].style.position != .Fixed { offset_block_subtree(mut blocks, ck, 0.0, shift_y) } }
+        return
+    }
+    for li in 0..blocks[cidx].lines.len() { blocks[cidx].lines[li].y += shift_y }
+    for li in 0..blocks[cidx].link_boxes.len() { blocks[cidx].link_boxes[li].rect.y += shift_y }
+    for li in 0..blocks[cidx].inline_bg_boxes.len() { blocks[cidx].inline_bg_boxes[li].rect.y += shift_y }
+}
+
+priv fn record_table_cell_baseline_metrics(
+    blocks: Vec<BlockNode>, extras: LayoutExtras, pc: TablePlacedCell, nr: u64, eff_row_y: Vec<f32>,
+    is_inline_table: bool, uncollapsed_grid_w: f32, bsp_h: f32, metrics: FontMetricsSpec,
+    mut row_acc: Vec<TableRowBaselineAcc>, mut cell_va: Vec<TableCellVaInfo>,
+) {
+    let cidx = pc.cell_bid.index()
+    let cst = blocks[cidx].style; let cex = get_layout_extra(extras, blocks[cidx].dom_id)
+    let va: u8 = if cex.vertical_align != 0 { cex.vertical_align } else if blocks[cidx].tag == "td" || blocks[cidx].tag == "th" { 2 } else { 4 }
+    if pc.row_idx < nr { row_acc[pc.row_idx].cell_cnt += 1 }
+    let pad_cb = f32_max(uncollapsed_grid_w - 2.0 * bsp_h, blocks[cidx].rect.width)
+    let ctop = blocks[cidx].rect.y + resolve_table_cell_pad_v(pad_cb, cex.padding_top_pct, cst.padding.top) + style_border_top(cst)
+    let ch_v = table_cell_content_height(blocks, pc.cell_bid, ctop)
+    let bl_opt = table_cell_first_baseline_opt(blocks, pc.cell_bid, ctop, metrics)
+    let bl_v = bl_opt ?? (if ch_v > 0.001 { ch_v } else { f32_max((blocks[cidx].rect.y + blocks[cidx].rect.height) - ctop, 0.0) })
+    cell_va.push(TableCellVaInfo { valign: va, bl: bl_v, ctop, ch: ch_v })
+    if (pc.row_span > 1 && bl_opt.is_none()) || pc.row_idx >= nr { return }
+    let r = pc.row_idx
+    let bl_rel = (ctop - eff_row_y[r]) + bl_v
+    if va >= 4 { if !row_acc[r].has_bl || bl_rel > row_acc[r].bl { row_acc[r].bl = bl_rel; row_acc[r].has_bl = true } }
+    else if !is_inline_table && bl_opt.is_some() && cex.vertical_align == 0 {
+        if !row_acc[r].has_any_bl || bl_rel > row_acc[r].any_bl { row_acc[r].any_bl = bl_rel; row_acc[r].has_any_bl = true }
+    }
+    let cb_end_rel = (blocks[cidx].rect.y + blocks[cidx].rect.height - resolve_table_cell_pad_v(pad_cb, cex.padding_bottom_pct, cst.padding.bottom) - style_border_bottom(cst)) - eff_row_y[r]
+    if !row_acc[r].has_cb_end || cb_end_rel > row_acc[r].cb_end { row_acc[r].cb_end = cb_end_rel; row_acc[r].has_cb_end = true }
+}
+
+priv fn finalize_table_baseline_info(
+    blocks: Vec<BlockNode>, extras: LayoutExtras, placed: Vec<TablePlacedCell>, nr: u64,
+    rows_tr: TableCollapsedTracks, cell_va: Vec<TableCellVaInfo>, mut row_acc: Vec<TableRowBaselineAcc>,
+    table_box_y: f32, is_inline_table: bool, metrics: FontMetricsSpec,
+) -> TableBaselineInfo {
+    if !is_inline_table {
+        for r in 0..nr { row_acc[r].any_bl = 0.0; row_acc[r].has_any_bl = false }
+        for pi in 0..placed.len() {
+            let pc = placed[pi]
+            if pc.row_idx >= nr || get_layout_extra(extras, blocks[pc.cell_bid.index()].dom_id).vertical_align != 0 { continue }
+            if table_cell_first_baseline_opt(blocks, pc.cell_bid, cell_va[pi].ctop, metrics) is .Some(post_bl) {
+                let rel = (cell_va[pi].ctop - rows_tr.pos[pc.row_idx]) + post_bl
+                if !row_acc[pc.row_idx].has_any_bl || rel > row_acc[pc.row_idx].any_bl { row_acc[pc.row_idx].any_bl = rel; row_acc[pc.row_idx].has_any_bl = true }
+            }
+        }
+    }
+    let (first_bl, last_bl): (Option<f32>, Option<f32>) = (.None, .None)
+    for r in 0..nr {
+        if rows_tr.collapsed[r] { continue }
+        let ra = row_acc[r]
+        let rbl = if ra.has_bl { rows_tr.pos[r] + ra.bl } else if !is_inline_table && ra.has_any_bl { rows_tr.pos[r] + ra.any_bl }
+            else if ra.cell_cnt == 0 { rows_tr.pos[r] } else if ra.has_cb_end { rows_tr.pos[r] + ra.cb_end } else { rows_tr.pos[r] + rows_tr.size[r] }
+        let off = rbl - table_box_y
+        if first_bl.is_none() { first_bl = .Some(off) }
+        last_bl = .Some(off)
+    }
+    match first_bl { .Some(fb) => TableBaselineInfo { has_baseline: true, first_baseline_offset: fb, last_baseline_offset: last_bl ?? fb }, .None => TableBaselineInfo { has_baseline: false, first_baseline_offset: 0.0, last_baseline_offset: 0.0 } }
+}
+
+priv fn apply_table_cell_vertical_align(
+    mut blocks: Vec<BlockNode>, extras: LayoutExtras, placed: Vec<TablePlacedCell>, nr: u64,
+    rows_tr: TableCollapsedTracks, table_box_y: f32, is_inline_table: bool, uncollapsed_grid_w: f32, bsp_h: f32, metrics: FontMetricsSpec,
+) -> TableBaselineInfo {
+    let row_acc: Vec<TableRowBaselineAcc> = Vec.with_capacity(nr)
+    for _ in 0..nr { row_acc.push(TableRowBaselineAcc {}) }
+    let cell_va: Vec<TableCellVaInfo> = Vec.with_capacity(placed.len())
+    for pc in placed { record_table_cell_baseline_metrics(blocks, extras, pc, nr, rows_tr.pos, is_inline_table, uncollapsed_grid_w, bsp_h, metrics, mut row_acc, mut cell_va) }
+    for pi in 0..placed.len() {
+        let (pc, ci) = (placed[pi], cell_va[pi])
+        if ci.valign == 1 { continue }
+        let cidx = pc.cell_bid.index()
+        let cst = blocks[cidx].style; let cex = get_layout_extra(extras, blocks[cidx].dom_id)
+        let pad_cb = f32_max(uncollapsed_grid_w - 2.0 * bsp_h, blocks[cidx].rect.width)
+        let inner_h = f32_max(blocks[cidx].rect.height - resolve_table_cell_pad_v(pad_cb, cex.padding_top_pct, cst.padding.top) - resolve_table_cell_pad_v(pad_cb, cex.padding_bottom_pct, cst.padding.bottom) - style_border_top(cst) - style_border_bottom(cst), 0.0)
+        let max_shift = f32_max(inner_h - ci.ch, 0.0)
+        let shift_y: f32 = if ci.valign == 2 { max_shift * 0.5 }
+            else if ci.valign == 3 { max_shift }
+            else if ci.valign >= 4 && pc.row_idx < nr && row_acc[pc.row_idx].has_bl { f32_min(f32_max(row_acc[pc.row_idx].bl - ((ci.ctop - rows_tr.pos[pc.row_idx]) + ci.bl), 0.0), max_shift) }
+            else { 0.0 }
+        if shift_y > 0.001 { shift_table_cell_contents(mut blocks, cidx, shift_y) }
+    }
+    finalize_table_baseline_info(blocks, extras, placed, nr, rows_tr, cell_va, mut row_acc, table_box_y, is_inline_table, metrics)
+}
+
+priv fn table_cell_first_baseline_opt(blocks: Vec<BlockNode>, bid: BlockId, cell_content_top: f32, metrics: FontMetricsSpec) -> Option<f32> {
+    let idx = bid.index()
+    if idx >= blocks.len() { return .None }
+    let st = blocks[idx].style
+    match blocks[idx].kind {
+        .Paragraph { text, .. } => {
+            if blocks[idx].lines.is_empty() || text.is_empty() { return .None }
+            let ln = blocks[idx].lines[0]
+            let lh = if ln.height > 0.0 { ln.height } else { resolved_line_height(st.font_size, st.line_height, metrics) }
+            .Some(f32_max((ln.y - cell_content_top) + (lh - st.font_size) * 0.5 + st.font_size * metrics.ascent_ratio, 0.0))
+        }
+        .Container { children } | .FlexRow { children } => {
+            for c in children {
+                let cidx = c.index()
+                if cidx >= blocks.len() { continue }
+                let pos = blocks[cidx].style.position
+                if pos == .Absolute || pos == .Fixed { continue }
+                if table_cell_first_baseline_opt(blocks, c, cell_content_top, metrics) is .Some(v) { return .Some(v) }
+                if blocks[idx].tag == "__inline_row" && !blocks[cidx].tag.starts_with("__") && blocks[cidx].rect.height > 0.0 {
+                    return .Some(f32_max((blocks[cidx].rect.y + blocks[cidx].rect.height) - cell_content_top, 0.0))
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn table_cell_content_height(blocks: Vec<BlockNode>, cell_bid: BlockId, cell_content_top: f32) -> f32 {
+    let idx = cell_bid.index()
+    if idx >= blocks.len() { return 0.0 }
+    let max_b = cell_content_top
+    match blocks[idx].kind {
+        .Container { children } | .FlexRow { children } => for c in children {
+            let cidx = c.index()
+            if cidx >= blocks.len() { continue }
+            let cst = blocks[cidx].style
+            if cst.position != .Absolute && cst.position != .Fixed {
+                max_b = f32_max(max_b, blocks[cidx].rect.y + blocks[cidx].rect.height + f32_max(cst.margin.bottom, 0.0))
+            }
+        }
+        .Paragraph { .. } => for ln in blocks[idx].lines { max_b = f32_max(max_b, ln.y + ln.height) }
+        _ => return 0.0
+    }
+    f32_max(max_b - cell_content_top, 0.0)
+}

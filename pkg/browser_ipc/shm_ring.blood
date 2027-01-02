@@ -1,0 +1,215 @@
+/// Authenticated typed `TabReq` / `TabResp` + sealed `BlobRef` transport over `sandbox_ipc.ShmRing`.
+namespace browser_ipc
+
+pub const SHM_KIND_TAB_REQ: u16 = 0x0101u16
+pub const SHM_KIND_TAB_RESP: u16 = 0x0102u16
+pub const SHM_KIND_TAB_RESP_BLOB: u16 = 0x0103u16
+
+priv const SHM_RESP_MODE_INLINE: u8 = 0u8
+priv const SHM_RESP_MODE_BLOB: u8 = 1u8
+
+/// Decoded authenticated `TabResp` received over `sandbox_ipc.ShmRing` with optional verified `BlobRef`.
+@derive(Eq, Show)
+pub struct ShmTabRespPacket {
+    pub resp: TabResp
+    pub blob_ref: Option<sandbox_ipc.BlobRef>
+    pub seq: u64
+    pub epoch: u32
+}
+
+priv fn shm_read_u32_be(raw: [u8], off: u64) -> u64 fails { sandbox_ipc.ShmError } {
+    if off > raw.len() || raw.len() - off < 4u64 {
+        fail .CorruptFrame("truncated SHM tab envelope u32")
+    }
+    std.bytes.load_u32_be(raw, off).to_u64()
+}
+
+priv fn verify_tab_resp_site(resp: TabResp, expected_site_key: str) fails { sandbox_ipc.ShmError } {
+    match resp {
+        .RenderResult { site_key, .. } => {
+            if !site_key.is_empty() && site_key != expected_site_key {
+                fail .OriginMismatch { expected: expected_site_key.clone(), actual: site_key.clone() }
+            }
+        }
+        .FrameUpdate { site_key, .. } => {
+            if !site_key.is_empty() && site_key != expected_site_key {
+                fail .OriginMismatch { expected: expected_site_key.clone(), actual: site_key.clone() }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Push an authenticated `TabReq` frame onto `ring`, requiring `token.nonce` to bind `(ring.epoch, seq)`.
+pub fn shm_push_tab_req_authenticated(
+    mut ring: sandbox_ipc.ShmRing,
+    token: sandbox_ipc.OriginCapToken,
+    seq: u64,
+    req: TabReq,
+) fails { sandbox_ipc.ShmError } {
+    let want_nonce = sandbox_ipc.shm_binding_nonce(ring.epoch(), seq)
+    if token.nonce != want_nonce {
+        fail .NonceMismatch { expected: want_nonce, actual: token.nonce }
+    }
+    let payload = std.bytes.of_str(std.json.encode(req))
+    ring.push_authorized(token, SHM_KIND_TAB_REQ, 0u16, seq, payload.view_of())?
+}
+
+/// Pop and authenticate a `TabReq` from `ring`, verifying BLAKE3 MAC, site key, PID, epoch, perms, and monotonic `seq`.
+/// On any decode or authentication error, `head` is not advanced.
+pub fn shm_pop_tab_req_authenticated(
+    mut ring: sandbox_ipc.ShmRing,
+    auth: sandbox_ipc.CapAuthority,
+    expected_site_key: str,
+    expected_pid: u32,
+    required_perms: u32,
+    now_ms: u64,
+) -> Option<TabReq> fails { sandbox_ipc.ShmError } {
+    let .Some(peeked) = ring.peek_authorized(
+        auth,
+        expected_site_key,
+        expected_pid,
+        required_perms,
+        now_ms,
+        true,
+        SHM_KIND_TAB_REQ,
+        SHM_KIND_TAB_REQ,
+    )? else {
+        return .None
+    }
+    let req = try { decode_json_payload<TabReq>(peeked.frame.payload.view_of())? } catch {
+        e => fail .CorruptFrame("SHM TabReq decode failed: ${e.message()}")
+    }
+    ring.commit_peeked(peeked)?
+    .Some(move req)
+}
+
+/// Push an authenticated `TabResp` onto `ring`, sealing any non-empty `display_list_bin` payload
+/// into `blob_backing` as a BLAKE3-verified `BlobRef` so large display lists stay out of the ring.
+pub fn shm_push_tab_resp_authenticated(
+    mut ring: sandbox_ipc.ShmRing,
+    token: sandbox_ipc.OriginCapToken,
+    seq: u64,
+    resp: TabResp,
+    mut blob_backing: std.bytes.Bytes,
+) -> Option<sandbox_ipc.BlobRef> fails { sandbox_ipc.ShmError } {
+    let want_nonce = sandbox_ipc.shm_binding_nonce(ring.epoch(), seq)
+    if token.nonce != want_nonce {
+        fail .NonceMismatch { expected: want_nonce, actual: token.nonce }
+    }
+    if strip_tab_resp_display_list(resp) is .Some((tag, header_resp, dl_bin)) {
+        if !dl_bin.is_empty() {
+            let blob_off = blob_backing.len()
+            blob_backing.push_bytes(dl_bin.view_of())
+            let bref = sandbox_ipc.BlobRef.from_bytes(blob_off, dl_bin.view_of(), sandbox_ipc.BLOB_SEALS_REQUIRED)
+            let hdr_bytes = std.bytes.of_str(std.json.encode(header_resp))
+            let body = std.bytes.Bytes.with_capacity(6u64 + hdr_bytes.len() + sandbox_ipc.BLOB_REF_ENCODED_BYTES)
+            body.push_byte(SHM_RESP_MODE_BLOB)
+            body.push_byte(tag)
+            body.push_u32_be(hdr_bytes.len().to_u32())
+            body.push_bytes(hdr_bytes.view_of())
+            bref.encode_into(mut body)
+            ring.push_authorized(token, SHM_KIND_TAB_RESP_BLOB, 0u16, seq, body.view_of())?
+            return .Some(bref)
+        }
+    }
+    let hdr_bytes = std.bytes.of_str(std.json.encode(resp))
+    let body = std.bytes.Bytes.with_capacity(6u64 + hdr_bytes.len())
+    body.push_byte(SHM_RESP_MODE_INLINE)
+    body.push_byte(0u8)
+    body.push_u32_be(hdr_bytes.len().to_u32())
+    body.push_bytes(hdr_bytes.view_of())
+    ring.push_authorized(token, SHM_KIND_TAB_RESP, 0u16, seq, body.view_of())?
+    .None
+}
+
+priv fn decode_shm_tab_resp_payload(
+    kind: u16,
+    raw: [u8],
+    blob_backing: [u8],
+    expected_site_key: str,
+) -> (TabResp, Option<sandbox_ipc.BlobRef>) fails { sandbox_ipc.ShmError } {
+    if raw.len() < 6u64 {
+        fail .CorruptFrame("truncated SHM TabResp envelope")
+    }
+    let mode = raw[0]
+    let tag = raw[1]
+    let hdr_len = shm_read_u32_be(raw, 2u64)?
+    let hdr_end = 6u64 + hdr_len
+    if hdr_end > raw.len() {
+        fail .CorruptFrame("SHM TabResp header length exceeds payload")
+    }
+    let header_resp = try { decode_json_payload<TabResp>(raw[6u64..hdr_end])? } catch {
+        e => fail .CorruptFrame("SHM TabResp header JSON decode failed: ${e.message()}")
+    }
+    if mode == SHM_RESP_MODE_INLINE {
+        if kind != SHM_KIND_TAB_RESP || hdr_end != raw.len() {
+            fail .CorruptFrame("invalid inline SHM TabResp framing")
+        }
+        verify_tab_resp_site(header_resp, expected_site_key)?
+        return (move header_resp, .None)
+    }
+    if mode != SHM_RESP_MODE_BLOB || kind != SHM_KIND_TAB_RESP_BLOB {
+        fail .CorruptFrame("invalid blob SHM TabResp mode/kind")
+    }
+    let (bref, after_ref) = try { sandbox_ipc.BlobRef.decode_at(raw, hdr_end)? } catch {
+        e => fail .CorruptFrame("SHM BlobRef decode failed: ${e.message()}")
+    }
+    if after_ref != raw.len() {
+        fail .CorruptFrame("trailing bytes after SHM BlobRef")
+    }
+    let lease = try { sandbox_ipc.BlobLease.acquire(bref, blob_backing.len(), sandbox_ipc.BLOB_SEALS_REQUIRED)? } catch {
+        e => fail .CorruptFrame("SHM DisplayList BlobRef verification failed: ${e.message()}")
+    }
+    errdefer sandbox_ipc.BlobLease.release(move lease)
+    let dl_bin = try { lease.verify_and_extract(blob_backing)? } catch {
+        e => fail .CorruptFrame("SHM DisplayList BlobRef verification failed: ${e.message()}")
+    }
+    let full_resp = try { attach_tab_resp_display_list(tag, move header_resp, move dl_bin)? } catch {
+        e => fail .CorruptFrame("SHM TabResp display_list reattach failed: ${e.message()}")
+    }
+    verify_tab_resp_site(full_resp, expected_site_key)?
+    let verified_ref = sandbox_ipc.BlobLease.into_ref(move lease)
+    (move full_resp, .Some(verified_ref))
+}
+
+/// Pop an authenticated `TabResp` from `ring`, verifying BLAKE3 MAC, origin, PID, epoch, perms,
+/// monotonic `seq`, and extracting/verifying any sealed `BlobRef` `DisplayList` from `blob_backing`.
+/// On any authentication, `BlobRef`, or origin-spoofing failure, `head` is not advanced.
+pub fn shm_pop_tab_resp_authenticated(
+    mut ring: sandbox_ipc.ShmRing,
+    auth: sandbox_ipc.CapAuthority,
+    expected_site_key: str,
+    expected_pid: u32,
+    required_perms: u32,
+    now_ms: u64,
+    blob_backing: [u8],
+) -> Option<ShmTabRespPacket> fails { sandbox_ipc.ShmError } {
+    let .Some(peeked) = ring.peek_authorized(
+        auth,
+        expected_site_key,
+        expected_pid,
+        required_perms,
+        now_ms,
+        true,
+        SHM_KIND_TAB_RESP,
+        SHM_KIND_TAB_RESP_BLOB,
+    )? else {
+        return .None
+    }
+    let (resp, blob_ref) = decode_shm_tab_resp_payload(
+        peeked.frame.header.kind,
+        peeked.frame.payload.view_of(),
+        blob_backing,
+        expected_site_key,
+    )?
+    let seq = peeked.frame.header.seq
+    let epoch = peeked.frame.header.epoch
+    ring.commit_peeked(peeked)?
+    .Some(ShmTabRespPacket {
+        resp: move resp
+        blob_ref
+        seq
+        epoch
+    })
+}

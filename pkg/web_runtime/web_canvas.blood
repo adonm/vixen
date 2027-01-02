@@ -1,0 +1,555 @@
+namespace web_runtime
+
+// CanvasRenderingContext2D (`canvas.getContext("2d")`), CanvasCmd, Pixel Buffer & 2D Rasterizer
+
+@derive(Eq, Show)
+pub enum CanvasCmd {
+    ClearRect { x: f32, y: f32, w: f32, h: f32 }
+    FillRect { x: f32, y: f32, w: f32, h: f32, color: str }
+    StrokeRect { x: f32, y: f32, w: f32, h: f32, color: str, line_width: f32 }
+    Line { x1: f32, y1: f32, x2: f32, y2: f32, color: str, line_width: f32 }
+    Arc { cx: f32, cy: f32, r: f32, color: str, fill: bool, line_width: f32 }
+    FillText { x: f32, y: f32, text: str, color: str, font_size: f32 }
+}
+
+@derive(Copy)
+priv enum CanvasPathSeg {
+    Line { x1: f32, y1: f32, x2: f32, y2: f32 }
+    Arc { cx: f32, cy: f32, r: f32 }
+}
+
+priv struct CanvasPathState {
+    cur_x: f32 = 0.0
+    cur_y: f32 = 0.0
+    subpath_x: f32 = 0.0
+    subpath_y: f32 = 0.0
+    has_point: bool = false
+    segments: Vec<CanvasPathSeg> = []
+}
+
+@derive(Copy, Eq)
+priv struct CanvasRgba {
+    r: u8
+    g: u8
+    b: u8
+    a: u8
+}
+
+@derive(Copy)
+priv struct CanvasMat {
+    a: f64 = 1.0
+    b: f64 = 0.0
+    c: f64 = 0.0
+    d: f64 = 1.0
+    e: f64 = 0.0
+    f: f64 = 0.0
+}
+
+priv struct CanvasSubpath {
+    closed: bool = false
+    xs: Vec<f64> = []
+    ys: Vec<f64> = []
+}
+
+@derive(Copy)
+priv struct CanvasGradStop {
+    offset: f64
+    col: CanvasRgba
+}
+
+@derive(Copy)
+priv struct CanvasJsPaint {
+    solid: CanvasRgba
+    grad_oid: Option<web_js.ObjId> = .None
+    pat_oid: Option<web_js.ObjId> = .None
+}
+
+priv fn canvas_init_ctx_defaults(mut vm: web_js.Vm, ctx_oid: web_js.ObjId) {
+    heap_set_strs(mut vm.heap, ctx_oid, [
+        ("\0fillStyle", "#000000"), ("\0strokeStyle", "#000000"), ("\0globalCompositeOperation", "source-over"),
+        ("\0lineCap", "butt"), ("\0lineJoin", "miter"), ("\0shadowColor", "rgba(0, 0, 0, 0)"),
+        ("\0font", "10px sans-serif"), ("\0textAlign", "start"), ("\0textBaseline", "alphabetic"),
+        ("\0direction", "inherit"), ("\0letterSpacing", "0px"), ("\0wordSpacing", "0px"),
+        ("\0fontKerning", "auto"), ("\0fontStretch", "normal"), ("\0fontVariantCaps", "normal"),
+        ("\0textRendering", "auto"), ("\0filter", "none"), ("\0imageSmoothingQuality", "low"),
+    ])
+    let num_defaults: Vec<(str, f64)> = [("\0globalAlpha", 1.0), ("\0lineWidth", 1.0), ("\0miterLimit", 10.0), ("\0lineDashOffset", 0.0), ("\0shadowBlur", 0.0), ("\0shadowOffsetX", 0.0), ("\0shadowOffsetY", 0.0)]
+    for (k, v) in num_defaults {
+        vm.heap.set_prop(ctx_oid, k, .Number(v))
+    }
+    vm.heap.set_prop(ctx_oid, "\0imageSmoothingEnabled", .Bool(true)); vm.heap.set_prop(ctx_oid, "\0clip_buf", .Null)
+    for k in ["\0lineDash", "\0state_stack", "\0path_subs"] { vm.heap.set_prop(ctx_oid, k, .Array(vm.heap.alloc_array())) }
+    canvas_set_mat(mut vm, ctx_oid, CanvasMat {})
+}
+
+priv fn canvas_get_context_2d(mut vm: web_js.Vm, mut web: WebState, nid: web_html.NodeId, args: Vec<web_js.Value>, dom: web_html.Arena, has_dom: bool) -> web_js.Value {
+    if !has_dom || args.is_empty() || std.text.ascii_lower_str(args[0].to_display(vm.heap).trim()) != "2d" || dom.tag_of(nid) != .Some("canvas") { return .Null }
+    let key = nid.raw
+    if web.canvas_contexts.lookup(key) is .Some(existing) { return .Object(existing) }
+    let ctx_oid = vm.heap.alloc_object_with_proto(.Some(s12_proto_of(vm, "CanvasRenderingContext2D") ?? web.canvas_ctx_proto))
+    vm.heap.set_prop(ctx_oid, "canvas", dom_node_value(nid)); vm.heap.set_prop(ctx_oid, "\0canvas_node", .Number(key.to_f64()))
+    canvas_init_ctx_defaults(mut vm, ctx_oid)
+    let (w, h) = canvas_target_dims(vm, dom, has_dom, ctx_oid)
+    let _ = canvas_ensure_pixel_buf(mut vm, ctx_oid, w, h)
+    web.canvas_contexts.insert(key, ctx_oid)
+    .Object(ctx_oid)
+}
+
+priv fn canvas_node_from_ctx(vm: web_js.Vm, _web: WebState, receiver: web_js.Value) -> Option<u32> {
+    if receiver is .Object(oid) && vm.heap.get_own_prop(oid, "\0canvas_node") is .Some(.Number(n)) { .Some(n.to_u32()) } else { .None }
+}
+
+priv fn push_canvas_cmd(mut _vm: web_js.Vm, mut web: WebState, node_raw: u32, move cmd: CanvasCmd) {
+    let list = web.canvas_cmds.remove(node_raw) ?? []
+    list.push(move cmd); web.canvas_cmds.insert(node_raw, move list); web.canvas_mutation_epoch += 1
+}
+
+priv fn parse_canvas_font_size(font: str) -> f32 {
+    let lower = std.text.ascii_lower_str(font)
+    let .Ok(px_pos) = try lower.find("px") else { return 10.0f32 }
+    let start = px_pos
+    while start > 0 { let b = lower.byte(start - 1); if (b >= '0' && b <= '9') || b == '.' { start -= 1 } else { break } }
+    if start == px_pos { return 10.0f32 }
+    let nv: view str = lower[start..px_pos]
+    let parsed = (try std.num.parse_f64(nv.to_owned())).ok() ?? 10.0
+    if parsed > 0.0 && std.f64.is_finite(parsed) { parsed.to_f32() } else { 10.0f32 }
+}
+
+priv fn arg_f32(args: Vec<web_js.Value>, idx: u64, heap: web_js.Heap) -> f32 {
+    if idx >= args.len() { return 0.0f32 }
+    let n = args[idx].to_number(heap)
+    if std.f64.is_finite(n) { n.to_f32() } else { 0.0f32 }
+}
+
+priv fn canvas_parse_dim_attr(raw: str, default_val: u64) -> u64 {
+    let t = raw.trim(); if t.is_empty() { return default_val }
+    let n: u64 = 0; let any = false
+    for i in 0..t.len() { let b = t.byte(i); if b >= '0' && b <= '9' { any = true; if n < 100000 { n = n * 10 + (b - '0').to_u64() } } else { break } }
+    if any { n } else { default_val }
+}
+
+priv fn canvas_target_dims(vm: web_js.Vm, dom: web_html.Arena, has_dom: bool, ctx_oid: web_js.ObjId) -> (u64, u64) {
+    if vm.heap.get_own_prop(ctx_oid, "canvas") is .Some(cv) {
+        match cv {
+            .Host(kind, h_nid) if kind == HOST_KIND_NODE && has_dom => {
+                let nid = host_to_node(h_nid)
+                return (canvas_parse_dim_attr(dom.get_element_attr(nid, "width") ?? "", 300), canvas_parse_dim_attr(dom.get_element_attr(nid, "height") ?? "", 150))
+            }
+            .Object(coid) => {
+                let w = match vm.heap.get_own_prop(coid, "width") { .Some(.Number(n)) if std.f64.is_finite(n) && n >= 0.0 => std.f64.floor(n).to_u64(), _ => 300 }
+                let h = match vm.heap.get_own_prop(coid, "height") { .Some(.Number(n)) if std.f64.is_finite(n) && n >= 0.0 => std.f64.floor(n).to_u64(), _ => 150 }
+                return (w, h)
+            }
+            _ => {}
+        }
+    }
+    (300, 150)
+}
+
+priv fn canvas_ensure_pixel_buf(mut vm: web_js.Vm, ctx_oid: web_js.ObjId, w: u64, h: u64) -> Option<u64> {
+    let cw = std.num.min(w, 4096u64); let ch = std.num.min(h, 4096u64)
+    let cur_w = match vm.heap.get_own_prop(ctx_oid, "\0px_w") { .Some(.Number(n)) => n.to_u64(), _ => 999999 }
+    let cur_h = match vm.heap.get_own_prop(ctx_oid, "\0px_h") { .Some(.Number(n)) => n.to_u64(), _ => 999999 }
+    if cur_w == cw && cur_h == ch && vm.heap.get_own_prop(ctx_oid, "\0px_buf") is .Some(.ArrayBuffer(bid)) {
+        let bidx = bid.raw.to_u64()
+        if bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx].alive { return .Some(bidx) }
+    }
+    let bid = vm.heap.alloc_array_buffer_with(Vec.filled(cw * ch * 4, 0u8))
+    vm.heap.set_prop(ctx_oid, "\0px_buf", .ArrayBuffer(bid)); vm.heap.set_prop(ctx_oid, "\0px_w", .Number(cw.to_f64()))
+    vm.heap.set_prop(ctx_oid, "\0px_h", .Number(ch.to_f64())); vm.heap.set_prop(ctx_oid, "\0clip_buf", .Null)
+    .Some(bid.raw.to_u64())
+}
+
+priv fn canvas_prop_f64(vm: web_js.Vm, oid: web_js.ObjId, k: str, def: f64) -> f64 { match vm.heap.get_own_prop(oid, k) { .Some(.Number(n)) if std.f64.is_finite(n) => n, _ => def } }
+priv fn canvas_get_mat(vm: web_js.Vm, ctx_oid: web_js.ObjId) -> CanvasMat {
+    CanvasMat { a: canvas_prop_f64(vm, ctx_oid, "\0ctm_a", 1.0), b: canvas_prop_f64(vm, ctx_oid, "\0ctm_b", 0.0), c: canvas_prop_f64(vm, ctx_oid, "\0ctm_c", 0.0), d: canvas_prop_f64(vm, ctx_oid, "\0ctm_d", 1.0), e: canvas_prop_f64(vm, ctx_oid, "\0ctm_e", 0.0), f: canvas_prop_f64(vm, ctx_oid, "\0ctm_f", 0.0) }
+}
+priv fn canvas_set_mat(mut vm: web_js.Vm, ctx_oid: web_js.ObjId, m: CanvasMat) {
+    for (k, v) in [("\0ctm_a", m.a), ("\0ctm_b", m.b), ("\0ctm_c", m.c), ("\0ctm_d", m.d), ("\0ctm_e", m.e), ("\0ctm_f", m.f)] { vm.heap.set_prop(ctx_oid, k, .Number(v)) }
+}
+priv fn canvas_mat_mul(m: CanvasMat, o: CanvasMat) -> CanvasMat {
+    CanvasMat { a: m.a * o.a + m.c * o.b, b: m.b * o.a + m.d * o.b, c: m.a * o.c + m.c * o.d, d: m.b * o.c + m.d * o.d, e: m.a * o.e + m.c * o.f + m.e, f: m.b * o.e + m.d * o.f + m.f }
+}
+priv fn canvas_mat_pt(m: CanvasMat, x: f64, y: f64) -> (f64, f64) { (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f) }
+priv fn canvas_mat_scale(m: CanvasMat) -> f64 { let det = std.f64.abs(m.a * m.d - m.b * m.c); if det > 1e-12 { std.f64.sqrt(det) } else { 1.0 } }
+priv fn canvas_mat_invert(m: CanvasMat) -> Option<CanvasMat> {
+    let det = m.a * m.d - m.b * m.c
+    if !std.f64.is_finite(det) || std.f64.abs(det) < 1e-15 { return .None }
+    let inv = 1.0 / det
+    .Some(CanvasMat { a: m.d * inv, b: -m.b * inv, c: -m.c * inv, d: m.a * inv, e: (m.c * m.f - m.d * m.e) * inv, f: (m.b * m.e - m.a * m.f) * inv })
+}
+
+priv fn canvas_byte_hex(v: u8) -> str {
+    let one: [u8; 1] = [v]
+    std.enc.hex_str(one)
+}
+priv fn canvas_clamp_u8(v: f64) -> u8 { if !std.f64.is_finite(v) || v <= 0.0 { 0u8 } else if v >= 255.0 { 255u8 } else { std.f64.floor(v + 0.5).to_u8() } }
+
+priv fn canvas_color_to_rgba(col: css.CssColor) -> CanvasRgba {
+    let srgb = css.css_color_convert(col, .Srgb)
+    CanvasRgba { r: canvas_clamp_u8((srgb.c1 ?? 0.0) * 255.0), g: canvas_clamp_u8((srgb.c2 ?? 0.0) * 255.0), b: canvas_clamp_u8((srgb.c3 ?? 0.0) * 255.0), a: canvas_clamp_u8((srgb.alpha ?? 1.0) * 255.0) }
+}
+
+priv fn canvas_parse_and_serialize_color(raw: str) -> Option<(CanvasRgba, str)> {
+    let trimmed = raw.trim(); if trimmed.is_empty() { return .None }
+    let lw = std.text.ascii_lower_str(trimmed)
+    if lw == "currentcolor" { return .Some((CanvasRgba { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }, "#000000")) }
+    let .Some(col) = css.CssColor.parse_struct(trimmed, "#000000", false) else { return .None }
+    let rgba = canvas_color_to_rgba(col)
+    if (for pfx in ["color(", "color-mix(", "lab(", "lch(", "oklab(", "oklch("] { if lw.starts_with(pfx) { break true } } else { false }) {
+        return .Some((rgba, css.css_serialize_computed_color(col)))
+    }
+    if rgba.a == 255u8 { return .Some((rgba, "#${canvas_byte_hex(rgba.r)}${canvas_byte_hex(rgba.g)}${canvas_byte_hex(rgba.b)}")) }
+    let a_s = if rgba.a == 0u8 { "0" } else { css.css_format_f64(rgba.a.to_f64() / 255.0) }
+    .Some((rgba, "rgba(${rgba.r}, ${rgba.g}, ${rgba.b}, $a_s)"))
+}
+
+priv fn canvas_parse_rgba_or_black(raw: str) -> CanvasRgba {
+    match canvas_parse_and_serialize_color(raw) { .Some((c, _)) => c, .None => CanvasRgba { r: 0u8, g: 0u8, b: 0u8, a: 255u8 } }
+}
+
+priv fn canvas_blend_porter_duff(src: CanvasRgba, dst: CanvasRgba, op: str, global_alpha: f64) -> CanvasRgba {
+    let sa = (src.a.to_f64() / 255.0) * global_alpha; let da = dst.a.to_f64() / 255.0
+    let (fa, fb): (f64, f64) = match op {
+        "copy" => (1.0, 0.0), "source-in" => (da, 0.0), "source-out" => (1.0 - da, 0.0), "source-atop" => (da, 1.0 - sa),
+        "destination-over" => (1.0 - da, 1.0), "destination-in" => (0.0, sa), "destination-out" => (0.0, 1.0 - sa),
+        "destination-atop" => (1.0 - da, sa), "lighter" => (1.0, 1.0), "xor" => (1.0 - da, 1.0 - sa), _ => (1.0, 1.0 - sa)
+    }
+    let out_a = std.f64.min(1.0, sa * fa + da * fb)
+    if out_a <= 1e-9 { return CanvasRgba { r: 0u8, g: 0u8, b: 0u8, a: 0u8 } }
+    let k1 = sa * fa / out_a; let k2 = da * fb / out_a
+    CanvasRgba {
+        r: canvas_clamp_u8(std.f64.min(255.0, src.r.to_f64() * k1 + dst.r.to_f64() * k2)),
+        g: canvas_clamp_u8(std.f64.min(255.0, src.g.to_f64() * k1 + dst.g.to_f64() * k2)),
+        b: canvas_clamp_u8(std.f64.min(255.0, src.b.to_f64() * k1 + dst.b.to_f64() * k2)),
+        a: canvas_clamp_u8(out_a * 255.0),
+    }
+}
+
+priv fn canvas_op_clears_outside(op: str) -> bool { op == "copy" || op == "source-in" || op == "source-out" || op == "destination-in" || op == "destination-atop" }
+
+priv fn canvas_read_grad_stops(vm: web_js.Vm, goid: web_js.ObjId) -> Vec<CanvasGradStop> {
+    let stops: Vec<CanvasGradStop> = []
+    if vm.heap.get_own_prop(goid, "\0stops") is .Some(.Array(aid)) {
+        for i in 0..vm.heap.array_len(aid) {
+            if vm.heap.array_get(aid, i) is .Object(so) {
+                stops.push(CanvasGradStop {
+                    offset: heap_own_num(vm.heap, so, "o", 0.0),
+                    col: CanvasRgba { r: heap_own_num(vm.heap, so, "r", 0.0).to_u8(), g: heap_own_num(vm.heap, so, "g", 0.0).to_u8(), b: heap_own_num(vm.heap, so, "b", 0.0).to_u8(), a: heap_own_num(vm.heap, so, "a", 0.0).to_u8() },
+                })
+            }
+        }
+    }
+    stops
+}
+
+priv fn canvas_lerp_u8(a: u8, b: u8, u: f64) -> u8 { canvas_clamp_u8(a.to_f64() * (1.0 - u) + b.to_f64() * u) }
+
+priv fn canvas_sample_stops(stops: Vec<CanvasGradStop>, t_in: f64) -> CanvasRgba {
+    if stops.is_empty() { return CanvasRgba { r: 0u8, g: 0u8, b: 0u8, a: 0u8 } }
+    let t = std.f64.max(0.0, std.f64.min(1.0, t_in))
+    if t <= stops[0].offset { return stops[0].col }
+    let last = stops.len() - 1
+    if t >= stops[last].offset { return stops[last].col }
+    for i in 0..last {
+        let s0 = stops[i]; let s1 = stops[i + 1]
+        if t < s0.offset || t > s1.offset { continue }
+        let span = s1.offset - s0.offset
+        if span <= 1e-12 { if t == s0.offset { return s0.col }; continue }
+        let u = (t - s0.offset) / span
+        return CanvasRgba { r: canvas_lerp_u8(s0.col.r, s1.col.r, u), g: canvas_lerp_u8(s0.col.g, s1.col.g, u), b: canvas_lerp_u8(s0.col.b, s1.col.b, u), a: canvas_lerp_u8(s0.col.a, s1.col.a, u) }
+    }
+    stops[last].col
+}
+
+priv struct CanvasGradCache {
+    kind: u8 = 0
+    x0: f64 = 0.0
+    y0: f64 = 0.0
+    r0: f64 = 0.0
+    x1: f64 = 0.0
+    y1: f64 = 0.0
+    r1: f64 = 0.0
+    stops: Vec<CanvasGradStop> = []
+}
+
+priv fn canvas_build_grad_cache(vm: web_js.Vm, goid: web_js.ObjId) -> CanvasGradCache {
+    let kind_s = heap_own_str_or(vm.heap, goid, "\0grad_kind", "linear")
+    CanvasGradCache {
+        kind: if kind_s == "linear" { 1u8 } else if kind_s == "radial" { 2u8 } else { 3u8 },
+        x0: canvas_prop_f64(vm, goid, "\0x0", 0.0), y0: canvas_prop_f64(vm, goid, "\0y0", 0.0), r0: canvas_prop_f64(vm, goid, "\0r0", 0.0),
+        x1: canvas_prop_f64(vm, goid, "\0x1", 0.0), y1: canvas_prop_f64(vm, goid, "\0y1", 0.0), r1: canvas_prop_f64(vm, goid, "\0r1", 0.0),
+        stops: canvas_read_grad_stops(vm, goid),
+    }
+}
+
+priv fn canvas_eval_grad_cache(gc: CanvasGradCache, ux: f64, uy: f64) -> Option<CanvasRgba> {
+    if gc.kind == 0u8 || gc.stops.is_empty() { return .None }
+    if gc.kind == 1u8 {
+        let dx = gc.x1 - gc.x0; let dy = gc.y1 - gc.y0; let len2 = dx * dx + dy * dy
+        if len2 <= 1e-12 { return .None }
+        return .Some(canvas_sample_stops(gc.stops, ((ux - gc.x0) * dx + (uy - gc.y0) * dy) / len2))
+    }
+    if gc.kind == 2u8 {
+        let dr = gc.r1 - gc.r0
+        if std.f64.abs(dr) <= 1e-12 && std.f64.abs(gc.x1 - gc.x0) <= 1e-12 && std.f64.abs(gc.y1 - gc.y0) <= 1e-12 { return .None }
+        let dist = std.f64.sqrt((ux - gc.x1) * (ux - gc.x1) + (uy - gc.y1) * (uy - gc.y1))
+        return .Some(canvas_sample_stops(gc.stops, if std.f64.abs(dr) > 1e-12 { (dist - gc.r0) / dr } else { 0.0 }))
+    }
+    let ang = std.f64.atan2(uy - gc.x1, ux - gc.y0) - gc.x0; let tau = 2.0 * std.f64.PI
+    .Some(canvas_sample_stops(gc.stops, (ang - std.f64.floor(ang / tau) * tau) / tau))
+}
+
+priv fn canvas_pat_coord(iv: i64, dim: i64, wrap: bool) -> Option<i64> {
+    if wrap { let m = iv % dim; .Some(if m < 0 { m + dim } else { m }) } else if iv < 0 || iv >= dim { .None } else { .Some(iv) }
+}
+
+priv fn canvas_sample_pattern(vm: web_js.Vm, poid: web_js.ObjId, ux: f64, uy: f64) -> Option<CanvasRgba> {
+    let .Some(.ArrayBuffer(bid)) = vm.heap.get_own_prop(poid, "\0pat_buf") else { return .None }
+    let bidx = bid.raw.to_u64()
+    if bidx >= vm.heap.array_buffers.len() || !vm.heap.array_buffers[bidx].alive { return .None }
+    let pw = heap_own_num(vm.heap, poid, "\0pat_w", 0.0).to_i64(); let ph = heap_own_num(vm.heap, poid, "\0pat_h", 0.0).to_i64()
+    if pw <= 0 || ph <= 0 { return .None }
+    let rep = heap_own_str_or(vm.heap, poid, "\0pat_rep", "repeat")
+    let .Some(rx) = canvas_pat_coord(std.f64.floor(ux).to_i64(), pw, rep == "repeat" || rep == "repeat-x") else { return .None }
+    let .Some(ry) = canvas_pat_coord(std.f64.floor(uy).to_i64(), ph, rep == "repeat" || rep == "repeat-y") else { return .None }
+    let off = ((ry * pw + rx) * 4).to_u64(); let bytes = vm.heap.array_buffers[bidx].bytes
+    if off + 3 >= bytes.len() { return .None }
+    .Some(canvas_read_px(bytes, off))
+}
+
+priv fn canvas_resolve_paint(vm: web_js.Vm, ctx_oid: web_js.ObjId, prop: str) -> CanvasJsPaint {
+    let zero = CanvasRgba { r: 0u8, g: 0u8, b: 0u8, a: 0u8 }
+    let black = CanvasRgba { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+    match vm.heap.get_own_prop(ctx_oid, prop) {
+        .Some(.Object(oid)) => if heap_own_bool(vm.heap, oid, "\0is_canvas_gradient", false) { CanvasJsPaint { solid: zero, grad_oid: .Some(oid) } }
+            else if heap_own_bool(vm.heap, oid, "\0is_canvas_pattern", false) { CanvasJsPaint { solid: zero, pat_oid: .Some(oid) } }
+            else { CanvasJsPaint { solid: black } }
+        .Some(.Str(sid)) => CanvasJsPaint { solid: canvas_parse_rgba_or_black(vm.heap.get_str(sid)) }
+        _ => CanvasJsPaint { solid: black }
+    }
+}
+
+priv fn canvas_read_px(bytes: [u8], off: u64) -> CanvasRgba { CanvasRgba { r: bytes[off], g: bytes[off + 1], b: bytes[off + 2], a: bytes[off + 3] } }
+priv fn canvas_write_px(mut bytes: Vec<u8>, off: u64, c: CanvasRgba) { bytes[off] = c.r; bytes[off + 1] = c.g; bytes[off + 2] = c.b; bytes[off + 3] = c.a }
+
+priv fn canvas_load_subpaths(vm: web_js.Vm, obj_oid: web_js.ObjId) -> Vec<CanvasSubpath> {
+    let out: Vec<CanvasSubpath> = []
+    let .Some(.Array(aid)) = vm.heap.get_own_prop(obj_oid, "\0path_subs") else { return out }
+    for i in 0..vm.heap.array_len(aid) {
+        if vm.heap.array_get(aid, i) is .Array(sub_aid) {
+            let slen = vm.heap.array_len(sub_aid); if slen < 1 { continue }
+            let closed = match vm.heap.array_get(sub_aid, 0) { .Bool(b) => b, _ => false }
+            let xs: Vec<f64> = []; let ys: Vec<f64> = []; let j: u64 = 1
+            while j + 1 < slen { xs.push(vm.heap.array_get(sub_aid, j).to_number(vm.heap)); ys.push(vm.heap.array_get(sub_aid, j + 1).to_number(vm.heap)); j += 2 }
+            out.push(CanvasSubpath { closed, xs: move xs, ys: move ys })
+        }
+    }
+    out
+}
+
+priv fn canvas_save_subpaths(mut vm: web_js.Vm, obj_oid: web_js.ObjId, subs: Vec<CanvasSubpath>) {
+    let aid = vm.heap.alloc_array()
+    for sp in subs {
+        let sub_aid = vm.heap.alloc_array(); vm.heap.array_push(sub_aid, .Bool(sp.closed))
+        for i in 0..sp.xs.len() { vm.heap.array_push(sub_aid, .Number(sp.xs[i])); vm.heap.array_push(sub_aid, .Number(sp.ys[i])) }
+        vm.heap.array_push(aid, .Array(sub_aid))
+    }
+    vm.heap.set_prop(obj_oid, "\0path_subs", .Array(aid))
+}
+
+priv fn canvas_point_in_subpaths(subs: Vec<CanvasSubpath>, px: f64, py: f64, even_odd: bool) -> bool {
+    let winding: i32 = 0
+    for sp in subs {
+        let n = sp.xs.len(); if n < 2 { continue }
+        for i in 0..n {
+            let j = if i + 1 < n { i + 1 } else { 0 }
+            let x0 = sp.xs[i]; let y0 = sp.ys[i]; let x1 = sp.xs[j]; let y1 = sp.ys[j]
+            if y0 <= py { if y1 > py && (x1 - x0) * (py - y0) - (px - x0) * (y1 - y0) > 0.0 { winding += 1 } }
+            else if y1 <= py && (x1 - x0) * (py - y0) - (px - x0) * (y1 - y0) < 0.0 { winding -= 1 }
+        }
+    }
+    if even_odd { (winding & 1) != 0 } else { winding != 0 }
+}
+
+priv fn canvas_clamped_bbox(subs: Vec<CanvasSubpath>, w: u64, h: u64) -> Option<(u64, u64, u64, u64)> {
+    let has = false; let min_x = 0.0; let min_y = 0.0; let max_x = 0.0; let max_y = 0.0
+    for sp in subs {
+        for i in 0..sp.xs.len() {
+            let x = sp.xs[i]; let y = sp.ys[i]
+            if !has { min_x = x; max_x = x; min_y = y; max_y = y; has = true }
+            else { min_x = std.f64.min(min_x, x); max_x = std.f64.max(max_x, x); min_y = std.f64.min(min_y, y); max_y = std.f64.max(max_y, y) }
+        }
+    }
+    if !has { return .None }
+    let x0 = std.f64.max(0.0, std.f64.floor(min_x)).to_u64(); let y0 = std.f64.max(0.0, std.f64.floor(min_y)).to_u64()
+    let x1 = std.f64.min(w.to_f64(), std.f64.ceil(max_x) + 1.0).to_u64(); let y1 = std.f64.min(h.to_f64(), std.f64.ceil(max_y) + 1.0).to_u64()
+    if x0 >= x1 || y0 >= y1 { .None } else { .Some((x0, y0, x1, y1)) }
+}
+
+priv fn canvas_sample_paint_at(vm: web_js.Vm, paint: CanvasJsPaint, gcache: CanvasGradCache, inv_mat: Option<CanvasMat>, fx: f64, fy: f64) -> Option<CanvasRgba> {
+    if gcache.kind != 0u8 { let (ux, uy) = match inv_mat { .Some(im) => canvas_mat_pt(im, fx, fy), .None => (fx, fy) }; return canvas_eval_grad_cache(gcache, ux, uy) }
+    if paint.pat_oid is .Some(poid) { let (ux, uy) = match inv_mat { .Some(im) => canvas_mat_pt(im, fx, fy), .None => (fx, fy) }; return canvas_sample_pattern(vm, poid, ux, uy) }
+    .Some(paint.solid)
+}
+
+priv fn canvas_fill_subpaths(mut vm: web_js.Vm, ctx_oid: web_js.ObjId, w: u64, h: u64, bidx: u64, subs: Vec<CanvasSubpath>, paint: CanvasJsPaint, even_odd: bool) {
+    if bidx >= vm.heap.array_buffers.len() || w == 0 || h == 0 { return }
+    let op = heap_own_str_or(vm.heap, ctx_oid, "\0globalCompositeOperation", "source-over")
+    let ga = heap_own_num(vm.heap, ctx_oid, "\0globalAlpha", 1.0)
+    let inv_mat = canvas_mat_invert(canvas_get_mat(vm, ctx_oid))
+    let clip_bidx: Option<u64> = match vm.heap.get_own_prop(ctx_oid, "\0clip_buf") {
+        .Some(.ArrayBuffer(cbid)) if cbid.raw.to_u64() < vm.heap.array_buffers.len() && vm.heap.array_buffers[cbid.raw.to_u64()].bytes.len() == w * h => .Some(cbid.raw.to_u64())
+        _ => .None
+    }
+    let clears_out = canvas_op_clears_outside(op)
+    let (x0, y0, x1, y1): (u64, u64, u64, u64) = if clears_out { (0, 0, w, h) } else { let .Some(bb) = canvas_clamped_bbox(subs, w, h) else { return }; bb }
+    let gcache = match paint.grad_oid { .Some(goid) => canvas_build_grad_cache(vm, goid), .None => CanvasGradCache {} }
+    let trans = CanvasRgba { r: 0u8, g: 0u8, b: 0u8, a: 0u8 }
+    for py in y0..y1 {
+        let fy = py.to_f64() + 0.5
+        for px in x0..x1 {
+            if clip_bidx is .Some(ci) && vm.heap.array_buffers[ci].bytes[py * w + px] == 0u8 { continue }
+            let fx = px.to_f64() + 0.5
+            let inside = canvas_point_in_subpaths(subs, fx, fy, even_odd)
+            if !inside && !clears_out { continue }
+            let src_opt: Option<CanvasRgba> = if !inside { .Some(trans) } else { canvas_sample_paint_at(vm, paint, gcache, inv_mat, fx, fy) }
+            let .Some(src) = src_opt else { continue }
+            let off = (py * w + px) * 4
+            let dst = canvas_read_px(vm.heap.array_buffers[bidx].bytes, off)
+            canvas_write_px(mut vm.heap.array_buffers[bidx].bytes, off, canvas_blend_porter_duff(src, dst, op, ga))
+        }
+    }
+}
+
+priv fn canvas_add_quad_subpath(mut out: Vec<CanvasSubpath>, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) {
+    out.push(CanvasSubpath { closed: true, xs: [x0, x1, x2, x3], ys: [y0, y1, y2, y3] })
+}
+
+priv fn canvas_add_circle_subpath(mut out: Vec<CanvasSubpath>, cx: f64, cy: f64, r: f64) {
+    let xs: Vec<f64> = []; let ys: Vec<f64> = []
+    for i in 0..16u64 { let a = (i.to_f64() / 16.0) * 2.0 * std.f64.PI; xs.push(cx + r * std.f64.cos(a)); ys.push(cy + r * std.f64.sin(a)) }
+    out.push(CanvasSubpath { closed: true, xs: move xs, ys: move ys })
+}
+
+priv fn canvas_add_join_subpath(mut out: Vec<CanvasSubpath>, vx: f64, vy: f64, dx1: f64, dy1: f64, dx2: f64, dy2: f64, hw: f64, line_join: str, miter_limit: f64) {
+    if line_join == "round" { canvas_add_circle_subpath(mut out, vx, vy, hw); return }
+    let cross = dx1 * dy2 - dy1 * dx2
+    if std.f64.abs(cross) < 1e-9 { return }
+    let sign = if cross > 0.0 { -1.0 } else { 1.0 }
+    let p1x = vx - dy1 * sign * hw; let p1y = vy + dx1 * sign * hw
+    let p2x = vx - dy2 * sign * hw; let p2y = vy + dx2 * sign * hw
+    if line_join == "miter" {
+        let t = ((p2x - p1x) * dy2 - (p2y - p1y) * dx2) / cross
+        let mx = p1x + t * dx1; let my = p1y + t * dy1
+        if std.f64.hypot(mx - vx, my - vy) <= miter_limit * hw + 1e-6 { canvas_add_quad_subpath(mut out, vx, vy, p1x, p1y, mx, my, p2x, p2y); return }
+    }
+    out.push(CanvasSubpath { closed: true, xs: [vx, p1x, p2x], ys: [vy, p1y, p2y] })
+}
+
+priv fn canvas_expand_one_subpath(sp: CanvasSubpath, hw: f64, line_cap: str, line_join: str, miter_limit: f64, mut out: Vec<CanvasSubpath>) {
+    let n = sp.xs.len(); if n < 2 { return }
+    let seg_count = if sp.closed { n } else { n - 1 }
+    let dirs_x: Vec<f64> = []; let dirs_y: Vec<f64> = []
+    for i in 0..seg_count {
+        let j = if i + 1 < n { i + 1 } else { 0 }
+        let dx = sp.xs[j] - sp.xs[i]; let dy = sp.ys[j] - sp.ys[i]; let len = std.f64.hypot(dx, dy)
+        if len < 1e-9 { dirs_x.push(0.0); dirs_y.push(0.0); continue }
+        let ux = dx / len; let uy = dy / len; dirs_x.push(ux); dirs_y.push(uy)
+        let nx = -uy * hw; let ny = ux * hw
+        let ext_s = if !sp.closed && i == 0 && line_cap == "square" { hw } else { 0.0 }
+        let ext_e = if !sp.closed && i + 1 == seg_count && line_cap == "square" { hw } else { 0.0 }
+        let ax = sp.xs[i] - ux * ext_s; let ay = sp.ys[i] - uy * ext_s
+        let bx = sp.xs[j] + ux * ext_e; let by = sp.ys[j] + uy * ext_e
+        canvas_add_quad_subpath(mut out, ax + nx, ay + ny, bx + nx, by + ny, bx - nx, by - ny, ax - nx, ay - ny)
+        if !sp.closed && line_cap == "round" {
+            if i == 0 { canvas_add_circle_subpath(mut out, sp.xs[i], sp.ys[i], hw) }
+            if i + 1 == seg_count { canvas_add_circle_subpath(mut out, sp.xs[j], sp.ys[j], hw) }
+        }
+    }
+    for i in 0..seg_count {
+        let next_i = if i + 1 < seg_count { i + 1 } else if sp.closed { 0 } else { continue }
+        if (dirs_x[i] == 0.0 && dirs_y[i] == 0.0) || (dirs_x[next_i] == 0.0 && dirs_y[next_i] == 0.0) { continue }
+        let vi = if i + 1 < n { i + 1 } else { 0 }
+        canvas_add_join_subpath(mut out, sp.xs[vi], sp.ys[vi], dirs_x[i], dirs_y[i], dirs_x[next_i], dirs_y[next_i], hw, line_join, miter_limit)
+    }
+}
+
+priv fn canvas_expand_stroke(subs: Vec<CanvasSubpath>, line_width: f64, line_cap: str, line_join: str, miter_limit: f64) -> Vec<CanvasSubpath> {
+    let out: Vec<CanvasSubpath> = []
+    if line_width > 0.0 { for sp in subs { canvas_expand_one_subpath(sp, line_width * 0.5, line_cap, line_join, miter_limit, mut out) } }
+    out
+}
+
+priv fn canvas_append_pt(mut subs: Vec<CanvasSubpath>, x: f64, y: f64) {
+    if subs.is_empty() { subs.push(CanvasSubpath { closed: false, xs: [x], ys: [y] }); return }
+    let last = subs.len() - 1; subs[last].xs.push(x); subs[last].ys.push(y)
+}
+
+priv fn canvas_path_add_rect(mut subs: Vec<CanvasSubpath>, m: CanvasMat, x: f64, y: f64, w: f64, h: f64) {
+    let (x0, y0) = canvas_mat_pt(m, x, y); let (x1, y1) = canvas_mat_pt(m, x + w, y)
+    let (x2, y2) = canvas_mat_pt(m, x + w, y + h); let (x3, y3) = canvas_mat_pt(m, x, y + h)
+    subs.push(CanvasSubpath { closed: true, xs: [x0, x1, x2, x3], ys: [y0, y1, y2, y3] }); subs.push(CanvasSubpath { closed: false, xs: [x0], ys: [y0] })
+}
+
+priv fn canvas_path_add_ellipse(mut subs: Vec<CanvasSubpath>, m: CanvasMat, cx: f64, cy: f64, rx: f64, ry: f64, rot: f64, start_a: f64, end_a: f64, ccw: bool) {
+    let tau = 2.0 * std.f64.PI; let sa = start_a; let ea = end_a
+    if !ccw { if ea - sa >= tau { ea = sa + tau } else { while ea < sa { ea += tau } } }
+    else { if sa - ea >= tau { ea = sa - tau } else { while ea > sa { ea -= tau } } }
+    let delta = ea - sa; let steps = std.num.max(8u64, std.f64.ceil(std.f64.abs(delta) * 24.0 / tau).to_u64())
+    let cr = std.f64.cos(rot); let sr = std.f64.sin(rot)
+    for i in 0..=steps {
+        let a = sa + delta * (i.to_f64() / steps.to_f64())
+        let lx = rx * std.f64.cos(a); let ly = ry * std.f64.sin(a)
+        let (tx, ty) = canvas_mat_pt(m, cx + lx * cr - ly * sr, cy + lx * sr + ly * cr)
+        canvas_append_pt(mut subs, tx, ty)
+    }
+}
+
+priv fn canvas_rr_scale(sum: f64, lim: f64) -> f64 { if sum > lim && sum > 0.0 { lim / sum } else { 1.0 } }
+
+priv fn canvas_path_add_round_rect(mut subs: Vec<CanvasSubpath>, m: CanvasMat, x: f64, y: f64, w: f64, h: f64, r_tl: (f64, f64), r_tr: (f64, f64), r_br: (f64, f64), r_bl: (f64, f64)) {
+    let aw = std.f64.abs(w); let ah = std.f64.abs(h)
+    let rx0 = if w < 0.0 { x + w } else { x }; let ry0 = if h < 0.0 { y + h } else { y }
+    let scale = std.f64.min(std.f64.min(canvas_rr_scale(r_tl.0 + r_tr.0, aw), canvas_rr_scale(r_bl.0 + r_br.0, aw)),
+        std.f64.min(canvas_rr_scale(r_tl.1 + r_bl.1, ah), canvas_rr_scale(r_tr.1 + r_br.1, ah)))
+    let (tlx, tly) = (r_tl.0 * scale, r_tl.1 * scale); let (trx, try_) = (r_tr.0 * scale, r_tr.1 * scale)
+    let (brx, bry) = (r_br.0 * scale, r_br.1 * scale); let (blx, bly) = (r_bl.0 * scale, r_bl.1 * scale)
+    let hp = std.f64.PI * 0.5
+    let (sx, sy) = canvas_mat_pt(m, rx0 + tlx, ry0)
+    subs.push(CanvasSubpath { closed: false, xs: [sx], ys: [sy] })
+    let arcs: Vec<(f64, f64, f64, f64, f64, f64)> = [
+        (rx0 + aw - trx, ry0 + try_, trx, try_, -hp, 0.0), (rx0 + aw - brx, ry0 + ah - bry, brx, bry, 0.0, hp),
+        (rx0 + blx, ry0 + ah - bly, blx, bly, hp, std.f64.PI), (rx0 + tlx, ry0 + tly, tlx, tly, std.f64.PI, 1.5 * std.f64.PI),
+    ]
+    for (cx, cy, rx, ry, a0, a1) in arcs { canvas_path_add_ellipse(mut subs, m, cx, cy, rx, ry, 0.0, a0, a1, false) }
+    let last = subs.len() - 1; subs[last].closed = true
+    subs.push(CanvasSubpath { closed: false, xs: [sx], ys: [sy] })
+}
+
+priv fn canvas_path_add_quad(mut subs: Vec<CanvasSubpath>, m: CanvasMat, cpx: f64, cpy: f64, x: f64, y: f64) {
+    let (tx, ty) = canvas_mat_pt(m, x, y)
+    if subs.is_empty() || subs[subs.len() - 1].xs.is_empty() { canvas_append_pt(mut subs, tx, ty); return }
+    let last = subs.len() - 1; let n = subs[last].xs.len()
+    let x0 = subs[last].xs[n - 1]; let y0 = subs[last].ys[n - 1]
+    let (tcpx, tcpy) = canvas_mat_pt(m, cpx, cpy)
+    for i in 1..=16u64 {
+        let t = i.to_f64() / 16.0; let mt = 1.0 - t
+        canvas_append_pt(mut subs, mt * mt * x0 + 2.0 * mt * t * tcpx + t * t * tx, mt * mt * y0 + 2.0 * mt * t * tcpy + t * t * ty)
+    }
+}
+
+priv fn canvas_path_add_bezier(mut subs: Vec<CanvasSubpath>, m: CanvasMat, cp1x: f64, cp1y: f64, cp2x: f64, cp2y: f64, x: f64, y: f64) {
+    let (tx, ty) = canvas_mat_pt(m, x, y)
+    if subs.is_empty() || subs[subs.len() - 1].xs.is_empty() { canvas_append_pt(mut subs, tx, ty); return }
+    let last = subs.len() - 1; let n = subs[last].xs.len()
+    let x0 = subs[last].xs[n - 1]; let y0 = subs[last].ys[n - 1]
+    let (p1x, p1y) = canvas_mat_pt(m, cp1x, cp1y); let (p2x, p2y) = canvas_mat_pt(m, cp2x, cp2y)
+    let chord = std.f64.hypot(p1x - x0, p1y - y0) + std.f64.hypot(p2x - p1x, p2y - p1y) + std.f64.hypot(tx - p2x, ty - p2y)
+    let steps = std.num.max(32u64, std.num.min(256u64, std.f64.ceil(chord / 4.0).to_u64()))
+    for i in 1..=steps {
+        let t = i.to_f64() / steps.to_f64(); let mt = 1.0 - t
+        canvas_append_pt(mut subs, mt * mt * mt * x0 + 3.0 * mt * mt * t * p1x + 3.0 * mt * t * t * p2x + t * t * t * tx,
+            mt * mt * mt * y0 + 3.0 * mt * mt * t * p1y + 3.0 * mt * t * t * p2y + t * t * t * ty)
+    }
+}

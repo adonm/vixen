@@ -1,0 +1,1072 @@
+namespace css
+
+/// A single ordered declaration inside a CSSOM `DeclBlock`.
+///
+/// When `pending_shorthand` is non-empty, this longhand holds a CSS Variables Level 1
+/// pending-substitution value created by setting a shorthand containing `var(...)`/`env(...)`:
+/// - `get_property_value(longhand)` returns `""`
+/// - `get_property_priority(longhand)` returns `"important"` if `important` else `""`
+/// - `get_property_value(shorthand)` and `css_text()` recover `pending_shorthand_value`
+///   iff every longhand of `pending_shorthand` still carries the same pending origin and priority.
+@derive(Eq, Show)
+pub struct DeclEntry {
+    pub name: str, pub value: str, pub important: bool = false, pub pending_shorthand: str = "",
+    pub pending_shorthand_value: str = "",
+}
+
+/// Canonical CSSOM `CSSStyleDeclaration` backing store with O(1) property lookup,
+/// spec-faithful shorthand expansion & canonical round-trip serialization, and
+/// CSS Variables Level 1 pending-substitution tracking.
+pub struct DeclBlock { pub entries: Vec<DeclEntry> = [], priv index: std.SecureMap<str, u64> = new_css_secure_map() }
+pub fn DeclBlock.new() -> DeclBlock { DeclBlock {} }
+pub fn DeclBlock.len(block: DeclBlock) -> u64 { block.entries.len() }
+pub fn DeclBlock.is_empty(block: DeclBlock) -> bool { block.entries.is_empty() }
+
+/// Return the property name at `idx`, or `""` if out of bounds (CSSOM `item(index)`).
+pub fn DeclBlock.item(block: DeclBlock, idx: u64) -> str { if idx < block.entries.len() { block.entries[idx].name.clone() } else { "" } }
+priv fn decl_block_rebuild_index(mut block: DeclBlock) {
+    let idx: std.SecureMap<str, u64> = new_css_secure_map()
+    for i in 0..block.entries.len() { idx.insert(block.entries[i].name.clone(), i) }; block.index = move idx
+}
+priv fn decl_block_lookup(block: DeclBlock, name: str) -> Option<u64> { block.index.get_cloned_str(name) }
+// ============================================================================
+// Validation & tokenization helpers
+// ============================================================================
+priv fn cssom_normalize_prop_name(raw_name: str) -> Option<str> {
+    let t = raw_name.trim(); if t.is_empty() { return .None }
+    if t.starts_with("--") {
+        // Custom property: exact case preserved, `--` alone is INVALID!
+        return if parse_custom_property_name(t) is .Some(_) { .Some(t.clone()) } else { .None }
+    }
+    let lw = ascii_lower_fast(t); if parse_prop_name(lw) is .None { return .None }; .Some(lw)
+}
+priv fn validate_var_call_at(raw: str, b: [u8], i: u64) -> Option<u64> {
+    let n = b.len(); let open_pos = i + 3; let .Some(close_pos) = find_matching_delim_or_eof_bytes(b, open_pos, n, '(', ')') else { return .None }
+    if close_pos >= n || b[close_pos] != ')' { return .None }; let iv: view str = raw[(open_pos + 1)..close_pos]; let iv_s = iv.to_owned()
+    if css_find_top_level_char(iv_s, ',') is .Some(comma_pos) {
+        let nv: view str = iv_s[0..comma_pos]; if parse_custom_property_name(nv.to_owned().trim()) is .None { return .None }
+        let fb_start = open_pos + 1 + comma_pos + 1
+        if fb_start < close_pos { let fbv: view str = raw[fb_start..close_pos]; if parse_var_expression(fbv.to_owned()) is .None { return .None } }
+    } else {
+        if parse_custom_property_name(iv_s.trim()) is .None { return .None }
+    }
+    .Some(close_pos + 1)
+}
+
+/// Parse and validate all `var(...)` invocations in `raw` (each must have a valid `--name`
+/// first arg that is not bare `--`, balanced delimiters, and no unclosed quotes).
+pub fn parse_var_expression(raw: str) -> Option<str> {
+    if !css_has_balanced_delims(raw) { return .None }; let b: [u8] = raw; let n = b.len(); let i: u64 = 0
+    while i < n {
+        let ch = b[i]; if ch == '"' || ch == '\'' { i = prop_skip_quoted_str(b, i); continue }
+        if starts_with_var_call_bytes(b, i) {
+            if i > 0 && is_ident_char(b[i - 1]) { i += 1; continue }
+            let .Some(next_i) = validate_var_call_at(raw, b, i) else { return .None }; i = next_i; continue
+        }
+        i += 1
+    }
+    .Some(raw.clone())
+}
+priv fn cssom_has_top_level_breaker(raw: str) -> bool {
+    let n = raw.len(); let pdepth: u32 = 0; let bdepth: u32 = 0; let brdepth: u32 = 0; let quote: u8 = 0; let i: u64 = 0
+    while i < n {
+        if css_step_quote_or_escape(raw, mut i, n, mut quote) { continue }; let ch = raw.byte(i)
+        if ch == '(' { pdepth += 1 } else if ch == ')' && pdepth > 0 { pdepth -= 1 }
+        else if ch == '[' { bdepth += 1 } else if ch == ']' && bdepth > 0 { bdepth -= 1 }
+        else if ch == '{' { brdepth += 1 } else if ch == '}' && brdepth > 0 { brdepth -= 1 }
+        else if pdepth == 0 && bdepth == 0 && brdepth == 0 && (ch == ';' || ch == '!') { return true }
+        i += 1
+    }
+    false
+}
+priv fn cssom_is_valid_length_or_pct(tok: str, allow_pct: bool, allow_neg: bool, allow_auto: bool) -> Option<str> {
+    let t = tok.trim(); if t.is_empty() { return .None }; let lw = ascii_lower_fast(t)
+    if allow_auto && lw == "auto" { return .Some("auto") }; if cs_is_wide_keyword(lw) { return .Some(lw) }
+    if is_math_func_str(t) && css_has_balanced_delims(t) { return .Some(t.clone()) }
+    let .Some((nv, nu)) = prop_parse_num_and_unit(t) else { return .None }; if !allow_neg && nv < 0.0 { return .None }
+    if nu.is_empty() { return if nv == 0.0 { .Some("0px") } else { .None } }
+    if nu == "%" { return if allow_pct { .Some("${css_format_f64(nv)}%") } else { .None } }
+    if prop_is_abs_length_unit(nu) || prop_is_rel_length_unit(nu) { return .Some("${css_format_f64(nv)}$nu") }; .None
+}
+priv fn cssom_is_line_style_kw(lw: str, allow_auto: bool) -> bool { (allow_auto && lw == "auto") || cs_is_border_style_kw(lw) }
+priv fn cssom_is_border_width_kw(lw: str) -> bool { lw == "thin" || lw == "medium" || lw == "thick" }
+priv fn cssom_validate_border_width(tok: str) -> Option<str> {
+    let t = tok.trim(); let lw = ascii_lower_fast(t); if cssom_is_border_width_kw(lw) || cs_is_wide_keyword(lw) { return .Some(lw) }
+    cssom_is_valid_length_or_pct(t, false, false, false)
+}
+priv fn cssom_validate_color_token(tok: str) -> Option<str> {
+    let t = tok.trim(); if t.is_empty() { return .None }; let lw = ascii_lower_fast(t)
+    if lw == "currentcolor" || lw == "transparent" || lw == "invert" || cs_is_wide_keyword(lw) { return .Some(lw) }
+    if parse_color(t).is_some() { return .Some(lw) }; .None
+}
+priv fn cssom_is_overflow_kw(lw: str) -> bool { lw == "visible" || lw == "hidden" || lw == "clip" || lw == "scroll" || lw == "auto" }
+priv fn cssom_is_flex_dir_kw(lw: str) -> bool { lw == "row" || lw == "row-reverse" || lw == "column" || lw == "column-reverse" }
+priv fn cssom_is_flex_wrap_kw(lw: str) -> bool { lw == "nowrap" || lw == "wrap" || lw == "wrap-reverse" }
+// ============================================================================
+// Shorthand registry & longhand mapping
+// ============================================================================
+priv fn border_subprop_suffix(shorthand: str) -> str {
+    if shorthand.ends_with("-width") { "width" } else if shorthand.ends_with("-style") { "style" } else { "color" }
+}
+priv fn border_shorthand_longhands(shorthand: str) -> Vec<str> {
+    if shorthand == "border" {
+        let out: Vec<str> = Vec.with_capacity(17)
+        for s in ["top", "right", "bottom", "left"] { out.push("border-$s-width"); out.push("border-$s-style"); out.push("border-$s-color") }
+        for k in ["border-image-source", "border-image-slice", "border-image-width", "border-image-outset", "border-image-repeat"] { out.push(k.clone()) }
+        return out
+    }
+    if shorthand == "border-top" || shorthand == "border-right" || shorthand == "border-bottom" || shorthand == "border-left"
+        || shorthand == "border-inline-start" || shorthand == "border-inline-end"
+        || shorthand == "border-block-start" || shorthand == "border-block-end"
+    {
+        return ["$shorthand-width", "$shorthand-style", "$shorthand-color"]
+    }
+    if shorthand == "border-inline" || shorthand == "border-block" {
+        return [
+            "$shorthand-start-width", "$shorthand-start-style", "$shorthand-start-color",
+            "$shorthand-end-width", "$shorthand-end-style", "$shorthand-end-color",
+        ]
+    }
+    if shorthand == "border-width" || shorthand == "border-style" || shorthand == "border-color" {
+        let suf = border_subprop_suffix(shorthand); return ["border-top-$suf", "border-right-$suf", "border-bottom-$suf", "border-left-$suf"]
+    }
+    if shorthand == "border-inline-width" || shorthand == "border-inline-style" || shorthand == "border-inline-color" {
+        let suf = border_subprop_suffix(shorthand); return ["border-inline-start-$suf", "border-inline-end-$suf"]
+    }
+    if shorthand == "border-block-width" || shorthand == "border-block-style" || shorthand == "border-block-color" {
+        let suf = border_subprop_suffix(shorthand); return ["border-block-start-$suf", "border-block-end-$suf"]
+    }
+    if shorthand == "border-radius" {
+        return ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"]
+    }
+    []
+}
+priv fn layout_shorthand_longhands(shorthand: str) -> Vec<str> {
+    if shorthand == "gap" { return ["row-gap", "column-gap"] }; if shorthand == "overflow" { return ["overflow-x", "overflow-y"] }
+    if shorthand == "outline" { return ["outline-width", "outline-style", "outline-color"] }
+    if shorthand == "flex" { return ["flex-grow", "flex-shrink", "flex-basis"] }
+    if shorthand == "flex-flow" { return ["flex-direction", "flex-wrap"] }
+    if shorthand == "background" {
+        return [
+            "background-image", "background-position", "background-size", "background-repeat",
+            "background-attachment", "background-origin", "background-clip", "background-color",
+        ]
+    }
+    if shorthand == "font" { return ["font-style", "font-variant", "font-weight", "font-stretch", "font-size", "line-height", "font-family"] }
+    if shorthand == "list-style" { return ["list-style-type", "list-style-position", "list-style-image"] }
+    if shorthand == "place-content" { return ["align-content", "justify-content"] }
+    if shorthand == "place-items" { return ["align-items", "justify-items"] }
+    if shorthand == "place-self" { return ["align-self", "justify-self"] }
+    if shorthand == "position-try" { return ["position-try-order", "position-try-fallbacks"] }
+    if shorthand == "grid-area" { return ["grid-row-start", "grid-column-start", "grid-row-end", "grid-column-end"] }
+    if shorthand == "grid-row" { return ["grid-row-start", "grid-row-end"] }
+    if shorthand == "grid-column" { return ["grid-column-start", "grid-column-end"] }; []
+}
+
+/// Return the ordered list of longhand property names belonging to `shorthand`,
+/// or an empty `Vec` if `shorthand` is not a recognized shorthand property.
+pub fn shorthand_longhands(shorthand: str) -> Vec<str> {
+    if shorthand == "margin" || shorthand == "padding" || shorthand == "scroll-margin" || shorthand == "scroll-padding" {
+        return ["$shorthand-top", "$shorthand-right", "$shorthand-bottom", "$shorthand-left"]
+    }
+    if shorthand == "inset" { return ["top", "right", "bottom", "left"] }
+    if shorthand == "margin-inline" || shorthand == "margin-block" || shorthand == "padding-inline" || shorthand == "padding-block"
+        || shorthand == "inset-inline" || shorthand == "inset-block"
+        || shorthand == "scroll-margin-inline" || shorthand == "scroll-margin-block"
+        || shorthand == "scroll-padding-inline" || shorthand == "scroll-padding-block"
+    {
+        return ["$shorthand-start", "$shorthand-end"]
+    }
+    let b_lhs = border_shorthand_longhands(shorthand); if !b_lhs.is_empty() { return b_lhs }; layout_shorthand_longhands(shorthand)
+}
+
+/// Return `true` iff `name` is a known CSS shorthand property.
+pub fn is_shorthand_property(name: str) -> bool { let lw = ascii_lower_fast(name.trim()); lw == "all" || !shorthand_longhands(lw).is_empty() }
+// ============================================================================
+// Shorthand parsers / expanders
+// ============================================================================
+priv fn parse_border_triplet(raw: str, is_outline: bool) -> Option<(str, str, str)> {
+    let t = raw.trim(); if t.is_empty() { return .None }; let lw = ascii_lower_fast(t)
+    if cs_is_wide_keyword(lw) { return .Some((lw.clone(), lw.clone(), lw)) }; let toks = css_split_ws_top_level(t)
+    if toks.is_empty() || toks.len() > 3 { return .None }; let width: Option<str> = .None; let style: Option<str> = .None
+    let color: Option<str> = .None
+    for tk in toks {
+        let tlw = ascii_lower_fast(tk); let style_ok = cssom_is_line_style_kw(tlw, is_outline)
+        if style.is_none() && style_ok { style = .Some(tlw) }
+        else if width.is_none() && cssom_validate_border_width(tk) is .Some(w) { width = .Some(w) }
+        else if color.is_none() && cssom_validate_color_token(tk) is .Some(c) { color = .Some(c) } else { return .None }
+    }
+    let w_out = width ?? "medium"; let s_out = style ?? "none"; let c_out = color ?? "currentcolor"; .Some((w_out, s_out, c_out))
+}
+priv fn expand_border_radius(raw: str) -> Option<Vec<str>> {
+    let t = raw.trim(); let lw = ascii_lower_fast(t); if cs_is_wide_keyword(lw) { return .Some([lw.clone(), lw.clone(), lw.clone(), lw]) }
+    let .Some((tl, tr, br, bl)) = css_expand_border_radius_corners(t) else { return .None }; .Some([tl, tr, br, bl])
+}
+priv fn collapse_border_radius(tl: str, tr: str, br: str, bl: str) -> str {
+    let tlw = ascii_lower_fast(tl.trim()); let trw = ascii_lower_fast(tr.trim()); let brw = ascii_lower_fast(br.trim())
+    let blw = ascii_lower_fast(bl.trim())
+    if cs_is_wide_keyword(tlw) || cs_is_wide_keyword(trw) || cs_is_wide_keyword(brw) || cs_is_wide_keyword(blw) {
+        return if tlw == trw && trw == brw && brw == blw { tlw } else { "" }
+    }
+    css_serialize_border_radius_4(tl, tr, br, bl)
+}
+priv fn expand_flex(raw: str) -> Option<(str, str, str)> {
+    let t = raw.trim(); let lw = ascii_lower_fast(t); if cs_is_wide_keyword(lw) { return .Some((lw.clone(), lw.clone(), lw)) }
+    s16_expand_flex_for_cssom(t)
+}
+priv fn expand_flex_flow(raw: str) -> Option<(str, str)> {
+    let t = raw.trim(); let lw = ascii_lower_fast(t); if cs_is_wide_keyword(lw) { return .Some((lw.clone(), lw)) }
+    let toks = css_split_ws_top_level(t); if toks.is_empty() || toks.len() > 2 { return .None }; let dir: Option<str> = .None
+    let wrap: Option<str> = .None
+    for tk in toks {
+        let tlw = ascii_lower_fast(tk)
+        if dir.is_none() && cssom_is_flex_dir_kw(tlw) { dir = .Some(tlw) }
+        else if wrap.is_none() && cssom_is_flex_wrap_kw(tlw) { wrap = .Some(tlw) } else { return .None }
+    }
+    .Some((dir ?? "row", wrap ?? "nowrap"))
+}
+priv fn collapse_flex_flow(dir: str, wrap: str) -> str {
+    let dlw = ascii_lower_fast(dir.trim()); let wlw = ascii_lower_fast(wrap.trim())
+    if cs_is_wide_keyword(dlw) || cs_is_wide_keyword(wlw) { return if dlw == wlw { dlw } else { "" } }
+    if dlw == "row" && wlw == "nowrap" { return "row" }; if dlw == "row" { return wlw }; if wlw == "nowrap" { return dlw }; "$dlw $wlw"
+}
+priv fn expand_list_style(raw: str) -> Option<(str, str, str)> { cs_parse_list_style_triplet(raw) }
+priv fn expand_background(raw: str) -> Option<Vec<str>> {
+    let t = raw.trim(); let lw = ascii_lower_fast(t)
+    if cs_is_wide_keyword(lw) { return .Some([lw.clone(), lw.clone(), lw.clone(), lw.clone(), lw.clone(), lw.clone(), lw.clone(), lw]) }
+    let .Some(b) = css_parse_background_shorthand(t) else { return .None }; let pxs = css_split_top_level(b.pos_x, ',')
+    let pys = css_split_top_level(b.pos_y, ','); let pos_parts: Vec<str> = []
+    for i in 0..pxs.len() {
+        let py = if i < pys.len() { pys[i].clone() } else { "0%" }
+        if pxs[i] == "center" && py == "center" { pos_parts.push("center") } else { pos_parts.push("${pxs[i]} $py") }
+    }
+    .Some([b.image, std.text.join(pos_parts, ", "), b.size, b.repeat, b.attachment, b.origin, b.clip, b.color])
+}
+priv fn collapse_background(vals: Vec<str>) -> str {
+    if vals.len() != 8 { return "" }
+    css_serialize_background_from_longhands(CssBgLonghands {
+        image: vals[0].clone(), pos_x: vals[1].clone(), pos_y: "", size: vals[2].clone(),
+        repeat: vals[3].clone(), attachment: vals[4].clone(), origin: vals[5].clone(), clip: vals[6].clone(), color: vals[7].clone(),
+    })
+}
+priv fn cssom_is_font_style_kw(lw: str) -> bool { lw == "italic" || lw == "oblique" }
+priv fn cssom_is_font_weight_tok(lw: str) -> bool {
+    lw == "bold" || lw == "bolder" || lw == "lighter" || lw == "100" || lw == "200" || lw == "300" || lw == "400"
+        || lw == "500" || lw == "600" || lw == "700" || lw == "800" || lw == "900"
+}
+priv fn cssom_is_font_stretch_kw(lw: str) -> bool {
+    lw == "ultra-condensed" || lw == "extra-condensed" || lw == "condensed" || lw == "semi-condensed"
+        || lw == "semi-expanded" || lw == "expanded" || lw == "extra-expanded" || lw == "ultra-expanded"
+}
+priv fn cssom_is_font_size_kw(lw: str) -> bool {
+    lw == "xx-small" || lw == "x-small" || lw == "small" || lw == "medium"
+        || lw == "large" || lw == "x-large" || lw == "xx-large" || lw == "xxx-large" || lw == "smaller" || lw == "larger"
+}
+priv fn cssom_is_font_size_tok(tok: str) -> bool {
+    let lw = ascii_lower_fast(tok.trim()); cssom_is_font_size_kw(lw) || cssom_is_valid_length_or_pct(tok, true, false, false).is_some()
+}
+priv fn canonicalize_font_size_tok(tok: str) -> Option<str> {
+    let lw = ascii_lower_fast(tok); if cssom_is_font_size_kw(lw) { return .Some(lw) }; cssom_is_valid_length_or_pct(tok, true, false, false)
+}
+priv fn is_font_size_boundary(tk: str, tlw: str) -> bool {
+    let slash = css_split_top_level(tk, '/'); if slash.len() == 2 && cssom_is_font_size_tok(slash[0]) { return true }
+    slash.len() == 1 && cssom_is_font_size_tok(tk) && !cssom_is_font_weight_tok(tlw)
+}
+priv fn parse_font_size_and_lh(toks: Vec<str>, start_idx: u64) -> Option<(str, str, u64)> {
+    if start_idx >= toks.len() { return .None }; let size_tok = toks[start_idx]; let slash_parts = css_split_top_level(size_tok, '/')
+    if slash_parts.len() == 2 {
+        let .Some(cs) = canonicalize_font_size_tok(slash_parts[0]) else { return .None }; let f_lh = slash_parts[1].trim()
+        if f_lh.is_empty() { return .None }; return .Some((cs, f_lh, start_idx + 1))
+    }
+    if slash_parts.len() != 1 { return .None }; let .Some(cs) = canonicalize_font_size_tok(size_tok) else { return .None }
+    let idx = start_idx + 1; let f_lh = "normal"
+    // Support spaced `/` syntax: `16px / 1.5 sans-serif`
+    if idx + 1 < toks.len() && toks[idx] == "/" { f_lh = toks[idx + 1].trim(); idx += 2 }; .Some((cs, f_lh, idx))
+}
+priv fn expand_font(raw: str) -> Option<Vec<str>> {
+    let t = raw.trim(); let lw = ascii_lower_fast(t)
+    if cs_is_wide_keyword(lw) { return .Some([lw.clone(), lw.clone(), lw.clone(), lw.clone(), lw.clone(), lw.clone(), lw]) }
+    // Parse `[style || variant || weight || stretch]? <size>[/<line-height>] <family>`
+    let toks = css_split_ws_top_level(t); if toks.len() < 2 { return .None }; let f_style = "normal"; let f_variant = "normal"
+    let f_weight = "normal"; let f_stretch = "normal"; let seen_style = false; let seen_variant = false; let seen_weight = false
+    let seen_stretch = false; let idx: u64 = 0
+    while idx < toks.len() {
+        let tk = toks[idx]; let tlw = ascii_lower_fast(tk); if is_font_size_boundary(tk, tlw) { break }
+        if tlw == "normal" { idx += 1 } else if !seen_style && cssom_is_font_style_kw(tlw) { f_style = tlw; seen_style = true; idx += 1 }
+        else if !seen_variant && tlw == "small-caps" { f_variant = tlw; seen_variant = true; idx += 1 }
+        else if !seen_weight && cssom_is_font_weight_tok(tlw) { f_weight = tlw; seen_weight = true; idx += 1 }
+        else if !seen_stretch && cssom_is_font_stretch_kw(tlw) { f_stretch = tlw; seen_stretch = true; idx += 1 } else { return .None }
+    }
+    let .Some((f_size, f_lh, fam_start)) = parse_font_size_and_lh(toks, idx) else { return .None }
+    if fam_start >= toks.len() { return .None }; let fam_toks: Vec<str> = []; for k in fam_start..toks.len() { fam_toks.push(toks[k].clone()) }
+    .Some([f_style, f_variant, f_weight, f_stretch, f_size, f_lh, std.text.join(fam_toks, " ")])
+}
+priv fn collapse_font(vals: Vec<str>) -> str {
+    if vals.len() != 7 { return "" }; let f0 = ascii_lower_fast(vals[0].trim()); let any_wide = false; let all_same_wide = cs_is_wide_keyword(f0)
+    for v in vals { let vlw = ascii_lower_fast(v.trim()); if cs_is_wide_keyword(vlw) { any_wide = true }; if vlw != f0 { all_same_wide = false } }
+    if any_wide { return if all_same_wide { f0 } else { "" } }; let parts: Vec<str> = []
+    if ascii_lower_fast(vals[0].trim()) != "normal" { parts.push(vals[0].trim()) }
+    if ascii_lower_fast(vals[1].trim()) != "normal" { parts.push(vals[1].trim()) }
+    if ascii_lower_fast(vals[2].trim()) != "normal" { parts.push(vals[2].trim()) }
+    if ascii_lower_fast(vals[3].trim()) != "normal" { parts.push(vals[3].trim()) }; let sz = vals[4].trim(); let lh = vals[5].trim()
+    if ascii_lower_fast(lh) != "normal" { parts.push("$sz / $lh") } else { parts.push(sz) }; parts.push(vals[6].trim()); std.text.join(parts, " ")
+}
+priv fn expand_grid_area(raw: str) -> Option<(str, str, str, str)> {
+    let t = raw.trim(); let lw = ascii_lower_fast(t)
+    if cs_is_wide_keyword(lw) { return .Some((lw.clone(), lw.clone(), lw.clone(), lw)) }; css_parse_grid_area_longhands(t)
+}
+priv fn expand_grid_axis(raw: str) -> Option<(str, str)> {
+    let t = raw.trim(); let lw = ascii_lower_fast(t); if cs_is_wide_keyword(lw) { return .Some((lw.clone(), lw)) }; css_parse_grid_line_pair(t)
+}
+priv fn collapse_grid_axis(start_v: str, end_v: str) -> str {
+    let sl = ascii_lower_fast(start_v.trim()); let el = ascii_lower_fast(end_v.trim())
+    if cs_is_wide_keyword(sl) || cs_is_wide_keyword(el) { return if sl == el { sl } else { "" } }
+    css_serialize_grid_line_pair(start_v.trim(), end_v.trim())
+}
+priv fn expand_place_2(raw: str) -> Option<(str, str)> {
+    let t = raw.trim(); let lw = ascii_lower_fast(t); if cs_is_wide_keyword(lw) { return .Some((lw.clone(), lw)) }
+    let toks = css_split_ws_top_level(t); if toks.len() == 1 { let a = ascii_lower_fast(toks[0]); return .Some((a.clone(), a)) }
+    if toks.len() == 2 { return .Some((ascii_lower_fast(toks[0]), ascii_lower_fast(toks[1]))) }
+    // Support `<overflow-position> <self-position>` like `safe center start`
+    if toks.len() == 3 {
+        let t0 = ascii_lower_fast(toks[0]); let t1 = ascii_lower_fast(toks[1]); let t2 = ascii_lower_fast(toks[2])
+        if t0 == "safe" || t0 == "unsafe" { return .Some(("$t0 $t1", t2)) }; if t1 == "safe" || t1 == "unsafe" { return .Some((t0, "$t1 $t2")) }
+    }
+    if toks.len() == 4 {
+        let t0 = ascii_lower_fast(toks[0]); let t1 = ascii_lower_fast(toks[1]); let t2 = ascii_lower_fast(toks[2])
+        let t3 = ascii_lower_fast(toks[3])
+        if (t0 == "safe" || t0 == "unsafe") && (t2 == "safe" || t2 == "unsafe") { return .Some(("$t0 $t1", "$t2 $t3")) }
+    }
+    .None
+}
+priv fn expand_box4_lengths(key: str, t: str, allow_neg: bool, allow_auto: bool) -> Option<Vec<(str, str)>> {
+    let .Some((tv, rv, bv, lv)) = cs_expand_box_4(t) else { return .None }
+    let .Some(ct) = cssom_is_valid_length_or_pct(tv, true, allow_neg, allow_auto) else { return .None }
+    let .Some(cr) = cssom_is_valid_length_or_pct(rv, true, allow_neg, allow_auto) else { return .None }
+    let .Some(cb) = cssom_is_valid_length_or_pct(bv, true, allow_neg, allow_auto) else { return .None }
+    let .Some(cl) = cssom_is_valid_length_or_pct(lv, true, allow_neg, allow_auto) else { return .None }; let lhs = shorthand_longhands(key)
+    .Some([(lhs[0].clone(), ct), (lhs[1].clone(), cr), (lhs[2].clone(), cb), (lhs[3].clone(), cl)])
+}
+priv fn expand_box2_lengths(key: str, t: str, allow_neg: bool, allow_auto: bool) -> Option<Vec<(str, str)>> {
+    let .Some((sv, ev)) = cs_expand_box_2(t) else { return .None }
+    let .Some(cs) = cssom_is_valid_length_or_pct(sv, true, allow_neg, allow_auto) else { return .None }
+    let .Some(ce) = cssom_is_valid_length_or_pct(ev, true, allow_neg, allow_auto) else { return .None }
+    .Some([("$key-start", cs), ("$key-end", ce)])
+}
+priv fn expand_box_shorthand(key: str, t: str) -> Option<Vec<(str, str)>> {
+    match key {
+        "margin" | "inset" | "scroll-margin" => expand_box4_lengths(key, t, true, key != "scroll-margin"),
+        "padding" | "scroll-padding" => expand_box4_lengths(key, t, false, key == "scroll-padding"),
+        "margin-inline" | "margin-block" | "inset-inline" | "inset-block" | "scroll-margin-inline" | "scroll-margin-block"
+            => expand_box2_lengths(key, t, true, !key.starts_with("scroll-"))
+        "padding-inline" | "padding-block" | "scroll-padding-inline" | "scroll-padding-block"
+            => expand_box2_lengths(key, t, false, key.starts_with("scroll-"))
+        _ => .None
+    }
+}
+priv fn expand_border_shorthand(key: str, t: str, lw: str) -> Option<Vec<(str, str)>> {
+    if key == "border" {
+        let .Some((w, s, c)) = parse_border_triplet(t, false) else { return .None }; let out: Vec<(str, str)> = Vec.with_capacity(17)
+        for side in ["top", "right", "bottom", "left"] {
+            out.push(("border-$side-width", w.clone())); out.push(("border-$side-style", s.clone())); out.push(("border-$side-color", c.clone()))
+        }
+        for (bk, bv) in cs_border_image_defaults(lw, false) { out.push((bk.clone(), bv.clone())) }; return .Some(out)
+    }
+    if key == "border-top" || key == "border-right" || key == "border-bottom" || key == "border-left"
+        || key == "border-inline-start" || key == "border-inline-end" || key == "border-block-start" || key == "border-block-end"
+    {
+        let .Some((w, s, c)) = parse_border_triplet(t, false) else { return .None }
+        return .Some([("$key-width", w), ("$key-style", s), ("$key-color", c)])
+    }
+    if key == "border-inline" || key == "border-block" {
+        let .Some((w, s, c)) = parse_border_triplet(t, false) else { return .None }
+        return .Some([
+            ("$key-start-width", w.clone()), ("$key-start-style", s.clone()), ("$key-start-color", c.clone()),
+            ("$key-end-width", w), ("$key-end-style", s), ("$key-end-color", c),
+        ])
+    }
+    if key == "border-radius" { let .Some(vals) = expand_border_radius(t) else { return .None }; return .Some(zip_shorthand_vals(key, vals)) }
+    if key == "outline" {
+        let .Some((w, s, c)) = parse_border_triplet(t, true) else { return .None }
+        return .Some([("outline-width", w), ("outline-style", s), ("outline-color", c)])
+    }
+    .None
+}
+priv fn cssom_validate_border_subprop(suf: str, tok: str) -> Option<str> {
+    if suf == "width" { return cssom_validate_border_width(tok) }; if suf == "color" { return cssom_validate_color_token(tok) }
+    let lw = ascii_lower_fast(tok); if cssom_is_line_style_kw(lw, false) || cs_is_wide_keyword(lw) { .Some(lw) } else { .None }
+}
+priv fn expand_border_prop_shorthand(key: str, t: str) -> Option<Vec<(str, str)>> {
+    let is_4 = key == "border-width" || key == "border-style" || key == "border-color"
+    let is_2 = key == "border-inline-width" || key == "border-block-width"
+        || key == "border-inline-style" || key == "border-block-style" || key == "border-inline-color" || key == "border-block-color"
+    if !is_4 && !is_2 { return .None }; let suf = border_subprop_suffix(key)
+    let raw_vals: Vec<str> = if is_4 {
+        let .Some((tv, rv, bv, lv)) = cs_expand_box_4(t) else { return .None }
+        [tv, rv, bv, lv]
+    } else {
+        let .Some((sv, ev)) = cs_expand_box_2(t) else { return .None }; [sv, ev]
+    }
+    let vals: Vec<str> = Vec.with_capacity(raw_vals.len())
+    for rv in raw_vals { let .Some(cv) = cssom_validate_border_subprop(suf, rv) else { return .None }; vals.push(cv) }
+    .Some(zip_shorthand_vals(key, vals))
+}
+priv fn validate_gap_token(v: str) -> Option<str> {
+    if ascii_lower_fast(v) == "normal" { return .Some("normal") }; cssom_is_valid_length_or_pct(v, true, false, false)
+}
+priv fn zip_shorthand_vals(key: str, vals: Vec<str>) -> Vec<(str, str)> {
+    let lhs = shorthand_longhands(key); let out: Vec<(str, str)> = Vec.with_capacity(vals.len())
+    for i in 0..vals.len() { out.push((lhs[i].clone(), vals[i].clone())) }; out
+}
+priv fn expand_other_shorthand(key: str, t: str) -> Option<Vec<(str, str)>> {
+    if key == "gap" {
+        let .Some((rv, cv)) = cs_expand_box_2(t) else { return .None }; let .Some(cr) = validate_gap_token(rv) else { return .None }
+        let .Some(cc) = validate_gap_token(cv) else { return .None }; return .Some([("row-gap", cr), ("column-gap", cc)])
+    }
+    if key == "overflow" {
+        let .Some((xv, yv)) = cs_expand_box_2(t) else { return .None }; let cx = ascii_lower_fast(xv); let cy = ascii_lower_fast(yv)
+        if !(cssom_is_overflow_kw(cx) || cs_is_wide_keyword(cx)) { return .None }
+        if !(cssom_is_overflow_kw(cy) || cs_is_wide_keyword(cy)) { return .None }; return .Some([("overflow-x", cx), ("overflow-y", cy)])
+    }
+    if key == "flex" {
+        let .Some((g, s, b)) = expand_flex(t) else { return .None }; return .Some([("flex-grow", g), ("flex-shrink", s), ("flex-basis", b)])
+    }
+    if key == "flex-flow" { let .Some((d, w)) = expand_flex_flow(t) else { return .None }; return .Some([("flex-direction", d), ("flex-wrap", w)]) }
+    if key == "background" { let .Some(vals) = expand_background(t) else { return .None }; return .Some(zip_shorthand_vals("background", vals)) }
+    if key == "font" { let .Some(vals) = expand_font(t) else { return .None }; return .Some(zip_shorthand_vals("font", vals)) }
+    if key == "list-style" {
+        let .Some((tp, pos, img)) = expand_list_style(t) else { return .None }
+        return .Some([("list-style-type", tp), ("list-style-position", pos), ("list-style-image", img)])
+    }
+    if key == "position-try" {
+        let .Some((ord, fb)) = css_parse_position_try_shorthand(t) else { return .None }
+        return .Some([("position-try-order", ord), ("position-try-fallbacks", fb)])
+    }
+    if key == "place-content" || key == "place-items" || key == "place-self" {
+        let .Some((a, j)) = expand_place_2(t) else { return .None }; let lhs = shorthand_longhands(key)
+        return .Some([(lhs[0].clone(), a), (lhs[1].clone(), j)])
+    }
+    if key == "grid-area" {
+        let .Some((rs, cs, re, ce)) = expand_grid_area(t) else { return .None }
+        return .Some([("grid-row-start", rs), ("grid-column-start", cs), ("grid-row-end", re), ("grid-column-end", ce)])
+    }
+    if key == "grid-row" || key == "grid-column" {
+        let .Some((s, e)) = expand_grid_axis(t) else { return .None }; let lhs = shorthand_longhands(key)
+        return .Some([(lhs[0].clone(), s), (lhs[1].clone(), e)])
+    }
+    .None
+}
+
+/// Expand a non-pending shorthand `key: raw_val` into its ordered `(longhand, canonical_value)` pairs.
+/// Returns `.None` if `key` is not an expandable shorthand or if `raw_val` is invalid for `key`.
+priv fn expand_shorthand_values(key: str, raw_val: str) -> Option<Vec<(str, str)>> {
+    let t = raw_val.trim(); if t.is_empty() { return .None }; let lw = ascii_lower_fast(t)
+    if expand_box_shorthand(key, t) is .Some(v) { return .Some(v) }; if expand_border_shorthand(key, t, lw) is .Some(v) { return .Some(v) }
+    if expand_border_prop_shorthand(key, t) is .Some(v) { return .Some(v) }; expand_other_shorthand(key, t)
+}
+// ============================================================================
+// DeclBlock mutation & lookup
+// ============================================================================
+priv fn decl_block_set_entry_raw(mut block: DeclBlock, move entry: DeclEntry, is_parse_mode: bool) {
+    if decl_block_lookup(block, entry.name) is .Some(pos) {
+        if is_parse_mode && block.entries[pos].important && !entry.important { return }
+        // Per CSSOM, setting an existing property updates it in place (when not moving
+        // via shorthand) unless we need to preserve cascade order in parse mode.
+        if is_parse_mode {
+            // Move to end in parse mode so shorthand/logical interleaving reflects source order.
+            let _ = block.entries.try_remove(pos); block.entries.push(move entry); decl_block_rebuild_index(mut block)
+        } else {
+            block.entries[pos] = move entry
+        }
+        return
+    }
+    let new_idx = block.entries.len(); let key = entry.name.clone(); block.entries.push(move entry); block.index.insert(key, new_idx)
+}
+priv fn decl_block_clear_font_entry(mut block: DeclBlock, is_imp: bool, is_parse_mode: bool) {
+    if decl_block_lookup(block, "font") is .Some(fpos) {
+        if !(is_parse_mode && block.entries[fpos].important && !is_imp) {
+            let _ = block.entries.try_remove(fpos); decl_block_rebuild_index(mut block)
+        }
+    }
+}
+priv fn decl_block_set_all_shorthand(mut block: DeclBlock, val_trim: str, has_subst: bool, is_imp: bool, is_parse_mode: bool) -> bool {
+    let lw = ascii_lower_fast(val_trim); if !has_subst && !cs_is_wide_keyword(lw) { return false }
+    let stored_v = if has_subst { val_trim.clone() } else { lw }; let kept: Vec<DeclEntry> = Vec.with_capacity(block.entries.len() + 1)
+    for e in block.entries {
+        if e.name == "all" || cs_is_all_affected(e.name) { if is_parse_mode && e.important && !is_imp { kept.push(e.clone()) } }
+        else { kept.push(e.clone()) }
+    }
+    kept.push(DeclEntry { name: "all", value: stored_v, important: is_imp }); block.entries = move kept
+    decl_block_rebuild_index(mut block); true
+}
+priv fn decl_block_try_set_system_font(mut block: DeclBlock, key: str, val_trim: str, has_subst: bool, is_imp: bool,
+    is_parse_mode: bool) -> bool {
+    if key != "font" || has_subst { return false }; let lw = ascii_lower_fast(val_trim)
+    let is_sys = lw == "caption" || lw == "icon" || lw == "menu" || lw == "message-box" || lw == "small-caption" || lw == "status-bar"
+    if !is_sys { return false }; let kept: Vec<DeclEntry> = Vec.with_capacity(block.entries.len() + 1)
+    for e in block.entries {
+        if e.name == "font" || e.name.starts_with("font-") || e.name == "line-height" {
+            if is_parse_mode && e.important && !is_imp { kept.push(e.clone()) }
+        } else {
+            kept.push(e.clone())
+        }
+    }
+    kept.push(DeclEntry { name: "font", value: lw, important: is_imp }); block.entries = move kept
+    decl_block_rebuild_index(mut block); true
+}
+priv fn decl_block_set_shorthand(mut block: DeclBlock, key: str, val_trim: str, longhands: Vec<str>, has_subst: bool, is_imp: bool,
+    is_parse_mode: bool) -> bool {
+    if has_subst {
+        if key == "font" { decl_block_clear_font_entry(mut block, is_imp, is_parse_mode) }
+        for lh in longhands {
+            decl_block_set_entry_raw(mut block,
+                DeclEntry { name: lh.clone(), value: "", important: is_imp, pending_shorthand: key.clone(), pending_shorthand_value: val_trim.clone() },
+                is_parse_mode)
+        }
+        return true
+    }
+    let .Some(expanded) = expand_shorthand_values(key, val_trim) else { return false }
+    if key == "font" { decl_block_clear_font_entry(mut block, is_imp, is_parse_mode) }
+    for pair in expanded {
+        decl_block_set_entry_raw(mut block, DeclEntry { name: pair.0.clone(), value: pair.1.clone(), important: is_imp }, is_parse_mode)
+    }
+    true
+}
+priv fn decl_block_set_internal(mut block: DeclBlock, raw_name: str, raw_value: str, raw_priority: str, is_parse_mode: bool) -> bool {
+    let .Some(key) = cssom_normalize_prop_name(raw_name) else { return false }; let prio_lw = ascii_lower_fast(raw_priority.trim())
+    let is_imp = if prio_lw.is_empty() {
+        false
+    } else if prio_lw == "important" {
+        true
+    } else {
+        return false
+    }
+    let is_custom = key.starts_with("--"); let cleaned = strip_css_comments(raw_value)
+    if !is_custom && cleaned.trim().is_empty() { if !is_parse_mode { let _ = block.remove_property(key) }; return true }
+    if !css_has_balanced_delims(cleaned) { return false }; if !is_custom && cssom_has_top_level_breaker(cleaned) { return false }
+    let val_trim = if is_custom { cleaned.clone() } else { cleaned.trim() }; let has_subst = prop_has_subst_fn(val_trim)
+    if has_subst && parse_var_expression(val_trim) is .None { return false }
+    if is_custom { decl_block_set_entry_raw(mut block, DeclEntry { name: key, value: val_trim, important: is_imp }, is_parse_mode); return true }
+    if key == "all" { return decl_block_set_all_shorthand(mut block, val_trim, has_subst, is_imp, is_parse_mode) }
+    if decl_block_try_set_system_font(mut block, key, val_trim, has_subst, is_imp, is_parse_mode) { return true }
+    let longhands = shorthand_longhands(key)
+    if !longhands.is_empty() { return decl_block_set_shorthand(mut block, key, val_trim, longhands, has_subst, is_imp, is_parse_mode) }
+    if key.starts_with("font-") || key == "line-height" { decl_block_clear_font_entry(mut block, is_imp, is_parse_mode) }
+    decl_block_set_entry_raw(mut block, DeclEntry { name: key, value: val_trim, important: is_imp }, is_parse_mode); true
+}
+
+/// Set a CSS property on `block` (CSSOM `CSSStyleDeclaration.setProperty`).
+/// Returns `true` if the declaration was accepted (or removed when `value` is empty),
+/// or `false` if the property name, priority, or value was invalid.
+pub fn DeclBlock.set_property(mut block: DeclBlock, name: str, value: str, priority: str) -> bool {
+    decl_block_set_internal(mut block, name, value, priority, false)
+}
+
+/// Remove a CSS property (or shorthand, removing all of its longhands) from `block`,
+/// returning its previous serialized value (CSSOM `CSSStyleDeclaration.removeProperty`).
+pub fn DeclBlock.remove_property(mut block: DeclBlock, name: str) -> str {
+    let .Some(key) = cssom_normalize_prop_name(name) else { return "" }; let old_val = block.get_property_value(key)
+    if key == "all" {
+        let kept: Vec<DeclEntry> = []; for e in block.entries { if e.name != "all" && !cs_is_all_affected(e.name) { kept.push(e.clone()) } }
+        block.entries = move kept; decl_block_rebuild_index(mut block); return old_val
+    }
+    let longhands = shorthand_longhands(key)
+    if !longhands.is_empty() {
+        let remove_set: Set<str> = Set.new(); remove_set.insert(key.clone()); for lh in longhands { remove_set.insert(lh.clone()) }
+        let kept: Vec<DeclEntry> = Vec.with_capacity(block.entries.len()); let removed_any = false
+        for e in block.entries { if remove_set.contains(e.name) { removed_any = true } else { kept.push(e.clone()) } }
+        if removed_any { block.entries = move kept; decl_block_rebuild_index(mut block) }; return old_val
+    }
+    if decl_block_lookup(block, key) is .Some(pos) { let _ = block.entries.try_remove(pos); decl_block_rebuild_index(mut block) }; old_val
+}
+priv fn decl_block_effective_longhand(block: DeclBlock, key: str) -> Option<DeclEntry> {
+    if decl_block_lookup(block, key) is .Some(pos) { return .Some(block.entries[pos].clone()) }
+    if cs_is_all_affected(key) {
+        if decl_block_lookup(block, "all") is .Some(apos) {
+            let ae = block.entries[apos]
+            return .Some(DeclEntry {
+                name: key.clone(), value: ae.value.clone(), important: ae.important,
+                pending_shorthand: if prop_has_subst_fn(ae.value) { "all" } else { "" },
+                pending_shorthand_value: if prop_has_subst_fn(ae.value) { ae.value.clone() } else { "" },
+            })
+        }
+    }
+    .None
+}
+priv fn some_non_empty_prio(s: str, imp: bool) -> Option<(str, bool)> { if s.is_empty() { .None } else { .Some((s.clone(), imp)) } }
+priv fn reconstruct_all_shorthand(block: DeclBlock) -> Option<(str, bool)> {
+    let .Some(apos) = decl_block_lookup(block, "all") else { return .None }; let ae = block.entries[apos]
+    let all_lw = ascii_lower_fast(ae.value.trim())
+    for j in (apos + 1)..block.entries.len() {
+        let dj = block.entries[j]
+        if cs_is_all_affected(dj.name) {
+            if !dj.pending_shorthand.is_empty() || ascii_lower_fast(dj.value.trim()) != all_lw || dj.important != ae.important { return .None }
+        }
+    }
+    .Some((ae.value.clone(), ae.important))
+}
+priv fn reconstruct_pending_shorthand(key: str, items: Vec<DeclEntry>, imp: bool) -> Option<(str, bool)> {
+    let p_sh = items[0].pending_shorthand; let p_val = items[0].pending_shorthand_value; if p_sh != key { return .None }
+    for k in 1..items.len() { if items[k].pending_shorthand != p_sh || items[k].pending_shorthand_value != p_val { return .None } }
+    .Some((p_val.clone(), imp))
+}
+priv fn reconstruct_border_shorthand(items: Vec<DeclEntry>, imp: bool) -> Option<(str, bool)> {
+    let vals: Vec<str> = [
+        items[0].value.clone(), items[3].value.clone(), items[6].value.clone(), items[9].value.clone(),
+        items[1].value.clone(), items[4].value.clone(), items[7].value.clone(), items[10].value.clone(),
+        items[2].value.clone(), items[5].value.clone(), items[8].value.clone(), items[11].value.clone(),
+        items[12].value.clone(), items[13].value.clone(), items[14].value.clone(), items[15].value.clone(), items[16].value.clone(),
+    ]
+    some_non_empty_prio(cs_format_border_17_vals(vals, "none"), imp)
+}
+priv fn reconstruct_box_and_border_shorthand(key: str, items: Vec<DeclEntry>, imp: bool) -> Option<(str, bool)> {
+    if key == "margin" || key == "padding" || key == "inset" || key == "scroll-margin" || key == "scroll-padding"
+        || key == "border-width" || key == "border-style" || key == "border-color"
+    {
+        return some_non_empty_prio(cs_collapse_box_4(items[0].value, items[1].value, items[2].value, items[3].value), imp)
+    }
+    if key == "margin-inline" || key == "margin-block" || key == "padding-inline" || key == "padding-block"
+        || key == "inset-inline" || key == "inset-block" || key == "scroll-margin-inline" || key == "scroll-margin-block"
+        || key == "scroll-padding-inline" || key == "scroll-padding-block"
+        || key == "border-inline-width" || key == "border-inline-style" || key == "border-inline-color"
+        || key == "border-block-width" || key == "border-block-style" || key == "border-block-color"
+        || key == "gap" || key == "overflow" || key == "place-content" || key == "place-items" || key == "place-self"
+    {
+        return some_non_empty_prio(cs_collapse_box_2(items[0].value, items[1].value), imp)
+    }
+    if key == "border-top" || key == "border-right" || key == "border-bottom" || key == "border-left"
+        || key == "border-inline-start" || key == "border-inline-end" || key == "border-block-start" || key == "border-block-end"
+        || key == "outline"
+    {
+        return some_non_empty_prio(cs_format_border_triplet(items[0].value, items[1].value, items[2].value, "none"), imp)
+    }
+    if key == "border-inline" || key == "border-block" {
+        if items[0].value != items[3].value || items[1].value != items[4].value || items[2].value != items[5].value { return .None }
+        return some_non_empty_prio(cs_format_border_triplet(items[0].value, items[1].value, items[2].value, "none"), imp)
+    }
+    if key == "border" { return reconstruct_border_shorthand(items, imp) }
+    if key == "border-radius" {
+        return some_non_empty_prio(collapse_border_radius(items[0].value, items[1].value, items[2].value, items[3].value), imp)
+    }
+    .None
+}
+priv fn reconstruct_layout_shorthand(key: str, items: Vec<DeclEntry>, imp: bool) -> Option<(str, bool)> {
+    if key == "flex" {
+        let gl = ascii_lower_fast(items[0].value.trim()); let sl = ascii_lower_fast(items[1].value.trim())
+        let bl = ascii_lower_fast(items[2].value.trim())
+        if cs_is_wide_keyword(gl) || cs_is_wide_keyword(sl) || cs_is_wide_keyword(bl) {
+            return if gl == sl && sl == bl { .Some((gl, imp)) } else { .None }
+        }
+        return .Some(("${items[0].value} ${items[1].value} ${items[2].value}", imp))
+    }
+    if key == "flex-flow" { return some_non_empty_prio(collapse_flex_flow(items[0].value, items[1].value), imp) }
+    if key == "background" || key == "font" {
+        let vals: Vec<str> = Vec.with_capacity(items.len()); for it in items { vals.push(it.value.clone()) }
+        let s = if key == "background" { collapse_background(vals) } else { collapse_font(vals) }; return some_non_empty_prio(s, imp)
+    }
+    if key == "list-style" { return some_non_empty_prio(cs_format_list_style_triplet(items[0].value, items[1].value, items[2].value), imp) }
+    if key == "grid-area" {
+        return some_non_empty_prio(css_serialize_grid_area_4(CssGridArea {
+            r1: items[0].value.clone()
+            c1: items[1].value.clone()
+            r2: items[2].value.clone()
+            c2: items[3].value.clone()
+        }), imp)
+    }
+    if key == "grid-row" || key == "grid-column" { return some_non_empty_prio(collapse_grid_axis(items[0].value, items[1].value), imp) }
+    if key == "position-try" {
+        let olw = ascii_lower_fast(items[0].value.trim()); let flw = ascii_lower_fast(items[1].value.trim())
+        if cs_is_wide_keyword(olw) || cs_is_wide_keyword(flw) { return if olw == flw { .Some((olw, imp)) } else { .None } }
+        return .Some((if olw == "normal" { items[1].value.clone() } else { "${items[0].value} ${items[1].value}" }, imp))
+    }
+    .None
+}
+priv fn decl_block_reconstruct_shorthand(block: DeclBlock, key: str) -> Option<(str, bool)> {
+    if key == "all" { return reconstruct_all_shorthand(block) }
+    if key == "font" {
+        if decl_block_lookup(block, "font") is .Some(fpos) { let fe = block.entries[fpos]; return .Some((fe.value.clone(), fe.important)) }
+    }
+    let lhs = shorthand_longhands(key); if lhs.is_empty() { return .None }; let items: Vec<DeclEntry> = Vec.with_capacity(lhs.len())
+    for lh in lhs { let .Some(ent) = decl_block_effective_longhand(block, lh) else { return .None }; items.push(move ent) }
+    // All longhands must share the exact same priority!
+    let imp = items[0].important; for k in 1..items.len() { if items[k].important != imp { return .None } }
+    let any_pending = for it in items {
+        if !it.pending_shorthand.is_empty() { break true }
+    } else {
+        false
+    }
+    if any_pending { return reconstruct_pending_shorthand(key, items, imp) }
+    // CSS Variables Level 1: if any concrete longhand contains `var(...)` / `env(...)` /
+    // `attr(...)` / `if(...)`, do not collapse into a shorthand.
+    for it in items { if prop_has_subst_fn(it.value) { return .None } }
+    if reconstruct_box_and_border_shorthand(key, items, imp) is .Some(res) { return .Some(res) }; reconstruct_layout_shorthand(key, items, imp)
+}
+
+/// Return the serialized value of `name` (longhand, shorthand, or custom property) in `block`,
+/// or `""` if not set or if `name` is a pending-substitution longhand.
+pub fn DeclBlock.get_property_value(block: DeclBlock, name: str) -> str {
+    let .Some(key) = cssom_normalize_prop_name(name) else { return "" }
+    if is_shorthand_property(key) { if decl_block_reconstruct_shorthand(block, key) is .Some((v, _)) { return v }; return "" }
+    if decl_block_effective_longhand(block, key) is .Some(ent) { if !ent.pending_shorthand.is_empty() { return "" }; return ent.value }; ""
+}
+
+/// Return `"important"` if `name` is set with `!important` (for shorthands: all longhands
+/// are present and `!important`), otherwise `""`.
+pub fn DeclBlock.get_property_priority(block: DeclBlock, name: str) -> str {
+    let .Some(key) = cssom_normalize_prop_name(name) else { return "" }
+    if key == "all" {
+        if decl_block_lookup(block, "all") is .Some(pos) { return if block.entries[pos].important { "important" } else { "" } }; return ""
+    }
+    let lhs = shorthand_longhands(key)
+    if !lhs.is_empty() {
+        if key == "font" && decl_block_lookup(block, "font") is .Some(fpos) { return if block.entries[fpos].important { "important" } else { "" } }
+        for lh in lhs { let .Some(ent) = decl_block_effective_longhand(block, lh) else { return "" }; if !ent.important { return "" } }
+        return "important"
+    }
+    if decl_block_effective_longhand(block, key) is .Some(ent) { return if ent.important { "important" } else { "" } }; ""
+}
+// ============================================================================
+// Canonical CSSOM `cssText` serialization
+// ============================================================================
+priv fn can_collapse_shorthand_in_order(block: DeclBlock, lhs: Vec<str>, claimed: Set<str>) -> Option<u64> {
+    if lhs.is_empty() { return .None }; let lh_set: Set<str> = Set.new(); let min_pos: u64 = block.entries.len(); let max_pos: u64 = 0
+    for lh in lhs {
+        if claimed.contains(lh) { return .None }; let .Some(pos) = decl_block_lookup(block, lh) else { return .None }
+        lh_set.insert(lh.clone()); if pos < min_pos { min_pos = pos }; if pos > max_pos { max_pos = pos }
+    }
+    // Check logical-vs-physical interleaving: a sibling in the same logical group between
+    // `min_pos` and `max_pos` prevents collapsing across it!
+    if cs_logical_group_of(lhs[0]) is .Some(grp) {
+        for j in (min_pos + 1)..max_pos {
+            let name_j = block.entries[j].name
+            if !lh_set.contains(name_j) { if cs_logical_group_of(name_j) is .Some(g2) && g2 == grp { return .None } }
+        }
+    }
+    .Some(min_pos)
+}
+priv fn cssom_collapse_candidates() -> Vec<str> {
+    // Ordered from broadest shorthand to narrower shorthands so `border` takes precedence
+    // over `border-top` / `border-width`, `grid-area` over `grid-row`, etc.
+    [
+        "border", "border-top", "border-right", "border-bottom", "border-left", "border-inline", "border-block",
+        "border-inline-start", "border-inline-end", "border-block-start", "border-block-end",
+        "border-width", "border-style", "border-color", "border-inline-width", "border-inline-style", "border-inline-color",
+        "border-block-width", "border-block-style", "border-block-color", "border-radius", "margin", "margin-inline", "margin-block",
+        "padding", "padding-inline", "padding-block", "inset", "inset-inline", "inset-block",
+        "scroll-margin", "scroll-margin-inline", "scroll-margin-block",
+        "scroll-padding", "scroll-padding-inline", "scroll-padding-block", "gap", "overflow", "outline", "flex", "flex-flow",
+        "background", "font", "list-style", "place-content", "place-items", "place-self", "grid-area", "grid-row", "grid-column",
+    ]
+}
+priv fn format_decl_pair(name: str, value: str, important: bool) -> str {
+    let imp_suf = if important { " !important" } else { "" }
+    if name.starts_with("--") {
+        // Custom properties preserve their whitespace around value except minimal colon separation
+        if value.starts_with(" ") { return "$name:$value$imp_suf;" }; return "$name: $value$imp_suf;"
+    }
+    "$name: $value$imp_suf;"
+}
+
+/// Serialize `block` into canonical CSSOM `cssText` form, collapsing complete shorthands
+/// (including pending-substitution `var(...)` shorthands) while respecting logical-vs-physical
+/// declaration ordering and `!important` priority boundaries.
+pub fn DeclBlock.css_text(block: DeclBlock) -> str {
+    if block.entries.is_empty() { return "" }; let claimed: Set<str> = Set.new(); let emit_at: Map<u64, (str, str, bool)> = Map.new()
+    // Collapse shorthands in priority order (broadest first).
+    let cands = cssom_collapse_candidates()
+    for sh in cands {
+        let lhs = shorthand_longhands(sh)
+        if can_collapse_shorthand_in_order(block, lhs, claimed) is .Some(first_pos) {
+            if decl_block_reconstruct_shorthand(block, sh) is .Some((sh_val, sh_imp)) {
+                if !sh_val.is_empty() && !emit_at.contains(first_pos) {
+                    emit_at.insert(first_pos, (sh.clone(), sh_val, sh_imp)); for lh in lhs { claimed.insert(lh.clone()) }
+                }
+            }
+        }
+    }
+    let parts: Vec<str> = Vec.with_capacity(block.entries.len())
+    for i in 0..block.entries.len() {
+        if emit_at.lookup(i) is .Some((sh_name, sh_val, sh_imp)) { parts.push(format_decl_pair(sh_name, sh_val, sh_imp)); continue }
+        let ent = block.entries[i]; if claimed.contains(ent.name) { continue }
+        // Orphaned pending-substitution longhand cannot serialize per CSSOM
+        if !ent.pending_shorthand.is_empty() { continue }; parts.push(format_decl_pair(ent.name, ent.value, ent.important))
+    }
+    std.text.join(parts, " ")
+}
+
+/// Parse an inline CSS declaration block string (`style="..."` / `style.cssText = "..."`)
+/// into a canonical `DeclBlock` with shorthand expansion and `var(...)` pending tracking.
+pub fn parse_inline_style(text: str) -> DeclBlock {
+    let block = DeclBlock.new(); if text.trim().is_empty() { return block }; let decls = parse_declarations(text)
+    for d in decls {
+        let prio = if d.important { "important" } else { "" }; let _ = decl_block_set_internal(mut block, d.property, d.value, prio, true)
+    }
+    block
+}
+
+/// Replace all declarations in `block` by parsing `text` (CSSOM `style.cssText = text`).
+pub fn DeclBlock.set_css_text(mut block: DeclBlock, text: str) {
+    let parsed = parse_inline_style(text); block.entries = move parsed.entries; block.index = move parsed.index
+}
+
+/// Build a `DeclBlock` from a parsed `pkg/css` `Rule`.
+pub fn DeclBlock.from_rule(rule: Rule) -> DeclBlock {
+    let block = DeclBlock.new()
+    for d in rule.declarations {
+        let prio = if d.important { "important" } else { "" }; let _ = decl_block_set_internal(mut block, d.property, d.value, prio, true)
+    }
+    block
+}
+
+/// Convert `block` into a `Vec<Declaration>` suitable for `Rule.declarations` and
+/// `RuleIndex.replace_rule_in_place` — preserving intact pending-substitution shorthands
+/// so the cascade engine can substitute `var(...)` across the shorthand cleanly.
+pub fn DeclBlock.to_declarations(block: DeclBlock) -> Vec<Declaration> {
+    let out: Vec<Declaration> = Vec.with_capacity(block.entries.len()); let emitted_pending: Set<str> = Set.new()
+    for i in 0..block.entries.len() {
+        let ent = block.entries[i]
+        if !ent.pending_shorthand.is_empty() {
+            let sh = ent.pending_shorthand; if emitted_pending.contains(sh) { continue }; emitted_pending.insert(sh.clone())
+            if decl_block_reconstruct_shorthand(block, sh) is .Some((sh_val, sh_imp)) {
+                out.push(Declaration { property: sh.clone(), value: sh_val, important: sh_imp })
+            }
+            continue
+        }
+        out.push(Declaration { property: ent.name.clone(), value: ent.value.clone(), important: ent.important })
+    }
+    out
+}
+
+/// Return a clone of `rule` whose `declarations` are replaced with `block.to_declarations()`,
+/// preserving selectors, `@layer`, and `@container` metadata for direct `RuleIndex.replace_rule_in_place`.
+pub fn Rule.with_decl_block(rule: Rule, block: DeclBlock) -> Rule { let next = rule.clone(); next.declarations = block.to_declarations(); next }
+// ============================================================================
+// Canonical CSSOM identifier, string, and selector serialization
+// ============================================================================
+
+/// Serialize a CSS identifier per CSSOM §2.1 (`CSS.escape` / serialize an identifier).
+pub fn serialize_css_ident(ident: str) -> str { cs_escape_ident(ident) }
+
+/// Serialize a CSS string token per CSSOM §2.1 (`"..."` with `\"`, `\\`, and control escapes).
+pub fn serialize_css_string(s: str) -> str {
+    let out = "\""
+    for cp: u32 in s.chars() {
+        if cp == 0u32 { std.text.push_scalar(mut out, 0xfffdu32) }
+        else if (cp >= 0x01u32 && cp <= 0x1fu32) || cp == 0x7fu32 { out.push("\\${cs_u32_to_hex_lower(cp)} ") }
+        else if cp == 0x22u32 || cp == 0x5cu32 { out.push("\\"); std.text.push_scalar(mut out, cp) } else { std.text.push_scalar(mut out, cp) }
+    }
+    out.push("\""); out
+}
+
+/// Canonically serialize a CSS selector list with optional stylesheet `@namespace` context.
+pub fn serialize_selector_list_with_ns(raw: str, default_ns: Option<str>, prefixes: Map<str, str>) -> str {
+    cs_normalize_selector_text_ns(strip_css_comments(raw), default_ns, prefixes, true)
+}
+
+/// Canonically serialize a CSS selector list (no namespace context).
+pub fn serialize_selector_list(raw: str) -> str { let empty_ns: Map<str, str> = Map.new(); serialize_selector_list_with_ns(raw, .None, empty_ns) }
+// ============================================================================
+// Direct `pkg/css` AST `ComplexSelector` / `Rule` serialization
+// ============================================================================
+priv fn format_nth_formula(f: NthFormula) -> str {
+    if f.a == 0 { return "${f.b}" }; let a_part = if f.a == 1 { "n" } else if f.a == -1 { "-n" } else { "${f.a}n" }
+    if f.b == 0 { return a_part }; if f.b > 0 { return "$a_part+${f.b}" }; "$a_part${f.b}"
+}
+priv fn serialize_ast_attr(a: AttrSelector) -> str {
+    let ns_p = if a.any_ns { "*|" } else { "" }; let nm = serialize_css_ident(a.name)
+    let op_str = match a.op {
+        .Exists => return "[$ns_p$nm]", .Exact => "=", .Word => "~=", .Prefix => "^=", .Suffix => "$=", .Substring => "*=",
+        .DashPrefix => "|="
+    }
+    let flag = if a.case_insensitive { " i" } else { "" }; "[$ns_p$nm$op_str${serialize_css_string(a.value)}$flag]"
+}
+priv fn serialize_ast_pseudo(p: PseudoClass) -> str {
+    match p {
+        .Root => ":root", .Scope => ":scope", .FirstChild => ":first-child", .LastChild => ":last-child", .OnlyChild => ":only-child",
+        .FirstOfType => ":first-of-type", .LastOfType => ":last-of-type", .OnlyOfType => ":only-of-type", .Empty => ":empty"
+        .NthChild(nc) => {
+            let f = format_nth_formula(nc.formula)
+            match nc.of_list { .Some(list) => ":nth-child($f of ${serialize_ast_selector_list(list)})", .None => ":nth-child($f)" }
+        }
+        .NthLastChild(nc) => {
+            let f = format_nth_formula(nc.formula)
+            match nc.of_list {
+                .Some(list) => ":nth-last-child($f of ${serialize_ast_selector_list(list)})", .None => ":nth-last-child($f)"
+            }
+        }
+        .NthOfType(f) => ":nth-of-type(${format_nth_formula(f)})", .NthLastOfType(f) => ":nth-last-of-type(${format_nth_formula(f)})",
+        .Checked => ":checked", .Disabled => ":disabled", .Enabled => ":enabled", .Link => ":link", .AnyLink => ":any-link",
+        .Visited => ":visited", .Open => ":open", .Required => ":required", .Optional => ":optional", .Valid => ":valid",
+        .Invalid => ":invalid"
+        .Heading(levels_opt) => match levels_opt {
+            .Some(lvls) => { let s: Vec<str> = []; for l in lvls { s.push("$l") }; ":heading(${std.text.join(s, ", ")})" }
+            .None => ":heading"
+        }
+        .Dir(rtl) => if rtl { ":dir(rtl)" } else { ":dir(ltr)" }, .Lang(tags) => ":lang(${std.text.join(tags, ", ")})",
+        .Not(list) => ":not(${serialize_ast_selector_list(list)})", .Is(list) => ":is(${serialize_ast_selector_list(list)})",
+        .Where(list) => ":where(${serialize_ast_selector_list(list)})"
+        .Has(rels) => {
+            let out: Vec<str> = []
+            for rel in rels {
+                let pfx = match rel.leading { .Descendant => "", .Child => "> ", .AdjacentSibling => "+ ", .GeneralSibling => "~ " }
+                out.push("$pfx${serialize_ast_complex(rel.selector)}")
+            }
+            ":has(${std.text.join(out, ", ")})"
+        }
+        .Host => ":host", .HostFn(cs) => ":host(${serialize_ast_complex(cs)})",
+        .HostContext(cs) => ":host-context(${serialize_ast_complex(cs)})", .Defined => ":defined", .Focus => ":focus",
+        .FocusWithin => ":focus-within", .State(st) => ":state(${serialize_css_ident(st)})", .PopoverOpen => ":popover-open",
+        .TargetCurrent => ":target-current", .TopLevelNesting => "&", .Never => ":not(*)"
+    }
+}
+priv fn serialize_ast_simple(s: SimpleSelector) -> str {
+    let out = ""; let has_other = !s.ids.is_empty() || !s.classes.is_empty() || !s.attrs.is_empty() || !s.pseudos.is_empty()
+    if s.tag is .Some(tag) { out.push(serialize_css_ident(tag)) } else if s.has_universal && !has_other { out.push("*") }
+    for id in s.ids { out.push("#${serialize_css_ident(id)}") }; for cls in s.classes { out.push(".${serialize_css_ident(cls)}") }
+    for attr in s.attrs { out.push(serialize_ast_attr(attr)) }; for p in s.pseudos { out.push(serialize_ast_pseudo(p)) }
+    if out.is_empty() { "*" } else { out }
+}
+priv fn serialize_ast_complex(cs: ComplexSelector) -> str {
+    let out = ""
+    match cs.fast_single {
+        .SingleClass(cls) => out.push(".${serialize_css_ident(cls)}"), .SingleId(id) => out.push("#${serialize_css_ident(id)}"),
+        .SingleTag(tag) => out.push(serialize_css_ident(tag))
+        .Complex => {
+            for i in 0..cs.parts.len() {
+                let part = cs.parts[i]
+                if i > 0 {
+                    if part.comb is .Some(c) {
+                        let sep = match c { .Descendant => " ", .Child => " > ", .AdjacentSibling => " + ", .GeneralSibling => " ~ " }
+                        out.push(sep)
+                    } else {
+                        out.push(" ")
+                    }
+                }
+                out.push(serialize_ast_simple(part.simple))
+            }
+        }
+    }
+    match cs.pseudo_element {
+        .None => {}, .Before => out.push("::before"), .After => out.push("::after"), .FirstLine => out.push("::first-line")
+    }
+    out
+}
+priv fn serialize_ast_selector_list(list: Vec<ComplexSelector>) -> str {
+    let out: Vec<str> = Vec.with_capacity(list.len()); for cs in list { out.push(serialize_ast_complex(cs)) }; std.text.join(out, ", ")
+}
+
+/// Serialize a parsed `pkg/css` `Rule`'s selector list into canonical CSSOM `selectorText`.
+pub fn serialize_rule_selectors(rule: Rule) -> str { serialize_ast_selector_list(rule.selectors) }
+
+/// Serialize a parsed `pkg/css` `Rule` into canonical CSSOM `CSSStyleRule.cssText`.
+pub fn serialize_style_rule(rule: Rule) -> str {
+    let sel = serialize_rule_selectors(rule); let block = DeclBlock.from_rule(rule); let body = block.css_text()
+    if body.is_empty() { "$sel { }" } else { "$sel { $body }" }
+}
+// ============================================================================
+// CSSOM Rule AST & `serialize_rule_css_text` (all 10 rule kinds)
+// ============================================================================
+
+/// A single keyframe stop inside a `@keyframes` rule (`from`, `50%`, `to`, etc.).
+pub struct CssomKeyframe { pub key_text: str, pub style: DeclBlock }
+
+/// Canonical CSSOM rule representation covering style rules and all standard at-rules:
+/// style rules, `@media`, `@supports`, `@layer` (block & statement), `@container`,
+/// `@scope`, `@keyframes`, `@property`, `@import`, and `@namespace`.
+pub enum CssomRule {
+    Style { selector: str, style: DeclBlock, nested: Vec<CssomRule> = [] }
+    Media { condition: str, rules: Vec<CssomRule> = [] }
+    Supports { condition: str, rules: Vec<CssomRule> = [] }
+    LayerBlock { name: str, rules: Vec<CssomRule> = [] }
+    LayerStatement { names: Vec<str> }
+    Container { name: str, condition: str, rules: Vec<CssomRule> = [] }
+    Scope { start: Option<str> = .None, end: Option<str> = .None, rules: Vec<CssomRule> = [] }
+    Keyframes { name: str, frames: Vec<CssomKeyframe> = [] }
+    Property(PropertyDefinition)
+    Import { url: str, layer: Option<str> = .None, supports: Option<str> = .None, media: str = "" }
+    Namespace { prefix: str = "", uri: str }
+}
+priv fn serialize_child_rules(rules: Vec<CssomRule>) -> str {
+    if rules.is_empty() { return "" }; let parts: Vec<str> = Vec.with_capacity(rules.len())
+    for r in rules { parts.push(serialize_rule_css_text(r)) }; std.text.join(parts, " ")
+}
+priv fn serialize_grouping_at_rule(prelude: str, rules: Vec<CssomRule>) -> str {
+    let inner = serialize_child_rules(rules); if inner.is_empty() { "$prelude { }" } else { "$prelude { $inner }" }
+}
+priv fn serialize_style_rule_text(selector: str, style: DeclBlock, nested: Vec<CssomRule>) -> str {
+    let sel = serialize_selector_list(selector); let decl_txt = style.css_text(); let nested_txt = serialize_child_rules(nested)
+    if decl_txt.is_empty() && nested_txt.is_empty() { "$sel { }" } else if nested_txt.is_empty() { "$sel { $decl_txt }" }
+    else if decl_txt.is_empty() { "$sel { $nested_txt }" } else { "$sel { $decl_txt $nested_txt }" }
+}
+priv fn serialize_container_rule_text(name: str, condition: str, rules: Vec<CssomRule>) -> str {
+    let nm = name.trim(); let cond = cs_normalize_spaces(strip_css_comments(condition))
+    let prelude = if !nm.is_empty() && !cond.is_empty() {
+        "@container $nm $cond"
+    } else if !cond.is_empty() {
+        "@container $cond"
+    } else if !nm.is_empty() {
+        "@container $nm"
+    } else {
+        "@container"
+    }
+    serialize_grouping_at_rule(prelude, rules)
+}
+priv fn serialize_scope_rule_text(start: Option<str>, end: Option<str>, rules: Vec<CssomRule>) -> str {
+    let prelude = "@scope"; if start is .Some(st) { let ns = serialize_selector_list(st); if !ns.is_empty() { prelude.push(" ($ns)") } }
+    if end is .Some(en) { let ne = serialize_selector_list(en); if !ne.is_empty() { prelude.push(" to ($ne)") } }
+    serialize_grouping_at_rule(prelude, rules)
+}
+priv fn serialize_keyframes_rule_text(name: str, frames: Vec<CssomKeyframe>) -> str {
+    let nm = serialize_css_ident(name.trim()); if frames.is_empty() { return "@keyframes $nm { }" }
+    let fparts: Vec<str> = Vec.with_capacity(frames.len())
+    for fr in frames {
+        let kt = cs_normalize_spaces(strip_css_comments(fr.key_text)); let body = fr.style.css_text()
+        if body.is_empty() { fparts.push("$kt { }") } else { fparts.push("$kt { $body }") }
+    }
+    "@keyframes $nm { ${std.text.join(fparts, " ")} }"
+}
+priv fn serialize_import_rule_text(url: str, layer: Option<str>, supports: Option<str>, media: str) -> str {
+    let out = "@import url(${serialize_css_string(url)})"
+    if layer is .Some(ly) { let lt = ly.trim(); if lt.is_empty() { out.push(" layer") } else { out.push(" layer($lt)") } }
+    if supports is .Some(sup) { let st = cs_normalize_spaces(strip_css_comments(sup)); if !st.is_empty() { out.push(" supports($st)") } }
+    let mt = cs_normalize_spaces(strip_css_comments(media)); if !mt.is_empty() { out.push(" $mt") }; out.push(";"); out
+}
+
+/// Serialize any `CssomRule` (style rule, `@media`, `@supports`, `@layer`, `@container`,
+/// `@scope`, `@keyframes`, `@property`, `@import`, `@namespace`) into canonical CSSOM `cssText`.
+pub fn serialize_rule_css_text(rule: CssomRule) -> str {
+    match rule {
+        .Style { selector, style, nested } => serialize_style_rule_text(selector, style, nested)
+        .Media { condition, rules } => {
+            let cond = cs_normalize_spaces(strip_css_comments(condition))
+            serialize_grouping_at_rule(if cond.is_empty() { "@media" } else { "@media $cond" }, rules)
+        }
+        .Supports { condition, rules } => {
+            let cond = cs_normalize_spaces(strip_css_comments(condition))
+            serialize_grouping_at_rule(if cond.is_empty() { "@supports" } else { "@supports $cond" }, rules)
+        }
+        .LayerBlock { name, rules } => {
+            let nm = name.trim(); serialize_grouping_at_rule(if nm.is_empty() { "@layer" } else { "@layer $nm" }, rules)
+        }
+        .LayerStatement { names } => {
+            let clean: Vec<str> = Vec.with_capacity(names.len())
+            for nm in names { let nt = nm.trim(); if !nt.is_empty() { clean.push(nt) } }; "@layer ${std.text.join(clean, ", ")};"
+        }
+        .Container { name, condition, rules } => serialize_container_rule_text(name, condition, rules)
+        .Scope { start, end, rules } => serialize_scope_rule_text(start, end, rules)
+        .Keyframes { name, frames } => serialize_keyframes_rule_text(name, frames)
+        .Property(def) => {
+            let syn_str = serialize_css_string(def.syntax); let inh_str = if def.inherits { "true" } else { "false" }
+            match def.initial_value {
+                .Some(iv) => "@property ${def.name} { syntax: $syn_str; inherits: $inh_str; initial-value: $iv; }"
+                .None => "@property ${def.name} { syntax: $syn_str; inherits: $inh_str; }"
+            }
+        }
+        .Import { url, layer, supports, media } => serialize_import_rule_text(url, layer, supports, media)
+        .Namespace { prefix, uri } => {
+            let pt = prefix.trim()
+            if pt.is_empty() { "@namespace url(${serialize_css_string(uri)});" }
+            else { "@namespace ${serialize_css_ident(pt)} url(${serialize_css_string(uri)});" }
+        }
+    }
+}

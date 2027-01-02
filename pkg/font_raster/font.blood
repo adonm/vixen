@@ -1,0 +1,429 @@
+namespace font_raster
+
+/// Typed OpenType/TrueType parsing errors.
+@derive(Eq, Show)
+pub enum Error {
+    Truncated(str)
+    InvalidMagic(u32)
+    MissingTable(str)
+    UnsupportedFormat(str)
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Truncated(ctx) => "font truncated: $ctx"
+        .InvalidMagic(m) => "invalid sfnt magic: $m"
+        .MissingTable(t) => "missing required font table: $t"
+        .UnsupportedFormat(msg) => "unsupported font format: $msg"
+    }
+}
+
+/// Validated printable-ASCII 4-byte SFNT/OpenType table tag.
+@sealed
+@derive(Copy, Eq, Show)
+pub struct TableTag { priv value: u32 }
+
+pub fn TableTag.parse(raw: u32) -> TableTag fails { Error } {
+    let b0 = (raw >> 24u32) & 0xFFu32
+    let b1 = (raw >> 16u32) & 0xFFu32
+    let b2 = (raw >> 8u32) & 0xFFu32
+    let b3 = raw & 0xFFu32
+    if !(b0 >= 0x20u32 && b0 <= 0x7Eu32 && b1 >= 0x20u32 && b1 <= 0x7Eu32
+        && b2 >= 0x20u32 && b2 <= 0x7Eu32 && b3 >= 0x20u32 && b3 <= 0x7Eu32) {
+        fail .UnsupportedFormat("invalid sfnt table tag")
+    }
+    TableTag { value: raw }
+}
+
+pub fn TableTag.parse_bytes(bytes: [u8], off: u64) -> TableTag fails { Error } {
+    if !(off <= bytes.len() && 4u64 <= bytes.len() - off) { fail .Truncated("sfnt table tag") }
+    TableTag.parse((bytes[off].to_u32() << 24u32) | (bytes[off + 1].to_u32() << 16u32) | (bytes[off + 2].to_u32() << 8u32) | bytes[off + 3].to_u32())?
+}
+
+pub fn TableTag.value(t: TableTag) -> u32 { t.value }
+
+/// Validated font face slot index (`0..=255`).
+@sealed
+@derive(Copy, Eq, Show)
+pub struct FaceSlot { priv value: u8 }
+
+pub fn FaceSlot.parse(raw: u32) -> FaceSlot fails { Error } {
+    if raw > 255u32 { fail .UnsupportedFormat("face slot exceeds 255") }
+    FaceSlot { value: raw.to_u8() }
+}
+
+pub fn FaceSlot.value(slot: FaceSlot) -> u8 { slot.value }
+pub fn FaceSlot.is_builtin(slot: FaceSlot) -> bool { slot.value < 8u8 }
+
+/// Scaled vertical metrics in logical points.
+@derive(Copy, Eq, Show)
+pub struct Metrics {
+    pub ascent: f32 = 12.8
+    pub descent: f32 = 3.2
+    pub leading: f32 = 2.4
+    pub cap_height: f32 = 11.5
+    pub line_height: f32 = 18.4
+}
+
+/// One shaped glyph emitted by the pure-Blood OpenType shaper.
+@derive(Copy, Eq, Show)
+pub struct ShapedGlyph {
+    pub gid: u16 = 0u16
+    pub x_advance: f32 = 0.0
+    pub x_offset: f32 = 0.0
+    pub y_offset: f32 = 0.0
+    pub byte_offset: u32 = 0u32
+    pub codepoint: u32 = 0u32
+    pub face_slot: u8 = 0u8
+}
+
+/// Anti-aliased R8 rasterized glyph bitmap.
+@derive(Eq, Show)
+pub struct RasterGlyph {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub bearing_x: i32 = 0
+    pub bearing_y: i32 = 0
+    pub alpha: Vec<u8> = []
+    pub rgba: Vec<u8> = []
+}
+
+/// Parsed pure-Blood TrueType/OpenType font face.
+pub struct Font {
+    pub units_per_em: u16 = 1000u16
+    pub ascent: i16 = 800
+    pub descent: i16 = -200
+    pub line_gap: i16 = 0
+    pub cap_height: i16 = 700
+    pub num_glyphs: u16 = 0u16
+    priv ascii_gids: [u16; 128] = [0u16; 128]
+    priv ascii_advances: [u16; 128] = [0u16; 128]
+    priv ascii_kern: Vec<i16> = []
+    priv ascii_complex_lo: u64 = 0u64, priv ascii_complex_hi: u64 = 0u64
+    priv ascii_liga_lo: u64 = 0u64, priv ascii_liga_hi: u64 = 0u64
+    priv face_store: text.font.Store = text.font.Store.new()
+    priv face_id: Option<text.font.FaceId> = .None
+    priv sfnt_bytes: Vec<u8> = []
+    priv face_index: u32 = 0u32
+    priv has_fibrin: bool = false
+    priv gpos_lookups: Vec<GposLookup> = []
+    priv ligatures: Vec<LigatureRule> = []
+    priv ligature_index: Map<u16, Vec<u32>> = Map.new()
+    priv cff: CffData = CffData {}
+    priv color: ColorData = ColorData {}
+}
+
+pub fn is_woff1(bytes: [u8]) -> bool { woff.is_woff1(bytes) }
+pub fn is_woff2(bytes: [u8]) -> bool { woff.is_woff2(bytes) }
+
+@derive(Copy, Eq)
+priv enum WoffFormat { Woff1, Woff2 }
+
+priv fn map_woff_decode(bytes: [u8], format: WoffFormat) -> Vec<u8> fails { Error } {
+    try {
+        if format is .Woff2 { woff.decode_woff2(bytes)? } else { woff.decode_woff1(bytes)? }
+    } catch {
+        woff.Error.Truncated(ctx) => fail .Truncated(ctx)
+        woff.Error.UnsupportedFormat(msg) => {
+            let expected = if format is .Woff2 { "invalid woff2 signature" } else { "invalid woff1 signature" }
+            let matched = if format is .Woff2 { woff.is_woff2(bytes) } else { woff.is_woff1(bytes) }
+            if bytes.len() >= 4 && !matched && msg == expected {
+                fail .InvalidMagic(std.bytes.load_u32_be(bytes, 0))
+            }
+            fail .UnsupportedFormat(msg)
+        }
+    }
+}
+
+pub fn decode_woff1(bytes: [u8]) -> Vec<u8> fails { Error } { map_woff_decode(bytes, .Woff1)? }
+pub fn decode_woff2(bytes: [u8]) -> Vec<u8> fails { Error } { map_woff_decode(bytes, .Woff2)? }
+
+priv fn copy_bytes_into(src: [u8], mut out: Vec<u8>) {
+    let n = src.len()
+    out.clear()
+    if n > 0 {
+        out.resize_u8(n, 0u8)
+        let _ = std.slice.copy_bytes(mut out.slice_mut(0, n), src)
+    }
+}
+
+pub fn decode_woff1_into(bytes: [u8], mut out: Vec<u8>) fails { Error } { copy_bytes_into(decode_woff1(bytes)?, mut out) }
+pub fn decode_woff2_into(bytes: [u8], mut out: Vec<u8>) fails { Error } { copy_bytes_into(decode_woff2(bytes)?, mut out) }
+
+pub fn decode_woff_into(bytes: [u8], mut out: Vec<u8>) fails { Error } {
+    if is_woff2(bytes) { decode_woff2_into(bytes, mut out)?; return }
+    if is_woff1(bytes) { decode_woff1_into(bytes, mut out)?; return }
+    copy_bytes_into(bytes, mut out)
+}
+
+priv fn copy_slice_to_vec(bytes: [u8]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(bytes.len())
+    buf.push_bytes(bytes)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn Font.parse(bytes: [u8], face_index: u32) -> Font fails { Error } {
+    let sfnt = if is_woff2(bytes) { decode_woff2(bytes)? } else if is_woff1(bytes) { decode_woff1(bytes)? } else { copy_slice_to_vec(bytes) }
+    parse_sfnt(move sfnt, face_index)?
+}
+
+pub fn Font.parse_owned(move bytes: Vec<u8>, face_index: u32) -> Font fails { Error } {
+    let sfnt = if is_woff2(bytes) { decode_woff2(bytes)? } else if is_woff1(bytes) { decode_woff1(bytes)? } else { move bytes }
+    parse_sfnt(move sfnt, face_index)?
+}
+
+pub fn Font.glyph_id(f: Font, cp: u32) -> u16 { font_glyph_id(f, cp) }
+pub fn Font.advance_width(f: Font, gid: u16) -> u16 { font_advance_width(f, gid) }
+pub fn Font.ascii_advance_table_px(f: Font, size_px: f32) -> [f32; 128] { font_ascii_advance_table_px(f, size_px) }
+pub fn Font.measure_text_px(f: Font, text: str, size_px: f32) -> f32 { font_measure_text_px(f, text, size_px) }
+pub fn Font.left_side_bearing(f: Font, gid: u16) -> i16 { font_left_side_bearing(f, gid) }
+pub fn Font.kerning(f: Font, left_gid: u16, right_gid: u16) -> i16 { font_kerning(f, left_gid, right_gid) }
+
+/// Collection of font face slots (`0=Regular`, `1=Medium`, `2=Semibold`, `3=Bold`, `4=Mono`, `5=Light`, `6=TabularMono`, `7=MonoBold`, `8+` custom `@font-face`).
+pub struct FaceSet {
+    pub loaded_count: u32 = 0u32
+    priv generation: u64 = 0u64
+    priv faces: Vec<Option<Font>> = []
+    priv slot_aliases: Vec<Option<u8>> = []
+    priv family_slots: Map<str, u8> = Map.new()
+    priv next_custom_slot: u16 = 8u16
+}
+
+pub fn FaceSet.new() -> FaceSet { font_set_init() }
+pub fn FaceSet.set_face(mut fs: FaceSet, slot: u8, font: Font) { font_set_put_face(mut fs, slot, font.clone()) }
+pub fn FaceSet.set_face_owned(mut fs: FaceSet, slot: u8, move font: Font) { font_set_put_face(mut fs, slot, move font) }
+pub fn FaceSet.alias_slot(mut fs: FaceSet, slot: u8, target: u8) { font_set_alias_slot(mut fs, slot, target) }
+
+pub fn FaceSet.register_family(mut fs: FaceSet, family: str, style: FamilyStyle, font: Font) -> u8 {
+    fs.register_family_style(family, style, font)
+}
+
+pub fn FaceSet.register_family_style(mut fs: FaceSet, family: str, style: FamilyStyle, font: Font) -> u8 {
+    let norm = normalize_family_name(family)
+    if norm.is_empty() { return generic_fallback_slot(style) }
+    let key = family_style_key(norm, style)
+    if fs.family_slots.lookup(key) is .Some(existing) {
+        font_set_put_face(mut fs, existing, font.clone())
+        return existing
+    }
+    let slot_u16 = std.num.max(fs.next_custom_slot, 8u16)
+    while slot_u16 < 256u16 && font_set_slot_occupied(fs, slot_u16.to_u8()) { slot_u16 += 1u16 }
+    let slot = if slot_u16 < 256u16 { slot_u16.to_u8() } else { 255u8 }
+    font_set_put_face(mut fs, slot, font.clone())
+    fs.family_slots.insert(move key, slot)
+    if slot_u16 < 256u16 { fs.next_custom_slot = slot_u16 + 1u16 }
+    slot
+}
+
+/// Weight, slant, and generic-family fallback flags for `FaceSet.resolve_family_slot`.
+@derive(Copy, Eq, Show)
+pub struct FamilyStyle { pub bold: bool = false, pub italic: bool = false, pub monospace: bool = false }
+
+priv fn generic_fallback_slot(style: FamilyStyle) -> u8 {
+    if style.monospace { if style.bold { 7u8 } else { 4u8 } } else { if style.bold { 3u8 } else { 0u8 } }
+}
+
+pub fn FaceSet.resolve_family_slot(fs: FaceSet, family_list: str, style: FamilyStyle) -> u8 {
+    let saw_mono = false
+    let saw_non_mono = false
+    let combos: [(bool, bool); 4] = [
+        (style.bold, style.italic), (style.bold, !style.italic),
+        (!style.bold, style.italic), (!style.bold, !style.italic),
+    ]
+    for cand in parse_family_list(family_list) {
+        for c in combos {
+            if fs.family_slots.lookup(family_style_key(cand.name, FamilyStyle { bold: c.0, italic: c.1 })) is .Some(slot) { return slot }
+        }
+        if !cand.quoted && !saw_mono && !saw_non_mono {
+            if cand.name == "monospace" || cand.name == "ui-monospace" { saw_mono = true }
+            else if is_non_mono_generic_family(cand.name) { saw_non_mono = true }
+        }
+    }
+    generic_fallback_slot(FamilyStyle { bold: style.bold, italic: style.italic, monospace: style.monospace || saw_mono })
+}
+
+priv struct ParsedFamily { name: str, quoted: bool }
+
+priv fn is_ascii_ws(cp: u32) -> bool { cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x0Cu32 }
+priv fn ascii_lower(cp: u32) -> u32 { if cp >= 'A' && cp <= 'Z' { cp + 32u32 } else { cp } }
+
+priv fn family_style_key(norm: str, style: FamilyStyle) -> str {
+    let pfx = if style.bold && style.italic { "bi" } else if style.bold { "b" } else if style.italic { "i" } else { "r" }
+    "$pfx:$norm"
+}
+
+priv fn is_non_mono_generic_family(norm: str) -> bool {
+    norm == "sans-serif" || norm == "serif" || norm == "system-ui" || norm == "ui-sans-serif"
+        || norm == "ui-serif" || norm == "ui-rounded" || norm == "cursive" || norm == "fantasy"
+        || norm == "math" || norm == "emoji" || norm == "fangsong"
+}
+
+@derive(Copy, Eq)
+priv enum SpaceState { None, Pending }
+
+priv fn push_normalized_char(mut out: str, space: SpaceState, cp: u32) -> SpaceState {
+    if is_ascii_ws(cp) {
+        if !out.is_empty() { return .Pending }
+        return space
+    }
+    let pending = space is .Pending
+    if pending && !out.is_empty() { std.text.push_scalar(mut out, ' '); pending = false }
+    std.text.push_scalar(mut out, ascii_lower(cp))
+    if pending { .Pending } else { .None }
+}
+
+priv fn normalize_family_name(raw: str) -> str {
+    let trimmed = raw.trim()
+    let quoted = trimmed.len() >= 2 && (
+        (trimmed.byte(0) == '"' && trimmed.byte(trimmed.len() - 1) == '"')
+        || (trimmed.byte(0) == '\'' && trimmed.byte(trimmed.len() - 1) == '\'')
+    )
+    let inner = if quoted { trimmed[1..trimmed.len() - 1].clone() } else { trimmed.clone() }
+    let out = ""
+    let escaped = false
+    let pending_space: SpaceState = .None
+    for cp in inner.chars() {
+        if !escaped && quoted && cp == '\\' { escaped = true; continue }
+        escaped = false
+        pending_space = push_normalized_char(mut out, pending_space, cp)
+    }
+    out
+}
+
+priv fn parse_family_list(family_list: str) -> Vec<ParsedFamily> {
+    let out: Vec<ParsedFamily> = []
+    let cur = ""
+    let (quote, item_quoted, escaped) = (0u32, false, false)
+    let pending_space: SpaceState = .None
+    for cp in family_list.chars() {
+        if escaped { escaped = false; pending_space = push_normalized_char(mut cur, pending_space, cp); continue }
+        if quote != 0u32 {
+            if cp == '\\' { escaped = true }
+            else if cp == quote { quote = 0u32 }
+            else { pending_space = push_normalized_char(mut cur, pending_space, cp) }
+            continue
+        }
+        if cp == ',' {
+            if !cur.is_empty() { out.push(ParsedFamily { name: cur.clone(), quoted: item_quoted }) }
+            cur = ""; item_quoted = false; pending_space = SpaceState.None
+        } else if cp == '"' { quote = '"'; item_quoted = true } else if cp == '\'' { quote = '\''; item_quoted = true }
+        else if cp == '\\' { escaped = true }
+        else { pending_space = push_normalized_char(mut cur, pending_space, cp) }
+    }
+    if !cur.is_empty() { out.push(ParsedFamily { name: move cur, quoted: item_quoted }) }
+    out
+}
+
+pub fn FaceSet.metrics(fs: FaceSet, slot: u8, size_pt: f32) -> Metrics { font_set_metrics(fs, slot, size_pt) }
+pub fn FaceSet.char_advance(fs: FaceSet, slot: u8, cp: u32, size_pt: f32) -> f32 { font_set_char_advance(fs, slot, cp, size_pt) }
+pub fn FaceSet.shape(fs: FaceSet, slot: u8, text: str, size_pt: f32) -> Vec<ShapedGlyph> { font_set_shape(fs, slot, text, size_pt) }
+pub fn FaceSet.measure_width(fs: FaceSet, slot: u8, text: str, size_pt: f32) -> f32 { font_set_measure_width(fs, slot, text, size_pt) }
+pub fn FaceSet.measure_text_px(fs: FaceSet, slot: u8, text: str, size_px: f32) -> f32 { font_set_measure_text_px(fs, slot, text, size_px) }
+pub fn FaceSet.measure_text_px_bytes(fs: FaceSet, slot: u8, text: [u8], size_px: f32) -> f32 { font_set_measure_text_px_bytes(fs, slot, text, size_px) }
+pub fn FaceSet.ascii_advance_table_px(fs: FaceSet, slot: u8, size_px: f32) -> [f32; 128] { font_set_ascii_advance_table_px(fs, slot, size_px) }
+pub fn FaceSet.caret_offsets(fs: FaceSet, slot: u8, text: str, size_pt: f32, byte_offsets: [u64]) -> Vec<f32> { font_set_caret_offsets(fs, slot, text, size_pt, byte_offsets) }
+
+/// One text-shaping request passed to `GlyphCache.prewarm_shaped` for single-open batch shaping.
+pub struct ShapeRequest { pub slot: u8, pub size_pt: f32, pub text: str }
+
+/// Bounded cache of rasterized anti-aliased glyph bitmaps and shaped OpenType text runs.
+pub struct GlyphCache {
+    pub hits: u64 = 0, pub misses: u64 = 0, pub shape_hits: u64 = 0, pub shape_misses: u64 = 0
+    priv entries: RasterTable = RasterTable {}
+    priv shaped_runs: ShapedTable = ShapedTable {}
+    priv shaped_count: u64 = 0
+    priv face_generation: u64 = 0
+    priv scratch: RasterScratch = RasterScratch {}
+}
+
+pub fn GlyphCache.new() -> GlyphCache { GlyphCache {} }
+pub fn GlyphCache.sync_face_set(mut cache: GlyphCache, fs: FaceSet) { glyph_cache_sync_generation(mut cache, fs) }
+pub fn GlyphCache.raster_key(slot: u8, gid: u16, codepoint: u32, size_px: f32) -> u64 { make_cache_key(slot, gid, codepoint, size_px, 0u8) }
+pub fn GlyphCache.raster_key_subpx(slot: u8, gid: u16, codepoint: u32, size_px: f32, subpx_x: u8) -> u64 { make_cache_key(slot, gid, codepoint, size_px, subpx_x) }
+
+pub fn GlyphCache.get_raster_view(mut cache: GlyphCache, key: u64) -> Option<view RasterGlyph> {
+    if raster_table_find(cache.entries, key) is .Some(idx) {
+        raster_table_touch(mut cache.entries, idx)
+        return raster_table_get_view_at(cache.entries, idx)
+    }
+    .None
+}
+
+pub fn GlyphCache.raster_count(cache: GlyphCache) -> u64 { cache.entries.count }
+pub fn GlyphCache.shaped_bucket_key(fs: FaceSet, slot: u8, size_pt: f32) -> u64 { make_shaped_bucket_key(fs, slot, size_pt) }
+pub fn GlyphCache.has_shaped(cache: GlyphCache, bucket: u64, text: str) -> bool { let bytes: [u8] = text; shaped_table_contains_bytes(cache.shaped_runs, bucket, bytes) }
+pub fn GlyphCache.has_shaped_bytes(cache: GlyphCache, bucket: u64, text: [u8]) -> bool { shaped_table_contains_bytes(cache.shaped_runs, bucket, text) }
+pub fn GlyphCache.measure_cached_advance(cache: GlyphCache, bucket: u64, text: [u8]) -> Option<f32> { glyph_cache_measure_cached_advance(cache, bucket, text) }
+pub fn GlyphCache.measure_text_px(mut cache: GlyphCache, fs: FaceSet, slot: u8, text: str, size_px: f32) -> f32 { glyph_cache_measure_text_px(mut cache, fs, slot, text, size_px) }
+pub fn GlyphCache.get_shaped_bytes_view(cache: GlyphCache, bucket: u64, text: [u8]) -> Option<view Vec<ShapedGlyph>> { shaped_table_get_bytes_view(cache.shaped_runs, bucket, text) }
+pub fn GlyphCache.prewarm_shaped(mut cache: GlyphCache, fs: FaceSet, requests: [ShapeRequest]) { glyph_cache_prewarm_shaped(mut cache, fs, requests) }
+
+pub fn GlyphCache.shape_cached(mut cache: GlyphCache, fs: FaceSet, slot: u8, text: str, size_pt: f32) -> Vec<ShapedGlyph> {
+    let out: Vec<ShapedGlyph> = []
+    glyph_cache_shape_into(mut cache, fs, slot, text, size_pt, mut out)
+    out
+}
+
+pub fn GlyphCache.shape_cached_into(mut cache: GlyphCache, fs: FaceSet, slot: u8, text: str, size_pt: f32, mut out: Vec<ShapedGlyph>) { glyph_cache_shape_into(mut cache, fs, slot, text, size_pt, mut out) }
+pub fn GlyphCache.shape_cached_bytes_into(mut cache: GlyphCache, fs: FaceSet, slot: u8, text: [u8], size_pt: f32, mut out: Vec<ShapedGlyph>) { glyph_cache_shape_bytes_into(mut cache, fs, slot, text, size_pt, mut out) }
+pub fn GlyphCache.rasterize(mut cache: GlyphCache, fs: FaceSet, slot: u8, gid: u16, codepoint: u32, size_px: f32) -> RasterGlyph { glyph_cache_rasterize(mut cache, fs, slot, gid, codepoint, size_px, 0u8) }
+pub fn GlyphCache.rasterize_subpx(mut cache: GlyphCache, fs: FaceSet, slot: u8, gid: u16, codepoint: u32, size_px: f32, subpx_x: u8) -> RasterGlyph { glyph_cache_rasterize(mut cache, fs, slot, gid, codepoint, size_px, subpx_x) }
+pub fn GlyphCache.rasterize_view(mut cache: GlyphCache, fs: FaceSet, slot: u8, gid: u16, codepoint: u32, size_px: f32) -> Option<view RasterGlyph> { glyph_cache_rasterize_view(mut cache, fs, slot, gid, codepoint, size_px, 0u8) }
+pub fn GlyphCache.rasterize_view_subpx(mut cache: GlyphCache, fs: FaceSet, slot: u8, gid: u16, codepoint: u32, size_px: f32, subpx_x: u8) -> Option<view RasterGlyph> { glyph_cache_rasterize_view(mut cache, fs, slot, gid, codepoint, size_px, subpx_x) }
+
+pub fn default_sans_paths() -> Vec<str> {
+    [
+        "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf", "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/google-noto/NotoSans-Regular.ttf", "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/Helvetica.ttc",
+        "C:\\Windows\\Fonts\\segoeui.ttf", "C:\\Windows\\Fonts\\arial.ttf",
+    ]
+}
+
+pub fn default_bold_paths() -> Vec<str> {
+    [
+        "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf", "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/Helvetica.ttc",
+        "C:\\Windows\\Fonts\\segoeuib.ttf", "C:\\Windows\\Fonts\\arialbd.ttf",
+    ]
+}
+
+pub fn default_mono_paths() -> Vec<str> {
+    [
+        "/usr/share/fonts/adwaita-mono-fonts/AdwaitaMono-Regular.ttf", "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf", "/System/Library/Fonts/Supplemental/Courier New.ttf",
+        "/System/Library/Fonts/Menlo.ttc", "C:\\Windows\\Fonts\\consola.ttf", "C:\\Windows\\Fonts\\cour.ttf",
+    ]
+}
+
+pub fn default_italic_paths() -> Vec<str> {
+    [
+        "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Italic.ttf", "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Italic.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Oblique.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf", "/usr/share/fonts/noto/NotoSans-Italic.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Italic.ttf", "C:\\Windows\\Fonts\\segoeuii.ttf", "C:\\Windows\\Fonts\\ariali.ttf",
+    ]
+}
+
+pub fn default_mono_bold_paths() -> Vec<str> {
+    [
+        "/usr/share/fonts/adwaita-mono-fonts/AdwaitaMono-Bold.ttf", "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Bold.ttf",
+        "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+        "/usr/share/fonts/adwaita-mono-fonts/AdwaitaMono-Regular.ttf", "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
+        "/System/Library/Fonts/Menlo.ttc", "C:\\Windows\\Fonts\\consolab.ttf", "C:\\Windows\\Fonts\\courbd.ttf",
+    ]
+}
+
+pub fn default_mono_italic_paths() -> Vec<str> {
+    [
+        "/usr/share/fonts/adwaita-mono-fonts/AdwaitaMono-Italic.ttf", "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Italic.ttf",
+        "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono-Oblique.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf",
+        "/usr/share/fonts/adwaita-mono-fonts/AdwaitaMono-Regular.ttf", "/System/Library/Fonts/Supplemental/Courier New Italic.ttf",
+        "C:\\Windows\\Fonts\\consolai.ttf", "C:\\Windows\\Fonts\\couri.ttf",
+    ]
+}

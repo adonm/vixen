@@ -1,0 +1,314 @@
+namespace web_js
+
+@derive(Copy, Eq, Show)
+pub struct SandboxConfig {
+    pub max_steps: u64 = 1_000_000, pub max_memory_bytes: u64 = 16_777_216, pub deadline_ms: u64 = 0,
+    pub initial_time_ms: f64 = 1_700_000_000_000.0, pub step_time_ns: u64 = 1_000,
+    pub prng_seed: u64 = 0x9E37_79B9_7F4A_7C15u64, pub max_call_depth: u32 = 128,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SandboxTrap {
+    StepLimit { executed: u64, limit: u64 },
+    MemoryLimit { estimated_bytes: u64, limit: u64 },
+    DeadlineExceeded { elapsed_ms: u64, limit_ms: u64 },
+    CallDepthLimit { depth: u32, limit: u32 },
+}
+
+@derive(Eq, Show)
+pub enum SandboxError { Trap(SandboxTrap), JsError(Error) }
+
+pub struct SandboxState {
+    pub config: SandboxConfig, pub start_steps: u64,
+    pub prng_s0: u64, pub prng_s1: u64, pub prng_s2: u64, pub prng_s3: u64,
+    pub virtual_ns: u64, pub trapped: Option<SandboxTrap> = .None,
+    pub last_mem_check_step: u64, pub last_clock_step: u64, pub saved_max_instructions: u64,
+    priv depth_bias: u32 = 0u32,
+}
+
+priv const SANDBOX_MEM_CHECK_INTERVAL: u64 = 256u64
+priv const SANDBOX_LOOP_YIELD_INTERVAL: u32 = 4u32
+priv const SANDBOX_NS_PER_MS: u64 = 1_000_000u64
+priv const SANDBOX_INV_2_POW_53: f64 = 1.0 / 9007199254740992.0
+
+@inline(always) priv fn sandbox_sat_sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0u64 } }
+@inline(always) priv fn sandbox_sat_add(a: u64, b: u64) -> u64 { if a > std.u64.MAX - b { std.u64.MAX } else { a + b } }
+@inline(always) priv fn sandbox_sat_mul(a: u64, b: u64) -> u64 { if a == 0u64 || b == 0u64 { 0u64 } else if a > std.u64.MAX / b { std.u64.MAX } else { a * b } }
+
+@overflow(wrap)
+priv fn splitmix64_next(mut state: u64) -> u64 {
+    state = state + 0x9E37_79B9_7F4A_7C15u64
+    let z = (state ^ (state >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z2 = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z2 ^ (z2 >> 31u64)
+}
+
+@inline(always) @overflow(wrap) priv fn rotl64(x: u64, k: u64) -> u64 { (x << k) | (x >> (64u64 - k)) }
+
+@overflow(wrap)
+priv fn xoshiro256ss_next_u64(mut st: SandboxState) -> u64 {
+    let res = rotl64(st.prng_s1 * 5u64, 7u64) * 9u64
+    let t = st.prng_s1 << 17u64
+    st.prng_s2 = st.prng_s2 ^ st.prng_s0; st.prng_s3 = st.prng_s3 ^ st.prng_s1
+    st.prng_s1 = st.prng_s1 ^ st.prng_s2; st.prng_s0 = st.prng_s0 ^ st.prng_s3
+    st.prng_s2 = st.prng_s2 ^ t; st.prng_s3 = rotl64(st.prng_s3, 45u64)
+    res
+}
+
+pub fn SandboxState.next_random(mut st: SandboxState) -> f64 { (xoshiro256ss_next_u64(mut st) >> 11u64).to_f64() * SANDBOX_INV_2_POW_53 }
+
+pub fn SandboxState.new(config: SandboxConfig, current_steps: u64, saved_max_instructions: u64) -> SandboxState {
+    let seed = config.prng_seed
+    let s0 = splitmix64_next(mut seed); let s1 = splitmix64_next(mut seed)
+    let s2 = splitmix64_next(mut seed); let s3 = splitmix64_next(mut seed)
+    SandboxState { config, start_steps: current_steps, prng_s0: s0, prng_s1: s1, prng_s2: s2, prng_s3: s3, virtual_ns: 0u64, trapped: .None, last_mem_check_step: current_steps, last_clock_step: current_steps, saved_max_instructions }
+}
+
+priv fn sandbox_next_random(mut vm: Vm) -> f64 {
+    let .Some(st) = std.mem.replace(mut vm.sandbox, .None) else { return 0.0 }
+    let r = st.next_random()
+    vm.sandbox = .Some(move st)
+    r
+}
+
+priv fn sandbox_elapsed_ns_raw(instructions: u64, st: SandboxState) -> u64 {
+    sandbox_sat_add(st.virtual_ns, sandbox_sat_mul(sandbox_sat_sub(instructions, st.last_clock_step), st.config.step_time_ns))
+}
+
+priv fn sandbox_sync_clock_raw(instructions: u64, mut st: SandboxState) {
+    let pending = sandbox_sat_sub(instructions, st.last_clock_step)
+    if pending > 0u64 { st.virtual_ns = sandbox_sat_add(st.virtual_ns, sandbox_sat_mul(pending, st.config.step_time_ns)); st.last_clock_step = instructions }
+}
+
+priv fn sandbox_virtual_now_ms(vm: Vm, st: SandboxState) -> f64 {
+    std.f64.floor(st.config.initial_time_ms + (sandbox_elapsed_ns_raw(vm.instructions, st) / SANDBOX_NS_PER_MS).to_f64())
+}
+
+priv fn estimate_arena_fixed_bytes(h: Heap) -> u64 {
+    let objs = sandbox_sat_sub(h.objects.len(), h.free_objects.len())
+    let dicts = sandbox_sat_sub(h.dict_arena.len(), h.free_dicts.len())
+    let envs = sandbox_sat_sub(h.envs.len(), h.free_envs.len())
+    let fns = sandbox_sat_sub(h.functions.len(), h.free_functions.len())
+    let m128 = sandbox_sat_sub(h.promises.len(), h.free_promises.len()) + sandbox_sat_sub(h.regexps.len(), h.free_regexps.len()) + sandbox_sat_sub(h.generators.len(), h.free_generators.len())
+    let m64 = sandbox_sat_sub(h.uint8_arrays.len(), h.free_uint8_arrays.len()) + sandbox_sat_sub(h.bigints.len(), h.free_bigints.len()) + sandbox_sat_sub(h.proxies.len(), h.free_proxies.len()) + sandbox_sat_sub(h.temporals.len(), h.free_temporals.len())
+    let dvs = sandbox_sat_sub(h.data_views.len(), h.free_data_views.len())
+    objs * 96u64 + h.inline_slots.len() * 8u64 + dicts * 256u64 + h.shapes.len() * 64u64 + (envs + fns + m128) * 128u64 + m64 * 64u64 + dvs * 48u64
+}
+
+priv fn estimate_collection_bytes(h: Heap) -> u64 {
+    let total = sandbox_sat_sub(h.arrays.len(), h.free_arrays.len()) * 96u64
+    for a in h.arrays {
+        if a.alive {
+            total = sandbox_sat_add(total, a.items.len() * 8u64)
+            if a.sparse is .Some(sp) { total = sandbox_sat_add(total, sp.len() * 32u64) }
+        }
+    }
+    for b in h.array_buffers { if b.alive { total = sandbox_sat_add(total, b.bytes.len() + 64u64) } }
+    for m in h.maps { if m.alive { total = sandbox_sat_add(total, 96u64 + m.live_count * 32u64) } }
+    for s in h.sets { if s.alive { total = sandbox_sat_add(total, 96u64 + s.live_count * 24u64) } }
+    total
+}
+
+pub fn estimate_heap_bytes(h: Heap) -> u64 {
+    let strs: u64 = 0u64
+    for i in 0u64..h.strings.len() { strs = sandbox_sat_add(strs, h.str_byte_len(StrId { raw: i.to_u32() }) + 24u64) }
+    sandbox_sat_add(sandbox_sat_add(estimate_arena_fixed_bytes(h), strs), estimate_collection_bytes(h))
+}
+
+priv fn sandbox_effective_max_ins_raw(instructions: u64, st: SandboxState) -> u64 {
+    let hard_max = std.u64.MAX - 1u64
+    let step_cap = if st.config.max_steps > 0u64 { sandbox_sat_add(st.start_steps, st.config.max_steps) } else { hard_max }
+    let deadline_cap = if st.config.deadline_ms > 0u64 && st.config.step_time_ns > 0u64 {
+        let limit_ns = sandbox_sat_mul(st.config.deadline_ms, SANDBOX_NS_PER_MS)
+        let elapsed_ns = sandbox_elapsed_ns_raw(instructions, st)
+        if elapsed_ns >= limit_ns { instructions }
+        else { sandbox_sat_add(instructions, (limit_ns - elapsed_ns - 1u64) / st.config.step_time_ns + 1u64) }
+    } else { hard_max }
+    let cap = if step_cap < deadline_cap { step_cap } else { deadline_cap }
+    if cap > hard_max { hard_max } else { cap }
+}
+
+priv fn sandbox_record_trap(mut vm: Vm, trap: SandboxTrap) -> SandboxTrap {
+    let ins = vm.instructions
+    if std.mem.replace(mut vm.sandbox, .None) is .Some(st) {
+        sandbox_sync_clock_raw(ins, mut st); st.trapped = .Some(trap); vm.sandbox = .Some(move st)
+    }
+    trap
+}
+
+priv fn sandbox_eval_limits(instructions: u64, heap: Heap, mut st: SandboxState, force_mem: bool, check_depth: bool, depth_val: u32) -> Option<SandboxTrap> {
+    if st.trapped is .Some(ex) { return .Some(ex) }
+    sandbox_sync_clock_raw(instructions, mut st)
+    if check_depth && st.config.max_call_depth > 0u32 && depth_val > st.config.max_call_depth {
+        let t = SandboxTrap.CallDepthLimit { depth: depth_val, limit: st.config.max_call_depth }; st.trapped = .Some(t); return .Some(t)
+    }
+    let mem_lim = st.config.max_memory_bytes
+    if mem_lim > 0u64 && (force_mem || sandbox_sat_sub(instructions, st.last_mem_check_step) >= SANDBOX_MEM_CHECK_INTERVAL) {
+        st.last_mem_check_step = instructions
+        let est = estimate_heap_bytes(heap)
+        if est > mem_lim { let t = SandboxTrap.MemoryLimit { estimated_bytes: est, limit: mem_lim }; st.trapped = .Some(t); return .Some(t) }
+    }
+    if st.config.deadline_ms > 0u64 && st.virtual_ns >= sandbox_sat_mul(st.config.deadline_ms, SANDBOX_NS_PER_MS) {
+        let t = SandboxTrap.DeadlineExceeded { elapsed_ms: st.virtual_ns / SANDBOX_NS_PER_MS, limit_ms: st.config.deadline_ms }; st.trapped = .Some(t); return .Some(t)
+    }
+    if st.config.max_steps > 0u64 {
+        let executed = sandbox_sat_sub(instructions, st.start_steps)
+        if executed > st.config.max_steps { let t = SandboxTrap.StepLimit { executed, limit: st.config.max_steps }; st.trapped = .Some(t); return .Some(t) }
+    }
+    .None
+}
+
+priv fn sandbox_check_limits_opt(mut vm: Vm, force_mem: bool, check_depth: bool, depth_val: u32) -> Option<SandboxTrap> {
+    let .Some(st) = std.mem.replace(mut vm.sandbox, .None) else { return .None }
+    let trap = sandbox_eval_limits(vm.instructions, vm.heap, mut st, force_mem, check_depth, depth_val)
+    vm.sandbox = .Some(move st)
+    trap
+}
+
+priv fn sandbox_active_call_depth(vm: Vm) -> u32 {
+    let floor = (match vm.sandbox { .Some(st) => st.depth_bias, .None => 0u32 }) + 1u32
+    if vm.call_depth > floor { vm.call_depth - floor } else { 0u32 }
+}
+
+priv fn sandbox_compute_depth_bias(vm: Vm, orig_depth: u32) -> u32 {
+    let .Some(st) = vm.sandbox else { return 0u32 }
+    if st.config.max_call_depth == 0u32 { return 0u32 }
+    let need = st.config.max_call_depth + 2u32
+    if orig_depth + need >= MAX_CALL_DEPTH { 0u32 } else { MAX_CALL_DEPTH - (orig_depth + need) }
+}
+
+priv fn sandbox_set_depth_bias(mut vm: Vm, bias: u32) {
+    if std.mem.replace(mut vm.sandbox, .None) is .Some(st) { st.depth_bias = bias; vm.sandbox = .Some(move st) }
+}
+
+priv fn sandbox_check_hook(mut vm: Vm, force_mem: bool) -> () fails { ExecError } {
+    if sandbox_check_limits_opt(mut vm, force_mem, true, sandbox_active_call_depth(vm)) is .Some(_) { fail ExecError.VmError(.FuelExhausted) }
+}
+
+priv fn sandbox_classify_fuel_trap(mut vm: Vm) -> SandboxTrap {
+    if sandbox_check_limits_opt(mut vm, true, true, sandbox_active_call_depth(vm)) is .Some(trap) { return trap }
+    if vm.sandbox is .Some(st) {
+        let executed = sandbox_sat_sub(vm.instructions, st.start_steps)
+        let lim = if st.config.max_steps > 0u64 { st.config.max_steps } else { vm.max_instructions }
+        return sandbox_record_trap(mut vm, SandboxTrap.StepLimit { executed, limit: lim })
+    }
+    SandboxTrap.StepLimit { executed: vm.instructions, limit: vm.max_instructions }
+}
+
+priv fn sandbox_map_error(mut vm: Vm, move err: Error) -> SandboxError {
+    if vm.sandbox is .Some(st) {
+        if st.trapped is .Some(trap) { return .Trap(trap) }
+        if st.config.max_call_depth > 0u32 && st.depth_bias > 0u32 && vm.call_depth_exceeded {
+            let lim = st.config.max_call_depth
+            return .Trap(sandbox_record_trap(mut vm, SandboxTrap.CallDepthLimit { depth: lim + 1u32, limit: lim }))
+        }
+    }
+    if err is .FuelExhausted { .Trap(sandbox_classify_fuel_trap(mut vm)) } else { .JsError(move err) }
+}
+
+@derive(Copy)
+priv struct HeapAllocWatermark { ropes: u64, bufs: u64, strs: u64, objs: u64, arrs: u64 }
+
+priv fn heap_watermark(h: Heap) -> HeapAllocWatermark {
+    HeapAllocWatermark { ropes: h.str_rope_nodes.len(), bufs: h.array_buffers.len(), strs: h.strings.len(), objs: h.objects.len(), arrs: h.arrays.len() }
+}
+
+priv fn heap_watermark_grew_fast(h: Heap, prev: HeapAllocWatermark) -> bool {
+    h.str_rope_nodes.len() > prev.ropes || h.array_buffers.len() > prev.bufs
+        || h.strings.len() >= prev.strs + 32u64 || h.objects.len() >= prev.objs + 64u64 || h.arrays.len() >= prev.arrs + 32u64
+}
+
+priv fn sandbox_run_reg_session(mut vm: Vm, move sess_in: RegSession, base_depth: u32) -> Value fails { SandboxError } {
+    let sess = move sess_in
+    defer { vm.finish_reg_session(move sess) }
+    let wm = heap_watermark(vm.heap)
+    loop {
+        let ev = vm.step_reg_session(mut sess) catch { e => fail sandbox_map_error(mut vm, move e) }
+        match ev {
+            .Done(val) => return val
+            .NeedTier2Loop { .. } => {
+                let grew = heap_watermark_grew_fast(vm.heap, wm)
+                if grew { wm = heap_watermark(vm.heap) }
+                if sandbox_check_limits_opt(mut vm, grew, false, 0u32) is .Some(trap) { fail SandboxError.Trap(trap) }
+            }
+            .NeedTier2Call { callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env } => {
+                let next_depth = if vm.call_depth > base_depth { vm.call_depth - base_depth } else { 1u32 }
+                let grew = heap_watermark_grew_fast(vm.heap, wm)
+                if grew { wm = heap_watermark(vm.heap) }
+                if sandbox_check_limits_opt(mut vm, grew, true, next_depth) is .Some(trap) { fail SandboxError.Trap(trap) }
+                vm.fallback_tier2_call(mut sess, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
+            }
+        }
+    }
+}
+
+priv fn sandbox_exec_chunk(mut vm: Vm, chunk_id: u32) -> Value fails { SandboxError } {
+    let base_depth = vm.call_depth; let gle = vm.global_lex_env; let ge = vm.global_env
+    if vm.start_reg_session(chunk_id, [], gle, ge, 1u32, SANDBOX_LOOP_YIELD_INTERVAL) is .Some(sess) {
+        return sandbox_run_reg_session(mut vm, move sess, base_depth)?
+    }
+    provide { HostBridge.None } {
+        match try run_chunk(mut vm, chunk_id, gle, ge) {
+            .Ok(v) => v
+            .Err(.VmError(e)) => fail sandbox_map_error(mut vm, move e)
+            .Err(.JsThrow(thrown)) => fail SandboxError.JsError(Error.Runtime(format_uncaught(vm.heap, thrown)))
+        }
+    }
+}
+
+pub fn Vm.new_sandboxed(config: SandboxConfig) -> Vm { let vm = Vm.new(); vm.configure_sandbox(config); vm }
+
+pub fn Vm.configure_sandbox(mut vm: Vm, config: SandboxConfig) {
+    let saved_max = match vm.sandbox { .Some(prev) => prev.saved_max_instructions, .None => vm.max_instructions }
+    let st = SandboxState.new(config, vm.instructions, saved_max)
+    vm.max_instructions = sandbox_effective_max_ins_raw(vm.instructions, st)
+    vm.sandbox = .Some(move st)
+}
+
+pub fn Vm.clear_sandbox(mut vm: Vm) {
+    if vm.sandbox is .Some(st) { vm.max_instructions = st.saved_max_instructions }
+    vm.sandbox = .None
+}
+
+pub fn Vm.sandbox_trap(vm: Vm) -> Option<SandboxTrap> { if vm.sandbox is .Some(st) { st.trapped } else { .None } }
+
+pub fn Vm.sandbox_advance_clock_ms(mut vm: Vm, delta_ms: u64) {
+    let ins = vm.instructions
+    let .Some(st) = std.mem.replace(mut vm.sandbox, .None) else { return }
+    sandbox_sync_clock_raw(ins, mut st)
+    st.virtual_ns = sandbox_sat_add(st.virtual_ns, sandbox_sat_mul(delta_ms, SANDBOX_NS_PER_MS))
+    vm.max_instructions = sandbox_effective_max_ins_raw(ins, st)
+    vm.sandbox = .Some(move st)
+}
+
+pub fn Vm.eval_sandboxed(mut vm: Vm, src: str) -> Value fails { SandboxError } {
+    vm.call_depth_exceeded = false
+    if vm.sandbox is .None { vm.configure_sandbox(SandboxConfig {}) }
+    if vm.sandbox is .Some(st) { vm.max_instructions = sandbox_effective_max_ins_raw(vm.instructions, st) }
+    if sandbox_check_limits_opt(mut vm, true, false, 0u32) is .Some(trap) { fail SandboxError.Trap(trap) }
+    let _ = vm.heap.delete_prop(vm.global_obj, "length")
+    let chunk_id = compile_source(src, mut vm.ast, mut vm.chunks, mut vm.heap) catch {
+        e => {
+            let mapped: Error = match e {
+                .Parse(pe) => Error.Syntax(pe.message.clone()),
+                .Syntax(_) | .Runtime(_) | .FuelExhausted => e,
+            }
+            fail SandboxError.JsError(mapped)
+        }
+    }
+    if sandbox_check_limits_opt(mut vm, true, false, 0u32) is .Some(trap) { fail SandboxError.Trap(trap) }
+    let orig_depth = vm.call_depth
+    let bias = sandbox_compute_depth_bias(vm, orig_depth)
+    sandbox_set_depth_bias(mut vm, bias); vm.call_depth = orig_depth + bias
+    defer { vm.call_depth = orig_depth; sandbox_set_depth_bias(mut vm, 0u32) }
+    let val = sandbox_exec_chunk(mut vm, chunk_id)?
+    if sandbox_check_limits_opt(mut vm, true, false, 0u32) is .Some(trap) { fail SandboxError.Trap(trap) }
+    vm.drain_microtasks_es() catch { e => fail sandbox_map_error(mut vm, move e) }
+    if sandbox_check_limits_opt(mut vm, true, false, 0u32) is .Some(trap) { fail SandboxError.Trap(trap) }
+    val
+}
+
+pub fn eval_in_sandbox(src: str, config: SandboxConfig) -> Value fails { SandboxError } {
+    let vm = Vm.new_sandboxed(config)
+    vm.eval_sandboxed(src)?
+}

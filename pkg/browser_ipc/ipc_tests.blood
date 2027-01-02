@@ -1,0 +1,455 @@
+namespace browser_ipc
+
+priv fn roundtrip_stream_json<T: std.Json>(msgs: [T], chunk: u64) -> Vec<T> fails { Error } {
+    let combined: Vec<u8> = []
+    for m in msgs {
+        for b in encode_json_frame(m)? { combined.push(b) }
+    }
+    let fb = FrameBuffer.new()
+    let decoded: Vec<T> = []
+    let pos: u64 = 0
+    while pos < combined.len() {
+        let end = std.num.min(pos + chunk, combined.len())
+        fb.push_bytes(combined.slice(pos, end).view_of())
+        loop {
+            match fb.next_frame()? {
+                .Some(payload) => decoded.push(decode_json_payload<T>(payload.view_of())?)
+                .None => break
+            }
+        }
+        pos = end
+    }
+    assert fb.buffered_len() == 0
+    decoded
+}
+
+priv fn mk_frame_update(id: u64, dirty: bool, dl_bin: [u8]) -> TabResp {
+    TabResp.FrameUpdate {
+        id, site_key: "https://example.com:443", dirty, default_prevented: !dirty,
+        listeners_invoked: if dirty { 2 } else { 1 }, fired_timers: if dirty { 1 } else { 0 },
+        fired_raf: if dirty { 1 } else { 0 }, pending_work: !dirty, next_delay_ms: if dirty { 0 } else { 16 },
+        title: if dirty { "Counter: 1" } else { "" }, display_list_bin: dl_bin.to_vec(),
+        display_list_json: "", layout_text: "", layout_json: "",
+        canvas_cmd_count: if dirty { 3 } else { 0 }, storage_updates: [], js_logs: [], js_errors: [],
+        dom_nodes: 24, layout_blocks: 8, js_instructions: 310,
+    }
+}
+
+test "ipc frame roundtrip and partial streaming" {
+    let req1 = NetReq.FetchText {
+        id: 7, url: "https://example.com/api", method: "GET",
+        headers: [KeyValue { key: "Accept", value: "application/json" }],
+        body: "", origin: "https://example.com",
+    }
+    let req2 = NetReq.Ping { id: 8 }
+    let expected: Vec<NetReq> = [req1, req2]
+    assert roundtrip_stream_json(expected, 5)? == expected
+}
+
+test "ipc frame rejects oversized length prefix" {
+    let fb = FrameBuffer.new()
+    fb.push_bytes([255u8, 0u8, 0u8, 0u8, 1u8])
+    assert (try fb.next_frame()).is_err()
+}
+
+test "ipc base64 roundtrip" {
+    let cases: Vec<Vec<u8>> = [[], [65u8], [65u8, 66u8], [65u8, 66u8, 67u8], [0u8, 1u8, 2u8, 253u8, 254u8, 255u8, 137u8, 80u8, 78u8, 71u8]]
+    for raw in cases {
+        assert decode_base64(encode_base64(raw.view_of()))? == raw
+    }
+    assert encode_base64(std.bytes.of_str("vixen").view_of()) == "dml4ZW4="
+}
+
+test "ipc site isolation key enforces strict origin separation" {
+    let u1 = web_cap.Url.parse("https://example.com/a")?
+    let u2 = web_cap.Url.parse("https://example.com:443/b")?
+    let u3 = web_cap.Url.parse("https://evil.com/a")?
+    let u4 = web_cap.Url.parse("http://example.com/a")?
+    let u5 = web_cap.Url.parse("https://example.com:8443/a")?
+    let u6 = web_cap.Url.parse("vixen://welcome")?
+    let u7 = web_cap.Url.parse("vixen://processes")?
+    assert is_same_site(u1, u2) && !is_same_site(u1, u3) && !is_same_site(u1, u4) && !is_same_site(u1, u5) && is_same_site(u6, u7)
+    assert site_key_for_url(u1) == "https://example.com:443"
+    assert site_key_for_url(u4) == "http://example.com:80"
+    assert site_key_for_url(u6) == "vixen://internal"
+}
+
+test "ipc process table tracks origins and crash recovery" {
+    let pt = ProcessTable.new()
+    pt.register(1001u32, "vixen-net", "global", "[.Net, .Fs, .Clock, .Random, .Process, .Scheduler, .Stdio]")
+    pt.register(1002u32, "vixen-tab", "https://example.com:443", "[.Stdio]")
+    pt.register(1003u32, "vixen-tab", "https://news.ycombinator.com:443", "[.Stdio]")
+    assert pt.alive_count() == 3
+    assert pt.active_pid_for_site("https://example.com:443") == .Some(1002u32)
+    assert pt.active_pid_for_site("https://news.ycombinator.com:443") == .Some(1003u32)
+    pt.record_request(1002u32)
+    pt.mark_crashed(1002u32)
+    assert pt.alive_count() == 2 && pt.active_pid_for_site("https://example.com:443") == .None
+    pt.register(1004u32, "vixen-tab", "https://example.com:443", "[.Stdio]")
+    assert pt.active_pid_for_site("https://example.com:443") == .Some(1004u32)
+    assert pt.to_json().contains("vixen-tab")
+}
+
+test "ipc FontMetricsWire defaults match exact 0.52 and 1.55 ratios" {
+    let fm = FontMetricsWire {}
+    assert fm.char_width == 8.32 && fm.line_height == 24.8 && fm.heading_scale == 1.0
+    assert (fm.char_width / 16.0).to_f32() == 0.52 && (fm.line_height / 16.0).to_f32() == 1.55
+    assert (try std.json.decode<FontMetricsWire>(std.json.encode(fm))) == .Ok(fm)
+}
+
+test "ipc TabReq DispatchEvent and Tick frame roundtrip" {
+    let reqs: Vec<TabReq> = [
+        TabReq.DispatchEvent { id: 101, dom_id: 42, event_type: "click", key: "", value: "", include_debug_dumps: false },
+        TabReq.DispatchEvent { id: 102, dom_id: 77, event_type: "input", key: "Enter", value: "hello browser", include_debug_dumps: false },
+        TabReq.Tick { id: 103, now_ms: 16_500, include_debug_dumps: false },
+    ]
+    assert roundtrip_stream_json(reqs, 7)? == reqs
+}
+
+test "ipc TabResp FrameUpdate frame roundtrip dirty fast-path and full update" {
+    let clean_resp = mk_frame_update(201, false, [])
+    let dirty_resp = TabResp.FrameUpdate {
+        id: 202, site_key: "https://example.com:443", dirty: true, default_prevented: false,
+        listeners_invoked: 2, fired_timers: 1, fired_raf: 1, pending_work: false, next_delay_ms: 0,
+        title: "Counter: 1", display_list_bin: [0x42u8, 0x44u8, 0x4Cu8, 0x53u8, 1u8, 0u8],
+        display_list_json: "", layout_text: "", layout_json: "", canvas_cmd_count: 3,
+        storage_updates: [KeyValue { key: "count", value: "1" }, KeyValue { key: "theme", value: "dark" }],
+        js_logs: ["clicked button", "raf tick complete"], js_errors: ["TypeError: demo warning"],
+        dom_nodes: 25, layout_blocks: 9, js_instructions: 1_480,
+    }
+    let expected: Vec<TabResp> = [clean_resp, dirty_resp]
+    assert roundtrip_stream_json(expected, 13)? == expected
+}
+
+test "ipc FrameUpdate without debug dumps omits layout json/text and carries compact binary DisplayList" {
+    let bin: Vec<u8> = [0x42u8, 0x44u8, 0x4Cu8, 0x53u8, 1u8, 0u8, 9u8, 1u8]
+    let resp = mk_frame_update(301, true, bin)
+    let frame = encode_json_frame(resp)?
+    assert frame.len() < 1024u64
+    let fb = FrameBuffer.new()
+    fb.push_bytes(frame.view_of())
+    let .Some(payload) = fb.next_frame()? else { assert false; return }
+    match decode_json_payload<TabResp>(payload.view_of())? {
+        .FrameUpdate { display_list_bin, display_list_json, layout_text, layout_json, .. } => {
+            assert display_list_bin == bin && display_list_json.is_empty() && layout_text.is_empty() && layout_json.is_empty()
+        }
+        _ => assert false
+    }
+}
+
+// =========================================================================
+// Property-Based Fuzz Suite (`verify`)
+// =========================================================================
+
+priv fn gen_b64_like_str(mut t: std.Tape) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/= -_!~.\0\n"
+    let len = t.uint_span(0, 80)
+    let out = std.bytes.Bytes.with_capacity(len)
+    for _ in 0..len { out.push_byte(alpha.byte(t.pick(alpha.len()))) }
+    out.to_str() ?? ""
+}
+
+priv fn gen_dns_label(mut t: std.Tape) -> str {
+    let alpha = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let len = t.uint_span(1, 8)
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_byte(alpha.byte(t.pick(26)))
+    for _ in 1..len { out.push_byte(alpha.byte(t.pick(alpha.len()))) }
+    out.to_str() ?? "a"
+}
+
+priv fn gen_dns_host(mut t: std.Tape) -> str {
+    let parts: Vec<str> = []
+    for _ in 0..t.uint_span(1, 3) { parts.push(gen_dns_label(mut t)) }
+    std.text.join(parts, ".")
+}
+
+priv fn to_ascii_upper_test(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32u8 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn gen_opt_port(mut t: std.Tape, scheme: str) -> Option<u16> {
+    match t.pick(4) {
+        0 => .None
+        1 => .Some(if scheme == "https" { 443u16 } else { 80u16 })
+        2 => .Some(if scheme == "https" { 8443u16 } else { 8080u16 })
+        _ => .Some(t.uint_span(1, 65535).to_u16())
+    }
+}
+
+priv fn effective_port(scheme: str, port: Option<u16>) -> u16 {
+    port ?? (if scheme == "https" { 443u16 } else { 80u16 })
+}
+
+priv fn format_origin_url(scheme: str, host: str, port: Option<u16>, suffix: str) -> str {
+    match port {
+        .Some(p) => "${scheme}://${host}:${p}${suffix}"
+        .None => "${scheme}://${host}${suffix}"
+    }
+}
+
+priv fn gen_path_suffix(mut t: std.Tape) -> str {
+    match t.pick(4) {
+        0 => ""
+        1 => "/${gen_dns_label(mut t)}"
+        2 => "/${gen_dns_label(mut t)}/${gen_dns_label(mut t)}?k=${gen_dns_label(mut t)}"
+        _ => "/${gen_dns_label(mut t)}#${gen_dns_label(mut t)}"
+    }
+}
+
+priv fn drain_fb_allowing_oversize(mut fb: FrameBuffer) -> bool {
+    loop {
+        match try fb.next_frame() {
+            .Ok(.Some(_)) => {}
+            .Ok(.None) | .Err(.FrameTooLarge(_)) => return true
+            .Err(_) => return false
+        }
+    }
+}
+
+test "verify base64 encode/decode roundtrip identity" {
+    verify.property(name: "ipc_base64_roundtrip", seed: 1301, trials: 300) { mut t =>
+        let raw = t.bytes(256)
+        let enc = encode_base64(raw.view_of())
+        let expected_len = if raw.is_empty() { 0 } else { ((raw.len() + 2) / 3) * 4 }
+        enc.len() == expected_len && enc.len() % 4 == 0 && (try decode_base64(enc)) == .Ok(raw)
+    }
+}
+
+test "verify base64 decode never traps on arbitrary inputs" {
+    verify.property(name: "ipc_base64_decode_fuzz", seed: 1302, trials: 300) { mut t =>
+        let input = match t.pick(3) {
+            0 => std.text.from_utf8_lossy(t.bytes(256).view_of())
+            1 => t.utf8(128)
+            _ => gen_b64_like_str(mut t)
+        }
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "base64_decode_classified")
+        rt.expect(.Sometimes, "base64_invalid_rejected")
+        let classified = match try decode_base64(input) {
+            .Ok(_) | .Err(.InvalidBase64(_)) => true
+            .Err(_) => false
+        }
+        rt.always("base64_decode_classified", classified)
+        let invalid_rejected = match try decode_base64("not valid base64 !!!") {
+            .Err(.InvalidBase64(_)) => true
+            _ => false
+        }
+        rt.sometimes("base64_invalid_rejected", invalid_rejected)
+        rt.assert_all()
+        classified && invalid_rejected
+    }
+}
+
+test "verify encode_frame and FrameBuffer reassemble arbitrary frames across random chunks" {
+    verify.property(name: "ipc_frame_reassembly", seed: 1303, trials: 250) { mut t =>
+        let frame_count = t.uint_span(0, 12)
+        let payloads: Vec<Vec<u8>> = Vec.with_capacity(frame_count)
+        let wire: Vec<u8> = []
+        for _ in 0..frame_count {
+            let payload = t.bytes(192)
+            let .Ok(encoded) = (try encode_frame(payload.view_of())) else { return false }
+            if encoded.len() != 4 + payload.len() { return false }
+            for b in encoded { wire.push(b) }
+            payloads.push(move payload)
+        }
+        let fb = FrameBuffer.new()
+        let decoded: Vec<Vec<u8>> = []
+        let pos: u64 = 0
+        let empty_chunks: u64 = 0
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "frame_payloads_exact")
+        rt.expect(.Always, "frame_buffered_drained")
+        if !wire.is_empty() { rt.expect(.Sometimes, "frame_chunk_boundary_split") }
+        rt.expect(.Sometimes, "frame_empty_chunk_pushed")
+        fb.push_bytes([])
+        let empty_len = fb.buffered_len()
+        rt.sometimes("frame_empty_chunk_pushed", empty_len == 0u64)
+        let first_chunk = true
+        while pos < wire.len() {
+            let adv = if first_chunk {
+                first_chunk = false
+                1u64
+            } else {
+                let step = t.uint_span(0, 32)
+                if step == 0 && empty_chunks < 8 { empty_chunks += 1; 0u64 } else { std.num.max(step, 1u64) }
+            }
+            let end = std.num.min(pos + adv, wire.len())
+            fb.push_bytes(wire.slice(pos, end).view_of())
+            pos = end
+            let split = pos < wire.len()
+            if !wire.is_empty() { let _ = rt.sometimes("frame_chunk_boundary_split", split) }
+            loop {
+                match try fb.next_frame() {
+                    .Ok(.Some(frame)) => decoded.push(move frame)
+                    .Ok(.None) => break
+                    .Err(_) => return false
+                }
+            }
+        }
+        let drained = fb.buffered_len() == 0
+        rt.always("frame_buffered_drained", drained)
+        let complete = decoded == payloads
+        rt.always("frame_payloads_exact", complete)
+        rt.assert_all()
+        drained && complete
+    }
+}
+
+test "verify FrameBuffer never traps on arbitrary random byte chunks" {
+    verify.property(name: "ipc_framebuffer_fuzz", seed: 1304, trials: 300) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "fb_fuzz_classified")
+        rt.expect(.Sometimes, "fb_oversize_rejected")
+        let oversize_probe = FrameBuffer.new()
+        oversize_probe.push_bytes([255u8, 0u8, 0u8, 0u8, 1u8])
+        let oversize_rejected = match try oversize_probe.next_frame() {
+            .Err(.FrameTooLarge(_)) => true
+            _ => false
+        }
+        rt.sometimes("fb_oversize_rejected", oversize_rejected)
+        let fb = FrameBuffer.new()
+        let classified = if t.pick(2) == 0 {
+            let ok = true
+            for _ in 0..t.uint_span(1, 16) {
+                fb.push_bytes(t.bytes(64).view_of())
+                if !drain_fb_allowing_oversize(mut fb) { ok = false; break }
+            }
+            ok
+        } else {
+            let stream = std.bytes.Bytes.with_capacity(128)
+            let header_len: u32 = match t.pick(6) {
+                0 => 0u32
+                1 => t.uint_span(1, 32).to_u32()
+                2 => MAX_FRAME_BYTES.to_u32()
+                3 => (MAX_FRAME_BYTES + 1).to_u32()
+                4 => 0xFFFF_FFFFu32
+                _ => t.draw<u32>()
+            }
+            stream.push_u32_be(header_len)
+            stream.push_bytes(t.bytes(64).view_of())
+            let wire = std.bytes.Bytes.into_vec(move stream)
+            let pos: u64 = 0
+            let ok = true
+            while pos < wire.len() {
+                let end = std.num.min(pos + t.uint_span(1, 16), wire.len())
+                fb.push_bytes(wire.slice(pos, end).view_of())
+                if !drain_fb_allowing_oversize(mut fb) { ok = false; break }
+                pos = end
+            }
+            ok
+        }
+        rt.always("fb_fuzz_classified", classified)
+        rt.assert_all()
+        classified && oversize_rejected
+    }
+}
+
+test "verify JSON IPC frame roundtrip and decode_json_payload robustness" {
+    verify.property(name: "ipc_json_codec", seed: 1305, trials: 200) { mut t =>
+        let headers: Vec<KeyValue> = []
+        for _ in 0..t.uint_span(0, 4) { headers.push(KeyValue { key: t.ascii(16), value: t.utf8(24) }) }
+        let req = NetReq.FetchText {
+            id: t.draw<u64>(), url: "https://${gen_dns_host(mut t)}${gen_path_suffix(mut t)}",
+            method: if t.bool() { "GET" } else { "POST" }, headers: move headers,
+            body: t.utf8(48), origin: "https://${gen_dns_host(mut t)}",
+        }
+        let .Ok(wire) = (try encode_json_frame(req)) else { return false }
+        let fb = FrameBuffer.new()
+        let cut = t.uint_span(0, wire.len())
+        fb.push_bytes(wire.slice(0, cut).view_of())
+        let .Ok(got) = (try fb.next_frame()) else { return false }
+        fb.push_bytes(wire.slice(cut, wire.len()).view_of())
+        let payload = match got {
+            .Some(p) => p
+            .None => match try fb.next_frame() { .Ok(.Some(p)) => p, _ => return false }
+        }
+        if (try decode_json_payload<NetReq>(payload.view_of())) != .Ok(req) || fb.buffered_len() != 0 { return false }
+
+        let tab_req = match t.pick(3) {
+            0 => TabReq.DispatchEvent { id: t.draw<u64>(), dom_id: t.draw<u32>(), event_type: t.ascii(16), key: t.ascii(12), value: t.utf8(32), include_debug_dumps: false }
+            1 => TabReq.EvalJs { id: t.draw<u64>(), source: t.utf8(48) }
+            _ => TabReq.Tick { id: t.draw<u64>(), now_ms: t.draw<u64>(), include_debug_dumps: false }
+        }
+        let .Ok(tab_wire) = (try encode_json_frame(tab_req)) else { return false }
+        fb.push_bytes(tab_wire.view_of())
+        let .Ok(.Some(tab_payload)) = (try fb.next_frame()) else { return false }
+        if (try decode_json_payload<TabReq>(tab_payload.view_of())) != .Ok(tab_req) || fb.buffered_len() != 0 { return false }
+
+        let junk = t.bytes(128)
+        let r_net = match try decode_json_payload<NetReq>(junk.view_of()) { .Ok(_) | .Err(.InvalidJson(_)) => true, _ => false }
+        let r_tab = match try decode_json_payload<TabReq>(junk.view_of()) { .Ok(_) | .Err(.InvalidJson(_)) => true, _ => false }
+        r_net && r_tab
+    }
+}
+
+test "verify decode_tab_resp_wire never traps on arbitrary bytes" {
+    verify.property(name: "ipc_tab_resp_wire_fuzz", seed: 1307, trials: 200) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "tab_resp_wire_classified")
+        let len = t.uint_span(0, 128)
+        let buf = Vec.with_capacity<u8>(len + 10)
+        if t.bool() {
+            buf.push(TAB_BINARY_MAGIC_0)
+            buf.push(TAB_BINARY_MAGIC_1)
+            buf.push(TAB_BINARY_MAGIC_2)
+            let ver = if t.pick(6) == 0 { t.uint_span(0, 255).to_u8() } else { TAB_BINARY_VERSION }
+            buf.push(ver)
+            if t.bool() { buf.push(if t.bool() { TAB_BINARY_TAG_RENDER_RESULT } else { TAB_BINARY_TAG_FRAME_UPDATE }) }
+        }
+        for _ in 0..len { buf.push(t.pick(256).to_u8()) }
+        let classified = match (try decode_tab_resp_wire(buf.view_of())) {
+            .Ok(_) => true
+            .Err(err) => !"${err}".is_empty()
+        }
+        rt.always("tab_resp_wire_classified", classified)
+        rt.assert_all()
+        classified
+    }
+}
+test "verify site_key_for_url reflexivity, symmetry, and strict origin separation" {
+    verify.property(name: "ipc_site_isolation", seed: 1306, trials: 300) { mut t =>
+        let scheme1 = if t.bool() { "https" } else { "http" }
+        let scheme2 = if t.bool() { "https" } else { "http" }
+        let host1 = gen_dns_host(mut t)
+        let host2 = gen_dns_host(mut t)
+        let port1 = gen_opt_port(mut t, scheme1)
+        let port2 = gen_opt_port(mut t, scheme2)
+        let suf1 = gen_path_suffix(mut t)
+        let suf2 = gen_path_suffix(mut t)
+
+        let .Ok(u1) = (try web_cap.Url.parse(format_origin_url(scheme1, host1, port1, suf1))) else { return false }
+        let .Ok(u2) = (try web_cap.Url.parse(format_origin_url(scheme2, host2, port2, suf2))) else { return false }
+        let k1 = site_key_for_url(u1)
+        let k2 = site_key_for_url(u2)
+        if !is_same_site(u1, u1) || !is_same_site(u2, u2) || site_key_for_url(u1) != k1 || is_same_site(u1, u2) != is_same_site(u2, u1) {
+            return false
+        }
+        let eff1 = effective_port(scheme1, port1)
+        let eff2 = effective_port(scheme2, port2)
+        let .Ok(u1_equiv) = (try web_cap.Url.parse(format_origin_url(scheme1, to_ascii_upper_test(host1), .Some(eff1), suf2))) else { return false }
+        if site_key_for_url(u1_equiv) != k1 || !is_same_site(u1, u1_equiv) { return false }
+        let same_origin = scheme1 == scheme2 && host1 == host2 && eff1 == eff2
+        if same_origin != (k1 == k2) || same_origin != is_same_site(u1, u2) { return false }
+
+        let alt_scheme = if scheme1 == "https" { "http" } else { "https" }
+        let diff_port: u16 = if eff1 == 65535u16 { 1u16 } else { eff1 + 1u16 }
+        let distinct_raws = [
+            format_origin_url(alt_scheme, host1, .Some(eff1), suf1),
+            format_origin_url(scheme1, "x.$host1", .Some(eff1), suf1),
+            format_origin_url(scheme1, host1, .Some(diff_port), suf1),
+        ]
+        for dr in distinct_raws {
+            let .Ok(ud) = (try web_cap.Url.parse(dr)) else { return false }
+            if site_key_for_url(ud) == k1 || is_same_site(u1, ud) { return false }
+        }
+        let .Ok(u_vixen) = (try web_cap.Url.parse("vixen://welcome")) else { return false }
+        let .Ok(u_file) = (try web_cap.Url.parse("file:///tmp/index.html")) else { return false }
+        !is_same_site(u1, u_vixen) && !is_same_site(u1, u_file) && !is_same_site(u_vixen, u_file)
+    }
+}

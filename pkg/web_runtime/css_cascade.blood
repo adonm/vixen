@@ -1,0 +1,682 @@
+namespace web_runtime
+
+// CSS Cascade & Queries: Rule Parsing, Specificity, @layer, @scope, @container, Scroll-State, @property, @function, var/attr/if/random
+
+
+
+
+
+
+
+
+// --- Cascaded Map Cache & Rule Parsing Entry Points ---
+
+priv fn css_rules_cache_matches_root_wh(web: WebState, root_raw: u32, vw: f64, vh: f64) -> bool {
+    web.css_rules_cache_valid && web.css_rules_cache_epoch == web.dom_mutation_epoch && web.css_rules_cache_root == root_raw && web.css_rules_cache_vw == vw && web.css_rules_cache_vh == vh
+}
+
+priv fn css_ensure_cascaded_map_cache(mut web: WebState, root_raw: u32, vw: f64, vh: f64) {
+    if web.cascaded_map_cache_epoch != web.style_epoch || web.cascaded_map_cache_dom_epoch != web.dom_mutation_epoch || web.cascaded_map_cache_root != root_raw
+        || web.cascaded_map_cache_vw != vw || web.cascaded_map_cache_vh != vh || web.cascaded_map_cache_active != web.active_el_nid
+    {
+        web.cascaded_map_cache.clear()
+        web.cascaded_map_cache_epoch = web.style_epoch; web.cascaded_map_cache_dom_epoch = web.dom_mutation_epoch
+        web.cascaded_map_cache_root = root_raw; web.cascaded_map_cache_vw = vw; web.cascaded_map_cache_vh = vh; web.cascaded_map_cache_active = web.active_el_nid
+    }
+}
+
+priv fn css_cascaded_map_key(nid: web_html.NodeId, pseudo_opt: Option<str>) -> str {
+    let pk = match pseudo_opt { .Some(p) => css.css_normalize_pseudo(p), .None => "" }
+    "${nid.raw}:$pk"
+}
+
+priv fn css_ensure_cmap_memo_fp(mut web: WebState) {
+    if web.cmap_memo_fp != web.css_rules_cache_fp {
+        web.cmap_memo_sigs.clear(); web.cmap_memo_maps.clear(); web.cmap_memo_fp = web.css_rules_cache_fp.clone()
+    }
+}
+
+priv fn css_get_or_insert_cascaded_map(vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, pseudo_opt: Option<str>, rules: Vec<css.CssRawRule>, root_raw: u32, vw: f64, vh: f64) -> css.CascadedProps {
+    css_ensure_cascaded_map_cache(mut web, root_raw, vw, vh)
+    let key = css_cascaded_map_key(nid, pseudo_opt)
+    if web.cascaded_map_cache.lookup(key) is .Some(cm) { return cm.clone() }
+    let built = if !web.css_rules_has_state_pseudo && !web.css_rules_has_sibling_sel && !web.css_rules_has_container {
+        css_collect_element_cascaded_map_memo(mut web, dom, nid, pseudo_opt, rules)
+    } else {
+        let m = css_collect_element_cascaded_map_vm(vm, web, dom, nid, pseudo_opt, rules)
+        if pseudo_opt.is_none() { css_ensure_cmap_memo_fp(mut web); web.cmap_memo_maps.insert(key.clone(), m.clone()) }
+        m
+    }
+    web.cascaded_map_cache.insert(key, built.clone())
+    built
+}
+
+priv fn css_cascaded_map_cache_live(web: WebState) -> bool {
+    css_rules_cache_matches_root_wh(web, web.cascaded_map_cache_root, web.cascaded_map_cache_vw, web.cascaded_map_cache_vh)
+        && web.cascaded_map_cache_epoch == web.style_epoch && web.cascaded_map_cache_dom_epoch == web.dom_mutation_epoch && web.cascaded_map_cache_active == web.active_el_nid
+}
+
+priv fn css_lookup_or_collect_cmap(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, pseudo_opt: Option<str>, rules: Vec<css.CssRawRule>, use_cache: bool) -> css.CascadedProps {
+    if use_cache && css_cascaded_map_cache_live(web) && dom_shadow_root_of_host(vm, web, dom, nid).is_none() {
+        if web.cascaded_map_cache.lookup(css_cascaded_map_key(nid, pseudo_opt)) is .Some(cm) { return cm.clone() }
+    }
+    css_collect_element_cascaded_map_vm(vm, web, dom, nid, pseudo_opt, rules)
+}
+
+priv fn css_prewarm_ancestor_cmaps(vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, rules: Vec<css.CssRawRule>, root_raw: u32, vw: f64, vh: f64) {
+    css_ensure_cascaded_map_cache(mut web, root_raw, vw, vh)
+    let cur: Option<web_html.NodeId> = if nid.index() < dom.nodes.len() { dom.nodes[nid.index()].parent } else { .None }
+    let steps: u32 = 0
+    while cur is .Some(anc) && steps < 128 && anc.index() < dom.nodes.len() {
+        steps += 1
+        if dom.nodes[anc.index()].kind is .Element(_) {
+            if web.cascaded_map_cache.contains("${anc.raw}:") { break }
+            if dom_shadow_root_of_host(vm, web, dom, anc).is_none() { let _ = css_get_or_insert_cascaded_map(vm, mut web, dom, anc, .None, rules, root_raw, vw, vh) }
+        }
+        cur = dom.nodes[anc.index()].parent
+    }
+}
+
+priv fn css_cached_style_lookup(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, pseudo_opt: Option<str>, prop: str, use_cache: bool) -> Option<str> {
+    if !use_cache || web.computed_style_cache_epoch != web.style_epoch || web.computed_style_cache_dom_epoch != web.dom_mutation_epoch || web.computed_style_cache_now_ms != vm.now_ms
+        || web.computed_style_cache_active != web.active_el_nid || web.computed_style_cache_root != web.css_rules_cache_root
+        || web.computed_style_cache_vw != web.css_rules_cache_vw || web.computed_style_cache_vh != web.css_rules_cache_vh
+    { return .None }
+    let pk = match pseudo_opt { .Some(p) => css.css_normalize_pseudo(p), .None => "" }
+    if heap_own_bool(vm.heap, vm.global_obj, "\0s16_suppress_transitions", false) || dom_shadow_root_of_host(vm, web, dom, nid).is_some()
+        || css_el_has_anim_slots(vm, nid, pseudo_opt, pk, true) { return .None }
+    web.computed_style_cache.lookup("${nid.raw}:$pk:$prop")
+}
+
+
+// --- Style Load Events, @import Preloading & Namespaces ---
+
+priv fn dom_enqueue_el_load_timer(mut vm: web_js.Vm, mut web: WebState, nid: web_html.NodeId) {
+    let dup = for t in web.timers {
+        if !t.cancelled && t.fire_at_ms == vm.now_ms && t.callback is .Function(cfid) && cfid.raw.to_u64() < vm.heap.functions.len() {
+            let f = vm.heap.functions[cfid.raw.to_u64()]
+            let nat = fn_host_native_id(f)
+            if (nat == NAT_IFRAME_DATA_LOAD_TIMER || nat == NAT_S13_LINK_LOAD_TIMER) && f.bound_data is .Some(.Object(holder))
+                && heap_own_num(vm.heap, holder, "\0nid", -1.0).to_u32() == nid.raw { break true }
+        }
+    } else { false }
+    if dup { return }
+    let holder = vm.heap.alloc_object_with_proto(.None); vm.heap.set_prop(holder, "\0nid", .Number(nid.raw.to_f64()))
+    let _ = web_queue_timer(mut web, vm.heap.alloc_bound_native_fn(NAT_IFRAME_DATA_LOAD_TIMER, "", .Some(.Object(holder))), 0, vm.now_ms)
+}
+
+priv fn dom_schedule_style_load_events(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, added: Vec<web_html.NodeId>) {
+    if added.is_empty() { return }
+    let stack = added.clone()
+    while !stack.is_empty() {
+        let cur = stack.pop() catch { NotFound { .. } => break }
+        if cur.index() >= dom.nodes.len() { continue }
+        if dom.nodes[cur.index()].kind is .Element(el) && el.tag == "style" { dom_enqueue_el_load_timer(mut vm, mut web, cur) }
+        css.push_children_rev(dom, cur, mut stack)
+    }
+}
+
+
+priv fn css_ensure_global_obj(mut vm: web_js.Vm, key: str) -> web_js.ObjId {
+    match heap_own_obj(vm.heap, vm.global_obj, key) {
+        .Some(o) => o
+        .None => { let o = vm.heap.alloc_object_with_proto(.None); vm.heap.set_prop(vm.global_obj, key, .Object(o)); o }
+    }
+}
+
+priv fn s16_ensure_import_css_cache(mut vm: web_js.Vm) -> (web_js.ObjId, web_js.ArrId) {
+    let cache_oid = css_ensure_global_obj(mut vm, "\0import_css_cache")
+    let keys_aid = match vm.heap.get_own_prop(vm.global_obj, "\0import_css_keys") {
+        .Some(.Array(ka)) => ka
+        _ => { let ka = vm.heap.alloc_array(); vm.heap.set_prop(vm.global_obj, "\0import_css_keys", .Array(ka)); ka }
+    }
+    (cache_oid, keys_aid)
+}
+
+priv fn s16_preload_css_imports_for_css(mut vm: web_js.Vm, mut web: WebState, css_text: str, base_url: str, depth: u32) needs { Fetch, web_js.HostBridge, WebHostSlot } {
+    if depth >= 8 || !css_text.contains("@") || !std.text.ascii_lower_str(css_text).contains("@import") { return }
+    for stmt in css.css_scan_preamble_at_stmts(css.css_strip_comments(css_text)) {
+        let slw = std.text.ascii_lower_str(stmt)
+        if slw.starts_with("@charset") || slw.starts_with("@layer") { continue }
+        if !slw.starts_with("@import") { break }
+        let .Some((href, _, _, _, _)) = css.css_parse_import_stmt_parts(stmt) else { continue }
+        if css.css_decode_data_css_url(href) is .Some(dcss) { s16_preload_css_imports_for_css(mut vm, mut web, dcss, base_url, depth + 1); continue }
+        let resolved = css.s16_resolve_css_url(base_url, href)
+        if resolved.is_empty() { continue }
+        let (cache_oid, keys_aid) = s16_ensure_import_css_cache(mut vm)
+        if vm.heap.get_own_prop(cache_oid, resolved).is_some() || vm.heap.get_own_prop(cache_oid, "\0err:$resolved").is_some() { continue }
+        if (try Fetch.fetch(resolved, "GET", "")).ok() is .Some(rep) {
+            let bsid = vm.heap.alloc_str(rep.body)
+            vm.heap.set_prop(cache_oid, resolved, .Str(bsid)); vm.heap.set_prop(css_ensure_global_obj(mut vm, "\0import_css_orig"), resolved, .Str(bsid))
+            let _ = vm.heap.array_push(keys_aid, webapi_idl_str_val(mut vm, resolved)); web.dom_mutation_epoch += 1
+            s16_preload_css_imports_for_css(mut vm, mut web, rep.body, resolved, depth + 1)
+        } else { vm.heap.set_prop(cache_oid, "\0err:$resolved", .Bool(true)) }
+    }
+}
+
+priv fn s16_preload_css_imports_for_root(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, root: web_html.NodeId) needs { Fetch, web_js.HostBridge, WebHostSlot } {
+    let ep_k = "\0imp_pre_epoch_${root.raw}"
+    if vm.heap.get_own_prop(vm.global_obj, ep_k) == .Some(.Number(web.dom_mutation_epoch.to_f64())) { return }
+    vm.heap.set_prop(vm.global_obj, ep_k, .Number(web.dom_mutation_epoch.to_f64()))
+    if web.css_rules_cache_valid && !web.css_rules_has_import { return }
+    for snid in css.dom_collect_style_elements_from(dom, root) {
+        if dom.get_element_attr(snid, "data-js-adopted").is_some() { continue }
+        if css.css_is_stylesheet_link(dom, snid) {
+            if s13_link_css_text(vm, web, dom, snid) is .Some(lcss) { s16_preload_css_imports_for_css(mut vm, mut web, lcss, (dom.get_element_attr(snid, "href") ?? "").trim(), 0) }
+        } else { s16_preload_css_imports_for_css(mut vm, mut web, dom.text_content(snid), "", 0) }
+    }
+}
+
+
+priv fn collect_document_css_rules_for_root(vm: web_js.Vm, web: WebState, dom: web_html.Arena, root: web_html.NodeId) -> Vec<css.CssRawRule> {
+    if css_rules_cache_matches_root_wh(web, root.raw, web.viewport_width, web.viewport_height) { return web.css_rules_cache.clone() }
+    collect_document_css_rules_for_root_uncached(vm, web, dom, root)
+}
+
+priv fn collect_document_css_rules(vm: web_js.Vm, web: WebState, dom: web_html.Arena) -> Vec<css.CssRawRule> { collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE) }
+
+// --- @property, Scroll-State Struct & DOM Tree Helpers ---
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+// --- CQ Memo, Ancestor Lookup & Font/Line-Height Helpers ---
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+// --- Element Cascaded Map Entry Points & VM Selectors ---
+
+priv fn css_collect_element_cascaded_map_memo(mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, pseudo_opt: Option<str>, rules: Vec<css.CssRawRule>) -> css.CascadedProps {
+    if !web.css_rules_cache_valid || web.css_rules_has_state_pseudo || web.css_rules_has_sibling_sel || web.css_rules_has_container {
+        return css.css_collect_element_cascaded_map(dom, nid, pseudo_opt, rules)
+    }
+    css_ensure_cmap_memo_fp(mut web)
+    let pk = match pseudo_opt { .Some(p) => css.css_normalize_pseudo(p), _ => "" }
+    let key = "${nid.raw}:$pk"; let sig = css.css_el_cascade_sig(dom, nid, pk, true)
+    if web.cmap_memo_maps.lookup(key) is .Some(m) && web.cmap_memo_sigs.lookup(key) is .Some(ps) && ps == sig { return m.clone() }
+    let built = css.css_collect_element_cascaded_map(dom, nid, pseudo_opt, rules)
+    web.cmap_memo_sigs.insert(key.clone(), sig); web.cmap_memo_maps.insert(key, built.clone())
+    built
+}
+
+
+
+priv fn css_collect_element_cascaded_map_vm(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, pseudo_opt: Option<str>, rules: Vec<css.CssRawRule>) -> css.CascadedProps {
+    let has_anc_cq = css.css_rules_has_anchored_cq(rules)
+    let fp_has_vm = for tok in [":valid", ":invalid", ":enabled", ":disabled", ":default", ":focus"] {
+        if css.css_contains_ascii_ci(web.css_rules_cache_fp, tok) { break true }
+    } else { false }
+    let skip_vm = if web.css_rules_cache_valid && web.css_rules_cache_epoch == web.dom_mutation_epoch && !fp_has_vm { true } else {
+        for r in rules { if !r.reg_props_rule && r.scopes.is_empty() && css.s20_selector_needs_vm(r.selector) { break false } } else { true }
+    }
+    let cq_memo = css.CssCqMemo { anchored_fbs: if has_anc_cq { dom_compute_anchored_fbs(vm, web, dom) } else { Map.new() } }
+    if skip_vm { return css.css_collect_element_cascaded_map_depth(dom, nid, pseudo_opt, rules, 0, mut cq_memo, css.CascadeCollectOpts { compact_all: true }) }
+    let want_pseudo = match pseudo_opt { .Some(p) => css.css_normalize_pseudo(p), .None => "" }
+    let eff_rules: Vec<css.CssRawRule> = Vec.with_capacity(rules.len())
+    for r in rules {
+        if !r.reg_props_rule && r.scopes.is_empty() && css.s20_selector_needs_vm(r.selector) {
+            let (sel_base, rule_pseudo) = css.css_split_selector_pseudo(r.selector)
+            if css.css_pseudo_matches(rule_pseudo, want_pseudo) && (sel_base.is_empty() || s20_selector_matches_with_vm(vm, web, dom, nid, sel_base, .None)) {
+                let mut_r = r.clone()
+                if mut_r.spec_override.is_none() { mut_r.spec_override = .Some(css.css_approx_specificity(sel_base)) }
+                mut_r.selector = if want_pseudo.is_empty() { "*" } else { "*$want_pseudo" }
+                css.css_prepare_raw_rule(mut mut_r); eff_rules.push(move mut_r)
+            }
+        } else { eff_rules.push(r.clone()) }
+    }
+    css.css_collect_element_cascaded_map_depth(dom, nid, pseudo_opt, eff_rules, 0, mut cq_memo, css.CascadeCollectOpts { compact_all: true })
+}
+
+priv fn s20_eval_has_with_vm(vm: web_js.Vm, web: WebState, dom: web_html.Arena, anchor: web_html.NodeId, rel_list: str, depth: u32) -> bool {
+    if depth > 12 { return false }
+    for raw_rel in css.css_split_top_level(rel_list, ',') {
+        let rel = raw_rel.trim()
+        if rel.is_empty() { continue }
+        let lead_comb: u8 = if rel.starts_with(">") { '>' } else if rel.starts_with("+") { '+' } else if rel.starts_with("~") { '~' } else { ' ' }
+        let body = if lead_comb != ' ' { let v: view str = rel[1..rel.len()]; v.to_owned().trim() } else { rel }
+        let (comps, combs) = css.css_split_complex_selector(body)
+        if !comps.is_empty() && s20_eval_has_chain(vm, web, dom, anchor, lead_comb, comps, combs, 0, depth + 1) { return true }
+    }
+    false
+}
+
+priv fn s20_selector_matches_with_vm(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, sel: str, scope_root: Option<web_html.NodeId>) -> bool {
+    for raw_part in css.css_split_top_level(sel, ',') {
+        let part = raw_part.trim()
+        if part.is_empty() { continue }
+        let (comps, combs) = css.css_split_complex_selector(part)
+        if !comps.is_empty() && s20_complex_matches_with_vm(vm, web, dom, nid, comps, combs, comps.len() - 1, scope_root, 0) { return true }
+    }
+    false
+}
+
+// --- Style Element Collection & Registered Properties ---
+
+
+
+
+
+priv fn css_core_resolve_style_el_css(vm: web_js.Vm, web: WebState, dom: web_html.Arena, snid: web_html.NodeId, allow_links: bool, check_media: bool = true) -> Option<str> {
+    if check_media {
+        let mq = (dom.get_element_attr(snid, "media") ?? "").trim()
+        if !mq.is_empty() { let (evw, evh) = css_effective_viewport(vm, web, dom, web_html.ROOT_NODE); if !css.css_eval_media_query(mq, evw, evh, 0) { return .None } }
+    }
+    let is_link = allow_links && css.css_is_stylesheet_link(dom, snid)
+    if heap_own_obj(vm.heap, vm.global_obj, "\0el_sheet_${snid.raw}") is .Some(sh_o) {
+        if heap_own_bool(vm.heap, sh_o, "\0sheet_disabled", false) { return .None }
+        if vm.heap.get_own_prop(sh_o, "\0mutated_css_text") is .Some(.Str(msid)) {
+            let dom_now = if is_link { s13_link_css_text(vm, web, dom, snid) ?? "" } else { dom.text_content(snid) }
+            if dom_now == heap_own_str_or(vm.heap, sh_o, "\0cached_css_text", "\0dirty") { return .Some(vm.heap.get_str(msid).clone()) }
+        }
+    }
+    if is_link { return .Some(s13_link_css_text(vm, web, dom, snid) ?? "") }
+    if allow_links && dom.get_element_attr(snid, "disabled").is_some() { return .None }
+    .Some(dom.text_content(snid))
+}
+
+priv fn dom_collect_style_texts_vm(vm: web_js.Vm, web: WebState, dom: web_html.Arena) -> Vec<str> {
+    let out: Vec<str> = []
+    for snid in css.dom_collect_style_elements(dom) { if css_core_resolve_style_el_css(vm, web, dom, snid, false) is .Some(t) { out.push(t) } }
+    out
+}
+
+priv fn css_collect_registered_props(vm: web_js.Vm, web: WebState, dom: web_html.Arena) -> Map<str, css.PropertyDefinition> {
+    let sheets = dom_collect_style_texts_vm(vm, web, dom)
+    for adopted_css in dom_collect_adopted_css(vm, web) { sheets.push(adopted_css.clone()) }
+    let out = css.css_collect_at_properties_from_sheets(sheets)
+    if heap_own_obj(vm.heap, vm.global_obj, "\0css_reg_props") is .Some(roid) {
+        for pname in vm.heap.object_own_prop_names(roid) {
+            if heap_own_obj(vm.heap, roid, pname) is .Some(doid) {
+                let syn = vm.heap.get_prop(doid, "syntax").to_display(vm.heap)
+                let inh = vm.heap.get_prop(doid, "inherits").is_truthy(vm.heap)
+                let iv: Option<str> = match vm.heap.get_own_prop(doid, "initialValue") { .Some(.Str(sid)) => .Some(vm.heap.get_str(sid)), _ => .None }
+                out.insert(pname.clone(), css.PropertyDefinition { name: pname.clone(), syntax: syn, inherits: inh, initial_value: iv })
+            }
+        }
+    }
+    out
+}
+
+priv fn css_validate_registered_prop_value(syntax: str, val: str, ctx: CssMathCtx) -> Option<str> { css.css_validate_registered_prop_value(syntax, val, to_css_math_ctx(ctx)) }
+
+
+
+// --- Custom Property Resolution Pipeline ---
+
+priv fn css_cp_clear_var(k: str, mut raw_vars: Map<str, str>, mut attr_tainted: Map<str, bool>, mut anim_tainted: Map<str, bool>) {
+    let _ = raw_vars.remove(k); let _ = attr_tainted.remove(k); let _ = anim_tainted.remove(k)
+}
+
+priv fn css_reset_custom_prop_from_parent(k: str, reg_props: Map<str, css.PropertyDefinition>, parent_vars: Map<str, str>, parent_attr_t: Map<str, bool>, parent_anim_t: Map<str, bool>, force_inherit: bool, mut raw_vars: Map<str, str>, mut attr_tainted: Map<str, bool>, mut anim_tainted: Map<str, bool>) {
+    if force_inherit || match reg_props.lookup(k) { .Some(rp) => rp.inherits, .None => true } {
+        match parent_vars.lookup(k) { .Some(pv) => raw_vars.insert(k.clone(), pv), .None => { let _ = raw_vars.remove(k) } }
+        if parent_attr_t.lookup(k) == .Some(true) { attr_tainted.insert(k.clone(), true) } else { let _ = attr_tainted.remove(k) }
+        if parent_anim_t.lookup(k) == .Some(true) { anim_tainted.insert(k.clone(), true) } else { let _ = anim_tainted.remove(k) }
+    } else { css_cp_clear_var(k, mut raw_vars, mut attr_tainted, mut anim_tainted) }
+}
+
+priv fn css_core_cp_apply_base_decl(dom: web_html.Arena, anc: web_html.NodeId, k: str, v: str, rules: Vec<css.CssRawRule>, reg_props: Map<str, css.PropertyDefinition>, parent_vars: Map<str, str>, parent_attr_t: Map<str, bool>, parent_anim_t: Map<str, bool>, anc_ctx: CssMathCtx, mut raw_vars: Map<str, str>, mut attr_tainted: Map<str, bool>, mut anim_tainted: Map<str, bool>) {
+    let .Some(resolved_decl) = css.css_resolve_custom_prop_reverts(dom, anc, .None, k, v, rules, raw_vars, parent_vars, 0) else {
+        css_reset_custom_prop_from_parent(k, reg_props, parent_vars, parent_attr_t, parent_anim_t, false, mut raw_vars, mut attr_tainted, mut anim_tainted); return
+    }
+    let vlw = std.text.ascii_lower_str(resolved_decl.trim())
+    if vlw == "initial" { css_cp_clear_var(k, mut raw_vars, mut attr_tainted, mut anim_tainted); return }
+    if vlw == "inherit" || vlw == "unset" || vlw == "revert" {
+        css_reset_custom_prop_from_parent(k, reg_props, parent_vars, parent_attr_t, parent_anim_t, vlw == "inherit", mut raw_vars, mut attr_tainted, mut anim_tainted); return
+    }
+    let is_at = css.css_is_attr_tainted(resolved_decl, raw_vars, 0) || css.css_is_attr_tainted(resolved_decl, parent_vars, 0)
+        || css.css_expr_uses_tainted_var(resolved_decl, attr_tainted, raw_vars, 0) || css.css_expr_uses_tainted_var(resolved_decl, parent_attr_t, parent_vars, 0)
+    let is_ant = css.css_expr_uses_tainted_var(resolved_decl, anim_tainted, raw_vars, 0) || css.css_expr_uses_tainted_var(resolved_decl, parent_anim_t, parent_vars, 0)
+    if is_at { attr_tainted.insert(k.clone(), true) } else { let _ = attr_tainted.remove(k) }
+    if is_ant { anim_tainted.insert(k.clone(), true) } else { let _ = anim_tainted.remove(k) }
+    let par_nid = css_prop_parent_elem(dom, anc) ?? anc
+    let resolved_v = if std.text.ascii_lower_str(resolved_decl).contains("inherit(") {
+        css.css_subst_inherit_with_reg(resolved_decl, parent_vars, reg_props, dom, par_nid, 0) ?? resolved_decl.clone()
+    } else { resolved_decl.clone() }
+    if reg_props.lookup(k) is .Some(rp) && rp.syntax != "*" {
+        let rv_sub = if css.css_core_cp_has_attr_random(dom, anc, resolved_v) { css.css_subst_attr_with_vars(resolved_v, dom, anc, to_css_math_ctx(anc_ctx), 0, k, raw_vars) ?? resolved_v.clone() } else { resolved_v.clone() }
+        let rv_tag = css.css_tag_random_keys(rv_sub, k, anc.raw, false)
+        let final_v = if rp.syntax.contains("<color>") && std.text.ascii_lower_str(rv_tag.trim()) == "accentcolor" { rv_tag }
+            else { css_validate_registered_prop_value(rp.syntax, rv_tag, anc_ctx) ?? rv_tag }
+        raw_vars.insert(k.clone(), final_v)
+    } else { raw_vars.insert(k.clone(), resolved_v) }
+}
+
+priv fn css_core_cp_eval_kf_stop(raw_s: str, is_neu: bool, base_v_sub: str, dk: str, raw_vars: Map<str, str>, parent_vars: Map<str, str>, reg_props: Map<str, css.PropertyDefinition>, anc_ctx: CssMathCtx, dom: web_html.Arena, anc: web_html.NodeId) -> str {
+    if is_neu { return raw_s.clone() }
+    let rlw = std.text.ascii_lower_str(raw_s.trim())
+    if rlw == "revert-rule" || rlw == "revert-layer" { return base_v_sub.clone() }
+    let e0 = css.css_subst_if_full(raw_s, raw_vars, parent_vars, reg_props, to_css_math_ctx(anc_ctx), dom, anc, dk, 0) ?? raw_s.clone()
+    let e1 = match css.css_subst_vars_res(e0, raw_vars, dom, anc, 0, [dk.clone()]) { .Ok(sv) => sv, _ => "initial" }
+    css.css_tag_random_keys(css.css_subst_attr_with_vars(e1, dom, anc, to_css_math_ctx(anc_ctx), 0, dk, raw_vars) ?? e1, dk, anc.raw, false)
+}
+
+priv fn css_core_cp_collect_kf_stops(stops: Vec<css.CssKeyframeStop>, dk: str, base_v_sub: str, base_at: bool, raw_vars: Map<str, str>, attr_tainted: Map<str, bool>) -> (Vec<f64>, Vec<str>, Vec<bool>, bool) {
+    let (s_pct, s_val, s_neu, any_t, has_0, has_100): (Vec<f64>, Vec<str>, Vec<bool>, bool, bool, bool) = ([], [], [], false, false, false)
+    for st in stops {
+        for (sd_k, sd_v) in st.decls {
+            if sd_k != dk { continue }
+            if std.f64.abs(st.pct) < 1e-6 { has_0 = true }; if std.f64.abs(st.pct - 100.0) < 1e-6 { has_100 = true }
+            if css.css_is_attr_tainted(sd_v, raw_vars, 0) || css.css_expr_uses_tainted_var(sd_v, attr_tainted, raw_vars, 0) { any_t = true }
+            s_pct.push(st.pct); s_val.push(sd_v.clone()); s_neu.push(false)
+        }
+    }
+    if !has_0 { s_pct.push(0.0); s_val.push(base_v_sub.clone()); s_neu.push(true); if base_at { any_t = true } }
+    if !has_100 { s_pct.push(100.0); s_val.push(base_v_sub.clone()); s_neu.push(true); if base_at { any_t = true } }
+    (s_pct, s_val, s_neu, any_t)
+}
+
+priv fn css_core_cp_apply_kf_prop(dom: web_html.Arena, anc: web_html.NodeId, dk: str, stops: Vec<css.CssKeyframeStop>, anim_progress: f64, anim_composite: str, reg_props: Map<str, css.PropertyDefinition>, parent_vars: Map<str, str>, anc_ctx: CssMathCtx, mut raw_vars: Map<str, str>, mut attr_tainted: Map<str, bool>, mut anim_tainted: Map<str, bool>) {
+    let (syn_opt, init_val): (Option<str>, str) = match reg_props.lookup(dk) { .Some(rp) => (.Some(rp.syntax.clone()), rp.initial_value ?? ""), .None => (.None, "") }
+    let base_v = raw_vars.lookup(dk) ?? init_val.clone()
+    let base_at = attr_tainted.lookup(dk) == .Some(true) || css.css_is_attr_tainted(base_v, raw_vars, 0) || css.css_expr_uses_tainted_var(base_v, attr_tainted, raw_vars, 0)
+    let base_v_sub = match css.css_subst_vars_res(base_v, raw_vars, dom, anc, 0, [dk.clone()]) { .Ok(sv) => sv, _ => base_v.clone() }
+    let (s_pct, s_val, s_neu, any_t) = css_core_cp_collect_kf_stops(stops, dk, base_v_sub, base_at, raw_vars, attr_tainted)
+    let p_pct = anim_progress * 100.0
+    let (lo_i, hi_i, lo_p, hi_p, _) = css.anim_find_keyframe_bracket(s_pct, p_pct)
+    let seg_p = if hi_p > lo_p + 1e-9 { (p_pct - lo_p) / (hi_p - lo_p) } else { 1.0 }
+    let is_add = anim_composite == "add" || anim_composite == "accumulate"
+    let eval_lo = css_core_cp_eval_kf_stop(s_val[lo_i], s_neu[lo_i], base_v_sub, dk, raw_vars, parent_vars, reg_props, anc_ctx, dom, anc)
+    let eval_hi = css_core_cp_eval_kf_stop(s_val[hi_i], s_neu[hi_i], base_v_sub, dk, raw_vars, parent_vars, reg_props, anc_ctx, dom, anc)
+    if is_add {
+        if !s_neu[lo_i] && css.anim_add_values(dk, syn_opt, base_v_sub, eval_lo, to_css_math_ctx(anc_ctx)) is .Some(av) { eval_lo = av }
+        if !s_neu[hi_i] && css.anim_add_values(dk, syn_opt, base_v_sub, eval_hi, to_css_math_ctx(anc_ctx)) is .Some(av) { eval_hi = av }
+    }
+    let interp_res = css_interpolate_values(dk, syn_opt, eval_lo, eval_hi, seg_p, anc_ctx, true) ?? eval_lo
+    let ilw = std.text.ascii_lower_str(interp_res.trim())
+    let next_v = if ilw == "initial" { init_val.clone() } else if ilw == "inherit" { parent_vars.lookup(dk) ?? init_val.clone() } else { interp_res }
+    if (ilw == "initial" || ilw == "inherit") && next_v.is_empty() { let _ = raw_vars.remove(dk) } else { raw_vars.insert(dk.clone(), next_v) }
+    if (if is_add { base_at || any_t } else { any_t }) { attr_tainted.insert(dk.clone(), true) } else { let _ = attr_tainted.remove(dk) }
+    anim_tainted.insert(dk.clone(), true)
+}
+
+priv fn css_core_cp_apply_tr_vars(vm: web_js.Vm, anc: web_html.NodeId, cmap: css.CascadedProps, reg_props: Map<str, css.PropertyDefinition>, anc_ctx: CssMathCtx, mut raw_vars: Map<str, str>, mut attr_tainted: Map<str, bool>) {
+    let .Some(tr_map) = heap_own_obj(vm.heap, vm.global_obj, "\0tr_active_${anc.raw}") else { return }
+    for tk in vm.heap.object_keys(tr_map) {
+        if !tk.starts_with("--") || cmap.is_important(tk) { continue }
+        let syn_opt: Option<str> = match reg_props.lookup(tk) { .Some(rp) => .Some(rp.syntax.clone()), .None => .None }
+        if css_eval_active_transition(vm, anc, tk, syn_opt, anc_ctx) is .Some((tv, tt)) {
+            raw_vars.insert(tk.clone(), tv)
+            if tt { attr_tainted.insert(tk.clone(), true) }
+        }
+    }
+}
+
+priv fn css_core_cp_apply_css_anim_vars(vm: web_js.Vm, dom: web_html.Arena, anc: web_html.NodeId, cmap: css.CascadedProps, keyframes: Map<str, Vec<css.CssKeyframeStop>>, reg_props: Map<str, css.PropertyDefinition>, parent_vars: Map<str, str>, anc_ctx: CssMathCtx, mut raw_vars: Map<str, str>, mut attr_tainted: Map<str, bool>, mut anim_tainted: Map<str, bool>) {
+    let anim_done = heap_own_bool(vm.heap, vm.global_obj, "\0anim_done_${anc.raw}", false)
+    for anim in css_parse_all_css_animations(vm, anc, cmap, raw_vars, dom, anim_done) {
+        if !anim.active { continue }
+        let .Some(stops) = keyframes.lookup(anim.name) else { continue }
+        let touched: Vec<str> = []
+        for st in stops { for (dk, _) in st.decls { if dk.starts_with("--") && !touched.contains(dk) { touched.push(dk.clone()) } } }
+        for dk in touched { css_core_cp_apply_kf_prop(dom, anc, dk, stops, anim.progress, anim.composite, reg_props, parent_vars, anc_ctx, mut raw_vars, mut attr_tainted, mut anim_tainted) }
+    }
+}
+
+priv fn css_core_cp_collect_wa_props(vm: web_js.Vm, wa_aid: web_js.ArrId) -> Vec<str> {
+    let wa_props: Vec<str> = []
+    for wi in 0..vm.heap.array_len(wa_aid) {
+        let .Object(aoid) = vm.heap.array_get(wa_aid, wi) else { continue }
+        let .Some(.Array(kaid)) = vm.heap.get_own_prop(aoid, "\0anim_kfs") else { continue }
+        for ki in 0..vm.heap.array_len(kaid) {
+            let .Object(kf) = vm.heap.array_get(kaid, ki) else { continue }
+            let .Some(po) = heap_own_obj(vm.heap, kf, "props") else { continue }
+            for pk in vm.heap.object_keys(po) { if pk.starts_with("--") && !wa_props.contains(pk) { wa_props.push(pk.clone()) } }
+        }
+    }
+    wa_props
+}
+
+priv fn css_core_cp_apply_wa_vars(vm: web_js.Vm, anc: web_html.NodeId, cmap: css.CascadedProps, reg_props: Map<str, css.PropertyDefinition>, anc_ctx: CssMathCtx, mut raw_vars: Map<str, str>) {
+    let .Some(.Array(wa_aid)) = vm.heap.get_own_prop(vm.global_obj, "\0wa_el_anims_${anc.raw}") else { return }
+    for wk in css_core_cp_collect_wa_props(vm, wa_aid) {
+        if cmap.is_important(wk) { continue }
+        let syn_opt: Option<str> = match reg_props.lookup(wk) { .Some(rp) => .Some(rp.syntax.clone()), .None => .None }
+        let bv = raw_vars.lookup(wk) ?? (match reg_props.lookup(wk) { .Some(rp) => rp.initial_value ?? "", .None => "" })
+        if css_eval_wa_anims_for_prop(vm, anc, wk, syn_opt, css_wa_base_vals_uniform(bv), anc_ctx) is .Some(wv) { raw_vars.insert(wk.clone(), wv) }
+    }
+}
+
+priv fn css_core_cp_apply_anims_and_wa(vm: web_js.Vm, dom: web_html.Arena, anc: web_html.NodeId, cmap: css.CascadedProps, keyframes: Map<str, Vec<css.CssKeyframeStop>>, reg_props: Map<str, css.PropertyDefinition>, parent_vars: Map<str, str>, anc_ctx: CssMathCtx, include_transitions: bool, mut raw_vars: Map<str, str>, mut attr_tainted: Map<str, bool>, mut anim_tainted: Map<str, bool>) {
+    if include_transitions { css_core_cp_apply_tr_vars(vm, anc, cmap, reg_props, anc_ctx, mut raw_vars, mut attr_tainted) }
+    css_core_cp_apply_css_anim_vars(vm, dom, anc, cmap, keyframes, reg_props, parent_vars, anc_ctx, mut raw_vars, mut attr_tainted, mut anim_tainted)
+    css_core_cp_apply_wa_vars(vm, anc, cmap, reg_props, anc_ctx, mut raw_vars)
+}
+
+priv fn css_core_cp_step_ancestor(vm: web_js.Vm, web: WebState, dom: web_html.Arena, anc: web_html.NodeId, ci: u64, is_self: bool, rules: Vec<css.CssRawRule>, reg_props: Map<str, css.PropertyDefinition>, keyframes: Map<str, Vec<css.CssKeyframeStop>>, include_transitions: bool, use_cache: bool, mut cur_fs: f64, mut root_fs: f64, mut raw_vars: Map<str, str>, mut attr_tainted: Map<str, bool>, mut anim_tainted: Map<str, bool>) {
+    let (parent_vars, parent_attr_t, parent_anim_t) = (raw_vars.clone(), attr_tainted.clone(), anim_tainted.clone())
+    if !is_self || ci > 0 {
+        for rname in reg_props.keys_view() { if reg_props.lookup(rname) is .Some(rp) && !rp.inherits { css_cp_clear_var(rname, mut raw_vars, mut attr_tainted, mut anim_tainted) } }
+    }
+    let cmap = css_lookup_or_collect_cmap(vm, web, dom, anc, .None, rules, use_cache)
+    if cmap.lookup("font-size") is .Some(fs_raw) && css.css_core_parse_px_opt(fs_raw.trim()) is .Some(fv) && fv >= 0.0 {
+        cur_fs = fv; if dom.tag_of(anc) == .Some("html") { root_fs = fv }
+    }
+    let (s_idx, s_cnt) = css.css_element_sibling_pos(dom, anc)
+    let anc_ctx = CssMathCtx { font_size: cur_fs, root_font_size: root_fs, sibling_index: s_idx, sibling_count: s_cnt }
+    for k in cmap.keys_view() {
+        if k.starts_with("--") && cmap.lookup(k) is .Some(v) { css_core_cp_apply_base_decl(dom, anc, k, v, rules, reg_props, parent_vars, parent_attr_t, parent_anim_t, anc_ctx, mut raw_vars, mut attr_tainted, mut anim_tainted) }
+    }
+    css.css_core_cp_propagate_taint(3, raw_vars, mut attr_tainted, mut anim_tainted)
+    css_core_cp_apply_anims_and_wa(vm, dom, anc, cmap, keyframes, reg_props, parent_vars, anc_ctx, include_transitions, mut raw_vars, mut attr_tainted, mut anim_tainted)
+    css.css_core_cp_propagate_taint(2, raw_vars, mut attr_tainted, mut anim_tainted)
+    css_core_cp_resolve_wide_var_fallbacks(cmap, reg_props, parent_vars, is_self, mut raw_vars)
+}
+
+priv fn css_core_cp_apply_wide_var_key(k: str, reg_props: Map<str, css.PropertyDefinition>, parent_vars: Map<str, str>, mut raw_vars: Map<str, str>) {
+    let .Some(rv) = raw_vars.lookup(k) else { return }
+    let .Some(sv) = css.css_subst_vars(rv, raw_vars, 0, [k.clone()]) else { return }
+    let slw = std.text.ascii_lower_str(sv.trim())
+    if slw == "initial" { let _ = raw_vars.remove(k); return }
+    if slw != "inherit" && slw != "unset" && slw != "revert" { return }
+    let do_inh = slw == "inherit" || match reg_props.lookup(k) { .Some(rp) => rp.inherits, .None => true }
+    if do_inh && parent_vars.lookup(k) is .Some(pv) { raw_vars.insert(k.clone(), pv) } else { let _ = raw_vars.remove(k) }
+}
+
+priv fn css_core_cp_resolve_wide_var_fallbacks(cmap: css.CascadedProps, reg_props: Map<str, css.PropertyDefinition>, parent_vars: Map<str, str>, is_self: bool, mut raw_vars: Map<str, str>) {
+    let var_keys: Vec<str> = []
+    for k in cmap.keys_view() {
+        if k.starts_with("--") && raw_vars.lookup(k) is .Some(rv) && css.css_contains_var(rv) {
+            let rlw = std.text.ascii_lower_str(rv)
+            if rlw.contains("initial") || rlw.contains("inherit") || rlw.contains("unset") || rlw.contains("revert") { var_keys.push(k.clone()) }
+        }
+    }
+    for k in var_keys { css_core_cp_apply_wide_var_key(k, reg_props, parent_vars, mut raw_vars) }
+    if !is_self {
+        let cyc: Vec<str> = []
+        for k in cmap.keys_view() { if k.starts_with("--") && raw_vars.contains(k) && css.css_is_var_in_cycle(k, raw_vars) { cyc.push(k.clone()) } }
+        for ck in cyc { let _ = raw_vars.remove(ck) }
+    }
+}
+
+priv fn css_resolve_custom_props_full(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, pseudo_opt: Option<str>, rules: Vec<css.CssRawRule>, reg_props: Map<str, css.PropertyDefinition>, keyframes: Map<str, Vec<css.CssKeyframeStop>>, include_transitions: bool, use_cache: bool = false) -> CssResolvedVars {
+    let chain = range_ancestor_chain(dom, nid)
+    let (raw_vars, attr_tainted, anim_tainted): (Map<str, str>, Map<str, bool>, Map<str, bool>) = (Map.new(), Map.new(), Map.new())
+    let (cur_fs, root_fs) = (16.0f64, 16.0f64)
+    for ci in 0..chain.len() {
+        let anc = chain[ci]
+        if dom.nodes[anc.index()].kind is .Element(_) {
+            css_core_cp_step_ancestor(vm, web, dom, anc, ci, ci + 1 == chain.len(), rules, reg_props, keyframes, include_transitions, use_cache, mut cur_fs, mut root_fs, mut raw_vars, mut attr_tainted, mut anim_tainted)
+        }
+    }
+    if pseudo_opt.is_some() {
+        let pcmap = css_lookup_or_collect_cmap(vm, web, dom, nid, pseudo_opt, rules, use_cache)
+        for k in pcmap.keys_view() {
+            if k.starts_with("--") && pcmap.lookup(k) is .Some(v) {
+                let vlw = std.text.ascii_lower_str(v.trim())
+                if vlw == "initial" { let _ = raw_vars.remove(k) } else if vlw != "inherit" && vlw != "unset" { raw_vars.insert(k.clone(), v) }
+            }
+        }
+    }
+    for rname in reg_props.keys_view() { if !raw_vars.contains(rname) && reg_props.lookup(rname) is .Some(rp) && rp.initial_value is .Some(iv) { raw_vars.insert(rname.clone(), iv) } }
+    CssResolvedVars { values: raw_vars, attr_tainted, anim_tainted }
+}
+
+// --- Nested Rule & Layered At-Block Parsing ---
+
+
+
+
+
+
+
+
+
+
+
+
+// --- Adopted Sheets & Document Rules Collection ---
+
+priv fn s16_collect_active_adopted_css(vm: web_js.Vm, web: WebState, dom: web_html.Arena, root: web_html.NodeId, vw: f64, vh: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    let aid_opt: Option<web_js.ArrId> = if root.raw == web_html.ROOT_NODE.raw { web.doc_adopted_sheets.lookup(web.document_obj.raw) }
+        else if dom_is_shadow_root_in(vm, web, dom, root) { web.shadow_adopted_sheets.lookup(root.raw) }
+        else if web.sub_documents.lookup(root.raw) is .Some(doc_oid) { web.doc_adopted_sheets.lookup(doc_oid.raw) }
+        else { .None }
+    let .Some(aid) = aid_opt else { return out }
+    for i in 0..vm.heap.array_len(aid) {
+        let .Object(soid) = vm.heap.array_get(aid, i) else { continue }
+        if heap_own_bool(vm.heap, soid, "\0sheet_disabled", false) { continue }
+        let ml_opt: Option<web_js.ObjId> = match heap_own_obj(vm.heap, soid, "\0sheet_media") { .Some(o) => .Some(o), .None => heap_own_obj(vm.heap, soid, "media") }
+        if ml_opt is .Some(mo) && vm.heap.get_own_prop(mo, "\0ml_items") is .Some(.Array(maid)) {
+            let mtxt = s12_media_list_serialize(vm, web, maid)
+            if !mtxt.is_empty() && !css.css_eval_media_query(mtxt, vw, vh, 0) { continue }
+        }
+        let t = heap_own_str(vm.heap, soid, "\0css_text")
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn collect_document_css_rules_for_root_uncached(vm: web_js.Vm, web: WebState, dom: web_html.Arena, root: web_html.NodeId) -> Vec<css.CssRawRule> {
+    let (vw, vh) = if root.raw != web_html.ROOT_NODE.raw && web.sub_documents.lookup(root.raw) is .Some(doc_oid) && dom_find_iframe_for_doc_oid(web, doc_oid) is .Some(if_nid) {
+        let outer_rules = collect_document_css_rules_for_root(vm, web, dom, web_html.ROOT_NODE)
+        (css.css_core_parse_iframe_dim(compute_element_css_prop_inner(vm, web, dom, if_nid, .None, "width", outer_rules, 0), dom.get_element_attr(if_nid, "width"), 300.0),
+         css.css_core_parse_iframe_dim(compute_element_css_prop_inner(vm, web, dom, if_nid, .None, "height", outer_rules, 0), dom.get_element_attr(if_nid, "height"), 150.0))
+    } else { (web.viewport_width, web.viewport_height) }
+    let import_cache: Map<str, str> = Map.new()
+    if heap_own_obj(vm.heap, vm.global_obj, "\0import_css_cache") is .Some(ic_oid) && vm.heap.get_own_prop(vm.global_obj, "\0import_css_keys") is .Some(.Array(ik_aid)) {
+        for ki in 0..vm.heap.array_len(ik_aid) {
+            if vm.heap.array_get(ik_aid, ki) is .Str(ksid) {
+                let kstr = vm.heap.get_str(ksid)
+                if vm.heap.get_own_prop(ic_oid, kstr) is .Some(.Str(vsid)) { import_cache.insert(kstr, vm.heap.get_str(vsid)) }
+            }
+        }
+    }
+    let out: Vec<css.CssRawRule> = []; let ord: u64 = 0; let layer_paths: Vec<str> = []; let next_anon: u32 = 1u32
+    for snid in css.dom_collect_style_elements_from(dom, root) {
+        if dom.get_element_attr(snid, "data-js-adopted").is_some() || s14_stylesheet_excluded_by_title(vm, web, dom, root, snid) { continue }
+        let .Some(css_t) = css_core_resolve_style_el_css(vm, web, dom, snid, true) else { continue }
+        if css_t.trim().is_empty() { continue }
+        let owner_parent: Option<web_html.NodeId> = if snid.index() < dom.nodes.len() { dom.nodes[snid.index()].parent } else { .None }
+        let sheet_base = if css.css_is_stylesheet_link(dom, snid) { (dom.get_element_attr(snid, "href") ?? "").trim() } else { "" }
+        let sub = css.s16_apply_stylesheet_namespaces(css_t, css.parse_raw_css_rules_nested(css_t, "", "", [], owner_parent, vw, vh, mut layer_paths, mut next_anon, mut ord, import_cache, sheet_base, 0u32))
+        out.append_move(move sub)
+    }
+    for sheet_css in s16_collect_active_adopted_css(vm, web, dom, root, vw, vh) {
+        let sub = css.s16_apply_stylesheet_namespaces(sheet_css, css.parse_raw_css_rules_nested(sheet_css, "", "", [], .Some(root), vw, vh, mut layer_paths, mut next_anon, mut ord, import_cache, "", 0u32))
+        out.append_move(move sub)
+    }
+    css.css_apply_layer_ranks(mut out, layer_paths)
+    for elem in mut out { elem.vp_w = vw; elem.vp_h = vh; if !elem.meta_ready { css.css_prepare_raw_rule(mut elem) } }
+    let active_reg = css_collect_registered_props(vm, web, dom); let reg_defs: Vec<css.PropertyDefinition> = []
+    for rk in active_reg.keys_view() {
+        if active_reg.lookup(rk) is .Some(def) {
+            reg_defs.push(css.PropertyDefinition { name: def.name.clone(), syntax: def.syntax.clone(), inherits: def.inherits, initial_value: def.initial_value.clone() })
+        }
+    }
+    out.push(css.CssRawRule { selector: "", decls: [], order: ord, vp_w: vw, vp_h: vh, reg_props_rule: true, reg_props_defs: move reg_defs })
+    out
+}
+
+// --- Layered At-Blocks Scanner ---
+
+
+
+// --- DOM Animations, Shadow Rule Merge, VM Selectors & Cascaded Map Assembly ---
+
+
+
+
+priv fn css_core_match_disabled_enabled(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, want_dis: bool) -> bool {
+    let .Element(el) = dom.nodes[nid.index()].kind else { return false }
+    let t = std.text.ascii_lower_str(el.tag)
+    let is_builtin = match t { "button" | "input" | "select" | "textarea" | "fieldset" | "optgroup" | "option" => true, _ => false }
+    if !is_builtin && !((ce_el_state(dom, nid) == 2 || ce_el_state(dom, nid) == 3) && s12_ei_is_form_associated(vm, web, dom, nid)) { return false }
+    let is_dis = match t {
+        "optgroup" => el.attr("disabled").is_some()
+        "option" => el.attr("disabled").is_some() || match dom.nodes[nid.index()].parent { .Some(p) if dom.tag_of(p) == .Some("optgroup") => dom.get_element_attr(p, "disabled").is_some(), _ => false }
+        _ => s13_is_disabled_form_control(dom, nid)
+    }
+    is_dis == want_dis
+}
+
+priv fn s20_compound_matches_with_vm(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, comp: str, scope_root: Option<web_html.NodeId>, depth: u32) -> bool {
+    if depth > 12 || nid.index() >= dom.nodes.len() || !(dom.nodes[nid.index()].kind is .Element(_)) { return false }
+    let (rest_s, vm_pseudos, has_args) = css.css_core_split_vm_compound(comp)
+    if !rest_s.is_empty() && rest_s != "*" && !css.css_matches_with_scope(dom, nid, rest_s, scope_root) { return false }
+    for vp in vm_pseudos {
+        let hit = match vp {
+            "valid" => dom_element_is_invalid_for_selector(vm, web, dom, nid) == .Some(false)
+            "invalid" => dom_element_is_invalid_for_selector(vm, web, dom, nid) == .Some(true)
+            "disabled" => css_core_match_disabled_enabled(vm, web, dom, nid, true)
+            "enabled" => css_core_match_disabled_enabled(vm, web, dom, nid, false)
+            "default" => s20_matches_default_pseudo(vm, web, dom, nid)
+            "focus" => s14_matches_focus_pseudo(vm, web, dom, nid)
+            "focus-within" => s14_matches_focus_within_pseudo(vm, web, dom, nid)
+            _ => false
+        }
+        if !hit { return false }
+    }
+    for ha in has_args { if !s20_eval_has_with_vm(vm, web, dom, nid, ha, depth + 1) { return false } }
+    true
+}
+
+priv fn s20_eval_has_chain(vm: web_js.Vm, web: WebState, dom: web_html.Arena, from_nid: web_html.NodeId, comb: u8, comps: Vec<str>, combs: Vec<u8>, idx: u64, depth: u32) -> bool {
+    if idx >= comps.len() { return true }
+    for cand in css.css_collect_has_cands(dom, from_nid, comb) {
+        if s20_compound_matches_with_vm(vm, web, dom, cand, comps[idx], .None, depth + 1)
+            && (idx + 1 >= comps.len() || s20_eval_has_chain(vm, web, dom, cand, combs[idx], comps, combs, idx + 1, depth + 1)) { return true }
+    }
+    false
+}
+
+priv fn s20_complex_matches_with_vm(vm: web_js.Vm, web: WebState, dom: web_html.Arena, nid: web_html.NodeId, comps: Vec<str>, combs: Vec<u8>, idx: u64, scope_root: Option<web_html.NodeId>, depth: u32) -> bool {
+    if !s20_compound_matches_with_vm(vm, web, dom, nid, comps[idx], scope_root, depth + 1) { return false }
+    if idx == 0 { return true }
+    let comb = combs[idx - 1]
+    if comb == '>' { return match dom.nodes[nid.index()].parent { .Some(p) => s20_complex_matches_with_vm(vm, web, dom, p, comps, combs, idx - 1, scope_root, depth + 1), .None => false } }
+    for t in css.css_collect_prev_comb_targets(dom, nid, comb) { if s20_complex_matches_with_vm(vm, web, dom, t, comps, combs, idx - 1, scope_root, depth + 1) { return true } }
+    false
+}
+
+
+
+

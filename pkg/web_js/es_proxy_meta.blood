@@ -1,0 +1,959 @@
+namespace web_js
+
+priv fn pm_type_err(mut heap: Heap, msg: view str) -> ExecError { ExecError.JsThrow(new_js_error(mut heap, "TypeError", msg.to_owned())) }
+priv fn pm_own_bool(heap: Heap, oid: ObjId, field: view str, default_v: bool) -> bool { (heap.get_own_prop(oid, field) ?? .Bool(default_v)).is_truthy(heap) }
+priv fn pm_is_acc_obj(heap: Heap, oid: ObjId) -> bool { heap.has_prop(oid, "get") || heap.has_prop(oid, "set") }
+
+priv fn pm_new_data_desc(mut heap: Heap, val: Value) -> ObjId {
+    let oid = heap.alloc_object()
+    heap.set_prop(oid, "value", val); heap.set_prop(oid, "writable", .Bool(true))
+    heap.set_prop(oid, "enumerable", .Bool(true)); heap.set_prop(oid, "configurable", .Bool(true))
+    oid
+}
+
+priv fn pm_trap(mut vm: Vm, pid: ProxyId, name: view str) -> (Value, Value, Option<Value>) needs { HostBridge } fails { ExecError } {
+    let (target, handler) = proxy_parts(mut vm, pid, name.to_owned())?
+    let trap = get_member(mut vm, handler, name.to_owned())?
+    if trap is .Undefined || trap is .Null { (target, handler, .None) } else { (target, handler, .Some(trap)) }
+}
+
+pub fn is_callable_proxy(vm: Vm, val: Value) -> bool {
+    if !(val is .Proxy(_)) { return false }
+    let cur = val
+    let steps: u32 = 0
+    while cur is .Proxy(pid) && steps < 32 {
+        let idx = pid.raw.to_u64()
+        if idx >= vm.heap.proxies.len() || !vm.heap.proxies[idx].alive { return false }
+        if vm.heap.proxies[idx].revoked { return vm.heap.proxies[idx].is_callable }
+        cur = vm.heap.proxies[idx].target
+        steps += 1
+    }
+    cur is .Function(_)
+}
+
+priv fn is_array_with_proxy(mut vm: Vm, val: Value) -> bool fails { ExecError } {
+    let cur = val
+    let steps: u32 = 0
+    while cur is .Proxy(pid) && steps < 64 {
+        let idx = pid.raw.to_u64()
+        if idx >= vm.heap.proxies.len() || !vm.heap.proxies[idx].alive || vm.heap.proxies[idx].revoked {
+            fail pm_type_err(mut vm.heap, "Cannot perform 'isArray' on a proxy that has been revoked")
+        }
+        cur = vm.heap.proxies[idx].target
+        steps += 1
+    }
+    cur is .Array(_) || (cur is .Object(oid) && oid == vm.array_proto)
+}
+
+priv fn proxy_parts(mut vm: Vm, pid: ProxyId, op_name: view str) -> (Value, Value) fails { ExecError } {
+    let idx = pid.raw.to_u64()
+    if idx >= vm.heap.proxies.len() || !vm.heap.proxies[idx].alive || vm.heap.proxies[idx].revoked {
+        fail ExecError.JsThrow(new_realm_js_error(mut vm, vm.current_realm_global, "TypeError", "Cannot perform '$op_name' on a proxy that has been revoked"))
+    }
+    (vm.heap.proxies[idx].target, vm.heap.proxies[idx].handler)
+}
+
+priv fn get_member_with_receiver(mut vm: Vm, target: Value, key: view str, receiver: Value) -> Value needs { HostBridge } fails { ExecError } {
+    if target is .Proxy(pid) { return proxy_get_prop(mut vm, pid, .Str(key.to_owned()), receiver)? }
+    if target is .Object(oid) { return lookup_object_prop_with_accessors(mut vm, oid, receiver, key.to_owned())? }
+    if target.same_value(receiver, vm.heap) { return get_member(mut vm, target, key.to_owned())? }
+    let kv = Value.Str(vm.heap.alloc_str(key.to_owned()))
+    let own = object_get_own_prop_descriptor(mut vm, target, kv)?
+    if own is .Object(doid) {
+        if pm_is_acc_obj(vm.heap, doid) {
+            let g = vm.heap.get_own_prop(doid, "get") ?? .Undefined
+            return if g is .Undefined { .Undefined } else { invoke_value(mut vm, g, receiver, [])? }
+        }
+        return vm.heap.get_own_prop(doid, "value") ?? .Undefined
+    }
+    let parent = get_prototype_of_value_vm(mut vm, target)?
+    if parent is .Null || parent is .Undefined { return .Undefined }
+    get_member_with_receiver(mut vm, parent, key, receiver)?
+}
+
+priv fn get_member_with_receiver_key(mut vm: Vm, target: Value, key: PropKey, receiver: Value) -> Value needs { HostBridge } fails { ExecError } {
+    match key {
+        .Str(s) => get_member_with_receiver(mut vm, target, s, receiver)?
+        .Sym(sym) => get_member_with_receiver_sym(mut vm, target, sym, receiver)?
+    }
+}
+
+priv fn define_prop_non_throwing(mut vm: Vm, target: Value, key_v: Value, desc: Value) -> bool needs { HostBridge } fails { ExecError } {
+    if target is .Proxy(pid) { return proxy_define_property(mut vm, pid, key_v, desc)? }
+    let r = try object_define_property_full(mut vm, [target, key_v, desc])
+    r.is_ok()
+}
+
+priv fn is_immutable_typed_array(heap: Heap, uid: Uint8ArrayId) -> bool {
+    let uidx = uid.raw.to_u64()
+    if uidx >= heap.uint8_arrays.len() || !heap.uint8_arrays[uidx].alive { return false }
+    let bidx = heap.uint8_arrays[uidx].buffer.raw.to_u64()
+    bidx < heap.array_buffers.len() && heap.array_buffers[bidx].immutable
+}
+
+priv fn write_typed_array_numeric_prop(mut vm: Vm, uid: Uint8ArrayId, num_idx: f64, val: Value) needs { HostBridge } fails { ExecError } {
+    let uidx = uid.raw.to_u64()
+    if uidx >= vm.heap.uint8_arrays.len() || !vm.heap.uint8_arrays[uidx].alive { return }
+    let kind = vm.heap.uint8_arrays[uidx].kind
+    let (num_v, bi_bits): (f64, u64) = if kind.is_bigint() {
+        let bi = to_bigint_vm(mut vm, val)?
+        (0.0, bigint_to_u64_bits(mut vm.heap, bi))
+    } else { (to_number_vm(mut vm, val)?, 0u64) }
+    if typed_array_valid_int_index(vm.heap, uid, num_idx) is .Some(pos) {
+        let ta = vm.heap.uint8_arrays[uidx]
+        write_raw_element_converted(mut vm.heap, ta.buffer, ta.byte_offset + pos * kind.byte_size(), kind, num_v, bi_bits, true)
+    }
+}
+
+priv fn set_typed_array_numeric_prop(mut vm: Vm, target: Value, uid: Uint8ArrayId, key: view str, num_idx: f64, val: Value, receiver: Value) -> bool needs { HostBridge } fails { ExecError } {
+    if is_immutable_typed_array(vm.heap, uid) { return false }
+    if target.same_value(receiver, vm.heap) { write_typed_array_numeric_prop(mut vm, uid, num_idx, val)?; return true }
+    if typed_array_valid_int_index(vm.heap, uid, num_idx).is_none() { return true }
+    if !is_js_object_like(receiver) { return false }
+    let kv = Value.Str(vm.heap.alloc_str(key.to_owned()))
+    set_data_prop_on_receiver(mut vm, receiver, kv, val)?
+}
+
+priv fn set_member_with_receiver(mut vm: Vm, target: Value, key: view str, val: Value, receiver: Value) -> bool needs { HostBridge } fails { ExecError } {
+    if target is .Proxy(pid) { return proxy_set_prop(mut vm, pid, .Str(key.to_owned()), val, receiver)? }
+    if target is .Uint8Array(uid) && is_canonical_numeric_index_str(key) is .Some(num_idx) {
+        return set_typed_array_numeric_prop(mut vm, target, uid, key, num_idx, val, receiver)?
+    }
+    if target.same_value(receiver, vm.heap) && !(receiver is .Proxy(_)) { return set_member(mut vm, target, key.to_owned(), val)? }
+    let kv = Value.Str(vm.heap.alloc_str(key.to_owned()))
+    let own_desc = object_get_own_prop_descriptor(mut vm, target, kv)?
+    if own_desc is .Undefined {
+        let parent = get_prototype_of_value_vm(mut vm, target)?
+        if !(parent is .Null) && !(parent is .Undefined) { return set_member_with_receiver(mut vm, parent, key, val, receiver)? }
+        return set_data_prop_on_receiver(mut vm, receiver, kv, val)?
+    }
+    if own_desc is .Object(doid) {
+        if pm_is_acc_obj(vm.heap, doid) {
+            let setter = vm.heap.get_own_prop(doid, "set") ?? .Undefined
+            if setter is .Undefined { return false }
+            let _ = invoke_value(mut vm, setter, receiver, [val])?
+            return true
+        }
+        if !pm_own_bool(vm.heap, doid, "writable", false) { return false }
+        return set_data_prop_on_receiver(mut vm, receiver, kv, val)?
+    }
+    false
+}
+
+priv fn set_member_with_receiver_key(mut vm: Vm, target: Value, key: PropKey, val: Value, receiver: Value) -> bool needs { HostBridge } fails { ExecError } {
+    match key {
+        .Str(s) => set_member_with_receiver(mut vm, target, s, val, receiver)?
+        .Sym(sym) => set_member_with_receiver_sym(mut vm, target, sym, val, receiver)?
+    }
+}
+
+priv fn set_data_prop_on_receiver(mut vm: Vm, receiver: Value, kv: Value, val: Value) -> bool needs { HostBridge } fails { ExecError } {
+    if !is_js_object_like(receiver) { return false }
+    let existing = object_get_own_prop_descriptor(mut vm, receiver, kv)?
+    if existing is .Object(edoid) {
+        if pm_is_acc_obj(vm.heap, edoid) || !pm_own_bool(vm.heap, edoid, "writable", false) { return false }
+        let vd = vm.heap.alloc_object()
+        vm.heap.set_prop(vd, "value", val)
+        return define_prop_non_throwing(mut vm, receiver, kv, .Object(vd))?
+    }
+    let nd = pm_new_data_desc(mut vm.heap, val)
+    define_prop_non_throwing(mut vm, receiver, kv, .Object(nd))?
+}
+
+priv fn pm_check_get_set_invariant(mut vm: Vm, target: Value, kv: Value, key: view str, val: Value, is_set: bool) needs { HostBridge } fails { ExecError } {
+    let target_desc = object_get_own_prop_descriptor(mut vm, target, kv)?
+    let .Object(doid) = target_desc else { return }
+    if pm_own_bool(vm.heap, doid, "configurable", true) { return }
+    if pm_is_acc_obj(vm.heap, doid) {
+        if is_set {
+            if (vm.heap.get_own_prop(doid, "set") ?? .Undefined) is .Undefined {
+                fail pm_type_err(mut vm.heap, "'set' on proxy: property '$key' is a non-configurable accessor without a setter")
+            }
+        } else if (vm.heap.get_own_prop(doid, "get") ?? .Undefined) is .Undefined && !(val is .Undefined) {
+            fail pm_type_err(mut vm.heap, "'get' on proxy: property '$key' is a non-configurable accessor with undefined getter")
+        }
+    } else if !pm_own_bool(vm.heap, doid, "writable", true) {
+        let tv = vm.heap.get_own_prop(doid, "value") ?? .Undefined
+        if !val.same_value(tv, vm.heap) {
+            let op = if is_set { "set" } else { "get" }
+            fail pm_type_err(mut vm.heap, "'$op' on proxy: property '$key' is a read-only and non-configurable data property")
+        }
+    }
+}
+
+priv fn proxy_get_prop(mut vm: Vm, pid: ProxyId, key: PropKey, receiver: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let (target, handler, trap_opt) = pm_trap(mut vm, pid, "get")?
+    let label = prop_key_label(vm.heap, key)
+    let kv = prop_key_to_value(mut vm.heap, key)
+    if trap_opt is .Some(trap) {
+        let trap_res = invoke_value(mut vm, trap, handler, [target, kv, receiver])?
+        pm_check_get_set_invariant(mut vm, target, kv, label, trap_res, false)?
+        return trap_res
+    }
+    get_member_with_receiver_key(mut vm, target, key, receiver)?
+}
+
+priv fn proxy_set_prop(mut vm: Vm, pid: ProxyId, key: PropKey, val: Value, receiver: Value) -> bool needs { HostBridge } fails { ExecError } {
+    let (target, handler, trap_opt) = pm_trap(mut vm, pid, "set")?
+    let label = prop_key_label(vm.heap, key)
+    let kv = prop_key_to_value(mut vm.heap, key)
+    if trap_opt is .Some(trap) {
+        if !invoke_value(mut vm, trap, handler, [target, kv, val, receiver])?.is_truthy(vm.heap) { return false }
+        pm_check_get_set_invariant(mut vm, target, kv, label, val, true)?
+        return true
+    }
+    set_member_with_receiver_key(mut vm, target, key, val, receiver)?
+}
+
+priv fn pm_check_target_present(mut vm: Vm, target: Value, kv: Value, op: view str, key: view str) needs { HostBridge } fails { ExecError } {
+    let tdesc = object_get_own_prop_descriptor(mut vm, target, kv)?
+    if tdesc is .Object(doid) {
+        if !pm_own_bool(vm.heap, doid, "configurable", true) {
+            fail pm_type_err(mut vm.heap, "'$op' on proxy: property '$key' is non-configurable in the proxy target")
+        }
+        if !is_extensible_value_vm(mut vm, target)? {
+            fail pm_type_err(mut vm.heap, "'$op' on proxy: proxy target is not extensible")
+        }
+    }
+}
+
+priv fn proxy_has_prop(mut vm: Vm, pid: ProxyId, key: PropKey) -> bool needs { HostBridge } fails { ExecError } {
+    let (target, handler, trap_opt) = pm_trap(mut vm, pid, "has")?
+    let label = prop_key_label(vm.heap, key)
+    let kv = prop_key_to_value(mut vm.heap, key)
+    if trap_opt is .Some(trap) {
+        let res = invoke_value(mut vm, trap, handler, [target, kv])?.is_truthy(vm.heap)
+        if !res { pm_check_target_present(mut vm, target, kv, "has", label)? }
+        return res
+    }
+    eval_in_op(mut vm, kv, target)?
+}
+
+priv fn proxy_delete_prop(mut vm: Vm, pid: ProxyId, key: PropKey) -> bool needs { HostBridge } fails { ExecError } {
+    let (target, handler, trap_opt) = pm_trap(mut vm, pid, "deleteProperty")?
+    let label = prop_key_label(vm.heap, key)
+    let kv = prop_key_to_value(mut vm.heap, key)
+    if trap_opt is .Some(trap) {
+        if !invoke_value(mut vm, trap, handler, [target, kv])?.is_truthy(vm.heap) { return false }
+        pm_check_target_present(mut vm, target, kv, "deleteProperty", label)?
+        return true
+    }
+    delete_prop_key_vm(mut vm, target, key)?
+}
+
+priv fn is_host_exotic_obj(vm: Vm, obj: Value) -> bool {
+    if !vm.has_host { return false }
+    match obj { .Host(_, _) => true, .Object(oid) => vm.heap.obj_is_exotic(oid), _ => false }
+}
+
+priv fn delete_prop_function(mut vm: Vm, fid: FnId, key: view str) -> bool {
+    let fidx = fid.raw.to_u64()
+    let pid = vm.heap.ensure_fn_props(fid)
+    let alive = fidx < vm.heap.functions.len() && vm.heap.functions[fidx].alive
+    if key == "prototype" && alive && vm.heap.functions[fidx].is_constructor && !vm.heap.functions[fidx].is_arrow && !vm.heap.functions[fidx].is_async {
+        return false
+    }
+    if vm.heap.get_prop_meta(pid, key) is .Some(m) && !m.configurable { return false }
+    let _ = vm.heap.delete_prop(pid, key)
+    if alive {
+        if key == "length" { vm.heap.functions[fidx].length_deleted = true }
+        if key == "name" { vm.heap.functions[fidx].name_deleted = true }
+    }
+    true
+}
+
+priv fn delete_prop_typed_array(mut vm: Vm, uid: Uint8ArrayId, key: view str) -> bool {
+    if is_canonical_numeric_index_str(key) is .Some(num_idx) { return typed_array_valid_int_index(vm.heap, uid, num_idx).is_none() }
+    let uidx = uid.raw.to_u64()
+    if uidx < vm.heap.uint8_arrays.len() && vm.heap.uint8_arrays[uidx].extra_props is .Some(ep) {
+        if !vm.heap.has_prop(ep, key) { return true }
+        if vm.heap.get_prop_meta(ep, key) is .Some(m) && !m.configurable { return false }
+        let _ = vm.heap.delete_prop(ep, key)
+    }
+    true
+}
+
+priv fn delete_prop_key_vm(mut vm: Vm, obj: Value, key: PropKey) -> bool needs { HostBridge } fails { ExecError } {
+    match key {
+        .Str(s) => delete_prop_vm(mut vm, obj, s)?
+        .Sym(sym) => delete_member_sym(mut vm, obj, sym)?
+    }
+}
+
+priv fn delete_prop_vm(mut vm: Vm, obj: Value, key: view str) -> bool needs { HostBridge } fails { ExecError } {
+    if obj is .Null || obj is .Undefined { fail pm_type_err(mut vm.heap, "Cannot convert undefined or null to object") }
+    if obj is .Proxy(pid) { return proxy_delete_prop(mut vm, pid, .Str(key.to_owned()))? }
+    if is_host_exotic_obj(vm, obj) && HostBridge.host_delete_prop(mut vm, obj, key.to_owned())? is .Some(ok) { return ok }
+    if obj is .Function(fid) { return delete_prop_function(mut vm, fid, key) }
+    if obj is .Uint8Array(uid) { return delete_prop_typed_array(mut vm, uid, key) }
+    if obj is .Object(oid) {
+        let map_key = "\0arg_map_$key"
+        if vm.heap.has_prop(oid, map_key) {
+            if vm.heap.get_prop_meta(oid, key) is .Some(m) && !m.configurable { return false }
+            let _ = vm.heap.delete_prop(oid, map_key)
+            let _ = vm.heap.delete_prop(oid, key)
+            return true
+        }
+    }
+    delete_prop_on_value(mut vm, obj, key.to_owned())
+}
+
+priv fn pm_check_non_ext_proto(mut vm: Vm, target: Value, val: Value, op: view str) needs { HostBridge } fails { ExecError } {
+    if !is_extensible_value_vm(mut vm, target)? {
+        let tp = get_prototype_of_value_vm(mut vm, target)?
+        if !val.same_value(tp, vm.heap) { fail pm_type_err(mut vm.heap, "'$op' on proxy: proxy target is non-extensible") }
+    }
+}
+
+priv fn proxy_get_proto(mut vm: Vm, pid: ProxyId) -> Value needs { HostBridge } fails { ExecError } {
+    let (target, handler, trap_opt) = pm_trap(mut vm, pid, "getPrototypeOf")?
+    if trap_opt is .Some(trap) {
+        let res = invoke_value(mut vm, trap, handler, [target])?
+        if !(res is .Null) && !is_js_object_like(res) {
+            fail pm_type_err(mut vm.heap, "'getPrototypeOf' on proxy: trap returned neither object nor null")
+        }
+        pm_check_non_ext_proto(mut vm, target, res, "getPrototypeOf")?
+        return res
+    }
+    get_prototype_of_value_vm(mut vm, target)?
+}
+
+priv fn proxy_set_proto(mut vm: Vm, pid: ProxyId, proto_val: Value) -> bool needs { HostBridge } fails { ExecError } {
+    let (target, handler, trap_opt) = pm_trap(mut vm, pid, "setPrototypeOf")?
+    if trap_opt is .Some(trap) {
+        if !invoke_value(mut vm, trap, handler, [target, proto_val])?.is_truthy(vm.heap) { return false }
+        pm_check_non_ext_proto(mut vm, target, proto_val, "setPrototypeOf")?
+        return true
+    }
+    if target is .Proxy(tpid) { return proxy_set_proto(mut vm, tpid, proto_val)? }
+    let dummy_fn = vm.heap.alloc_native_fn(0, "")
+    let r = try call_native(mut vm, dummy_fn, .Legacy(NAT_OBJECT_SET_PROTO), .Undefined, [target, proto_val])
+    r.is_ok()
+}
+
+priv fn pm_extra_extensible(heap: Heap, ep_opt: Option<ObjId>) -> bool {
+    match ep_opt { .Some(ep) => heap.objects[ep.raw.to_u64()].extensible, .None => true }
+}
+
+priv fn is_extensible_value_vm(mut vm: Vm, target: Value) -> bool needs { HostBridge } fails { ExecError } {
+    if !is_js_object_like(target) { return false }
+    match target {
+        .Proxy(pid) => proxy_is_extensible(mut vm, pid)?
+        .Object(oid) => { let i = oid.raw.to_u64(); i < vm.heap.objects.len() && vm.heap.objects[i].extensible }
+        .Function(tfid) => { let i = tfid.raw.to_u64(); pm_extra_extensible(vm.heap, if i < vm.heap.functions.len() { vm.heap.functions[i].props } else { .None }) }
+        .Array(_) | .Uint8Array(_) | .RegExp(_) => pm_extra_extensible(vm.heap, obj_extra_props_opt(vm.heap, target))
+        _ => true
+    }
+}
+
+priv fn proxy_is_extensible(mut vm: Vm, pid: ProxyId) -> bool needs { HostBridge } fails { ExecError } {
+    let (target, handler, trap_opt) = pm_trap(mut vm, pid, "isExtensible")?
+    if trap_opt is .Some(trap) {
+        let res = invoke_value(mut vm, trap, handler, [target])?.is_truthy(vm.heap)
+        if res != is_extensible_value_vm(mut vm, target)? {
+            fail pm_type_err(mut vm.heap, "'isExtensible' on proxy: trap result does not reflect extensibility of proxy target")
+        }
+        return res
+    }
+    is_extensible_value_vm(mut vm, target)?
+}
+
+priv fn prevent_extensions_value_vm(mut vm: Vm, target: Value) -> bool needs { HostBridge } fails { ExecError } {
+    match target {
+        .Proxy(pid) => proxy_prevent_extensions(mut vm, pid)?
+        .Object(oid) => { vm.heap.objects[oid.raw.to_u64()].extensible = false; true }
+        .Function(tfid) => { let pid = vm.heap.ensure_fn_props(tfid); vm.heap.objects[pid.raw.to_u64()].extensible = false; true }
+        .Array(aid) => { let ep = array_ensure_extra_props(mut vm.heap, aid); vm.heap.objects[ep.raw.to_u64()].extensible = false; true }
+        .Uint8Array(uid) => {
+            if !typed_array_is_fixed_len(vm.heap, uid) {
+                fail pm_type_err(mut vm.heap, "Cannot prevent extensions on a TypedArray backed by a resizable ArrayBuffer")
+            }
+            let ep = typed_array_ensure_extra_props(mut vm.heap, uid)
+            vm.heap.objects[ep.raw.to_u64()].extensible = false
+            true
+        }
+        .RegExp(rid) => {
+            let ridx = rid.raw.to_u64()
+            if ridx < vm.heap.regexps.len() && vm.heap.regexps[ridx].alive {
+                let ep = pd_ensure_regexp_extra(mut vm.heap, ridx)
+                vm.heap.objects[ep.raw.to_u64()].extensible = false
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+priv fn proxy_prevent_extensions(mut vm: Vm, pid: ProxyId) -> bool needs { HostBridge } fails { ExecError } {
+    let (target, handler, trap_opt) = pm_trap(mut vm, pid, "preventExtensions")?
+    if trap_opt is .Some(trap) {
+        let res = invoke_value(mut vm, trap, handler, [target])?.is_truthy(vm.heap)
+        if res && is_extensible_value_vm(mut vm, target)? {
+            fail pm_type_err(mut vm.heap, "'preventExtensions' on proxy: trap returned truish but the proxy target is extensible")
+        }
+        return res
+    }
+    prevent_extensions_value_vm(mut vm, target)?
+}
+
+priv fn proxy_check_same_desc_field(mut vm: Vm, doid: ObjId, td_oid: ObjId, field: view str) fails { ExecError } {
+    if !vm.heap.has_prop(doid, field) { return }
+    let dv = vm.heap.get_own_prop(doid, field) ?? .Undefined
+    let tv = vm.heap.get_own_prop(td_oid, field) ?? .Undefined
+    if !dv.same_value(tv, vm.heap) { fail pm_type_err(mut vm.heap, "'defineProperty' on proxy: incompatible descriptor") }
+}
+
+priv fn proxy_define_check_non_cfg_desc(mut vm: Vm, td_oid: ObjId, doid: ObjId, t_enum: bool, t_is_acc: bool, t_wr: bool) fails { ExecError } {
+    let d_is_acc = pm_is_acc_obj(vm.heap, doid)
+    let d_is_data = vm.heap.has_prop(doid, "value") || vm.heap.has_prop(doid, "writable")
+    if (vm.heap.has_prop(doid, "configurable") && pm_own_bool(vm.heap, doid, "configurable", false))
+        || (vm.heap.has_prop(doid, "enumerable") && pm_own_bool(vm.heap, doid, "enumerable", false) != t_enum)
+        || ((d_is_acc || d_is_data) && (d_is_acc != t_is_acc))
+    {
+        fail pm_type_err(mut vm.heap, "'defineProperty' on proxy: incompatible descriptor")
+    }
+    if !t_is_acc {
+        let d_has_wr = vm.heap.has_prop(doid, "writable")
+        if t_wr {
+            if d_has_wr && !pm_own_bool(vm.heap, doid, "writable", true) {
+                fail pm_type_err(mut vm.heap, "'defineProperty' on proxy: cannot make non-configurable writable target property non-writable")
+            }
+            return
+        }
+        if d_has_wr && pm_own_bool(vm.heap, doid, "writable", false) {
+            fail pm_type_err(mut vm.heap, "'defineProperty' on proxy: incompatible descriptor")
+        }
+        proxy_check_same_desc_field(mut vm, doid, td_oid, "value")?
+    } else {
+        proxy_check_same_desc_field(mut vm, doid, td_oid, "get")?
+        proxy_check_same_desc_field(mut vm, doid, td_oid, "set")?
+    }
+}
+
+priv fn proxy_validate_define_result(mut vm: Vm, target: Value, prop_key_val: Value, desc_val: Value) needs { HostBridge } fails { ExecError } {
+    let tdesc = object_get_own_prop_descriptor(mut vm, target, prop_key_val)?
+    let setting_nc = desc_val is .Object(doid) && vm.heap.has_prop(doid, "configurable") && !pm_own_bool(vm.heap, doid, "configurable", true)
+    if tdesc is .Undefined {
+        if !is_extensible_value_vm(mut vm, target)? || setting_nc { fail pm_type_err(mut vm.heap, "'defineProperty' on proxy: invariant violated") }
+        return
+    }
+    if tdesc is .Object(td_oid) {
+        let t_cfg = pm_own_bool(vm.heap, td_oid, "configurable", true)
+        if t_cfg && setting_nc {
+            fail pm_type_err(mut vm.heap, "'defineProperty' on proxy: cannot define non-configurable when target property is configurable")
+        }
+        if !t_cfg && desc_val is .Object(doid) {
+            proxy_define_check_non_cfg_desc(
+                mut vm, td_oid, doid,
+                pm_own_bool(vm.heap, td_oid, "enumerable", false),
+                pm_is_acc_obj(vm.heap, td_oid),
+                pm_own_bool(vm.heap, td_oid, "writable", false),
+            )?
+        }
+    }
+}
+
+priv fn proxy_define_property(mut vm: Vm, pid: ProxyId, key_val: Value, desc_val: Value) -> bool needs { HostBridge } fails { ExecError } {
+    let (target, handler) = proxy_parts(mut vm, pid, "defineProperty")?
+    let prop_key_val: Value = match key_val {
+        .Symbol(_) | .Str(_) => key_val
+        _ => .Str(vm.heap.alloc_str(to_string_vm(mut vm, key_val)?))
+    }
+    let trap = get_member(mut vm, handler, "defineProperty")?
+    if !(trap is .Undefined) && !(trap is .Null) {
+        if !invoke_value(mut vm, trap, handler, [target, prop_key_val, desc_val])?.is_truthy(vm.heap) { return false }
+        proxy_validate_define_result(mut vm, target, prop_key_val, desc_val)?
+        return true
+    }
+    if target is .Proxy(tpid) { return proxy_define_property(mut vm, tpid, key_val, desc_val)? }
+    let dres = try object_define_property_full(mut vm, [target, key_val, desc_val])
+    match move dres { .Ok(_) => true, .Err(.JsThrow(_)) => false, .Err(.VmError(e)) => fail ExecError.VmError(e) }
+}
+
+priv fn proxy_validate_gopd_result(mut vm: Vm, target: Value, res: Value, tdesc: Value) -> Value needs { HostBridge } fails { ExecError } {
+    if res is .Undefined {
+        if tdesc is .Object(td_oid) && (!pm_own_bool(vm.heap, td_oid, "configurable", true) || !is_extensible_value_vm(mut vm, target)?) {
+            fail pm_type_err(mut vm.heap, "'getOwnPropertyDescriptor' on proxy: trap returned undefined for non-configurable property")
+        }
+        return .Undefined
+    }
+    let r_cfg = get_member(mut vm, res, "configurable")?.is_truthy(vm.heap)
+    if tdesc is .Undefined && !is_extensible_value_vm(mut vm, target)? {
+        fail pm_type_err(mut vm.heap, "'getOwnPropertyDescriptor' on proxy: trap returned descriptor for property on non-extensible target")
+    }
+    if !r_cfg {
+        if tdesc is .Undefined {
+            fail pm_type_err(mut vm.heap, "'getOwnPropertyDescriptor' on proxy: trap reported non-configurability for non-existent property")
+        }
+        if tdesc is .Object(td_oid) {
+            if pm_own_bool(vm.heap, td_oid, "configurable", true) {
+                fail pm_type_err(mut vm.heap, "'getOwnPropertyDescriptor' on proxy: trap reported non-configurability for configurable target property")
+            }
+            let r_has_wr = eval_in_op(mut vm, .Str(vm.heap.alloc_str("writable")), res)?
+            if r_has_wr && !get_member(mut vm, res, "writable")?.is_truthy(vm.heap) && pm_own_bool(vm.heap, td_oid, "writable", false) {
+                fail pm_type_err(mut vm.heap, "'getOwnPropertyDescriptor' on proxy: trap reported non-writable for writable target property")
+            }
+        }
+    }
+    res
+}
+
+priv fn proxy_get_own_prop_desc(mut vm: Vm, pid: ProxyId, key: PropKey) -> Value needs { HostBridge } fails { ExecError } {
+    let (target, handler, trap_opt) = pm_trap(mut vm, pid, "getOwnPropertyDescriptor")?
+    let key_val = prop_key_to_value(mut vm.heap, key)
+    if trap_opt is .Some(trap) {
+        let res = invoke_value(mut vm, trap, handler, [target, key_val])?
+        if !(res is .Undefined) && !is_js_object_like(res) {
+            fail pm_type_err(mut vm.heap, "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined")
+        }
+        let tdesc = object_get_own_prop_descriptor_key(mut vm, target, key)?
+        return proxy_validate_gopd_result(mut vm, target, res, tdesc)?
+    }
+    object_get_own_prop_descriptor_key(mut vm, target, key)?
+}
+
+pub fn own_keys_of_value(mut vm: Vm, target: Value) -> Value needs { HostBridge } fails { ExecError } {
+    if target is .Proxy(pid) { return proxy_own_keys(mut vm, pid)? }
+    if target is .Uint8Array(uid) {
+        let len = typed_array_effective_len(vm.heap, uid) ?? 0u64
+        let items: Vec<Value> = Vec.with_capacity(len)
+        for i in 0..len { items.push(.Str(vm.heap.alloc_str("$i"))) }
+        let uidx = uid.raw.to_u64()
+        if uidx < vm.heap.uint8_arrays.len() && vm.heap.uint8_arrays[uidx].extra_props is .Some(ep) {
+            for k in vm.heap.object_own_prop_names(ep) { if !k.starts_with("\0") { items.push(.Str(vm.heap.alloc_str(k))) } }
+            for sid in vm.heap.object_own_prop_symbols(ep) { items.push(.Symbol(sid)) }
+        }
+        return .Array(vm.heap.alloc_array_with(move items))
+    }
+    if target is .Object(oid) && oid == vm.global_obj && vm.has_lazy_globals { HostBridge.host_on_missing_global(mut vm, "") }
+    let names = object_get_own_property_names_v2(mut vm, [target])?
+    let items: Vec<Value> = []
+    if names is .Array(naid) { for i in 0..vm.heap.array_len(naid) { items.push(vm.heap.array_get(naid, i)) } }
+    for sid in own_symbols_of_value(vm, target) { items.push(.Symbol(sid)) }
+    .Array(vm.heap.alloc_array_with(move items))
+}
+
+priv struct OwnKeySeen { strs: Set<str> = Set.new(), syms: Set<SymId> = Set.new() }
+
+priv fn own_key_seen_insert(mut s: OwnKeySeen, k: Value, heap: Heap) -> bool {
+    match value_to_prop_key_of(k, heap) {
+        .Str(ks) => s.strs.insert(ks)
+        .Sym(sid) => s.syms.insert(sid)
+    }
+}
+
+priv fn own_key_seen_contains(s: OwnKeySeen, k: Value, heap: Heap) -> bool {
+    match value_to_prop_key_of(k, heap) {
+        .Str(ks) => s.strs.contains(ks)
+        .Sym(sid) => s.syms.contains(sid)
+    }
+}
+
+priv fn proxy_collect_own_keys_list(mut vm: Vm, raw: Value) -> (Vec<Value>, OwnKeySeen) needs { HostBridge } fails { ExecError } {
+    if !is_js_object_like(raw) { fail pm_type_err(mut vm.heap, "'ownKeys' on proxy: trap returned non-object") }
+    let len = to_length_vm(mut vm, get_member(mut vm, raw, "length")?)?
+    let out: Vec<Value> = Vec.with_capacity(len)
+    let seen_keys = OwnKeySeen {}
+    for i in 0..len {
+        let k = get_index(mut vm, raw, .Number(i.to_f64()))?
+        if !(k is .Str(_)) && !(k is .Symbol(_)) { fail pm_type_err(mut vm.heap, "'ownKeys' on proxy: trap returned non-string/symbol key") }
+        if !own_key_seen_insert(mut seen_keys, k, vm.heap) { fail pm_type_err(mut vm.heap, "'ownKeys' on proxy: trap returned duplicate entries") }
+        out.push(k)
+    }
+    (out, seen_keys)
+}
+
+priv fn proxy_validate_own_keys(mut vm: Vm, target: Value, out: [Value], seen_keys: OwnKeySeen) needs { HostBridge } fails { ExecError } {
+    let extensible_target = is_extensible_value_vm(mut vm, target)?
+    let target_keys_val = own_keys_of_value(mut vm, target)?
+    let target_key_set = OwnKeySeen {}
+    if target_keys_val is .Array(tkaid) {
+        for ti in 0..vm.heap.array_len(tkaid) {
+            let tk = vm.heap.array_get(tkaid, ti)
+            let _ = own_key_seen_insert(mut target_key_set, tk, vm.heap)
+            let t_cfg = match object_get_own_prop_descriptor(mut vm, target, tk)? {
+                .Object(td_oid) => pm_own_bool(vm.heap, td_oid, "configurable", true)
+                _ => true
+            }
+            if !t_cfg && !own_key_seen_contains(seen_keys, tk, vm.heap) {
+                fail pm_type_err(mut vm.heap, "'ownKeys' on proxy: trap result did not include non-configurable property")
+            }
+            if !extensible_target && !own_key_seen_contains(seen_keys, tk, vm.heap) {
+                fail pm_type_err(mut vm.heap, "'ownKeys' on proxy: trap result did not include target key on non-extensible target")
+            }
+        }
+    }
+    if !extensible_target {
+        for ok_v in out {
+            if !own_key_seen_contains(target_key_set, ok_v, vm.heap) {
+                fail pm_type_err(mut vm.heap, "'ownKeys' on proxy: trap returned extra key for non-extensible target")
+            }
+        }
+    }
+}
+
+priv fn proxy_own_keys(mut vm: Vm, pid: ProxyId) -> Value needs { HostBridge } fails { ExecError } {
+    let (target, handler, trap_opt) = pm_trap(mut vm, pid, "ownKeys")?
+    if trap_opt is .Some(trap) {
+        let raw = invoke_value(mut vm, trap, handler, [target])?
+        let (out, seen_keys) = proxy_collect_own_keys_list(mut vm, raw)?
+        proxy_validate_own_keys(mut vm, target, out, seen_keys)?
+        return .Array(vm.heap.alloc_array_with(move out))
+    }
+    own_keys_of_value(mut vm, target)?
+}
+
+priv fn eval_enum_keys_proxy(mut vm: Vm, pid: ProxyId) -> Value needs { HostBridge } fails { ExecError } {
+    let keys_val = proxy_own_keys(mut vm, pid)?
+    let out: Vec<Value> = []
+    if keys_val is .Array(kaid) {
+        for i in 0..vm.heap.array_len(kaid) {
+            let kv = vm.heap.array_get(kaid, i)
+            if kv is .Str(_) && proxy_get_own_prop_desc(mut vm, pid, value_to_prop_key_of(kv, vm.heap))? is .Object(doid) && pm_own_bool(vm.heap, doid, "enumerable", false) {
+                out.push(kv)
+            }
+        }
+    }
+    .Array(vm.heap.alloc_array_with(move out))
+}
+
+priv fn proxy_apply(mut vm: Vm, pid: ProxyId, receiver: Value, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let (target, handler, trap_opt) = pm_trap(mut vm, pid, "apply")?
+    if trap_opt is .Some(trap) {
+        let args_arr = vm.heap.alloc_array_with(args.clone())
+        return invoke_value(mut vm, trap, handler, [target, receiver, .Array(args_arr)])?
+    }
+    invoke_value(mut vm, target, receiver, args)?
+}
+
+priv fn proxy_construct_nt(mut vm: Vm, pid: ProxyId, args: Vec<Value>, new_target: Value) -> Value needs { HostBridge } fails { ExecError } {
+    let (target, handler, trap_opt) = pm_trap(mut vm, pid, "construct")?
+    if trap_opt is .Some(trap) {
+        let args_arr = vm.heap.alloc_array_with(args.clone())
+        let res = invoke_value(mut vm, trap, handler, [target, .Array(args_arr), new_target])?
+        if !is_js_object_like(res) { fail pm_type_err(mut vm.heap, "'construct' on proxy: trap returned non-object") }
+        return res
+    }
+    construct_value_with_new_target(mut vm, target, args, new_target)?
+}
+
+priv fn construct_proxy(mut vm: Vm, args: Vec<Value>) -> Value fails { ExecError } {
+    if args.len() < 2 || !is_js_object_like(args[0]) || !is_js_object_like(args[1]) {
+        fail pm_type_err(mut vm.heap, "Cannot create proxy with a non-object as target or handler")
+    }
+    .Proxy(vm.heap.alloc_proxy(args[0], args[1]))
+}
+
+pub fn bind_builtin_method(mut heap: Heap, obj: ObjId, name: view str, native_id: u32, arity: u32) {
+    let fid = heap.alloc_native_fn_meta(native_id, name.to_owned(), arity, false)
+    heap.bind_builtin_prop(obj, name.to_owned(), .Function(fid), 13u8)
+}
+
+priv fn bind_builtin_const(mut heap: Heap, obj: ObjId, name: view str, val: Value) { heap.bind_builtin_prop(obj, name.to_owned(), val, 8u8) }
+
+pub fn bind_builtin_getter(mut heap: Heap, obj: ObjId, name: view str, native_id: u32) {
+    let fid = heap.alloc_native_fn_meta(native_id, "get $name", 0, false)
+    heap.bind_builtin_getter(obj, name.to_owned(), .Function(fid))
+}
+
+pub fn wire_ctor_proto(mut heap: Heap, ctor: FnId, proto: ObjId) -> ObjId {
+    let props = heap.ensure_fn_props(ctor)
+    heap.bind_builtin_prop(props, "prototype", .Object(proto), 8u8)
+    heap.bind_builtin_prop(proto, "constructor", .Function(ctor), 13u8)
+    props
+}
+
+pub fn bind_builtin_sym_method(mut heap: Heap, obj: ObjId, sym: SymId, name: view str, native_id: u32, arity: u32) {
+    let fid = heap.alloc_native_fn_meta(native_id, name.to_owned(), arity, false)
+    heap.bind_builtin_sym(obj, sym, .Function(fid), 13u8)
+}
+
+priv fn bind_builtin_accessor(mut heap: Heap, obj: ObjId, key: view str, get_name: view str, get_nat: u32, set_name: view str, set_nat: u32) {
+    let g = heap.alloc_native_fn_meta(get_nat, get_name.to_owned(), 0, false)
+    let s = heap.alloc_native_fn_meta(set_nat, set_name.to_owned(), 1, false)
+    heap_define_accessor(mut heap, obj, key.to_owned(), .Getter, .Function(g), false)
+    heap_define_accessor(mut heap, obj, key.to_owned(), .Setter, .Function(s), false)
+}
+
+priv fn bind_builtin_sym_accessor(mut heap: Heap, obj: ObjId, sym: SymId, get_name: view str, get_nat: u32, set_name: view str, set_nat: u32) {
+    let g = heap.alloc_native_fn_meta(get_nat, get_name.to_owned(), 0, false)
+    let s = heap.alloc_native_fn_meta(set_nat, set_name.to_owned(), 1, false)
+    heap.define_sym_accessor(obj, sym, .Getter, .Function(g), 0u8)
+    heap.define_sym_accessor(obj, sym, .Setter, .Function(s), 0u8)
+}
+
+priv fn get_prototype_of_value_vm(mut vm: Vm, val: Value) -> Value needs { HostBridge } fails { ExecError } {
+    if val is .Proxy(pid) { return proxy_get_proto(mut vm, pid)? }
+    if vm.has_host && val is .Host(_, _) && HostBridge.host_get_proto(mut vm, val) is .Some(pv) { return pv }
+    get_prototype_of_value(mut vm, val)?
+}
+
+priv fn object_proto_of_obj(vm: Vm, oid: ObjId) -> Value {
+    let idx = oid.raw.to_u64()
+    if idx < vm.heap.objects.len() {
+        if vm.heap.objects[idx].proto_proxy is .Some(ppid) { return .Proxy(ppid) }
+        if vm.heap.objects[idx].proto_arr is .Some(paid) { return .Array(paid) }
+        if vm.heap.objects[idx].proto_val is .Some(pv) { return pv }
+    }
+    match vm.heap.get_proto(oid) {
+        .Some(pid) => if pid == vm.function_proto { .Function(vm.function_proto_fn) } else { .Object(pid) }
+        .None => .Null
+    }
+}
+
+priv fn array_proto_of_arr(vm: Vm, aid: ArrId, out_of_bounds_val: Value) -> Value {
+    let aidx = aid.raw.to_u64()
+    if aidx >= vm.heap.arrays.len() { return out_of_bounds_val }
+    if vm.heap.arrays[aidx].proto_is_null { return .Null }
+    if vm.heap.arrays[aidx].proto_proxy is .Some(ppid) { return .Proxy(ppid) }
+    if vm.heap.arrays[aidx].proto_val is .Some(pv) { return pv }
+    if vm.heap.arrays[aidx].custom_proto is .Some(cp) { return .Object(cp) }
+    .Object(vm.array_proto)
+}
+
+priv fn realm_fn_proto_or(vm: Vm, fid: FnId, key: view str, fallback: ObjId) -> Value {
+    if fn_realm_global(vm, fid) is .Some(rg) && vm.heap.get_own_prop(rg, key) is .Some(.Object(p)) { return .Object(p) }
+    .Object(fallback)
+}
+
+priv fn function_proto_of_fn(vm: Vm, fid: FnId) -> Value {
+    if fid == vm.function_proto_fn { return .Object(vm.object_proto) }
+    let idx = fid.raw.to_u64()
+    if idx >= vm.heap.functions.len() || !vm.heap.functions[idx].alive { return .Function(vm.function_proto_fn) }
+    if vm.heap.functions[idx].fn_proto_override is .Some(ov) { return ov }
+    if vm.heap.functions[idx].super_ctor is .Some(sfid) { return .Function(sfid) }
+    let is_a = vm.heap.functions[idx].is_async
+    let is_g = vm.heap.functions[idx].is_generator
+    if is_a && is_g { return realm_fn_proto_or(vm, fid, "\0AsyncGeneratorFunctionProto", vm.async_generator_function_proto) }
+    if is_g { return realm_fn_proto_or(vm, fid, "\0GeneratorFunctionProto", vm.generator_function_proto) }
+    if is_a { return realm_fn_proto_or(vm, fid, "\0AsyncFunctionProto", vm.async_function_proto) }
+    .Function(vm.function_proto_fn)
+}
+
+priv fn builtin_instance_proto_of(vm: Vm, val: Value) -> Value {
+    let (custom, fallback): (Option<ObjId>, ObjId) = match val {
+        .RegExp(id) => ({ let i = id.raw.to_u64(); if i < vm.heap.regexps.len() { vm.heap.regexps[i].custom_proto } else { .None } }, vm.regexp_proto)
+        .Map(id) => ({ let i = id.raw.to_u64(); if i < vm.heap.maps.len() { vm.heap.maps[i].custom_proto } else { .None } }, vm.map_proto)
+        .Set(id) => ({ let i = id.raw.to_u64(); if i < vm.heap.sets.len() { vm.heap.sets[i].custom_proto } else { .None } }, vm.set_proto)
+        .WeakMap(id) => ({ let i = id.raw.to_u64(); if i < vm.heap.weak_maps.len() { vm.heap.weak_maps[i].custom_proto } else { .None } }, vm.weak_map_proto)
+        .WeakSet(id) => ({ let i = id.raw.to_u64(); if i < vm.heap.weak_sets.len() { vm.heap.weak_sets[i].custom_proto } else { .None } }, vm.weak_set_proto)
+        .Promise(id) => ({ let i = id.raw.to_u64(); if i < vm.heap.promises.len() { vm.heap.promises[i].custom_proto } else { .None } }, vm.promise_proto)
+        .ArrayBuffer(id) => ({ let i = id.raw.to_u64(); if i < vm.heap.array_buffers.len() { vm.heap.array_buffers[i].custom_proto } else { .None } }, vm.array_buffer_proto)
+        _ => (.None, vm.object_proto)
+    }
+    .Object(custom ?? fallback)
+}
+
+priv fn get_prototype_of_value(mut vm: Vm, val: Value) -> Value fails { ExecError } {
+    match val {
+        .Null | .Undefined => fail pm_type_err(mut vm.heap, "Cannot convert undefined or null to object")
+        .Object(oid) => object_proto_of_obj(vm, oid)
+        .Array(aid) => array_proto_of_arr(vm, aid, .Object(vm.array_proto))
+        .Str(_) => .Object(vm.string_proto), .Number(_) => .Object(vm.number_proto),
+        .Bool(_) => .Object(vm.boolean_proto), .Symbol(_) => .Object(vm.symbol_proto), .BigInt(_) => .Object(vm.bigint_proto),
+        .RegExp(_) | .Map(_) | .Set(_) | .WeakMap(_) | .WeakSet(_) | .Promise(_) | .ArrayBuffer(_) => builtin_instance_proto_of(vm, val)
+        .Uint8Array(uid) => .Object(typed_array_proto_for_id(vm, uid))
+        .Generator(gid) => {
+            let gidx = gid.raw.to_u64()
+            if gidx < vm.heap.generators.len() {
+                if vm.heap.generators[gidx].proto_override is .Some(po) { return .Object(po) }
+                if vm.heap.generators[gidx].is_async { return .Object(vm.async_generator_proto) }
+            }
+            .Object(vm.generator_proto)
+        }
+        .Function(fid) => function_proto_of_fn(vm, fid)
+        .Proxy(pid) => { let (target, _) = proxy_parts(mut vm, pid, "getPrototypeOf")?; get_prototype_of_value(mut vm, target)? }
+        _ => .Object(vm.object_proto)
+    }
+}
+
+priv fn ordinary_proto_step(vm: Vm, cur: Value) -> Value {
+    match cur {
+        .Object(oid) => object_proto_of_obj(vm, oid)
+        .Array(aid) => array_proto_of_arr(vm, aid, .Null)
+        .Function(fid) => {
+            if fid == vm.function_proto_fn { return .Object(vm.object_proto) }
+            let fidx = fid.raw.to_u64()
+            if fidx < vm.heap.functions.len() {
+                if vm.heap.functions[fidx].fn_proto_override is .Some(ov) { return ov }
+                if vm.heap.functions[fidx].super_ctor is .Some(sf) { return .Function(sf) }
+            }
+            .Function(vm.function_proto_fn)
+        }
+        _ => .Null
+    }
+}
+
+priv fn is_ordinary_prototype_of(vm: Vm, proto_val: Value, target_val: Value) -> bool {
+    if !is_js_object_like(target_val) { return false }
+    let cur = target_val
+    let steps: u32 = 0
+    while steps < 64 {
+        if cur is .Proxy(_) { return false }
+        let next = ordinary_proto_step(vm, cur)
+        if next is .Null { return false }
+        if next.strict_eq(proto_val, vm.heap) { return true }
+        if next is .Proxy(_) { return false }
+        cur = next; steps += 1
+    }
+    false
+}
+
+priv fn is_prototype_of_value_vm(mut vm: Vm, proto_val: Value, target_val: Value) -> bool needs { HostBridge } fails { ExecError } {
+    if !is_js_object_like(target_val) { return false }
+    let cur = target_val
+    let steps: u32 = 0
+    while steps < 64 {
+        let p = get_prototype_of_value_vm(mut vm, cur)?
+        if p is .Null || p is .Undefined { return false }
+        if p.strict_eq(proto_val, vm.heap) { return true }
+        cur = p; steps += 1
+    }
+    false
+}
+
+pub fn is_constructor_value(vm: Vm, val: Value) -> bool {
+    match val {
+        .Function(fid) => {
+            let idx = fid.raw.to_u64()
+            if idx >= vm.heap.functions.len() || !vm.heap.functions[idx].alive { return false }
+            let f = vm.heap.functions[idx]
+            !f.is_arrow && !f.is_async && !f.is_generator && f.is_constructor
+        }
+        .Proxy(pid) => {
+            let idx = pid.raw.to_u64()
+            idx < vm.heap.proxies.len() && vm.heap.proxies[idx].alive && !vm.heap.proxies[idx].revoked
+                && is_constructor_value(vm, vm.heap.proxies[idx].target)
+        }
+        _ => false
+    }
+}
+
+pub fn new_desc_object(mut heap: Heap, val: Value, meta: PropMeta) -> Value {
+    let desc_oid = heap.alloc_object()
+    if meta.is_accessor {
+        heap.set_prop(desc_oid, "get", meta.getter ?? .Undefined)
+        heap.set_prop(desc_oid, "set", meta.setter ?? .Undefined)
+    } else {
+        heap.set_prop(desc_oid, "value", val)
+        heap.set_prop(desc_oid, "writable", .Bool(meta.writable))
+    }
+    heap.set_prop(desc_oid, "enumerable", .Bool(meta.enumerable))
+    heap.set_prop(desc_oid, "configurable", .Bool(meta.configurable))
+    .Object(desc_oid)
+}
+
+priv fn create_data_property_or_throw(mut vm: Vm, target: Value, key: Value, val: Value) -> () needs { HostBridge } fails { ExecError } {
+    let desc_oid = pm_new_data_desc(mut vm.heap, val)
+    let _ = object_define_property_full(mut vm, [target, key, .Object(desc_oid)])?
+}
+
+priv fn object_define_properties_impl(mut vm: Vm, target: Value, props_arg: Value) -> Value needs { HostBridge } fails { ExecError } {
+    if props_arg is .Undefined || props_arg is .Null { fail pm_type_err(mut vm.heap, "Cannot convert undefined or null to object") }
+    let props_obj = if is_js_object_like(props_arg) { props_arg } else { box_primitive_object(mut vm, props_arg) }
+    let keys_val = own_keys_of_value(mut vm, props_obj)?
+    let pairs_keys: Vec<Value> = []
+    let pairs_descs: Vec<Value> = []
+    if keys_val is .Array(kaid) {
+        for i in 0..vm.heap.array_len(kaid) {
+            let kv = vm.heap.array_get(kaid, i)
+            let pdesc = object_get_own_prop_descriptor(mut vm, props_obj, kv)?
+            if pdesc is .Object(pd_oid) && pm_own_bool(vm.heap, pd_oid, "enumerable", false) {
+                let dval = get_index(mut vm, props_obj, kv)?
+                if !is_js_object_like(dval) { fail pm_type_err(mut vm.heap, "Property description must be an object") }
+                pairs_keys.push(kv); pairs_descs.push(dval)
+            }
+        }
+    }
+    for i in 0..pairs_keys.len() { let _ = object_define_property_full(mut vm, [target, pairs_keys[i], pairs_descs[i]])? }
+    target
+}
+
+priv fn array_ensure_extra_props(mut heap: Heap, aid: ArrId) -> ObjId {
+    let aidx = aid.raw.to_u64()
+    heap.materialize_arr_match_meta(aid)
+    match heap.arrays[aidx].extra_props {
+        .Some(e) => e
+        .None => {
+            let fresh = heap.alloc_object_with_proto(.None)
+            heap.write_barrier_arr_nan(aidx, NanVal.from_obj(fresh))
+            heap.arrays[aidx].extra_props = .Some(fresh)
+            fresh
+        }
+    }
+}
+
+priv fn get_global_own_property_names(mut vm: Vm, oid: ObjId) -> Value {
+    let keys: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let gidx = vm.global_env.raw.to_u64()
+    if gidx < vm.heap.envs.len() && vm.heap.envs[gidx].alive {
+        for k in vm.heap.envs[gidx].bindings.keys_view() {
+            if !k.starts_with("\0") && !vm.heap.envs[gidx].lexical_bindings.contains(k) && seen.insert(k.clone()) { keys.push(k.clone()) }
+        }
+    }
+    for k in vm.heap.object_own_prop_names(oid) {
+        if !k.starts_with("\0") && seen.insert(k.clone()) { keys.push(k.clone()) }
+    }
+    let sorted = sort_own_string_keys(keys)
+    let items: Vec<Value> = Vec.with_capacity(sorted.len())
+    for k in sorted { items.push(.Str(vm.heap.alloc_str(k))) }
+    .Array(vm.heap.alloc_array_with(move items))
+}
+
+priv fn get_array_own_property_names(mut vm: Vm, aid: ArrId) -> Value {
+    let items: Vec<Value> = []
+    for i in 0..vm.heap.array_len(aid) { if vm.heap.array_has_index(aid, i) { items.push(.Str(vm.heap.alloc_str("$i"))) } }
+    items.push(.Str(vm.heap.alloc_str("length")))
+    let aidx = aid.raw.to_u64()
+    vm.heap.materialize_arr_match_meta(aid)
+    if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].extra_props is .Some(ep) {
+        for k in vm.heap.object_own_prop_names(ep) {
+            if k != "length" && parse_canonical_array_index(k).is_none() { items.push(.Str(vm.heap.alloc_str(k))) }
+        }
+    }
+    .Array(vm.heap.alloc_array_with(move items))
+}
+
+priv fn object_get_own_property_names_v2(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let target = if args.is_empty() { Value.Undefined } else { args[0] }
+    require_object_coercible(mut vm, target, "Object.getOwnPropertyNames")?
+    match target {
+        .Object(oid) if oid == vm.global_obj => get_global_own_property_names(mut vm, oid)
+        .Array(aid) => get_array_own_property_names(mut vm, aid)
+        _ => object_get_own_property_names(mut vm, [target])
+    }
+}
+
+priv fn object_from_entries_spec(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBridge } fails { ExecError } {
+    let iterable = if args.is_empty() { Value.Undefined } else { args[0] }
+    require_object_coercible(mut vm, iterable, "Object.fromEntries")?
+    let iter_fn = { let sym_id = vm.sym_iterator; get_member_sym(mut vm, iterable, sym_id)? }
+    if !is_callable_value(vm, iter_fn) { fail pm_type_err(mut vm.heap, "Object.fromEntries argument is not iterable") }
+    let iter = invoke_value(mut vm, iter_fn, iterable, [])?
+    if !is_js_object_like(iter) { fail pm_type_err(mut vm.heap, "Iterator result is not an object") }
+    let next_fn = get_member(mut vm, iter, "next")?
+    let out_oid = vm.heap.alloc_object()
+    loop {
+        tick(mut vm)?
+        let step = invoke_value(mut vm, next_fn, iter, [])?
+        if !is_js_object_like(step) { fail pm_type_err(mut vm.heap, "Iterator result is not an object") }
+        if get_member(mut vm, step, "done")?.is_truthy(vm.heap) { break }
+        let entry = get_member(mut vm, step, "value")?
+        let body_res: Result<(), ExecError> = try {
+            if !is_js_object_like(entry) { fail pm_type_err(mut vm.heap, "Iterator value is not an entry object") }
+            let pk = to_prop_key(mut vm, get_index(mut vm, entry, .Number(0.0))?)?
+            let v_val = get_index(mut vm, entry, .Number(1.0))?
+            match pk {
+                .Str(ks) => vm.heap.set_prop(out_oid, ks, v_val)
+                .Sym(sym) => vm.heap.set_sym_prop(out_oid, sym, v_val)
+            }
+        }
+        match move body_res {
+            .Ok(_) => {}
+            .Err(.JsThrow(thrown)) => { iterator_close_on_error(mut vm, iter); fail ExecError.JsThrow(thrown) }
+            .Err(.VmError(e)) => fail ExecError.VmError(e)
+        }
+    }
+    .Object(out_oid)
+}

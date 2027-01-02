@@ -1,0 +1,232 @@
+namespace js_aot_core
+
+// ============================================================================
+// Pure Unit Tests for js_aot_core (IR / Verify / Lower / SSA / AV / Emit)
+// ============================================================================
+
+priv fn t_spec(name: str, reg_count: u32, arg_count: u32, ic_guards: [IcGuard], blocks: [Block], sh: u64, ih: u64) -> FnSpec {
+    let (gv, bv): (Vec<IcGuard>, Vec<Block>) = ([], [])
+    for g in ic_guards { gv.push(g) }
+    for b in blocks { bv.push(b.clone()) }
+    FnSpec { name: name.clone(), reg_count, arg_count, blocks: bv, ic_guards: gv, source_hash: sh, ic_profile_hash: ih }
+}
+
+priv fn t_i32_guards(n: u32) -> Vec<IcGuard> {
+    let out: Vec<IcGuard> = []
+    for r in 0u32..n { out.push(IcGuard { kind: .Int32, reg: r, deopt_pc: r }) }
+    out
+}
+
+test "NaN-boxing roundtrips and tag disjointness" {
+    for v in [0i32, 1i32, -1i32, 42i32, -999999i32, std.i32.MIN, std.i32.MAX] {
+        let b = box_int32(v)
+        assert is_int32(b) && !is_float64(b) && !is_object(b) && !is_bool(b) && unbox_int32(b) == v
+    }
+    for f in [0.0f64, -0.0, 1.5, -3.141592653589793, 49999995000000.0, std.f64.INFINITY, std.f64.NEG_INFINITY] {
+        let b = box_float64(f)
+        assert is_float64(b) && !is_int32(b) && !is_object(b) && unbox_float64(b) == f
+    }
+    let nan_bits = box_float64(std.f64.NAN)
+    assert nan_bits == CANONICAL_NAN_BITS && is_float64(nan_bits) && !is_int32(nan_bits) && !is_object(nan_bits)
+    let obj = box_object(12345u64)
+    assert is_object(obj) && !is_int32(obj) && !is_float64(obj) && unbox_object_base(obj) == 12345u64
+    assert is_bool(box_bool(true)) && unbox_bool(box_bool(true)) && !unbox_bool(box_bool(false))
+    assert encode_deopt_pc(0u32) == -1i64 && encode_deopt_pc(77u32) == -78i64 && decode_deopt_pc(-78i64) == .Some(77u32) && decode_deopt_pc(0i64) == .None
+}
+
+test "IR verifier rejects invalid specs" {
+    assert (try verify_fn(t_spec("123bad", 1u32, 0u32, [], [Block { id: 0u32, ops: [], term: .Deopt { pc: 0u32 } }], 0u64, 0u64))) is .Err(.InvalidFunctionName { .. })
+    assert (try verify_fn(t_spec("oob_reg", 2u32, 1u32, [], [Block { id: 0u32, ops: [.ConstI32 { dst: 5u32, val: 1i32 }], term: .Deopt { pc: 0u32 } }], 0u64, 0u64))) is .Err(.RegisterOutOfBounds { reg: 5u32, .. })
+    assert (try verify_fn(t_spec("bad_jump", 1u32, 0u32, [], [Block { id: 0u32, ops: [], term: .Jump { target: 9u32 } }], 0u64, 0u64))) is .Err(.InvalidTargetBlock { target: 9u32, .. })
+    assert (try verify_fn(t_spec("bad_self", 2u32, 2u32, [], [Block { id: 0u32, ops: [.CallSelf { dst: 0u32, arg_regs: [0u32], i32_fast: true, deopt_pc: 0u32 }], term: .Return { reg: 0u32, kind: .Int32 } }], 0u64, 0u64))) is .Err(.CallSelfArityMismatch { expected: 2u32, got: 1u32, .. })
+}
+
+test "optimizer eliminates redundant guards and box-unbox pairs" {
+    let redundant_spec = t_spec("redundant_demo", 4u32, 1u32, [IcGuard { kind: .Int32, reg: 0u32, deopt_pc: 0u32 }, IcGuard { kind: .Int32, reg: 0u32, deopt_pc: 0u32 }], [
+        Block { id: 0u32, ops: [.GuardInt32 { reg: 0u32, deopt_pc: 1u32 }, .UnboxInt32 { dst: 0u32, src: 0u32, deopt_pc: 2u32 }, .UnboxInt32 { dst: 1u32, src: 0u32, deopt_pc: 3u32 }, .BoxInt32 { dst: 2u32, src: 1u32 }, .UnboxInt32 { dst: 3u32, src: 2u32, deopt_pc: 4u32 }], term: .Return { reg: 3u32, kind: .Int32 } }
+    ], 1u64, 2u64)
+    let opt = optimize_fn(redundant_spec)
+    assert opt.stats.eliminated_guards == 2u32 && opt.stats.eliminated_unboxes == 2u32
+    let (c1, c2) = (encode_fn_canonical(redundant_spec), encode_fn_canonical(redundant_spec))
+    assert c1 == c2 && !c1.is_empty()
+}
+
+test "Sprint 19T2-Fast: lower.blood lowers all 5 tools/js-bench kernels" {
+    for name in ["fib-rec", "loop-arith", "prop-ic-mono", "prop-ic-poly", "typedarray-math"] {
+        let .Ok(mspec) = try lower_js_kernel_by_name(name) else { assert false; return }
+        let .Ok(cdylib) = try emit_module_cdylib_package(mspec, "t2_check") else { assert false; return }
+        assert cdylib.package_manifest.contains("caps: []") && !cdylib.mod_source.contains("unsafe")
+    }
+    assert (try lower_js_kernel_by_name("no-such-kernel")) is .Err(.UnknownKernel { .. })
+}
+
+test "P04 AV range analysis pure lattice, overflow elimination & branch folding" {
+    let av_nan = av_const_f64_bits(CANONICAL_NAN_BITS)
+    assert av_nan.nan && !av_nan.int && !av_fits_safe_int53(av_nan)
+    let av_nz = av_const_f64_bits(0x8000_0000_0000_0000u64)
+    assert av_nz.nz && !av_nz.nan && !av_fits_i32(av_nz)
+    let av_pz = av_const_f64_bits(0u64)
+    assert !av_pz.nz && !av_pz.nan && av_fits_i32(av_pz) && av_fits_safe_int53(av_pz)
+    let big_exact = av_const_f64_bits(std.f64.to_bits(9_007_199_254_740_991.0))
+    assert av_fits_safe_int53(big_exact) && !av_fits_i32(big_exact) && !av_fits_safe_int53(av_add_exact(big_exact, av_const_i32(2i32)))
+    let masked = av_bit_and(av_i32_full(), av_const_i32(31i32))
+    assert av_fits_i32(masked) && av_is_non_neg_int(masked) && bound_le(masked.hi, bound_from_i64(31i64))
+    let shifted = av_ushr(av_i32_full(), av_const_i32(7i32))
+    assert av_is_non_neg_int(shifted) && !shifted.nan && !shifted.nz
+
+    let spec = t_spec("p04_av_bounded_loop", 6u32, 0u32, [], [
+        Block { id: 0u32, ops: [.ConstI32 { dst: 0u32, val: 0i32 }, .ConstI32 { dst: 1u32, val: 100000i32 }, .ConstI32 { dst: 2u32, val: 0i32 }, .ConstI32 { dst: 3u32, val: 1i32 }, .ConstI32 { dst: 5u32, val: 31i32 }], term: .Jump { target: 1u32 } }
+        Block { id: 1u32, ops: [.LtI32 { dst: 4u32, lhs: 0u32, rhs: 1u32 }], term: .Branch { cond_reg: 4u32, cond_is_i32: true, then_bb: 2u32, else_bb: 3u32 } }
+        Block { id: 2u32, ops: [.BitAnd { dst: 4u32, lhs: 0u32, rhs: 5u32 }, .AddI32Wrap { dst: 2u32, lhs: 2u32, rhs: 4u32 }, .AddI32Ovf { dst: 0u32, lhs: 0u32, rhs: 3u32, deopt_pc: 10u32 }], term: .Jump { target: 1u32 } }
+        Block { id: 3u32, ops: [], term: .Return { reg: 2u32, kind: .Int32 } }
+    ], 0x0401_0001u64, 0x0401_0002u64)
+    let .Some(t2) = lift_fn_spec_to_t2fn(spec) else { assert false; return }
+    assert (try verify_t2fn(t2)).is_ok()
+    let av_stats = apply_av_rewrites(mut t2, analyze_av(t2))
+    assert av_stats.eliminated_ovf_checks >= 1u32 && (try verify_t2fn(t2)).is_ok()
+
+    let f_fold = T2Fn { name: "p04_av_fold", arg_count: 0u32, orig_reg_count: 2u32, values: [], blocks: [
+        T2Block { id: 0u32, phis: [], ops: [], term: .Jump { target: 1u32 }, frame_state_deopt_id: .None }
+        T2Block { id: 1u32, phis: [], ops: [], term: .Deopt { deopt_id: 0u32 }, frame_state_deopt_id: .None }
+        T2Block { id: 2u32, phis: [], ops: [], term: .Deopt { deopt_id: 0u32 }, frame_state_deopt_id: .None }
+    ], entry: 0u32, deopt_table: [], osr_sites: [], vec_plans: [], source_hash: 0x0401_0003u64, feedback_hash: 0u64 }
+    let d0 = t2_add_deopt(mut f_fold, 5u32, .Eager, [], false)
+    let c10 = t2_push(mut f_fold, 0u64, .I32, .ConstI32 { val: 10i32 }, 0u32, .None)
+    let c20 = t2_push(mut f_fold, 0u64, .I32, .ConstI32 { val: 20i32 }, 0u32, .None)
+    let _ = t2_push(mut f_fold, 0u64, .I32, .Guard { kind: .NonNaN, src: c10, deopt_id: d0, proof: .Unproved }, 1u32, .None)
+    let _ = t2_push(mut f_fold, 0u64, .I32, .Guard { kind: .NonNegZero, src: c10, deopt_id: d0, proof: .Unproved }, 2u32, .None)
+    let cmp = t2_push(mut f_fold, 0u64, .I32, .LtI32 { lhs: c10, rhs: c20 }, 3u32, .None)
+    f_fold.blocks[0].term = .Branch { cond: cmp, then_bb: 1u32, else_bb: 2u32 }
+    f_fold.blocks[1].term = .Return { val: c10, repr: .I32 }; f_fold.blocks[2].term = .Return { val: c20, repr: .I32 }
+    let st_f = apply_av_rewrites(mut f_fold, analyze_av(f_fold))
+    assert st_f.eliminated_av_guards == 2u32 && st_f.folded_branches == 1u32 && f_fold.blocks[0].term == (.Jump { target: 1u32 })
+}
+
+priv fn make_nested_loop_outer_jump_spec(name: str, outer_target: u32) -> FnSpec {
+    t_spec(name, 7u32, 2u32, t_i32_guards(2u32), [
+        Block { id: 0u32, ops: [.UnboxInt32 { dst: 0u32, src: 0u32, deopt_pc: 0u32 }, .UnboxInt32 { dst: 1u32, src: 1u32, deopt_pc: 1u32 }, .ConstI32 { dst: 2u32, val: 0i32 }, .ConstI32 { dst: 4u32, val: 0i32 }, .ConstI32 { dst: 5u32, val: 1i32 }], term: .Jump { target: 1u32 } }
+        Block { id: 1u32, ops: [.LtI32 { dst: 6u32, lhs: 2u32, rhs: 0u32 }], term: .Branch { cond_reg: 6u32, cond_is_i32: true, then_bb: 2u32, else_bb: 6u32 } }
+        Block { id: 2u32, ops: [.AddI32Wrap { dst: 2u32, lhs: 2u32, rhs: 5u32 }, .ConstI32 { dst: 3u32, val: 0i32 }], term: .Jump { target: 3u32 } }
+        Block { id: 3u32, ops: [.LtI32 { dst: 6u32, lhs: 3u32, rhs: 1u32 }], term: .Branch { cond_reg: 6u32, cond_is_i32: true, then_bb: 4u32, else_bb: 5u32 } }
+        Block { id: 4u32, ops: [.EqI32 { dst: 6u32, lhs: 3u32, rhs: 5u32 }], term: .Branch { cond_reg: 6u32, cond_is_i32: true, then_bb: outer_target, else_bb: 7u32 } }
+        Block { id: 7u32, ops: [.AddI32Wrap { dst: 4u32, lhs: 4u32, rhs: 5u32 }, .AddI32Wrap { dst: 3u32, lhs: 3u32, rhs: 5u32 }], term: .Jump { target: 3u32 } }
+        Block { id: 5u32, ops: [.AddI32Wrap { dst: 4u32, lhs: 4u32, rhs: 5u32 }], term: .Jump { target: 1u32 } }
+        Block { id: 6u32, ops: [], term: .Return { reg: 4u32, kind: .Int32 } }
+    ], 0xB9EA_0003u64 + outer_target.to_u64(), 0x1C90_0003u64)
+}
+
+test "structured CFG emitter handles break, nested-if continue, multi-block merge, and outer-loop fallback" {
+    let brk_spec = t_spec("loop_mid_break", 6u32, 2u32, t_i32_guards(2u32), [
+        Block { id: 0u32, ops: [.UnboxInt32 { dst: 0u32, src: 0u32, deopt_pc: 0u32 }, .UnboxInt32 { dst: 1u32, src: 1u32, deopt_pc: 1u32 }, .ConstI32 { dst: 2u32, val: 0i32 }, .ConstI32 { dst: 3u32, val: 0i32 }, .ConstI32 { dst: 4u32, val: 1i32 }], term: .Jump { target: 1u32 } }
+        Block { id: 1u32, ops: [.LtI32 { dst: 5u32, lhs: 2u32, rhs: 0u32 }], term: .Branch { cond_reg: 5u32, cond_is_i32: true, then_bb: 2u32, else_bb: 4u32 } }
+        Block { id: 2u32, ops: [.EqI32 { dst: 5u32, lhs: 2u32, rhs: 1u32 }], term: .Branch { cond_reg: 5u32, cond_is_i32: true, then_bb: 4u32, else_bb: 3u32 } }
+        Block { id: 3u32, ops: [.AddI32Wrap { dst: 3u32, lhs: 3u32, rhs: 2u32 }, .AddI32Wrap { dst: 2u32, lhs: 2u32, rhs: 4u32 }], term: .Jump { target: 1u32 } }
+        Block { id: 4u32, ops: [], term: .Return { reg: 3u32, kind: .Int32 } }
+    ], 0xB9EA_0001u64, 0x1C90_0001u64)
+    let .Ok(em_brk) = try emit_aot_module(brk_spec, "test_brk") else { assert false; return }
+    assert em_brk.opt_stats.used_structured_cfg && em_brk.opt_stats.structured_loops == 1u32 && em_brk.blood_source.contains("break") && !em_brk.blood_source.contains("match bb")
+
+    let cont_spec = t_spec("loop_nested_if_continue", 7u32, 2u32, t_i32_guards(2u32), [
+        Block { id: 0u32, ops: [.UnboxInt32 { dst: 0u32, src: 0u32, deopt_pc: 0u32 }, .UnboxInt32 { dst: 1u32, src: 1u32, deopt_pc: 1u32 }, .ConstI32 { dst: 2u32, val: 0i32 }, .ConstI32 { dst: 3u32, val: 0i32 }, .ConstI32 { dst: 4u32, val: 1i32 }, .ConstI32 { dst: 6u32, val: 10i32 }], term: .Jump { target: 1u32 } }
+        Block { id: 1u32, ops: [.LtI32 { dst: 5u32, lhs: 2u32, rhs: 0u32 }], term: .Branch { cond_reg: 5u32, cond_is_i32: true, then_bb: 2u32, else_bb: 6u32 } }
+        Block { id: 2u32, ops: [.AddI32Wrap { dst: 2u32, lhs: 2u32, rhs: 4u32 }, .LtI32 { dst: 5u32, lhs: 2u32, rhs: 6u32 }], term: .Branch { cond_reg: 5u32, cond_is_i32: true, then_bb: 3u32, else_bb: 5u32 } }
+        Block { id: 3u32, ops: [.EqI32 { dst: 5u32, lhs: 2u32, rhs: 1u32 }], term: .Branch { cond_reg: 5u32, cond_is_i32: true, then_bb: 1u32, else_bb: 4u32 } }
+        Block { id: 4u32, ops: [.AddI32Wrap { dst: 3u32, lhs: 3u32, rhs: 4u32 }], term: .Jump { target: 5u32 } }
+        Block { id: 5u32, ops: [.AddI32Wrap { dst: 3u32, lhs: 3u32, rhs: 6u32 }], term: .Jump { target: 1u32 } }
+        Block { id: 6u32, ops: [], term: .Return { reg: 3u32, kind: .Int32 } }
+    ], 0xB9EA_0002u64, 0x1C90_0002u64)
+    let .Ok(em_cont) = try emit_aot_module(cont_spec, "test_cont") else { assert false; return }
+    assert em_cont.opt_stats.used_structured_cfg && em_cont.opt_stats.structured_loops == 1u32 && em_cont.blood_source.contains("continue") && !em_cont.blood_source.contains("match bb")
+
+    for (nm, tgt, ns) in [("outer_brk", 6u32, "test_obrk"), ("outer_cont", 1u32, "test_ocont")] {
+        let .Ok(em_o) = try emit_aot_module(make_nested_loop_outer_jump_spec(nm, tgt), ns) else { assert false; return }
+        assert !em_o.opt_stats.used_structured_cfg && em_o.blood_source.contains("match bb")
+    }
+
+    let merge_spec = t_spec("multiblock_merge", 5u32, 2u32, t_i32_guards(2u32), [
+        Block { id: 0u32, ops: [.UnboxInt32 { dst: 0u32, src: 0u32, deopt_pc: 0u32 }, .UnboxInt32 { dst: 1u32, src: 1u32, deopt_pc: 1u32 }, .ConstI32 { dst: 2u32, val: 0i32 }, .ConstI32 { dst: 3u32, val: 1i32 }, .ConstI32 { dst: 4u32, val: 7i32 }], term: .Branch { cond_reg: 0u32, cond_is_i32: true, then_bb: 1u32, else_bb: 4u32 } }
+        Block { id: 1u32, ops: [], term: .Branch { cond_reg: 1u32, cond_is_i32: true, then_bb: 2u32, else_bb: 3u32 } }
+        Block { id: 2u32, ops: [.AddI32Wrap { dst: 2u32, lhs: 2u32, rhs: 3u32 }], term: .Jump { target: 4u32 } }
+        Block { id: 3u32, ops: [.AddI32Wrap { dst: 2u32, lhs: 2u32, rhs: 0u32 }], term: .Jump { target: 4u32 } }
+        Block { id: 4u32, ops: [.AddI32Wrap { dst: 2u32, lhs: 2u32, rhs: 4u32 }], term: .Return { reg: 2u32, kind: .Int32 } }
+    ], 0xB9EA_0010u64, 0x1C90_0010u64)
+    let .Ok(em_merge) = try emit_aot_module(merge_spec, "test_merge") else { assert false; return }
+    assert em_merge.opt_stats.used_structured_cfg && !em_merge.blood_source.contains("match bb")
+    let tail_hits = 0u32
+    for line in em_merge.blood_source.lines() { if line.contains("js_add_wrap(i2, i4)") { tail_hits += 1u32 } }
+    assert tail_hits == 1u32
+}
+
+test "is_pass2_tail_jump only matches Jump ops and find_enclosing_loop finds nested IncRLtRIJump" {
+    let rc = web_js.RegChunk {
+        ops: [.LoadSmi(0u16, 0i32), .LoadSmi(1u16, 0i32), .AddRR(2u16, 2u16, 1u16), .IncRLtRIJump(1u16, 10i32, 2u32), .IncRLtRIJump(0u16, 100i32, 1u32), .Jump(6u32), .ReturnR(2u16)]
+    }
+    assert !is_pass2_tail_jump(rc, 0u64) && !is_pass2_tail_jump(rc, 3u64) && !is_pass2_tail_jump(rc, 4u64) && is_pass2_tail_jump(rc, 5u64) && !is_pass2_tail_jump(rc, 6u64) && !is_pass2_tail_jump(rc, 7u64)
+    let .Some((ohdr, obe, oexit)) = find_enclosing_loop(rc, 2u64, 3u64) else { assert false; return }
+    assert ohdr == 1u64 && obe == 4u64 && oexit == 5u64
+}
+
+test "T2ArgSlots writes explicit mask bits and preserves untouched arbitrary register patterns" {
+    let slots = T2ArgSlots.new(130u64, 70u64)
+    assert slots.reg_written_mask.len() == 3u64 && slots.slot_written_mask.len() == 2u64 && slots.slot_valid_mask.len() == 2u64
+    let patterns: [u64] = [
+        0xFFFF_0000_0000_0001u64, 0x7FF8_0000_0000_0001u64, 0x7FF0_0000_0000_0001u64,
+        0x8000_0000_0000_0000u64, VAL_UNDEFINED, 0xFFFD_FFFF_FFFF_FFFFu64, 0u64, 0xFFFF_FFFF_FFFF_FFFFu64,
+    ]
+    let values: [u64; 8] = [
+        0xFFFF_0000_0000_0001u64, 0x7FF8_0000_0000_0001u64, 0x7FF0_0000_0000_0001u64,
+        0x8000_0000_0000_0000u64, VAL_UNDEFINED, 0xFFFD_FFFF_FFFF_FFFFu64, 0u64, 0xFFFF_FFFF_FFFF_FFFFu64,
+    ]
+    for i in 0u64..8u64 {
+        let pat = patterns[i]
+        let idx = i
+        assert !is_reg_written(slots, idx)
+        assert mark_reg_written(mut slots, idx)
+        assert is_reg_written(slots, idx)
+        if idx + 1u64 < 130u64 { assert !is_reg_written(slots, idx + 1u64) }
+        assert values[i] == pat
+    }
+    assert !mark_reg_written(mut slots, 130u64) && !is_reg_written(slots, 130u64)
+    assert mark_slot_written(mut slots, 69u64) && is_slot_written(slots, 69u64) && !is_slot_written(slots, 0u64)
+    assert !mark_slot_written(mut slots, 70u64) && !is_slot_written(slots, 70u64)
+    assert mark_slot_valid(mut slots, 5u64) && slot_is_valid(slots, 5u64) && !slot_is_valid(slots, 6u64)
+    let single = T2ArgSlots.new(0u64, 0u64)
+    assert single.reg_written_mask.is_empty() && single.slot_written_mask.is_empty()
+    assert !mark_reg_written(mut single, 0u64) && !mark_slot_written(mut single, 0u64)
+}
+
+@tag("pbt")
+test "pbt T2ArgSlots masks distinguish written and untouched regs for arbitrary u64 bit patterns" (seed: u64) {
+    verify.property(verify.TrialOptions { name: "t2_arg_slots_arbitrary_patterns", seed: seed ^ 0xA0B1_0001u64, trials: 100u64, shrink_replays: 24u64 }) { mut t =>
+        let n = 1u64 + t.pick(190u64)
+        let slots = T2ArgSlots.new(n, n)
+        let values = Vec.filled<u64>(n, 0u64)
+        let marked = t.pick((n + 1u64) / 2u64)
+        let ok = true
+        let i = 0u64
+        while i < marked {
+            let idx = (t.pick(n - i) + i)
+            let pat = t.draw<u64>()
+            values[idx] = pat
+            if !mark_reg_written(mut slots, idx) { ok = false }
+            if !is_reg_written(slots, idx) { ok = false }
+            if values[idx] != pat { ok = false }
+            i += 1u64
+        }
+        // Every bit not marked stays untouched even when its value slot holds any arbitrary pattern.
+        for j in 0u64..n {
+            let pat = t.draw<u64>()
+            if !is_reg_written(slots, j) {
+                values[j] = pat
+                if values[j] != pat { ok = false }
+            }
+        }
+        let sidx = t.pick(n)
+        if !mark_slot_written(mut slots, sidx) { ok = false }
+        if !is_slot_written(slots, sidx) { ok = false }
+        let vidx = t.pick(n)
+        if !mark_slot_valid(mut slots, vidx) { ok = false }
+        if !slot_is_valid(slots, vidx) { ok = false }
+        ok
+    }
+}

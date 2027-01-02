@@ -1,0 +1,711 @@
+namespace wasm
+
+// Stack type representation & control frame for Wasm validation + lowering.
+
+@derive(Copy, Eq)
+priv enum OptVal { Unknown, Known(ValType) }
+
+@derive(Copy, Eq)
+priv enum CtrlKind { Func, Block, Loop, If }
+
+priv struct CtrlFrame {
+    priv kind: CtrlKind
+    priv start_types: Vec<ValType>
+    priv end_types: Vec<ValType>
+    priv height: u64
+    priv unreachable: bool
+    priv scalar_base: u32
+    priv v128_base: u32
+    priv loop_pc: u32
+    priv if_br_pc: u32
+    priv else_jump_pc: Option<u32>
+    priv br_patches: Vec<u32>
+    priv br_table_patches: Vec<(u32, u32)>
+}
+
+priv fn CtrlFrame.label_types(f: CtrlFrame) -> [ValType] { if f.kind is .Loop { f.start_types } else { f.end_types } }
+
+priv fn count_valtypes(ts: [ValType]) -> (u32, u32) {
+    let sc: u32 = 0; let vc: u32 = 0
+    for t in ts { if t.is_v128() { vc += 1 } else { sc += 1 } }
+    (sc, vc)
+}
+
+priv struct ValCtx {
+    priv val_stack: Vec<OptVal>
+    priv ctrl_stack: Vec<CtrlFrame>
+    priv code: Vec<Instr>
+    priv br_tables: Vec<BrTableData>
+    priv v128_consts: Vec<V128>
+    priv max_scalar_stack: u32
+    priv max_v128_stack: u32
+}
+
+priv fn ValCtx.new() -> ValCtx {
+    ValCtx { val_stack: [], ctrl_stack: [], code: [], br_tables: [], v128_consts: [], max_scalar_stack: 0, max_v128_stack: 0 }
+}
+
+priv fn ValCtx.is_unreachable(ctx: ValCtx) -> bool { ctx.ctrl_stack[ctx.ctrl_stack.len() - 1].unreachable }
+priv fn ValCtx.push_val(mut ctx: ValCtx, t: OptVal) { ctx.val_stack.push(t) }
+priv fn ValCtx.push_vals(mut ctx: ValCtx, ts: [ValType]) { for t in ts { ctx.val_stack.push(.Known(t)) } }
+
+priv fn ValCtx.pop_any(mut ctx: ValCtx) -> OptVal fails { Error } {
+    let top = ctx.ctrl_stack[ctx.ctrl_stack.len() - 1]
+    if ctx.val_stack.len() == top.height {
+        if top.unreachable { return .Unknown }
+        fail .Validate("operand stack underflow")
+    }
+    ctx.val_stack.pop() catch { NotFound => fail .Validate("operand stack underflow") }
+}
+
+priv fn ValCtx.pop_expect(mut ctx: ValCtx, expect: OptVal) -> OptVal fails { Error } {
+    let actual = ctx.pop_any()?
+    match (actual, expect) {
+        (.Unknown, _) => expect,
+        (_, .Unknown) => actual,
+        (.Known(a), .Known(e)) => {
+            if a != e { fail .Validate("type mismatch: expected $e, got $a") }
+            actual
+        },
+    }
+}
+
+priv fn ValCtx.pop_val(mut ctx: ValCtx, t: ValType) fails { Error } { let _ = ctx.pop_expect(.Known(t))? }
+priv fn ValCtx.pop_vals(mut ctx: ValCtx, ts: [ValType]) fails { Error } {
+    let i = ts.len()
+    while i > 0 { i -= 1; ctx.pop_val(ts[i])? }
+}
+
+priv fn ValCtx.pop_vals_collect(mut ctx: ValCtx, ts: [ValType]) -> Vec<OptVal> fails { Error } {
+    let out: Vec<OptVal> = Vec.filled(ts.len(), .Unknown)
+    let i = ts.len()
+    while i > 0 { i -= 1; out[i] = ctx.pop_expect(.Known(ts[i]))? }
+    out
+}
+
+priv fn ValCtx.mark_unreachable(mut ctx: ValCtx) {
+    let top_idx = ctx.ctrl_stack.len() - 1
+    ctx.val_stack.truncate(ctx.ctrl_stack[top_idx].height)
+    ctx.ctrl_stack[top_idx].unreachable = true
+}
+
+priv fn ValCtx.stack_heights_up_to(ctx: ValCtx, limit: u64) -> (u32, u32) {
+    let sc: u32 = 0; let vc: u32 = 0
+    for i in 0..limit {
+        if ctx.val_stack[i] is .Known(t) { if t.is_v128() { vc += 1 } else { sc += 1 } }
+    }
+    (sc, vc)
+}
+
+priv fn ValCtx.update_max_stack(mut ctx: ValCtx) {
+    if ctx.is_unreachable() { return }
+    let (sc, vc) = ctx.stack_heights_up_to(ctx.val_stack.len())
+    if sc > ctx.max_scalar_stack { ctx.max_scalar_stack = sc }
+    if vc > ctx.max_v128_stack { ctx.max_v128_stack = vc }
+}
+
+priv fn ValCtx.emit(mut ctx: ValCtx, ins: Instr) { if !ctx.is_unreachable() { ctx.code.push(ins) } }
+
+priv fn ValCtx.add_v128_const(mut ctx: ValCtx, v: V128) -> u32 {
+    let idx = ctx.v128_consts.len().to_u32(); ctx.v128_consts.push(v); idx
+}
+
+priv fn ValCtx.patch_frame_end(mut ctx: ValCtx, frame: CtrlFrame, end_pc: u32) {
+    for pc in frame.br_patches { ctx.code[pc.to_u64()].b = end_pc }
+    for patch in frame.br_table_patches {
+        let tbl_idx = patch.0.to_u64()
+        if patch.1 == std.u32.MAX { ctx.br_tables[tbl_idx].default.pc = end_pc }
+        else { ctx.br_tables[tbl_idx].targets[patch.1.to_u64()].pc = end_pc }
+    }
+}
+
+priv fn resolve_block_type(bt: BlockType, types: [FuncType]) -> (Vec<ValType>, Vec<ValType>) fails { Error } {
+    match bt {
+        .Empty => ([], []),
+        .Val(t) => ([], [t]),
+        .TypeIdx(idx) => {
+            if idx.to_u64() >= types.len() { fail .Validate("block type index out of bounds: $idx") }
+            (types[idx.to_u64()].params.clone(), types[idx.to_u64()].results.clone())
+        },
+    }
+}
+
+priv fn mem_load_spec(op: u16) -> (ValType, u32) fails { Error } {
+    match op {
+        OP_I32_LOAD => (.I32, 2), OP_I64_LOAD => (.I64, 3), OP_F32_LOAD => (.F32, 2), OP_F64_LOAD => (.F64, 3),
+        OP_I32_LOAD8_S | OP_I32_LOAD8_U => (.I32, 0), OP_I32_LOAD16_S | OP_I32_LOAD16_U => (.I32, 1),
+        OP_I64_LOAD8_S | OP_I64_LOAD8_U => (.I64, 0), OP_I64_LOAD16_S | OP_I64_LOAD16_U => (.I64, 1),
+        OP_I64_LOAD32_S | OP_I64_LOAD32_U => (.I64, 2),
+        _ => fail .Validate("invalid memory load op: $op"),
+    }
+}
+
+priv fn mem_store_spec(op: u16) -> (ValType, u32) fails { Error } {
+    match op {
+        OP_I32_STORE => (.I32, 2), OP_I64_STORE => (.I64, 3), OP_F32_STORE => (.F32, 2), OP_F64_STORE => (.F64, 3),
+        OP_I32_STORE8 => (.I32, 0), OP_I32_STORE16 => (.I32, 1),
+        OP_I64_STORE8 => (.I64, 0), OP_I64_STORE16 => (.I64, 1), OP_I64_STORE32 => (.I64, 2),
+        _ => fail .Validate("invalid memory store op: $op"),
+    }
+}
+
+priv fn simd_load_max_align(op: u16) -> u32 fails { Error } {
+    match op {
+        OP_V128_LOAD => 4,
+        OP_V128_LOAD8_SPLAT => 0, OP_V128_LOAD16_SPLAT => 1,
+        OP_V128_LOAD32_SPLAT | OP_V128_LOAD32_ZERO => 2,
+        OP_V128_LOAD8X8_S | OP_V128_LOAD8X8_U | OP_V128_LOAD16X4_S | OP_V128_LOAD16X4_U
+        | OP_V128_LOAD32X2_S | OP_V128_LOAD32X2_U | OP_V128_LOAD64_SPLAT | OP_V128_LOAD64_ZERO => 3,
+        _ => fail .Validate("invalid SIMD load op: $op"),
+    }
+}
+
+// Signature: (in_ty, is_binary, out_ty, emit_instr)
+priv fn numeric_op_sig_arith(op: u16) -> Option<(ValType, bool, ValType)> {
+    if op == OP_I32_EQZ || (op >= OP_I32_CLZ && op <= OP_I32_POPCNT) || op == OP_I32_EXTEND8_S || op == OP_I32_EXTEND16_S { return .Some((.I32, false, .I32)) }
+    if (op >= OP_I32_EQ && op <= OP_I32_GE_U) || (op >= OP_I32_ADD && op <= OP_I32_ROTR) { return .Some((.I32, true, .I32)) }
+    if op == OP_I64_EQZ || op == OP_I32_WRAP_I64 { return .Some((.I64, false, .I32)) }
+    if op >= OP_I64_EQ && op <= OP_I64_GE_U { return .Some((.I64, true, .I32)) }
+    if (op >= OP_I64_CLZ && op <= OP_I64_POPCNT) || (op >= OP_I64_EXTEND8_S && op <= OP_I64_EXTEND32_S) { return .Some((.I64, false, .I64)) }
+    if op >= OP_I64_ADD && op <= OP_I64_ROTR { return .Some((.I64, true, .I64)) }
+    if op >= OP_F32_EQ && op <= OP_F32_GE { return .Some((.F32, true, .I32)) }
+    if op >= OP_F32_ABS && op <= OP_F32_SQRT { return .Some((.F32, false, .F32)) }
+    if op >= OP_F32_ADD && op <= OP_F32_COPYSIGN { return .Some((.F32, true, .F32)) }
+    if op >= OP_F64_EQ && op <= OP_F64_GE { return .Some((.F64, true, .I32)) }
+    if op >= OP_F64_ABS && op <= OP_F64_SQRT { return .Some((.F64, false, .F64)) }
+    if op >= OP_F64_ADD && op <= OP_F64_COPYSIGN { return .Some((.F64, true, .F64)) }
+    .None
+}
+
+priv fn numeric_op_sig_conv(op: u16) -> Option<(ValType, ValType, bool)> {
+    match op {
+        OP_I32_TRUNC_F32_S | OP_I32_TRUNC_F32_U | OP_I32_TRUNC_SAT_F32_S | OP_I32_TRUNC_SAT_F32_U => .Some((.F32, .I32, true)),
+        OP_I32_TRUNC_F64_S | OP_I32_TRUNC_F64_U | OP_I32_TRUNC_SAT_F64_S | OP_I32_TRUNC_SAT_F64_U => .Some((.F64, .I32, true)),
+        OP_I64_EXTEND_I32_S | OP_I64_EXTEND_I32_U => .Some((.I32, .I64, true)),
+        OP_I64_TRUNC_F32_S | OP_I64_TRUNC_F32_U | OP_I64_TRUNC_SAT_F32_S | OP_I64_TRUNC_SAT_F32_U => .Some((.F32, .I64, true)),
+        OP_I64_TRUNC_F64_S | OP_I64_TRUNC_F64_U | OP_I64_TRUNC_SAT_F64_S | OP_I64_TRUNC_SAT_F64_U => .Some((.F64, .I64, true)),
+        OP_F32_CONVERT_I32_S | OP_F32_CONVERT_I32_U => .Some((.I32, .F32, true)),
+        OP_F32_CONVERT_I64_S | OP_F32_CONVERT_I64_U => .Some((.I64, .F32, true)),
+        OP_F32_DEMOTE_F64 => .Some((.F64, .F32, true)),
+        OP_F64_CONVERT_I32_S | OP_F64_CONVERT_I32_U => .Some((.I32, .F64, true)),
+        OP_F64_CONVERT_I64_S | OP_F64_CONVERT_I64_U => .Some((.I64, .F64, true)),
+        OP_F64_PROMOTE_F32 => .Some((.F32, .F64, true)),
+        OP_I32_REINTERPRET_F32 => .Some((.F32, .I32, false)),
+        OP_I64_REINTERPRET_F64 => .Some((.F64, .I64, false)),
+        OP_F32_REINTERPRET_I32 => .Some((.I32, .F32, false)),
+        OP_F64_REINTERPRET_I64 => .Some((.I64, .F64, false)),
+        _ => .None,
+    }
+}
+
+priv fn validate_numeric_op(mut ctx: ValCtx, op: u16) fails { Error } {
+    if numeric_op_sig_arith(op) is .Some((in_ty, is_bin, out_ty)) {
+        ctx.pop_val(in_ty)?
+        if is_bin { ctx.pop_val(in_ty)? }
+        ctx.push_val(.Known(out_ty))
+        ctx.emit(Instr.op_only(op))
+        return
+    }
+    if numeric_op_sig_conv(op) is .Some((in_ty, out_ty, emit_op)) {
+        ctx.pop_val(in_ty)?
+        ctx.push_val(.Known(out_ty))
+        if emit_op { ctx.emit(Instr.op_only(op)) }
+        return
+    }
+    fail .Validate("unknown numeric op: $op")
+}
+
+priv fn validate_simd_op(mut ctx: ValCtx, op: u16) fails { Error } {
+    if op >= OP_I8X16_SPLAT && op <= OP_F64X2_SPLAT {
+        let s_ty: ValType = match op { OP_I64X2_SPLAT => .I64, OP_F32X4_SPLAT => .F32, OP_F64X2_SPLAT => .F64, _ => .I32 }
+        ctx.pop_val(s_ty)?; ctx.push_val(.Known(.V128)); ctx.emit(Instr.op_only(op)); return
+    }
+    if op == OP_V128_BITSELECT {
+        ctx.pop_val(.V128)?; ctx.pop_val(.V128)?; ctx.pop_val(.V128)?
+        ctx.push_val(.Known(.V128)); ctx.emit(Instr.op_only(op)); return
+    }
+    if op == OP_V128_ANY_TRUE || op == OP_I8X16_ALL_TRUE || op == OP_I8X16_BITMASK || op == OP_I32X4_ALL_TRUE || op == OP_I32X4_BITMASK {
+        ctx.pop_val(.V128)?; ctx.push_val(.Known(.I32)); ctx.emit(Instr.op_only(op)); return
+    }
+    if op >= OP_I32X4_SHL && op <= OP_I32X4_SHR_U {
+        ctx.pop_val(.I32)?; ctx.pop_val(.V128)?; ctx.push_val(.Known(.V128)); ctx.emit(Instr.op_only(op)); return
+    }
+    let is_un = op == OP_V128_NOT || op == OP_I8X16_NEG || op == OP_I32X4_ABS || op == OP_I32X4_NEG || op == OP_I64X2_NEG
+        || (op >= OP_F32X4_ABS && op <= OP_F32X4_SQRT) || (op >= OP_F64X2_ABS && op <= OP_F64X2_SQRT)
+        || (op >= OP_F32X4_CONVERT_I32X4_S && op <= OP_I32X4_TRUNC_SAT_F32X4_U)
+    if is_un { ctx.pop_val(.V128)?; ctx.push_val(.Known(.V128)); ctx.emit(Instr.op_only(op)); return }
+    let is_bin = op == OP_I8X16_SWIZZLE || (op >= OP_V128_AND && op <= OP_V128_XOR)
+        || (op >= OP_I8X16_ADD && op <= OP_I8X16_NE) || (op >= OP_I16X8_ADD && op <= OP_I16X8_MAX_S)
+        || (op >= OP_I32X4_ADD && op <= OP_I64X2_MUL) || (op >= OP_F32X4_ADD && op <= OP_F32X4_GE)
+        || (op >= OP_F64X2_ADD && op <= OP_F64X2_GE) || op == OP_I32X4_DOT_I16X8_S
+    if is_bin { ctx.pop_val(.V128)?; ctx.pop_val(.V128)?; ctx.push_val(.Known(.V128)); ctx.emit(Instr.op_only(op)); return }
+    fail .Validate("unknown SIMD op: $op")
+}
+
+// Per-instruction validation & bytecode emission helpers
+
+priv struct FuncLocalsLayout {
+    priv local_types: Vec<ValType>
+    priv local_slots: Vec<u32>
+    priv param_scalar_count: u32
+    priv param_v128_count: u32
+    priv extra_scalar_locals: u32
+    priv extra_v128_locals: u32
+}
+
+priv fn build_func_locals(ft: FuncType, body_locals: [(u32, ValType)]) -> FuncLocalsLayout fails { Error } {
+    let local_types: Vec<ValType> = []; let local_slots: Vec<u32> = []
+    let sc: u32 = 0; let vc: u32 = 0
+    for p in ft.params {
+        local_types.push(p)
+        if p.is_v128() { local_slots.push(vc); vc += 1 } else { local_slots.push(sc); sc += 1 }
+    }
+    let psc = sc; let pvc = vc
+    for decl in body_locals {
+        if local_types.len() + decl.0.to_u64() > 65536 { fail .Validate("function exceeds maximum local count") }
+        for _ in 0..decl.0.to_u64() {
+            local_types.push(decl.1)
+            if decl.1.is_v128() { local_slots.push(vc); vc += 1 } else { local_slots.push(sc); sc += 1 }
+        }
+    }
+    FuncLocalsLayout {
+        local_types: move local_types, local_slots: move local_slots,
+        param_scalar_count: psc, param_v128_count: pvc,
+        extra_scalar_locals: sc - psc, extra_v128_locals: vc - pvc,
+    }
+}
+
+priv fn copy_valtypes(ts: [ValType]) -> Vec<ValType> {
+    let out: Vec<ValType> = Vec.with_capacity(ts.len())
+    for t in ts { out.push(t) }
+    out
+}
+
+priv fn ValCtx.make_br_target(ctx: ValCtx, tidx: u64, ltypes: [ValType]) -> (BrTarget, bool) {
+    let (sa, va) = count_valtypes(ltypes)
+    let f = ctx.ctrl_stack[tidx]
+    let is_loop = f.kind is .Loop
+    (BrTarget { pc: if is_loop { f.loop_pc } else { 0 }, scalar_depth: f.scalar_base.to_u16(), v128_depth: f.v128_base.to_u16(), scalar_arity: sa.to_u16(), v128_arity: va.to_u16() }, is_loop)
+}
+
+priv fn ValCtx.emit_branch_instr(mut ctx: ValCtx, tidx: u64, op: u16, ltypes: [ValType]) {
+    let (target, is_loop) = ctx.make_br_target(tidx, ltypes)
+    let emit_pc = ctx.code.len().to_u32()
+    ctx.code.push(Instr { op, a: 0, b: target.pc, imm: target.pack_imm() })
+    if !is_loop { ctx.ctrl_stack[tidx].br_patches.push(emit_pc) }
+}
+
+priv fn validate_block_open(mut ctx: ValCtx, kind: CtrlKind, bt: BlockType, types: [FuncType]) fails { Error } {
+    if kind is .If { ctx.pop_val(.I32)? }
+    let (ps, rs) = resolve_block_type(bt, types)?
+    ctx.pop_vals(ps)?
+    let (sb, vb) = if ctx.is_unreachable() { (0u32, 0u32) } else { ctx.stack_heights_up_to(ctx.val_stack.len()) }
+    let loop_pc: u32 = 0; let if_br_pc: u32 = 0
+    if kind is .Loop {
+        loop_pc = ctx.code.len().to_u32()
+    } else if kind is .If {
+        if_br_pc = ctx.code.len().to_u32()
+        let emit_if = !ctx.is_unreachable()
+        if emit_if { ctx.code.push(Instr.with_b(OP_BR_IF_Z, 0)) }
+        loop_pc = if emit_if { 1 } else { 0 }
+    }
+    let h = ctx.val_stack.len()
+    ctx.push_vals(ps)
+    ctx.ctrl_stack.push(CtrlFrame {
+        kind, start_types: move ps, end_types: move rs, height: h, unreachable: false,
+        scalar_base: sb, v128_base: vb, loop_pc, if_br_pc, else_jump_pc: .None, br_patches: [], br_table_patches: [],
+    })
+}
+
+priv fn validate_else_op(mut ctx: ValCtx) fails { Error } {
+    let top_idx = ctx.ctrl_stack.len() - 1
+    if !(ctx.ctrl_stack[top_idx].kind is .If) { fail .Validate("else without matching if") }
+    if ctx.ctrl_stack[top_idx].else_jump_pc is .Some(_) { fail .Validate("duplicate else in if block") }
+    ctx.pop_vals(ctx.ctrl_stack[top_idx].end_types.clone())?
+    let h = ctx.ctrl_stack[top_idx].height
+    if ctx.val_stack.len() != h { fail .Validate("stack height mismatch at else") }
+    let ej_pc = ctx.code.len().to_u32()
+    if ctx.ctrl_stack[top_idx].loop_pc == 1 {
+        ctx.code.push(Instr.with_b(OP_JUMP, 0))
+        ctx.code[ctx.ctrl_stack[top_idx].if_br_pc.to_u64()].b = ctx.code.len().to_u32()
+    }
+    ctx.ctrl_stack[top_idx].else_jump_pc = .Some(ej_pc)
+    ctx.ctrl_stack[top_idx].unreachable = false
+    ctx.val_stack.truncate(h)
+    ctx.push_vals(ctx.ctrl_stack[top_idx].start_types.clone())
+}
+
+priv fn validate_end_op(mut ctx: ValCtx) fails { Error } {
+    let frame = ctx.ctrl_stack.pop() catch { NotFound => fail .Validate("unexpected end") }
+    if frame.kind is .If && frame.else_jump_pc is .None && frame.start_types != frame.end_types {
+        fail .Validate("if without else must have matching input and output types")
+    }
+    let i = frame.end_types.len()
+    while i > 0 {
+        i -= 1
+        let expect = frame.end_types[i]
+        if ctx.val_stack.len() == frame.height {
+            if !frame.unreachable { fail .Validate("operand stack underflow at block end") }
+        } else {
+            let actual = ctx.val_stack.pop() catch { NotFound => fail .Validate("operand stack underflow at block end") }
+            if actual is .Known(a) && a != expect { fail .Validate("type mismatch at block end: expected $expect, got $a") }
+        }
+    }
+    if ctx.val_stack.len() != frame.height { fail .Validate("extra operands left on stack at block end") }
+    let end_pc = ctx.code.len().to_u32()
+    if frame.kind is .If && frame.loop_pc == 1 {
+        match frame.else_jump_pc { .Some(ej) => ctx.code[ej.to_u64()].b = end_pc, .None => ctx.code[frame.if_br_pc.to_u64()].b = end_pc }
+    }
+    ctx.patch_frame_end(frame, end_pc)
+    if frame.kind is .Func { ctx.code.push(Instr.op_only(OP_RETURN)) } else { ctx.push_vals(frame.end_types) }
+}
+
+priv fn validate_br_op(mut ctx: ValCtx, depth: u32, is_cond: bool) fails { Error } {
+    let c_len = ctx.ctrl_stack.len()
+    if depth.to_u64() >= c_len { fail .Validate("branch depth $depth out of range") }
+    if is_cond { ctx.pop_val(.I32)? }
+    let tidx = c_len - 1 - depth.to_u64()
+    let ltypes = copy_valtypes(ctx.ctrl_stack[tidx].label_types())
+    ctx.pop_vals(ltypes)?
+    if is_cond { ctx.push_vals(ltypes) }
+    if !ctx.is_unreachable() { ctx.emit_branch_instr(tidx, if is_cond { OP_BR_IF } else { OP_BR }, ltypes) }
+    if !is_cond { ctx.mark_unreachable() }
+}
+
+priv fn validate_br_table_op(mut ctx: ValCtx, targets: [u32], default: u32) fails { Error } {
+    ctx.pop_val(.I32)?
+    let c_len = ctx.ctrl_stack.len()
+    if default.to_u64() >= c_len { fail .Validate("br_table default depth $default out of range") }
+    let def_tidx = c_len - 1 - default.to_u64()
+    let def_arity = ctx.ctrl_stack[def_tidx].label_types().len()
+    for t in targets {
+        if t.to_u64() >= c_len { fail .Validate("br_table target depth $t out of range") }
+        let lt = ctx.ctrl_stack[c_len - 1 - t.to_u64()].label_types()
+        if lt.len() != def_arity { fail .Validate("br_table target arity mismatch") }
+        for p in ctx.pop_vals_collect(copy_valtypes(lt))? { ctx.push_val(p) }
+    }
+    let def_lt = copy_valtypes(ctx.ctrl_stack[def_tidx].label_types())
+    ctx.pop_vals(def_lt)?
+    if !ctx.is_unreachable() {
+        let tbl_idx = ctx.br_tables.len().to_u32()
+        let br_targets: Vec<BrTarget> = Vec.with_capacity(targets.len())
+        for i in 0..targets.len() {
+            let tidx = c_len - 1 - targets[i].to_u64()
+            let (bt, is_loop) = ctx.make_br_target(tidx, ctx.ctrl_stack[tidx].label_types())
+            br_targets.push(bt)
+            if !is_loop { ctx.ctrl_stack[tidx].br_table_patches.push((tbl_idx, i.to_u32())) }
+        }
+        let (def_bt, def_is_loop) = ctx.make_br_target(def_tidx, def_lt)
+        if !def_is_loop { ctx.ctrl_stack[def_tidx].br_table_patches.push((tbl_idx, std.u32.MAX)) }
+        ctx.br_tables.push(BrTableData { targets: move br_targets, default: def_bt })
+        ctx.code.push(Instr.with_b(OP_BR_TABLE, tbl_idx))
+    }
+    ctx.mark_unreachable()
+}
+
+priv fn validate_call_common(mut ctx: ValCtx, cft: FuncType, is_tail: bool, pop_idx: bool, ins: Instr) fails { Error } {
+    if is_tail && cft.results != ctx.ctrl_stack[0].end_types { fail .Validate("tail call result type mismatch") }
+    if pop_idx { ctx.pop_val(.I32)? }
+    ctx.pop_vals(cft.params)?
+    if !is_tail { ctx.push_vals(cft.results) }
+    ctx.emit(ins)
+    if is_tail { ctx.mark_unreachable() }
+}
+
+priv fn validate_call_direct(mut ctx: ValCtx, fidx: u32, is_tail: bool, types: [FuncType], all_func_types: [u32]) fails { Error } {
+    if fidx.to_u64() >= all_func_types.len() { fail .Validate("call function index out of bounds: $fidx") }
+    validate_call_common(mut ctx, types[all_func_types[fidx.to_u64()].to_u64()], is_tail, false, Instr.with_b(if is_tail { OP_RETURN_CALL } else { OP_CALL }, fidx))?
+}
+
+priv fn validate_call_indirect(mut ctx: ValCtx, call_type_idx: u32, table_idx: u32, is_tail: bool, types: [FuncType], all_tables: [TableType]) fails { Error } {
+    if table_idx.to_u64() >= all_tables.len() { fail .Validate("call_indirect table index out of bounds: $table_idx") }
+    if !(all_tables[table_idx.to_u64()].elem_type is .FuncRef) { fail .Validate("call_indirect requires funcref table") }
+    if call_type_idx.to_u64() >= types.len() { fail .Validate("call_indirect type index out of bounds: $call_type_idx") }
+    let op = if is_tail { OP_RETURN_CALL_INDIRECT } else { OP_CALL_INDIRECT }
+    validate_call_common(mut ctx, types[call_type_idx.to_u64()], is_tail, true, Instr.with_ab(op, table_idx.to_u16(), call_type_idx))?
+}
+
+priv fn validate_select_untyped(mut ctx: ValCtx) fails { Error } {
+    ctx.pop_val(.I32)?
+    let t1 = ctx.pop_any()?; let t2 = ctx.pop_any()?
+    if (t1 is .Known(k1) && k1.is_ref()) || (t2 is .Known(k2) && k2.is_ref()) {
+        fail .Validate("untyped select cannot operate on reference types")
+    }
+    let unified = match (t1, t2) {
+        (.Unknown, _) => t2,
+        (_, .Unknown) => t1,
+        (.Known(a), .Known(b)) => { if a != b { fail .Validate("select type mismatch: $a vs $b") }; OptVal.Known(a) },
+    }
+    ctx.push_val(unified)
+    ctx.emit(Instr.op_only(if unified is .Known(.V128) { OP_SELECT_V } else { OP_SELECT_S }))
+}
+
+priv fn validate_select_typed(mut ctx: ValCtx, ts: [ValType]) fails { Error } {
+    if ts.len() != 1 { fail .Validate("typed select must specify exactly 1 type") }
+    let t = ts[0]
+    ctx.pop_val(.I32)?; ctx.pop_val(t)?; ctx.pop_val(t)?; ctx.push_val(.Known(t))
+    ctx.emit(Instr.op_only(if t.is_v128() { OP_SELECT_V } else { OP_SELECT_S }))
+}
+
+priv fn validate_var_instr(mut ctx: ValCtx, ins: RawInstr, layout: FuncLocalsLayout, all_globals: [GlobalType]) fails { Error } {
+    match ins {
+        .LocalGet(idx) => {
+            if idx.to_u64() >= layout.local_types.len() { fail .Validate("local.get index out of bounds: $idx") }
+            let lt = layout.local_types[idx.to_u64()]
+            ctx.push_val(.Known(lt))
+            ctx.emit(Instr.with_b(if lt.is_v128() { OP_LOCAL_GET_V } else { OP_LOCAL_GET_S }, layout.local_slots[idx.to_u64()]))
+        },
+        .LocalSet(idx) | .LocalTee(idx) => {
+            if idx.to_u64() >= layout.local_types.len() { fail .Validate("local index out of bounds: $idx") }
+            let is_tee = ins is .LocalTee(_)
+            let lt = layout.local_types[idx.to_u64()]; let slot = layout.local_slots[idx.to_u64()]
+            ctx.pop_val(lt)?
+            if is_tee { ctx.push_val(.Known(lt)) }
+            let op = if is_tee { if lt.is_v128() { OP_LOCAL_TEE_V } else { OP_LOCAL_TEE_S } } else { if lt.is_v128() { OP_LOCAL_SET_V } else { OP_LOCAL_SET_S } }
+            ctx.emit(Instr.with_b(op, slot))
+        },
+        .GlobalGet(idx) => {
+            if idx.to_u64() >= all_globals.len() { fail .Validate("global.get index out of bounds: $idx") }
+            let gt = all_globals[idx.to_u64()]
+            ctx.push_val(.Known(gt.val_type))
+            ctx.emit(Instr.with_b(if gt.val_type.is_v128() { OP_GLOBAL_GET_V } else { OP_GLOBAL_GET_S }, idx))
+        },
+        .GlobalSet(idx) => {
+            if idx.to_u64() >= all_globals.len() { fail .Validate("global.set index out of bounds: $idx") }
+            let gt = all_globals[idx.to_u64()]
+            if !gt.mutable { fail .Validate("cannot mutate immutable global $idx") }
+            ctx.pop_val(gt.val_type)?
+            ctx.emit(Instr.with_b(if gt.val_type.is_v128() { OP_GLOBAL_SET_V } else { OP_GLOBAL_SET_S }, idx))
+        },
+        _ => (),
+    }
+}
+
+priv fn validate_table_instr(mut ctx: ValCtx, ins: RawInstr, all_tables: [TableType], elem_types: [ValType]) fails { Error } {
+    match ins {
+        .TableGet(tidx) => {
+            if tidx.to_u64() >= all_tables.len() { fail .Validate("table.get index out of bounds: $tidx") }
+            ctx.pop_val(.I32)?; ctx.push_val(.Known(all_tables[tidx.to_u64()].elem_type)); ctx.emit(Instr.with_b(OP_TABLE_GET, tidx))
+        },
+        .TableSet(tidx) => {
+            if tidx.to_u64() >= all_tables.len() { fail .Validate("table.set index out of bounds: $tidx") }
+            ctx.pop_val(all_tables[tidx.to_u64()].elem_type)?; ctx.pop_val(.I32)?; ctx.emit(Instr.with_b(OP_TABLE_SET, tidx))
+        },
+        .TableInit { elem_idx, table_idx } => {
+            if table_idx.to_u64() >= all_tables.len() || elem_idx.to_u64() >= elem_types.len() { fail .Validate("table.init index out of bounds") }
+            if all_tables[table_idx.to_u64()].elem_type != elem_types[elem_idx.to_u64()] { fail .Validate("table.init element type mismatch") }
+            ctx.pop_val(.I32)?; ctx.pop_val(.I32)?; ctx.pop_val(.I32)?; ctx.emit(Instr.with_ab(OP_TABLE_INIT, table_idx.to_u16(), elem_idx))
+        },
+        .ElemDrop(eidx) => {
+            if eidx.to_u64() >= elem_types.len() { fail .Validate("elem.drop index out of bounds") }
+            ctx.emit(Instr.with_b(OP_ELEM_DROP, eidx))
+        },
+        .TableCopy { dst, src } => {
+            if dst.to_u64() >= all_tables.len() || src.to_u64() >= all_tables.len() { fail .Validate("table.copy index out of bounds") }
+            if all_tables[dst.to_u64()].elem_type != all_tables[src.to_u64()].elem_type { fail .Validate("table.copy element type mismatch") }
+            ctx.pop_val(.I32)?; ctx.pop_val(.I32)?; ctx.pop_val(.I32)?; ctx.emit(Instr.with_ab(OP_TABLE_COPY, dst.to_u16(), src))
+        },
+        .TableGrow(tidx) => {
+            if tidx.to_u64() >= all_tables.len() { fail .Validate("table.grow index out of bounds") }
+            ctx.pop_val(.I32)?; ctx.pop_val(all_tables[tidx.to_u64()].elem_type)?; ctx.push_val(.Known(.I32)); ctx.emit(Instr.with_b(OP_TABLE_GROW, tidx))
+        },
+        .TableSize(tidx) => {
+            if tidx.to_u64() >= all_tables.len() { fail .Validate("table.size index out of bounds") }
+            ctx.push_val(.Known(.I32)); ctx.emit(Instr.with_b(OP_TABLE_SIZE, tidx))
+        },
+        .TableFill(tidx) => {
+            if tidx.to_u64() >= all_tables.len() { fail .Validate("table.fill index out of bounds") }
+            ctx.pop_val(.I32)?; ctx.pop_val(all_tables[tidx.to_u64()].elem_type)?; ctx.pop_val(.I32)?; ctx.emit(Instr.with_b(OP_TABLE_FILL, tidx))
+        },
+        _ => (),
+    }
+}
+
+priv fn check_data_idx(data_idx: u32, data_count: Option<u32>) fails { Error } {
+    let .Some(dc) = data_count else { fail .Validate("memory bulk op requires data count section") }
+    if data_idx >= dc { fail .Validate("data index out of bounds") }
+}
+
+priv fn validate_memory_instr(mut ctx: ValCtx, ins: RawInstr, all_mems: [MemType], data_count: Option<u32>) fails { Error } {
+    match ins {
+        .MemLoad { op, arg } => {
+            if arg.mem_idx.to_u64() >= all_mems.len() { fail .Validate("memory index out of bounds: ${arg.mem_idx}") }
+            let (res_ty, max_align) = mem_load_spec(op)?
+            if arg.align > max_align { fail .Validate("memory load alignment ${arg.align} exceeds natural alignment $max_align") }
+            ctx.pop_val(.I32)?; ctx.push_val(.Known(res_ty)); ctx.emit(Instr.with_ab(op, arg.mem_idx.to_u16(), arg.offset))
+        },
+        .MemStore { op, arg } => {
+            if arg.mem_idx.to_u64() >= all_mems.len() { fail .Validate("memory index out of bounds: ${arg.mem_idx}") }
+            let (val_ty, max_align) = mem_store_spec(op)?
+            if arg.align > max_align { fail .Validate("memory store alignment ${arg.align} exceeds natural alignment $max_align") }
+            ctx.pop_val(val_ty)?; ctx.pop_val(.I32)?; ctx.emit(Instr.with_ab(op, arg.mem_idx.to_u16(), arg.offset))
+        },
+        .MemorySize(midx) => {
+            if midx.to_u64() >= all_mems.len() { fail .Validate("memory.size index out of bounds: $midx") }
+            ctx.push_val(.Known(.I32)); ctx.emit(Instr.with_b(OP_MEMORY_SIZE, midx))
+        },
+        .MemoryGrow(midx) => {
+            if midx.to_u64() >= all_mems.len() { fail .Validate("memory.grow index out of bounds: $midx") }
+            ctx.pop_val(.I32)?; ctx.push_val(.Known(.I32)); ctx.emit(Instr.with_b(OP_MEMORY_GROW, midx))
+        },
+        .MemoryInit { data_idx, mem_idx } => {
+            if mem_idx.to_u64() >= all_mems.len() { fail .Validate("memory.init memory index out of bounds") }
+            check_data_idx(data_idx, data_count)?
+            ctx.pop_val(.I32)?; ctx.pop_val(.I32)?; ctx.pop_val(.I32)?; ctx.emit(Instr.with_ab(OP_MEMORY_INIT, mem_idx.to_u16(), data_idx))
+        },
+        .DataDrop(data_idx) => { check_data_idx(data_idx, data_count)?; ctx.emit(Instr.with_b(OP_DATA_DROP, data_idx)) },
+        .MemoryCopy { dst, src } => {
+            if dst.to_u64() >= all_mems.len() || src.to_u64() >= all_mems.len() { fail .Validate("memory.copy index out of bounds") }
+            ctx.pop_val(.I32)?; ctx.pop_val(.I32)?; ctx.pop_val(.I32)?; ctx.emit(Instr.with_ab(OP_MEMORY_COPY, dst.to_u16(), src))
+        },
+        .MemoryFill(midx) => {
+            if midx.to_u64() >= all_mems.len() { fail .Validate("memory.fill index out of bounds") }
+            ctx.pop_val(.I32)?; ctx.pop_val(.I32)?; ctx.pop_val(.I32)?; ctx.emit(Instr.with_b(OP_MEMORY_FILL, midx))
+        },
+        _ => (),
+    }
+}
+
+priv fn validate_simd_mem_lane(mut ctx: ValCtx, op: u16, arg: MemArg, lane: u8, all_mems: [MemType]) fails { Error } {
+    if arg.mem_idx.to_u64() >= all_mems.len() { fail .Validate("SIMD lane memory index out of bounds") }
+    let (max_align, max_lane, is_store) = match op {
+        OP_V128_LOAD8_LANE => (0u32, 16u8, false), OP_V128_LOAD16_LANE => (1u32, 8u8, false),
+        OP_V128_LOAD32_LANE => (2u32, 4u8, false), OP_V128_LOAD64_LANE => (3u32, 2u8, false),
+        OP_V128_STORE8_LANE => (0u32, 16u8, true), OP_V128_STORE16_LANE => (1u32, 8u8, true),
+        OP_V128_STORE32_LANE => (2u32, 4u8, true), OP_V128_STORE64_LANE => (3u32, 2u8, true),
+        _ => fail .Validate("invalid SIMD memory lane op"),
+    }
+    if arg.align > max_align { fail .Validate("SIMD lane memory alignment exceeds natural alignment") }
+    if lane >= max_lane { fail .Validate("SIMD memory lane index $lane out of bounds") }
+    ctx.pop_val(.V128)?; ctx.pop_val(.I32)?
+    if !is_store { ctx.push_val(.Known(.V128)) }
+    ctx.emit(Instr { op, a: lane.to_u16(), b: arg.offset, imm: arg.mem_idx.to_u64() })
+}
+
+priv fn validate_simd_lane(mut ctx: ValCtx, op: u16, lane: u8) fails { Error } {
+    let (max_lane, elem_ty, is_replace): (u8, ValType, bool) = match op {
+        OP_I8X16_EXTRACT_LANE_S | OP_I8X16_EXTRACT_LANE_U => (16u8, ValType.I32, false),
+        OP_I8X16_REPLACE_LANE => (16u8, .I32, true),
+        OP_I16X8_EXTRACT_LANE_S | OP_I16X8_EXTRACT_LANE_U => (8u8, .I32, false),
+        OP_I16X8_REPLACE_LANE => (8u8, .I32, true),
+        OP_I32X4_EXTRACT_LANE => (4u8, .I32, false), OP_I32X4_REPLACE_LANE => (4u8, .I32, true),
+        OP_I64X2_EXTRACT_LANE => (2u8, .I64, false), OP_I64X2_REPLACE_LANE => (2u8, .I64, true),
+        OP_F32X4_EXTRACT_LANE => (4u8, .F32, false), OP_F32X4_REPLACE_LANE => (4u8, .F32, true),
+        OP_F64X2_EXTRACT_LANE => (2u8, .F64, false), OP_F64X2_REPLACE_LANE => (2u8, .F64, true),
+        _ => fail .Validate("invalid SIMD lane op: $op"),
+    }
+    if lane >= max_lane { fail .Validate("SIMD lane index $lane >= $max_lane") }
+    if is_replace { ctx.pop_val(elem_ty)?; ctx.pop_val(.V128)?; ctx.push_val(.Known(.V128)) }
+    else { ctx.pop_val(.V128)?; ctx.push_val(.Known(elem_ty)) }
+    ctx.emit(Instr.with_ab(op, lane.to_u16(), 0))
+}
+
+priv fn validate_simd_misc(mut ctx: ValCtx, ins: RawInstr, all_mems: [MemType]) fails { Error } {
+    match ins {
+        .SimdMemLoad { op, arg } => {
+            if arg.mem_idx.to_u64() >= all_mems.len() { fail .Validate("SIMD load memory index out of bounds") }
+            if arg.align > simd_load_max_align(op)? { fail .Validate("SIMD load alignment exceeds natural alignment") }
+            ctx.pop_val(.I32)?; ctx.push_val(.Known(.V128)); ctx.emit(Instr.with_ab(op, arg.mem_idx.to_u16(), arg.offset))
+        },
+        .SimdMemStore { arg } => {
+            if arg.mem_idx.to_u64() >= all_mems.len() { fail .Validate("SIMD store memory index out of bounds") }
+            if arg.align > 4 { fail .Validate("v128.store alignment exceeds 4") }
+            ctx.pop_val(.V128)?; ctx.pop_val(.I32)?; ctx.emit(Instr.with_ab(OP_V128_STORE, arg.mem_idx.to_u16(), arg.offset))
+        },
+        .SimdMemLane { op, arg, lane } => validate_simd_mem_lane(mut ctx, op, arg, lane, all_mems)?,
+        .SimdShuffle(mask) => {
+            for b in mask.to_bytes() { if b >= 32 { fail .Validate("i8x16.shuffle lane index $b >= 32") } }
+            ctx.pop_val(.V128)?; ctx.pop_val(.V128)?; ctx.push_val(.Known(.V128))
+            if !ctx.is_unreachable() { let cidx = ctx.add_v128_const(mask); ctx.code.push(Instr.with_b(OP_I8X16_SHUFFLE, cidx)) }
+        },
+        .SimdLane { op, lane } => validate_simd_lane(mut ctx, op, lane)?,
+        .SimdOp(op) => validate_simd_op(mut ctx, op)?,
+        _ => (),
+    }
+}
+
+priv fn validate_one_instr(
+    mut ctx: ValCtx, ins: RawInstr, layout: FuncLocalsLayout, types: [FuncType],
+    all_func_types: [u32], all_tables: [TableType], all_mems: [MemType],
+    all_globals: [GlobalType], elem_types: [ValType], declared_funcs: [bool], data_count: Option<u32>,
+) fails { Error } {
+    match ins {
+        .Unreachable => { ctx.emit(Instr.op_only(OP_UNREACHABLE)); ctx.mark_unreachable() },
+        .Nop => (),
+        .Block(bt) => validate_block_open(mut ctx, .Block, bt, types)?,
+        .Loop(bt) => validate_block_open(mut ctx, .Loop, bt, types)?,
+        .If(bt) => validate_block_open(mut ctx, .If, bt, types)?,
+        .Else => validate_else_op(mut ctx)?,
+        .End => validate_end_op(mut ctx)?,
+        .Br(d) => validate_br_op(mut ctx, d, false)?,
+        .BrIf(d) => validate_br_op(mut ctx, d, true)?,
+        .BrTable { targets, default } => validate_br_table_op(mut ctx, targets, default)?,
+        .Return => {
+            ctx.pop_vals(ctx.ctrl_stack[0].end_types.clone())?
+            ctx.emit(Instr.op_only(OP_RETURN)); ctx.mark_unreachable()
+        },
+        .Call(fidx) => validate_call_direct(mut ctx, fidx, false, types, all_func_types)?,
+        .CallIndirect { type_idx, table_idx } => validate_call_indirect(mut ctx, type_idx, table_idx, false, types, all_tables)?,
+        .ReturnCall(fidx) => validate_call_direct(mut ctx, fidx, true, types, all_func_types)?,
+        .ReturnCallIndirect { type_idx, table_idx } => validate_call_indirect(mut ctx, type_idx, table_idx, true, types, all_tables)?,
+        .RefNull(rt) => { ctx.push_val(.Known(rt)); ctx.emit(Instr.with_imm(OP_CONST_S, REF_NULL)) },
+        .RefIsNull => {
+            if ctx.pop_any()? is .Known(t) && !t.is_ref() { fail .Validate("ref.is_null requires reference type") }
+            ctx.push_val(.Known(.I32)); ctx.emit(Instr.op_only(OP_REF_IS_NULL))
+        },
+        .RefFunc(fidx) => {
+            if fidx.to_u64() >= all_func_types.len() { fail .Validate("ref.func index out of bounds: $fidx") }
+            if !declared_funcs[fidx.to_u64()] { fail .Validate("undeclared function reference: $fidx") }
+            ctx.push_val(.Known(.FuncRef)); ctx.emit(Instr.with_imm(OP_CONST_S, fidx.to_u64()))
+        },
+        .Drop => { let op = if ctx.pop_any()? is .Known(.V128) { OP_DROP_V } else { OP_DROP_S }; ctx.emit(Instr.op_only(op)) },
+        .Select => validate_select_untyped(mut ctx)?,
+        .TypedSelect(ts) => validate_select_typed(mut ctx, ts)?,
+        .LocalGet(_) | .LocalSet(_) | .LocalTee(_) | .GlobalGet(_) | .GlobalSet(_) => validate_var_instr(mut ctx, ins, layout, all_globals)?,
+        .TableGet(_) | .TableSet(_) | .TableInit { .. } | .ElemDrop(_) | .TableCopy { .. } | .TableGrow(_) | .TableSize(_) | .TableFill(_) =>
+            validate_table_instr(mut ctx, ins, all_tables, elem_types)?,
+        .MemLoad { .. } | .MemStore { .. } | .MemorySize(_) | .MemoryGrow(_) | .MemoryInit { .. } | .DataDrop(_) | .MemoryCopy { .. } | .MemoryFill(_) =>
+            validate_memory_instr(mut ctx, ins, all_mems, data_count)?,
+        .I32Const(v) => { ctx.push_val(.Known(.I32)); ctx.emit(Instr.with_imm(OP_CONST_S, v.cast_unsigned().to_u64())) },
+        .I64Const(v) => { ctx.push_val(.Known(.I64)); ctx.emit(Instr.with_imm(OP_CONST_S, v.cast_unsigned())) },
+        .F32Const(bits) => { ctx.push_val(.Known(.F32)); ctx.emit(Instr.with_imm(OP_CONST_S, bits.to_u64())) },
+        .F64Const(bits) => { ctx.push_val(.Known(.F64)); ctx.emit(Instr.with_imm(OP_CONST_S, bits)) },
+        .V128Const(v) => {
+            ctx.push_val(.Known(.V128))
+            if !ctx.is_unreachable() { let cidx = ctx.add_v128_const(v); ctx.code.push(Instr.with_b(OP_CONST_V, cidx)) }
+        },
+        .Numeric(op) => validate_numeric_op(mut ctx, op)?,
+        .SimdMemLoad { .. } | .SimdMemStore { .. } | .SimdMemLane { .. } | .SimdShuffle(_) | .SimdLane { .. } | .SimdOp(_) =>
+            validate_simd_misc(mut ctx, ins, all_mems)?,
+    }
+}
+
+priv fn validate_and_compile_func(
+    type_idx: u32, body: RawFuncBody, types: [FuncType], all_func_types: [u32],
+    all_tables: [TableType], all_mems: [MemType], all_globals: [GlobalType],
+    elem_types: [ValType], declared_funcs: [bool], data_count: Option<u32>,
+) -> CompiledFunc fails { Error } {
+    let ft = types[type_idx.to_u64()]
+    let layout = build_func_locals(ft, body.locals)?
+    let ctx = ValCtx.new()
+    ctx.ctrl_stack.push(CtrlFrame {
+        kind: .Func, start_types: [], end_types: ft.results.clone(), height: 0, unreachable: false,
+        scalar_base: 0, v128_base: 0, loop_pc: 0, if_br_pc: 0, else_jump_pc: .None, br_patches: [], br_table_patches: [],
+    })
+    for ins in body.instrs {
+        if ctx.ctrl_stack.is_empty() { fail .Validate("instructions after function end") }
+        validate_one_instr(mut ctx, ins, layout, types, all_func_types, all_tables, all_mems, all_globals, elem_types, declared_funcs, data_count)?
+        if !ctx.ctrl_stack.is_empty() { ctx.update_max_stack() }
+    }
+    if !ctx.ctrl_stack.is_empty() { fail .Validate("unclosed block at end of function") }
+    let (res_s, res_v) = count_valtypes(ft.results)
+    let (fused_code, fused_br_tables) = fuse_compiled_code(move ctx.code, move ctx.br_tables)
+    CompiledFunc {
+        type_idx, param_scalar_count: layout.param_scalar_count, param_v128_count: layout.param_v128_count,
+        extra_scalar_locals: layout.extra_scalar_locals, extra_v128_locals: layout.extra_v128_locals,
+        extra_scalar_defaults: build_extra_scalar_defaults(body.locals, layout.extra_scalar_locals),
+        result_scalar_count: res_s, result_v128_count: res_v,
+        max_scalar_stack: ctx.max_scalar_stack + 4, max_v128_stack: ctx.max_v128_stack + 4,
+        code: move fused_code, br_tables: move fused_br_tables, v128_consts: move ctx.v128_consts,
+    }
+}

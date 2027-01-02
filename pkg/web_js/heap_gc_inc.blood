@@ -1,0 +1,514 @@
+namespace web_js
+
+@derive(Copy, Eq, Show)
+pub enum IncGcPhase { Idle, Marking, EphemeronFixpoint, Sweeping }
+
+@derive(Eq, Show)
+pub struct IncGcStepResult { pub phase: IncGcPhase, pub work_done: u64, pub completed: bool, pub stats: Option<GcStats> }
+
+priv struct IncGcState {
+    phase: IncGcPhase = .Marking,
+    mark: GcMarkState,
+    marked_weak_maps: Vec<u32> = [],
+    eph_wm_cursor: u64 = 0u64, eph_entry_cursor: u64 = 0u64, eph_prev_len: u64 = 0u64,
+    sweep_stage: u8 = 0u8, sweep_cursor: u64 = 0u64,
+    marked_re_matchers: Vec<bool> = [],
+    counts: GcSweepCounts = GcSweepCounts {},
+}
+
+pub fn Heap.inc_gc_phase(h: Heap) -> IncGcPhase { match h.inc_gc { .Some(st) => st.phase, .None => .Idle } }
+
+priv fn inc_gc_abort(mut h: Heap) { h.inc_gc = .None; h.inc_gc_active = false; h.inc_gc_marking = false }
+
+pub fn Heap.gc_start_incremental(mut h: Heap, roots: Vec<Value>, env_roots: Vec<EnvId>) {
+    if h.inc_gc_active { inc_gc_abort(mut h) }
+    let m = gc_mark_state_new(h)
+    gc_seed_roots(h, roots, env_roots, mut m)
+    h.inc_gc = .Some(IncGcState { phase: .Marking, mark: move m })
+    h.inc_gc_active = true
+    h.inc_gc_marking = true
+}
+
+@inline(always)
+priv fn inc_slot_marked(idx: u64, marks: Vec<bool>, arena_len: u64, alive: bool) -> bool {
+    if idx >= marks.len() { idx < arena_len && alive } else { marks[idx] }
+}
+
+priv fn inc_is_value_marked(v: Value, h: Heap, m: GcMarkState) -> bool {
+    match v {
+        .Object(id) => { let i = id.raw.to_u64(); i < h.objects.len() && inc_slot_marked(i, m.objs, h.objects.len(), h.objects[i].alive) }
+        .Array(id) => { let i = id.raw.to_u64(); i < h.arrays.len() && inc_slot_marked(i, m.arrs, h.arrays.len(), h.arrays[i].alive) }
+        .Function(id) => { let i = id.raw.to_u64(); i < h.functions.len() && inc_slot_marked(i, m.fns, h.functions.len(), h.functions[i].alive) }
+        .Promise(id) => { let i = id.raw.to_u64(); i < h.promises.len() && inc_slot_marked(i, m.promises, h.promises.len(), h.promises[i].alive) }
+        .RegExp(id) => { let i = id.raw.to_u64(); i < h.regexps.len() && inc_slot_marked(i, m.regexps, h.regexps.len(), h.regexps[i].alive) }
+        .Map(id) => { let i = id.raw.to_u64(); i < h.maps.len() && inc_slot_marked(i, m.maps, h.maps.len(), h.maps[i].alive) }
+        .Set(id) => { let i = id.raw.to_u64(); i < h.sets.len() && inc_slot_marked(i, m.sets, h.sets.len(), h.sets[i].alive) }
+        .ArrayBuffer(id) => { let i = id.raw.to_u64(); i < h.array_buffers.len() && inc_slot_marked(i, m.bufs, h.array_buffers.len(), h.array_buffers[i].alive) }
+        .Uint8Array(id) => { let i = id.raw.to_u64(); i < h.uint8_arrays.len() && inc_slot_marked(i, m.u8s, h.uint8_arrays.len(), h.uint8_arrays[i].alive) }
+        .WeakMap(id) => { let i = id.raw.to_u64(); i < h.weak_maps.len() && inc_slot_marked(i, m.wmaps, h.weak_maps.len(), h.weak_maps[i].alive) }
+        .WeakSet(id) => { let i = id.raw.to_u64(); i < h.weak_sets.len() && inc_slot_marked(i, m.wsets, h.weak_sets.len(), h.weak_sets[i].alive) }
+        .Generator(id) => { let i = id.raw.to_u64(); i < h.generators.len() && inc_slot_marked(i, m.gens, h.generators.len(), h.generators[i].alive) }
+        .BigInt(id) => { let i = id.raw.to_u64(); i < h.bigints.len() && inc_slot_marked(i, m.bigints, h.bigints.len(), h.bigints[i].alive) }
+        .Proxy(id) => { let i = id.raw.to_u64(); i < h.proxies.len() && inc_slot_marked(i, m.proxies, h.proxies.len(), h.proxies[i].alive) }
+        .Symbol(_) | .Host(_, _) => true
+        _ => false
+    }
+}
+
+@cold
+priv fn inc_barrier_edge(mut h: Heap, container: Value, child: Value) {
+    if !child.to_nan().is_gc_ref() { return }
+    let .Some(st) = std.mem.replace(mut h.inc_gc, .None) else { return }
+    if inc_is_value_marked(container, h, st.mark) && !inc_is_value_marked(child, h, st.mark) { st.mark.val_work.push(child) }
+    h.inc_gc = .Some(move st)
+}
+
+@cold
+priv fn inc_barrier_env_val(mut h: Heap, eidx: u64, child: Value) {
+    if !child.to_nan().is_gc_ref() { return }
+    let .Some(st) = std.mem.replace(mut h.inc_gc, .None) else { return }
+    if (eidx >= st.mark.envs.len() || st.mark.envs[eidx]) && !inc_is_value_marked(child, h, st.mark) { st.mark.val_work.push(child) }
+    h.inc_gc = .Some(move st)
+}
+
+@cold
+priv fn inc_barrier_shade_val(mut h: Heap, child: Value) {
+    if !child.to_nan().is_gc_ref() { return }
+    let .Some(st) = std.mem.replace(mut h.inc_gc, .None) else { return }
+    if !inc_is_value_marked(child, h, st.mark) { st.mark.val_work.push(child) }
+    h.inc_gc = .Some(move st)
+}
+
+@cold
+priv fn inc_barrier_gen_stack(mut h: Heap, gidx: u64) {
+    let .Some(st) = std.mem.replace(mut h.inc_gc, .None) else { return }
+    if gidx >= st.mark.gens.len() || st.mark.gens[gidx] {
+        for v in h.generators[gidx].stack {
+            if v.to_nan().is_gc_ref() && !inc_is_value_marked(v, h, st.mark) { st.mark.val_work.push(v) }
+        }
+    }
+    h.inc_gc = .Some(move st)
+}
+
+@cold
+priv fn inc_barrier_obj_slot(mut h: Heap, oidx: u64, slot: ObjSlot) {
+    let .Some(st) = std.mem.replace(mut h.inc_gc, .None) else { return }
+    if oidx >= st.mark.objs.len() || st.mark.objs[oidx] {
+        let dummy: Vec<NanVal> = []
+        gc_trace_obj_slot(h, slot, mut st.mark.val_work, mut dummy, false, mut st.mark.externrefs)
+    }
+    h.inc_gc = .Some(move st)
+}
+
+@cold
+pub fn Heap.note_wasm_externref_live(mut h: Heap, idx: u32, val: Value) {
+    if !h.inc_gc_active { return }
+    let .Some(st) = std.mem.replace(mut h.inc_gc, .None) else { return }
+    let u = idx.to_u64()
+    if u < st.mark.externrefs.len() { st.mark.externrefs[u] = true }
+    if h.inc_gc_marking && !inc_is_value_marked(val, h, st.mark) { st.mark.val_work.push(val) }
+    h.inc_gc = .Some(move st)
+}
+
+@cold
+priv fn inc_barrier_weak_map(mut h: Heap, wmidx: u64, key: Value, val: Value) {
+    if !val.to_nan().is_gc_ref() { return }
+    let .Some(st) = std.mem.replace(mut h.inc_gc, .None) else { return }
+    if st.phase == .EphemeronFixpoint && (wmidx >= st.mark.wmaps.len() || st.mark.wmaps[wmidx]) {
+        if inc_is_value_marked(key, h, st.mark) {
+            if !inc_is_value_marked(val, h, st.mark) { st.mark.val_work.push(val) }
+        } else if ephemeron_key_token(key) is .Some(tok) { eph_register(tok, val, mut st.mark) }
+    }
+    h.inc_gc = .Some(move st)
+}
+
+@cold
+priv fn inc_note_alloc_env(mut h: Heap, eid: EnvId) {
+    let .Some(st) = std.mem.replace(mut h.inc_gc, .None) else { return }
+    let idx = eid.raw.to_u64()
+    if idx < st.mark.envs.len() { st.mark.envs[idx] = true }
+    if h.inc_gc_marking && idx < h.envs.len() && h.envs[idx].parent is .Some(pid) { st.mark.env_work.push(pid) }
+    h.inc_gc = .Some(move st)
+}
+
+@inline(always)
+priv fn inc_mark_flag_if_in_snap(mut flags: Vec<bool>, raw: u32) { let idx = raw.to_u64(); if idx < flags.len() { flags[idx] = true } }
+
+priv fn inc_mark_recycled_slot(val: Value, mut m: GcMarkState) {
+    match val {
+        .Object(id) => inc_mark_flag_if_in_snap(mut m.objs, id.raw)
+        .Array(id) => inc_mark_flag_if_in_snap(mut m.arrs, id.raw)
+        .Function(id) => inc_mark_flag_if_in_snap(mut m.fns, id.raw)
+        .Promise(id) => inc_mark_flag_if_in_snap(mut m.promises, id.raw)
+        .RegExp(id) => inc_mark_flag_if_in_snap(mut m.regexps, id.raw)
+        .Map(id) => inc_mark_flag_if_in_snap(mut m.maps, id.raw)
+        .Set(id) => inc_mark_flag_if_in_snap(mut m.sets, id.raw)
+        .ArrayBuffer(id) => inc_mark_flag_if_in_snap(mut m.bufs, id.raw)
+        .Uint8Array(id) => inc_mark_flag_if_in_snap(mut m.u8s, id.raw)
+        .WeakMap(id) => inc_mark_flag_if_in_snap(mut m.wmaps, id.raw)
+        .WeakSet(id) => inc_mark_flag_if_in_snap(mut m.wsets, id.raw)
+        .Generator(id) => inc_mark_flag_if_in_snap(mut m.gens, id.raw)
+        .BigInt(id) => inc_mark_flag_if_in_snap(mut m.bigints, id.raw)
+        .Proxy(id) => inc_mark_flag_if_in_snap(mut m.proxies, id.raw)
+        _ => ()
+    }
+}
+
+priv fn inc_shade_alloc_children(h: Heap, val: Value, mut st: IncGcState) {
+    match val {
+        .Object(oid) => {
+            let idx = oid.raw.to_u64()
+            if idx < h.objects.len() {
+                push_opt_obj_val(h.objects[idx].proto, mut st.mark.val_work); gc_mark_obj_props(h, idx, oid.raw, mut st.mark.val_work)
+                if (h.objects[idx].obj_flags & OBJ_FLAG_HAS_SLOT) != 0u16 {
+                    let dummy: Vec<NanVal> = []
+                    gc_trace_obj_slot(h, h.objects[idx].slot, mut st.mark.val_work, mut dummy, false, mut st.mark.externrefs)
+                }
+            }
+        }
+        .Array(aid) => {
+            let idx = aid.raw.to_u64()
+            if idx < h.arrays.len() { for item in h.arrays[idx].items { if item.is_gc_ref() { st.mark.val_work.push(item.to_value()) } } }
+        }
+        .Function(fid) => {
+            let idx = fid.raw.to_u64()
+            if idx < h.functions.len() && h.functions[idx].env is .Some(eid) { st.mark.env_work.push(eid) }
+        }
+        .Uint8Array(uid) => {
+            let idx = uid.raw.to_u64()
+            if idx < h.uint8_arrays.len() { st.mark.val_work.push(.ArrayBuffer(h.uint8_arrays[idx].buffer)) }
+        }
+        .WeakMap(wmid) => st.marked_weak_maps.push(wmid.raw)
+        .Generator(gid) => {
+            let idx = gid.raw.to_u64()
+            if idx < h.generators.len() { st.mark.env_work.push(h.generators[idx].cur_env); st.mark.env_work.push(h.generators[idx].fn_env) }
+        }
+        _ => ()
+    }
+}
+
+@cold
+priv fn inc_note_alloc_val(mut h: Heap, val: Value) {
+    let .Some(st) = std.mem.replace(mut h.inc_gc, .None) else { return }
+    inc_mark_recycled_slot(val, mut st.mark)
+    if h.inc_gc_marking { inc_shade_alloc_children(h, val, mut st) }
+    h.inc_gc = .Some(move st)
+}
+
+@inline(always)
+priv fn Heap.inc_mark_pop_one(h: Heap, mut st: IncGcState, mut dummy_minor: Vec<NanVal>) -> bool {
+    if st.mark.val_work.try_pop() is .Some(val) {
+        gc_mark_one_val(h, val, mut st.mark, mut dummy_minor, true, mut st.marked_weak_maps)
+        return true
+    }
+    if st.mark.env_work.try_pop() is .Some(eid) { gc_mark_env(h, eid, mut st.mark); return true }
+    false
+}
+
+priv fn Heap.inc_mark_step(h: Heap, mut st: IncGcState, budget: u64) -> u64 {
+    let done: u64 = 0u64
+    let dummy_minor: Vec<NanVal> = []
+    while done < budget && h.inc_mark_pop_one(mut st, mut dummy_minor) { done += 1u64 }
+    done
+}
+
+priv fn Heap.inc_ephemeron_step(h: Heap, mut st: IncGcState, budget: u64) -> u64 {
+    let done: u64 = 0u64
+    let dummy_minor: Vec<NanVal> = []
+    while done < budget {
+        if h.inc_mark_pop_one(mut st, mut dummy_minor) { done += 1u64; continue }
+        if st.eph_wm_cursor >= st.marked_weak_maps.len() { break }
+        let wmidx = st.marked_weak_maps[st.eph_wm_cursor].to_u64()
+        if wmidx >= h.weak_maps.len() || !h.weak_maps[wmidx].alive {
+            st.eph_wm_cursor += 1u64; st.eph_entry_cursor = 0u64; st.eph_prev_len = 0u64; continue
+        }
+        let elen = h.weak_maps[wmidx].entries.len()
+        if elen < st.eph_prev_len { st.eph_entry_cursor = 0u64 }
+        st.eph_prev_len = elen
+        if st.eph_entry_cursor >= elen {
+            st.eph_wm_cursor += 1u64; st.eph_entry_cursor = 0u64; st.eph_prev_len = 0u64; continue
+        }
+        let e = h.weak_maps[wmidx].entries[st.eph_entry_cursor]
+        st.eph_entry_cursor += 1u64; done += 1u64
+        if inc_is_value_marked(e.key, h, st.mark) { st.mark.val_work.push(e.value) }
+        else if ephemeron_key_token(e.key) is .Some(tok) { eph_register(tok, e.value, mut st.mark) }
+    }
+    done
+}
+
+priv const INC_SWEEP_STAGES: u8 = 17u8
+
+priv fn Heap.inc_sweep_stage_len(h: Heap, st: IncGcState, stage: u8) -> u64 {
+    match stage {
+        0u8 => h.objects.len(), 1u8 => h.arrays.len(), 2u8 => h.envs.len(), 3u8 => h.functions.len(),
+        4u8 => h.promises.len(), 5u8 => h.regexps.len(), 6u8 => st.marked_re_matchers.len(), 7u8 => h.maps.len(),
+        8u8 => h.sets.len(), 9u8 => h.array_buffers.len(), 10u8 => h.uint8_arrays.len(), 11u8 => h.weak_maps.len(),
+        12u8 => h.weak_sets.len(), 13u8 => h.generators.len(), 14u8 => h.bigints.len(), 15u8 => h.proxies.len(),
+        _ => h.wasm_externrefs.len(),
+    }
+}
+
+priv fn Heap.inc_sweep_clear_free(mut h: Heap, stage: u8) {
+    match stage {
+        0u8 => h.free_objects.clear(), 1u8 => h.free_arrays.clear(), 2u8 => h.free_envs.clear(), 3u8 => h.free_functions.clear(),
+        4u8 => h.free_promises.clear(), 5u8 => h.free_regexps.clear(), 6u8 => h.free_re_matchers.clear(), 7u8 => h.free_maps.clear(),
+        8u8 => h.free_sets.clear(), 9u8 => h.free_array_buffers.clear(), 10u8 => h.free_uint8_arrays.clear(), 11u8 => h.free_weak_maps.clear(),
+        12u8 => h.free_weak_sets.clear(), 13u8 => h.free_generators.clear(), 14u8 => h.free_bigints.clear(), 15u8 => h.free_proxies.clear(),
+        _ => h.wasm_externref_free.clear(),
+    }
+}
+
+priv fn Heap.inc_sweep_objs_arrs(mut h: Heap, mut st: IncGcState, is_obj: bool, start: u64, limit: u64) {
+    if is_obj {
+        let snap = st.mark.objs.len()
+        for i in start..limit {
+            let r = i.to_u32()
+            if !h.objects[i].alive { h.free_objects.push(r) }
+            else if i >= snap || st.mark.objs[i] { h.objects[i].obj_flags = (h.objects[i].obj_flags | OBJ_FLAG_OLD_MARK) & ~(OBJ_FLAG_IN_NURSERY | OBJ_FLAG_REMEMBERED | OBJ_FLAG_NURSERY_MARK); st.counts.live_objs += 1u64 }
+            else { let _ = gc_reset_dead_obj_slot(mut h, i, r); h.free_objects.push(r); st.counts.reclaimed_objs += 1u64 }
+        }
+    } else {
+        let snap = st.mark.arrs.len()
+        for i in start..limit {
+            if !h.arrays[i].alive { h.free_arrays.push(i.to_u32()) }
+            else if i >= snap || st.mark.arrs[i] { h.arrays[i].arr_flags = (h.arrays[i].arr_flags | ARR_FLAG_OLD_MARK) & ~(ARR_FLAG_IN_NURSERY | ARR_FLAG_REMEMBERED | ARR_FLAG_NURSERY_MARK); st.counts.live_arrs += 1u64 }
+            else { gc_reset_dead_arr_slot(mut h, i); h.free_arrays.push(i.to_u32()); st.counts.reclaimed_arrs += 1u64 }
+        }
+    }
+}
+
+priv fn Heap.inc_sweep_envs_fns(mut h: Heap, mut st: IncGcState, is_env: bool, start: u64, limit: u64) {
+    if is_env {
+        let snap = st.mark.envs.len()
+        for i in start..limit {
+            let r = i.to_u32()
+            if !h.envs[i].alive { h.free_envs.push(r) }
+            else if i >= snap || st.mark.envs[i] { h.envs[i].env_flags &= ~ENV_FLAG_REMEMBERED; st.counts.live_envs += 1u64 }
+            else { gc_reset_dead_env_slot(mut h, i, r); h.free_envs.push(r); st.counts.reclaimed_envs += 1u64 }
+        }
+    } else {
+        let snap = st.mark.fns.len()
+        for i in start..limit {
+            if !h.functions[i].alive { h.free_functions.push(i.to_u32()) }
+            else if i >= snap || st.mark.fns[i] { st.counts.live_fns += 1u64 }
+            else { gc_reset_dead_fn_slot(mut h, i); h.free_functions.push(i.to_u32()) }
+        }
+    }
+}
+
+priv fn Heap.inc_sweep_promises_regexps(mut h: Heap, mut st: IncGcState, stage: u8, start: u64, limit: u64) {
+    if stage == 4u8 {
+        let snap = st.mark.promises.len()
+        for i in start..limit {
+            if !h.promises[i].alive { h.free_promises.push(i.to_u32()) }
+            else if i >= snap || st.mark.promises[i] { h.promises[i].promise_flags = PROMISE_FLAG_OLD_MARK; st.counts.live_promises += 1u64 }
+            else { gc_reset_dead_promise_slot(mut h, i); h.free_promises.push(i.to_u32()); st.counts.reclaimed_promises += 1u64 }
+        }
+    } else if stage == 5u8 {
+        let snap = st.mark.regexps.len()
+        for i in start..limit {
+            if !h.regexps[i].alive { h.free_regexps.push(i.to_u32()) }
+            else if i >= snap || st.mark.regexps[i] {
+                h.regexps[i].regexp_flags = REGEXP_FLAG_OLD_MARK; st.counts.live_regexps += 1u64
+                if h.regexps[i].matcher_idx is .Some(m) && m.to_u64() < st.marked_re_matchers.len() { st.marked_re_matchers[m.to_u64()] = true }
+            } else { gc_reset_dead_regexp_slot(mut h, i); h.free_regexps.push(i.to_u32()); st.counts.reclaimed_regexps += 1u64 }
+        }
+    } else {
+        for i in start..limit {
+            if h.re_matchers[i].is_some() {
+                if !st.marked_re_matchers[i] && !h.re_matcher_in_cache[i] { h.re_matchers[i] = .None; h.free_re_matchers.push(i.to_u32()) }
+            } else { h.free_re_matchers.push(i.to_u32()) }
+        }
+    }
+}
+
+priv fn Heap.inc_sweep_maps_sets(mut h: Heap, mut st: IncGcState, is_map: bool, start: u64, limit: u64) {
+    if is_map {
+        let snap = st.mark.maps.len()
+        for i in start..limit {
+            if !h.maps[i].alive { h.free_maps.push(i.to_u32()) }
+            else if i >= snap || st.mark.maps[i] { h.maps[i].map_flags = MAP_FLAG_OLD_MARK; st.counts.live_maps += 1u64 }
+            else { gc_reset_dead_map_slot(mut h, i); h.free_maps.push(i.to_u32()); st.counts.reclaimed_maps += 1u64 }
+        }
+    } else {
+        let snap = st.mark.sets.len()
+        for i in start..limit {
+            if !h.sets[i].alive { h.free_sets.push(i.to_u32()) }
+            else if i >= snap || st.mark.sets[i] { h.sets[i].set_flags = SET_FLAG_OLD_MARK; st.counts.live_sets += 1u64 }
+            else { gc_reset_dead_set_slot(mut h, i); h.free_sets.push(i.to_u32()); st.counts.reclaimed_sets += 1u64 }
+        }
+    }
+}
+
+priv fn Heap.inc_sweep_bufs_u8s(mut h: Heap, mut st: IncGcState, is_buf: bool, start: u64, limit: u64) {
+    if is_buf {
+        let snap = st.mark.bufs.len()
+        for i in start..limit {
+            if !h.array_buffers[i].alive { h.free_array_buffers.push(i.to_u32()) }
+            else if i >= snap || st.mark.bufs[i] { st.counts.live_bufs += 1u64 }
+            else { h.array_buffers[i].alive = false; h.array_buffers[i].bytes = []; h.free_array_buffers.push(i.to_u32()); st.counts.reclaimed_bufs += 1u64 }
+        }
+    } else {
+        let snap = st.mark.u8s.len()
+        for i in start..limit {
+            if !h.uint8_arrays[i].alive { h.free_uint8_arrays.push(i.to_u32()) }
+            else if i >= snap || st.mark.u8s[i] { st.counts.live_u8s += 1u64 }
+            else { h.uint8_arrays[i].alive = false; h.uint8_arrays[i].length = 0; h.uint8_arrays[i].byte_offset = 0; h.free_uint8_arrays.push(i.to_u32()); st.counts.reclaimed_u8s += 1u64 }
+        }
+    }
+}
+
+priv fn Heap.inc_sweep_wmaps(mut h: Heap, mut st: IncGcState, start: u64, limit: u64) {
+    let snap = st.mark.wmaps.len()
+    for i in start..limit {
+        if !h.weak_maps[i].alive { h.free_weak_maps.push(i.to_u32()) }
+        else if i >= snap || st.mark.wmaps[i] {
+            h.weak_maps[i].wmap_flags &= ~WMAP_FLAG_REMEMBERED; st.counts.live_wmaps += 1u64
+            let kept: Vec<MapEntry> = []
+            for e in h.weak_maps[i].entries { if inc_is_value_marked(e.key, h, st.mark) { kept.push(e) } }
+            h.weak_maps[i].entries = move kept
+        } else { h.weak_maps[i].alive = false; h.weak_maps[i].wmap_flags = 0u8; h.weak_maps[i].entries = []; h.weak_maps[i].extra_props = .None; h.free_weak_maps.push(i.to_u32()); st.counts.reclaimed_wmaps += 1u64 }
+    }
+}
+
+priv fn Heap.inc_sweep_wsets(mut h: Heap, mut st: IncGcState, start: u64, limit: u64) {
+    let snap = st.mark.wsets.len()
+    for i in start..limit {
+        if !h.weak_sets[i].alive { h.free_weak_sets.push(i.to_u32()) }
+        else if i >= snap || st.mark.wsets[i] {
+            h.weak_sets[i].wset_flags &= ~WSET_FLAG_REMEMBERED; st.counts.live_wsets += 1u64
+            let kept: Vec<Value> = []
+            for it in h.weak_sets[i].items { if inc_is_value_marked(it, h, st.mark) { kept.push(it) } }
+            h.weak_sets[i].items = move kept
+        } else { h.weak_sets[i].alive = false; h.weak_sets[i].wset_flags = 0u8; h.weak_sets[i].items = []; h.weak_sets[i].extra_props = .None; h.free_weak_sets.push(i.to_u32()); st.counts.reclaimed_wsets += 1u64 }
+    }
+}
+
+priv fn Heap.inc_sweep_tail_arenas(mut h: Heap, mut st: IncGcState, stage: u8, start: u64, limit: u64) {
+    if stage == 13u8 {
+        let snap = st.mark.gens.len()
+        for i in start..limit {
+            if !h.generators[i].alive { h.free_generators.push(i.to_u32()) }
+            else if i >= snap || st.mark.gens[i] { st.counts.live_gens += 1u64 }
+            else { h.generators[i].alive = false; h.generators[i].state = .Completed; h.generators[i].stack = []; h.generators[i].handlers = []; h.generators[i].extra_props = .None; h.free_generators.push(i.to_u32()); st.counts.reclaimed_gens += 1u64 }
+        }
+    } else if stage == 14u8 {
+        let snap = st.mark.bigints.len()
+        for i in start..limit {
+            if !h.bigints[i].alive { h.free_bigints.push(i.to_u32()) }
+            else if i < snap && !st.mark.bigints[i] { h.bigints[i].alive = false; h.bigints[i].val = std.bigint.BigInt.zero(); h.free_bigints.push(i.to_u32()) }
+        }
+    } else {
+        let snap = st.mark.proxies.len()
+        for i in start..limit {
+            if !h.proxies[i].alive { h.free_proxies.push(i.to_u32()) }
+            else if i < snap && !st.mark.proxies[i] { h.proxies[i].alive = false; h.proxies[i].target = .Undefined; h.proxies[i].handler = .Undefined; h.free_proxies.push(i.to_u32()) }
+        }
+    }
+}
+
+priv fn Heap.inc_sweep_externrefs(mut h: Heap, mut st: IncGcState, start: u64, limit: u64) {
+    let snap = st.mark.externrefs.len()
+    for i in start..limit {
+        match h.wasm_externrefs[i] {
+            .Some(_) => {
+                if i < snap && !st.mark.externrefs[i] {
+                    h.wasm_externrefs[i] = .None
+                    h.wasm_externref_free.push(i.to_u32())
+                }
+            }
+            .None => h.wasm_externref_free.push(i.to_u32()),
+        }
+    }
+}
+
+priv fn Heap.inc_sweep_finish_stage(mut h: Heap, mut st: IncGcState, stage: u8) {
+    if stage == 2u8 {
+        h.env_epoch = h.env_epoch.wrapping_add(1u32)
+        h.proto_epoch = h.proto_epoch.wrapping_add(1u32)
+    }
+    st.sweep_stage += 1u8
+    st.sweep_cursor = 0u64
+}
+
+priv fn inc_sweep_step(mut h: Heap, mut st: IncGcState, budget: u64) -> (u64, bool) {
+    let done: u64 = 0u64
+    while st.sweep_stage < INC_SWEEP_STAGES && done < budget {
+        let stage = st.sweep_stage
+        let total = h.inc_sweep_stage_len(st, stage)
+        if st.sweep_cursor == 0u64 { h.inc_sweep_clear_free(stage) }
+        if st.sweep_cursor >= total { h.inc_sweep_finish_stage(mut st, stage); continue }
+        let rem_budget = budget - done
+        let rem_items = total - st.sweep_cursor
+        let take = if rem_items < rem_budget { rem_items } else { rem_budget }
+        let start = st.sweep_cursor
+        let limit = start + take
+        if stage <= 1u8 { h.inc_sweep_objs_arrs(mut st, stage == 0u8, start, limit) }
+        else if stage <= 3u8 { h.inc_sweep_envs_fns(mut st, stage == 2u8, start, limit) }
+        else if stage <= 6u8 { h.inc_sweep_promises_regexps(mut st, stage, start, limit) }
+        else if stage <= 8u8 { h.inc_sweep_maps_sets(mut st, stage == 7u8, start, limit) }
+        else if stage <= 10u8 { h.inc_sweep_bufs_u8s(mut st, stage == 9u8, start, limit) }
+        else if stage == 11u8 { h.inc_sweep_wmaps(mut st, start, limit) }
+        else if stage == 12u8 { h.inc_sweep_wsets(mut st, start, limit) }
+        else if stage <= 15u8 { h.inc_sweep_tail_arenas(mut st, stage, start, limit) }
+        else { h.inc_sweep_externrefs(mut st, start, limit) }
+        st.sweep_cursor = limit
+        done += take
+        if st.sweep_cursor >= total { h.inc_sweep_finish_stage(mut st, stage) }
+    }
+    while st.sweep_stage < INC_SWEEP_STAGES && h.inc_sweep_stage_len(st, st.sweep_stage) == 0u64 {
+        let stage = st.sweep_stage
+        h.inc_sweep_clear_free(stage)
+        h.inc_sweep_finish_stage(mut st, stage)
+    }
+    (done, st.sweep_stage >= INC_SWEEP_STAGES)
+}
+
+pub fn Heap.gc_step(mut h: Heap, work_budget: u64) -> IncGcStepResult {
+    if !h.inc_gc_active { return IncGcStepResult { phase: .Idle, work_done: 0u64, completed: false, stats: .None } }
+    if work_budget == 0u64 { return IncGcStepResult { phase: h.inc_gc_phase(), work_done: 0u64, completed: false, stats: .None } }
+    let .Some(st) = std.mem.replace(mut h.inc_gc, .None) else {
+        inc_gc_abort(mut h)
+        return IncGcStepResult { phase: .Idle, work_done: 0u64, completed: false, stats: .None }
+    }
+    let work_done: u64 = 0u64
+    while work_done < work_budget {
+        let rem = work_budget - work_done
+        match st.phase {
+            .Idle => break
+            .Marking => {
+                work_done += h.inc_mark_step(mut st, rem)
+                if st.mark.val_work.is_empty() && st.mark.env_work.is_empty() { st.phase = .EphemeronFixpoint }
+            }
+            .EphemeronFixpoint => {
+                work_done += h.inc_ephemeron_step(mut st, rem)
+                if st.eph_wm_cursor >= st.marked_weak_maps.len() && st.mark.val_work.is_empty() && st.mark.env_work.is_empty() {
+                    st.phase = .Sweeping; h.inc_gc_marking = false; st.sweep_stage = 0u8; st.sweep_cursor = 0u64
+                    st.marked_re_matchers = Vec.filled<bool>(h.re_matchers.len(), false)
+                }
+            }
+            .Sweeping => {
+                let (done, finished) = inc_sweep_step(mut h, mut st, rem)
+                work_done += done
+                if finished {
+                    gc_reset_nursery_after_full(mut h, gc_counts_live_nursery(st.counts))
+                    let stats = gc_counts_to_stats(st.counts, h.strings.len())
+                    inc_gc_abort(mut h)
+                    return IncGcStepResult { phase: .Idle, work_done, completed: true, stats: .Some(stats) }
+                }
+            }
+        }
+    }
+    let next_phase = st.phase
+    h.inc_gc = .Some(move st)
+    IncGcStepResult { phase: next_phase, work_done, completed: false, stats: .None }
+}
+
+pub fn Heap.gc_finish_incremental(mut h: Heap) -> GcStats {
+    if !h.inc_gc_active { return GcStats {} }
+    loop {
+        let step = h.gc_step(4096u64)
+        if step.stats is .Some(st) { return st }
+        if !h.inc_gc_active { return GcStats {} }
+    }
+}

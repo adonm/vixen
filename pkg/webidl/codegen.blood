@@ -1,0 +1,592 @@
+namespace webidl
+
+// Compact Declarative WebIDL Summary & Skeleton Code Generator backed by `HostBridgeRegistry`.
+
+/// Convert a WebIDL UpperCamelCase / acronym identifier (e.g. `HTMLElement`, `URLSearchParams`)
+/// into Blood `snake_case` (`html_element`, `url_search_params`).
+pub fn to_snake_case(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len() + 4)
+    let n = name.len()
+    for i in 0..n {
+        let b = name.byte(i)
+        if std.text.is_ascii_upper(b) {
+            if i > 0 {
+                let prev = name.byte(i - 1)
+                let prev_ld = std.text.is_ascii_lower(prev) || std.text.is_ascii_digit(prev)
+                let next_l = i + 1 < n && std.text.is_ascii_lower(name.byte(i + 1))
+                if prev != '_' && (prev_ld || (std.text.is_ascii_upper(prev) && next_l)) { out.push_byte('_') }
+            }
+            out.push_byte(b + 32)
+        } else { out.push_byte(b) }
+    }
+    out.to_str() ?? name.clone()
+}
+
+priv fn to_screaming_snake(name: str) -> str { std.text.ascii_upper_str(to_snake_case(name)) }
+
+priv fn escape_blood_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        match b {
+            '\\' => out.push_str("\\\\"), '"' => out.push_str("\\\"")
+            '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t"), '$' => out.push_str("$$")
+            _ => out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv const OPT_TEXT_CAP: u64 = 128u64
+priv const OPT_MAX_OVERRIDES: u64 = 16u64
+
+@derive(Copy, Eq, Show)
+priv struct OverrideEntry {
+    priv key_buf: [u8; 128] = [0u8; 128]
+    priv key_len: u8 = 0
+    priv id: u32 = 0
+}
+
+/// Typed on/off state for codegen feature switches.
+@derive(Copy, Eq, Show)
+pub enum FeatureState { Disabled, Enabled }
+
+/// Named feature switches accepted by `CodegenOptions.with_feature_flags`.
+@derive(Copy, Eq, Show)
+pub struct CodegenFeatureFlags {
+    pub metadata_only: bool = false
+    pub use_host_value: bool = false
+    pub emit_installers: bool = false
+    pub emit_native_router: bool = false
+    pub reentrant_coercions: bool = false
+    pub emit_host_kind_consts: bool = true
+}
+
+/// Failure to construct or update a valid `CodegenOptions`.
+@derive(Copy, Eq, Show)
+pub enum OptionsError {
+    ValueTooLong
+    EmptyTargetNamespace
+    InvalidTargetNamespace
+    EmptyJsNamespace
+    InvalidJsNamespace
+    InvalidHostType
+    InvalidConstantPrefix
+    InvalidNativeIdBase
+    TooManyOverrides
+    InvalidOverrideKey
+    DuplicateOverrideKey
+    DuplicateHostKindValues
+    ConflictingFlags
+}
+
+/// Human-readable diagnostic for an invalid codegen option.
+pub fn OptionsError.message(e: OptionsError) -> str {
+    match e {
+        .ValueTooLong => "codegen option text exceeds 128 bytes"
+        .EmptyTargetNamespace => "target_namespace must not be empty"
+        .InvalidTargetNamespace => "target_namespace must be a dotted Blood identifier path"
+        .EmptyJsNamespace => "js_namespace must not be empty"
+        .InvalidJsNamespace => "js_namespace must be a dotted Blood identifier path"
+        .InvalidHostType => "host_type must be a dotted Blood identifier path"
+        .InvalidConstantPrefix => "constant_prefix must be a non-empty identifier"
+        .InvalidNativeIdBase => "native_id_base must be greater than zero"
+        .TooManyOverrides => "native_id_overrides exceeds 16 entries"
+        .InvalidOverrideKey => "native_id_overrides contains an invalid key"
+        .DuplicateOverrideKey => "native_id_overrides contains a duplicate key"
+        .DuplicateHostKindValues => "host kind values must be distinct when emitted"
+        .ConflictingFlags => "metadata_only conflicts with emit_installers, emit_native_router or reentrant_coercions"
+    }
+}
+
+priv fn blank_overrides() -> [OverrideEntry; 16] {
+    [OverrideEntry { key_buf: [0u8; 128], key_len: 0, id: 0 }; 16]
+}
+
+priv fn encode_opt_text(s: str) -> ([u8; 128], u8) {
+    let raw: [u8; 128] = [0u8; 128]
+    let n = if s.len() > OPT_TEXT_CAP { OPT_TEXT_CAP } else { s.len() }
+    for i in 0..n { raw[i] = s.byte(i) }
+    (raw, n.to_u8())
+}
+
+priv fn decode_opt_text(buf: [u8; 128], len: u8) -> str {
+    let n = len.to_u64()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { out.push_byte(buf[i]) }
+    out.to_str() ?? ""
+}
+
+priv fn opt_ident_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+priv fn opt_ident_cont(b: u8) -> bool {
+    opt_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn valid_dotted_ident(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let seg_len: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '.' {
+            if seg_len == 0 { return false }
+            seg_len = 0
+        } else {
+            if seg_len == 0 && !opt_ident_start(b) { return false }
+            if seg_len > 0 && !opt_ident_cont(b) { return false }
+            seg_len += 1
+        }
+    }
+    seg_len > 0
+}
+
+priv fn valid_constant_prefix(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        if !opt_ident_cont(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn valid_override_key(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = opt_ident_cont(b) || b == '#' || b == ':' || b == '.' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validated, sealed codegen configuration. Construct with `CodegenOptions.parse` or
+/// `CodegenOptions.new`, then adjust through the validated `with_*` builders.
+@sealed
+@derive(Copy, Eq, Show)
+pub struct CodegenOptions {
+    priv target_buf: [u8; 128] = [0u8; 128]
+    priv target_len: u8 = 0
+    priv js_buf: [u8; 128] = [0u8; 128]
+    priv js_len: u8 = 0
+    priv base_id: u32 = 5000
+    priv constant_buf: [u8; 128] = [0u8; 128]
+    priv constant_len: u8 = 0
+    priv override_entries: [OverrideEntry; 16] = [OverrideEntry { key_buf: [0u8; 128], key_len: 0, id: 0 }; 16]
+    priv override_count: u8 = 0
+    priv metadata_only: bool = false
+    priv use_host_value: bool = false
+    priv emit_installers: bool = false
+    priv emit_native_router: bool = false
+    priv reentrant_coercions: bool = false
+    priv host_buf: [u8; 128] = [0u8; 128]
+    priv host_len: u8 = 0
+    priv host_kind_node: u8 = 0
+    priv host_kind_style: u8 = 1
+    priv host_kind_class_list: u8 = 2
+    priv host_kind_dataset: u8 = 3
+    priv emit_host_kind_consts: bool = true
+}
+
+pub fn CodegenOptions.target_namespace(o: CodegenOptions) -> str { decode_opt_text(o.target_buf, o.target_len) }
+pub fn CodegenOptions.js_namespace(o: CodegenOptions) -> str { decode_opt_text(o.js_buf, o.js_len) }
+pub fn CodegenOptions.native_id_base(o: CodegenOptions) -> u32 { o.base_id }
+pub fn CodegenOptions.constant_prefix(o: CodegenOptions) -> str { decode_opt_text(o.constant_buf, o.constant_len) }
+pub fn CodegenOptions.metadata_only(o: CodegenOptions) -> bool { o.metadata_only }
+pub fn CodegenOptions.use_host_value(o: CodegenOptions) -> bool { o.use_host_value }
+pub fn CodegenOptions.emit_installers(o: CodegenOptions) -> bool { o.emit_installers }
+pub fn CodegenOptions.emit_native_router(o: CodegenOptions) -> bool { o.emit_native_router }
+pub fn CodegenOptions.reentrant_coercions(o: CodegenOptions) -> bool { o.reentrant_coercions }
+pub fn CodegenOptions.host_type(o: CodegenOptions) -> str { decode_opt_text(o.host_buf, o.host_len) }
+pub fn CodegenOptions.host_kind_node(o: CodegenOptions) -> u8 { o.host_kind_node }
+pub fn CodegenOptions.host_kind_style(o: CodegenOptions) -> u8 { o.host_kind_style }
+pub fn CodegenOptions.host_kind_class_list(o: CodegenOptions) -> u8 { o.host_kind_class_list }
+pub fn CodegenOptions.host_kind_dataset(o: CodegenOptions) -> u8 { o.host_kind_dataset }
+pub fn CodegenOptions.emit_host_kind_consts(o: CodegenOptions) -> bool { o.emit_host_kind_consts }
+
+pub fn CodegenOptions.native_id_overrides(o: CodegenOptions) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    let n = o.override_count.to_u64()
+    for i in 0..n {
+        let e = o.override_entries[i]
+        out.push((decode_opt_text(e.key_buf, e.key_len), e.id))
+    }
+    out
+}
+
+priv fn validate_options(o: CodegenOptions) -> () fails { OptionsError } {
+    if o.target_len == 0 { fail .EmptyTargetNamespace }
+    if !valid_dotted_ident(o.target_namespace()) { fail .InvalidTargetNamespace }
+    if o.js_len == 0 { fail .EmptyJsNamespace }
+    if !valid_dotted_ident(o.js_namespace()) { fail .InvalidJsNamespace }
+    if o.host_len == 0 || !valid_dotted_ident(o.host_type()) { fail .InvalidHostType }
+    if !valid_constant_prefix(o.constant_prefix()) { fail .InvalidConstantPrefix }
+    if o.base_id == 0 { fail .InvalidNativeIdBase }
+    let seen_keys: Vec<str> = []
+    let n = o.override_count.to_u64()
+    for i in 0..n {
+        let e = o.override_entries[i]
+        if e.key_len == 0 { fail .InvalidOverrideKey }
+        let key = decode_opt_text(e.key_buf, e.key_len)
+        if !valid_override_key(key) { fail .InvalidOverrideKey }
+        for prev in seen_keys { if prev == key { fail .DuplicateOverrideKey } }
+        seen_keys.push(key)
+    }
+    if o.use_host_value && o.emit_host_kind_consts {
+        let a = o.host_kind_node
+        let b = o.host_kind_style
+        let c = o.host_kind_class_list
+        let d = o.host_kind_dataset
+        if a == b || a == c || a == d || b == c || b == d || c == d {
+            fail .DuplicateHostKindValues
+        }
+    }
+    if o.metadata_only && (o.emit_installers || o.emit_native_router || o.reentrant_coercions) {
+        fail .ConflictingFlags
+    }
+}
+
+pub fn CodegenOptions.new(target_namespace: str) -> CodegenOptions fails { OptionsError } {
+    CodegenOptions.parse(target_namespace)?
+}
+
+/// Validate and construct default codegen options targeting `target_namespace`.
+priv fn base_options(target_namespace: str, js_namespace: str) -> CodegenOptions {
+    let (tb, tl) = encode_opt_text(target_namespace)
+    let (jb, jl) = encode_opt_text(js_namespace)
+    let (cb, cl) = encode_opt_text("NAT_")
+    let (hb, hl) = encode_opt_text("VixenHost")
+    CodegenOptions {
+        target_buf: tb
+        target_len: tl
+        js_buf: jb
+        js_len: jl
+        base_id: 5000u32
+        constant_buf: cb
+        constant_len: cl
+        override_entries: blank_overrides()
+        override_count: 0u8
+        metadata_only: false
+        use_host_value: false
+        emit_installers: false
+        emit_native_router: false
+        reentrant_coercions: false
+        host_buf: hb
+        host_len: hl
+        host_kind_node: 0u8
+        host_kind_style: 1u8
+        host_kind_class_list: 2u8
+        host_kind_dataset: 3u8
+        emit_host_kind_consts: true
+    }
+}
+
+pub fn CodegenOptions.parse(target_namespace: str) -> CodegenOptions fails { OptionsError } {
+    if target_namespace.len() > OPT_TEXT_CAP { fail .ValueTooLong }
+    if target_namespace.len() == 0 { fail .EmptyTargetNamespace }
+    let opts = base_options(target_namespace, "web_js")
+    validate_options(opts)?
+    opts
+}
+
+priv fn legacy_options(target_namespace: str, js_namespace: str) -> CodegenOptions {
+    base_options(target_namespace, js_namespace)
+}
+
+pub fn CodegenOptions.with_js_namespace(o: CodegenOptions, js_namespace: str) -> CodegenOptions fails { OptionsError } {
+    if js_namespace.len() > OPT_TEXT_CAP { fail .ValueTooLong }
+    let (buf, len) = encode_opt_text(js_namespace)
+    let next = CodegenOptions { js_buf: buf, js_len: len, ..o }
+    validate_options(next)?
+    next
+}
+
+pub fn CodegenOptions.with_native_id_base(o: CodegenOptions, base: u32) -> CodegenOptions fails { OptionsError } {
+    let next = CodegenOptions { base_id: base, ..o }
+    validate_options(next)?
+    next
+}
+
+pub fn CodegenOptions.with_constant_prefix(o: CodegenOptions, prefix: str) -> CodegenOptions fails { OptionsError } {
+    if prefix.len() > OPT_TEXT_CAP { fail .ValueTooLong }
+    let (buf, len) = encode_opt_text(prefix)
+    let next = CodegenOptions { constant_buf: buf, constant_len: len, ..o }
+    validate_options(next)?
+    next
+}
+
+pub fn CodegenOptions.with_native_id_overrides(o: CodegenOptions, overrides: Vec<(str, u32)>) -> CodegenOptions fails { OptionsError } {
+    if overrides.len() > OPT_MAX_OVERRIDES { fail .TooManyOverrides }
+    let entries = blank_overrides()
+    let count: u8 = 0
+    for (key, id) in overrides {
+        if key.len() > OPT_TEXT_CAP { fail .ValueTooLong }
+        if key.len() == 0 { fail .InvalidOverrideKey }
+        let (kb, kl) = encode_opt_text(key)
+        entries[count.to_u64()] = OverrideEntry { key_buf: kb, key_len: kl, id }
+        count += 1
+    }
+    let next = CodegenOptions { override_entries: entries, override_count: count, ..o }
+    validate_options(next)?
+    next
+}
+
+pub fn CodegenOptions.with_metadata_only(o: CodegenOptions, enabled: bool) -> CodegenOptions fails { OptionsError } {
+    let next = CodegenOptions { metadata_only: enabled, ..o }
+    validate_options(next)?
+    next
+}
+
+pub fn CodegenOptions.with_use_host_value(o: CodegenOptions, enabled: bool) -> CodegenOptions fails { OptionsError } {
+    let next = CodegenOptions { use_host_value: enabled, ..o }
+    validate_options(next)?
+    next
+}
+
+pub fn CodegenOptions.with_emit_installers(o: CodegenOptions, enabled: bool) -> CodegenOptions fails { OptionsError } {
+    let next = CodegenOptions { emit_installers: enabled, ..o }
+    validate_options(next)?
+    next
+}
+
+pub fn CodegenOptions.with_emit_native_router(o: CodegenOptions, enabled: bool) -> CodegenOptions fails { OptionsError } {
+    let next = CodegenOptions { emit_native_router: enabled, ..o }
+    validate_options(next)?
+    next
+}
+
+pub fn CodegenOptions.with_reentrant_coercions(o: CodegenOptions, enabled: bool) -> CodegenOptions fails { OptionsError } {
+    let next = CodegenOptions { reentrant_coercions: enabled, ..o }
+    validate_options(next)?
+    next
+}
+
+pub fn CodegenOptions.with_host_type(o: CodegenOptions, host_type: str) -> CodegenOptions fails { OptionsError } {
+    if host_type.len() > OPT_TEXT_CAP { fail .ValueTooLong }
+    let (buf, len) = encode_opt_text(host_type)
+    let next = CodegenOptions { host_buf: buf, host_len: len, ..o }
+    validate_options(next)?
+    next
+}
+
+pub fn CodegenOptions.with_host_kind_node(o: CodegenOptions, kind: u8) -> CodegenOptions fails { OptionsError } {
+    let next = CodegenOptions { host_kind_node: kind, ..o }
+    validate_options(next)?
+    next
+}
+
+pub fn CodegenOptions.with_host_kind_style(o: CodegenOptions, kind: u8) -> CodegenOptions fails { OptionsError } {
+    let next = CodegenOptions { host_kind_style: kind, ..o }
+    validate_options(next)?
+    next
+}
+
+pub fn CodegenOptions.with_host_kind_class_list(o: CodegenOptions, kind: u8) -> CodegenOptions fails { OptionsError } {
+    let next = CodegenOptions { host_kind_class_list: kind, ..o }
+    validate_options(next)?
+    next
+}
+
+pub fn CodegenOptions.with_host_kind_dataset(o: CodegenOptions, kind: u8) -> CodegenOptions fails { OptionsError } {
+    let next = CodegenOptions { host_kind_dataset: kind, ..o }
+    validate_options(next)?
+    next
+}
+
+pub fn CodegenOptions.with_host_kinds(o: CodegenOptions, node: u8, style: u8, class_list: u8, dataset: u8) -> CodegenOptions fails { OptionsError } {
+    let next = CodegenOptions { host_kind_node: node, host_kind_style: style, host_kind_class_list: class_list, host_kind_dataset: dataset, ..o }
+    validate_options(next)?
+    next
+}
+
+pub fn CodegenOptions.with_emit_host_kind_consts(o: CodegenOptions, state: FeatureState) -> CodegenOptions fails { OptionsError } {
+    let next = CodegenOptions { emit_host_kind_consts: state is .Enabled, ..o }
+    validate_options(next)?
+    next
+}
+
+pub fn CodegenOptions.with_feature_flags(o: CodegenOptions, flags: CodegenFeatureFlags) -> CodegenOptions fails { OptionsError } {
+    let next = CodegenOptions {
+        metadata_only: flags.metadata_only,
+        use_host_value: flags.use_host_value,
+        emit_installers: flags.emit_installers,
+        emit_native_router: flags.emit_native_router,
+        reentrant_coercions: flags.reentrant_coercions,
+        emit_host_kind_consts: flags.emit_host_kind_consts,
+        ..o,
+    }
+    validate_options(next)?
+    next
+}
+
+/// Summary statistics for a parsed WebIDL specification file.
+@derive(Eq, Show)
+pub struct CodegenStats {
+    pub interface_count: u64 = 0
+    pub mixin_count: u64 = 0
+    pub dictionary_count: u64 = 0
+    pub enum_count: u64 = 0
+    pub typedef_count: u64 = 0
+    pub callback_count: u64 = 0
+    pub namespace_count: u64 = 0
+    pub host_member_count: u64 = 0
+    pub jit_direct_eligible_count: u64 = 0
+    pub pure_readonly_getter_count: u64 = 0
+    pub put_forwards_count: u64 = 0
+    pub static_member_count: u64 = 0
+    pub overload_group_count: u64 = 0
+    pub ce_reactions_count: u64 = 0
+    pub reflect_attr_count: u64 = 0
+    pub maplike_count: u64 = 0
+    pub setlike_count: u64 = 0
+}
+
+priv fn accumulate_iface_stats(file: IdlFile, iface: IdlInterface, mut stats: CodegenStats) {
+    if iface.maplike.is_some() { stats.maplike_count += 1 }
+    if iface.setlike.is_some() { stats.setlike_count += 1 }
+    for a in file.effective_attributes(iface.name) {
+        if a.has_ext_attr("PutForwards") { stats.put_forwards_count += 1 }
+        if a.has_ext_attr("CEReactions") { stats.ce_reactions_count += 1 }
+        if a.has_ext_attr("Reflect") || a.has_ext_attr("ReflectURL") || a.has_ext_attr("ReflectOnly") {
+            stats.reflect_attr_count += 1
+        }
+        if a.is_static { stats.static_member_count += 1 }
+    }
+    let seen_m: Vec<str> = []
+    let eff_m = file.effective_methods(iface.name)
+    for m in eff_m {
+        if m.has_ext_attr("CEReactions") { stats.ce_reactions_count += 1 }
+        if m.is_static { stats.static_member_count += 1 }
+        if !seen_m.contains(m.name) {
+            seen_m.push(m.name.clone())
+            let count: u64 = 0
+            for m2 in eff_m { if m2.name == m.name { count += 1 } }
+            if count > 1 { stats.overload_group_count += 1 }
+        }
+    }
+}
+
+/// Compute comprehensive WebIDL metadata statistics for `file`.
+pub fn compute_codegen_stats(file: IdlFile) -> CodegenStats {
+    let reg = build_host_bridge_registry(file)
+    let stats = CodegenStats {
+        interface_count: file.interfaces.len(), mixin_count: file.mixins.len(),
+        dictionary_count: file.dictionaries.len(), enum_count: file.enums.len(),
+        typedef_count: file.typedefs.len(), callback_count: file.callbacks.len(),
+        namespace_count: file.namespaces.len(), host_member_count: reg.members.len(),
+        jit_direct_eligible_count: reg.jit_direct_count,
+        pure_readonly_getter_count: reg.pure_readonly_getter_count,
+    }
+    for iface in file.interfaces { accumulate_iface_stats(file, iface, mut stats) }
+    stats
+}
+
+priv fn member_override_key(m: HostMemberInfo) -> str {
+    match m.member_kind() {
+        .Some(.Constructor) => "${m.interface_name}#ctor"
+        .Some(.Getter) => "${m.interface_name}#attr:${m.member_name}#get"
+        .Some(.Setter) => "${m.interface_name}#attr:${m.member_name}#set"
+        _ => "${m.interface_name}#method:${m.member_name}"
+    }
+}
+
+priv fn member_const_name(prefix: str, m: HostMemberInfo) -> str {
+    let u = to_screaming_snake(m.interface_name)
+    match m.member_kind() {
+        .Some(.Constructor) => "${prefix}${u}_CTOR"
+        .Some(.Getter) => "${prefix}${u}_${to_screaming_snake(m.member_name)}_GET"
+        .Some(.Setter) => "${prefix}${u}_${to_screaming_snake(m.member_name)}_SET"
+        _ => "${prefix}${u}_${to_screaming_snake(m.member_name)}"
+    }
+}
+
+priv fn emit_decl_header(mut out: std.bytes.Bytes, file: IdlFile, opts: CodegenOptions) {
+    let target = opts.target_namespace()
+    let base = opts.native_id_base()
+    out.push_str("// Auto-generated by webidl.generate_blood\n// Summary: ${summarize(file)}\n\nnamespace $target\n\npub const WEBIDL_NATIVE_ID_BASE: u32 = $base\n\n")
+    if opts.use_host_value() && opts.emit_host_kind_consts() {
+        let jns = opts.js_namespace()
+        let node = opts.host_kind_node()
+        let style = opts.host_kind_style()
+        let class_list = opts.host_kind_class_list()
+        let dataset = opts.host_kind_dataset()
+        out.push_str("pub const HOST_KIND_NODE: $jns.HostKind = $jns.HostKind { raw: $node }\npub const HOST_KIND_STYLE: $jns.HostKind = $jns.HostKind { raw: $style }\npub const HOST_KIND_CLASS_LIST: $jns.HostKind = $jns.HostKind { raw: $class_list }\npub const HOST_KIND_DATASET: $jns.HostKind = $jns.HostKind { raw: $dataset }\n\n")
+    }
+}
+
+priv fn emit_decl_descriptors(mut out: std.bytes.Bytes, reg: HostBridgeRegistry) {
+    out.push_str("pub struct InterfaceDescriptor {\n    pub name: str\n    pub parent: Option<str> = .None\n    pub has_constructor: bool = false\n    pub to_string_tag: str = \"\"\n    pub attributes: Vec<str> = []\n    pub methods: Vec<str> = []\n}\n\npub struct PrototypeRegistration {\n    pub name: str\n    pub parent: Option<str> = .None\n    pub has_constructor: bool = false\n}\n\npub fn all_descriptors() -> Vec<InterfaceDescriptor> {\n    [\n")
+    for iface in reg.interfaces {
+        let n = escape_blood_str(iface.name)
+        let has_ctor = if iface.has_constructor { "true" } else { "false" }
+        out.push_str("        InterfaceDescriptor { name: \"$n\", parent: ${rt_opt_str(iface.parent)}, has_constructor: ${has_ctor}, to_string_tag: \"$n\", attributes: ${rt_str_vec(iface.attributes)}, methods: ${rt_str_vec(iface.methods)} },\n")
+    }
+    out.push_str("    ]\n}\n\npub fn all_prototype_registrations() -> Vec<PrototypeRegistration> {\n    [\n")
+    for iface in reg.interfaces {
+        let has_ctor = if iface.has_constructor { "true" } else { "false" }
+        out.push_str("        PrototypeRegistration { name: \"${escape_blood_str(iface.name)}\", parent: ${rt_opt_str(iface.parent)}, has_constructor: ${has_ctor} },\n")
+    }
+    out.push_str("    ]\n}\n")
+}
+
+priv fn emit_decl_skeletons(mut out: std.bytes.Bytes, reg: HostBridgeRegistry, opts: CodegenOptions) {
+    let jns = opts.js_namespace()
+    let host_ty = opts.host_type()
+    if opts.reentrant_coercions() {
+        out.push_str("\npub fn to_dom_string_vm(mut vm: $jns.Vm, mut host: $host_ty, val: $jns.Value) -> str {\n    let _ = host\n    val.to_display(vm.heap)\n}\n")
+    }
+    if opts.emit_installers() {
+        out.push_str("\npub fn install_webidl_interfaces(mut heap: $jns.Heap, global_env: $jns.EnvId, sym_tag: $jns.SymId) {\n    let _ = heap; let _ = global_env; let _ = sym_tag\n    // Declarative registration table (${reg.interfaces.len()} interfaces, ${reg.members.len()} members)\n}\n")
+    }
+    if opts.emit_native_router() {
+        out.push_str("\npub fn dispatch_webidl_native(\n    mut vm: $jns.Vm, mut host: $host_ty, native_id: u32,\n    receiver: $jns.Value, args: Vec<$jns.Value>,\n) -> Option<$jns.Value> {\n    let _ = vm; let _ = host; let _ = native_id; let _ = receiver; let _ = args\n    .None\n}\n")
+    }
+}
+
+/// Generate a compact, deterministic, zero-unsafe Blood binding & descriptor module.
+pub fn generate_blood_with_options(file: IdlFile, options: CodegenOptions) -> str {
+    let reg = build_host_bridge_registry_from(file, options.native_id_base())
+    let override_list = options.native_id_overrides()
+    let overrides: Map<str, u32> = Map.with_capacity(override_list.len())
+    for (k, v) in override_list { overrides.insert(k.clone(), v) }
+    let prefix = options.constant_prefix()
+    let out = std.bytes.Bytes.with_capacity(16384)
+    emit_decl_header(mut out, file, options)
+    for m in reg.members {
+        let id = overrides.get_cloned(member_override_key(m)) ?? m.native_id
+        out.push_str("pub const ${member_const_name(prefix, m)}: u32 = $id\n")
+    }
+    out.push_byte('\n')
+    emit_decl_descriptors(mut out, reg)
+    if !options.metadata_only() { emit_decl_skeletons(mut out, reg, options) }
+    out.to_str() ?? ""
+}
+
+/// Generate a declarative Blood binding module targeting `js_namespace`.
+pub fn generate_blood_with(file: IdlFile, target_namespace: str, js_namespace: str) -> str {
+    let opts = match try CodegenOptions.parse(target_namespace) {
+        .Ok(base_opts) => match try base_opts.with_js_namespace(js_namespace) {
+            .Ok(o) => o
+            .Err(_) => legacy_options(target_namespace, js_namespace)
+        }
+        .Err(_) => legacy_options(target_namespace, js_namespace)
+    }
+    generate_blood_with_options(file, opts)
+}
+
+/// Generate a declarative Blood binding module defaulting JS runtime types to `web_js`.
+pub fn generate_blood(file: IdlFile, target_namespace: str) -> str {
+    generate_blood_with(file, target_namespace, "web_js")
+}
+
+/// Produce a concise single-line summary of definitions in `file`.
+pub fn summarize(file: IdlFile) -> str {
+    let method_count: u64 = 0
+    let attr_count: u64 = 0
+    for iface in file.interfaces {
+        method_count += iface.methods.len()
+        attr_count += iface.attributes.len()
+    }
+    "${file.interfaces.len()} interfaces, $method_count methods, $attr_count attributes, ${file.dictionaries.len()} dictionaries, ${file.enums.len()} enums"
+}

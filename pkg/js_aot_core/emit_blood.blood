@@ -1,0 +1,588 @@
+namespace js_aot_core
+
+// ============================================================================
+// Optimization Statistics & Emitted Artifacts
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct OptStats {
+    pub eliminated_guards: u32
+    pub eliminated_unboxes: u32
+    pub structured_loops: u32
+    pub vectorized_loops: u32 = 0u32
+    pub used_structured_cfg: bool
+    pub eliminated_ovf_checks: u32 = 0u32
+    pub eliminated_bounds_checks: u32 = 0u32
+    pub pea_virtualized_allocs: u32 = 0u32
+    pub slp_vectorized_groups: u32 = 0u32
+}
+
+@derive(Eq, Show)
+pub struct OptResult {
+    pub spec: FnSpec
+    pub stats: OptStats
+    pub entry_known_i32: Set<u32>
+    pub entry_known_f64: Set<u32>
+    pub entry_known_shape: Map<u32, u64>
+}
+
+@derive(Eq, Show)
+pub struct EmittedAot { pub module_ns: str, pub fn_name: str, pub blood_source: str, pub opt_stats: OptStats }
+
+@derive(Eq, Show)
+pub struct EmittedCdylib { pub pkg_name: str, pub package_manifest: str, pub mod_source: str, pub opt_stats: OptStats }
+
+// ============================================================================
+// Structured CFG & State Machine Emitter
+// ============================================================================
+
+priv fn cond_expr(cond_reg: u32, cond_is_i32: bool) -> str {
+    if cond_is_i32 { "i$cond_reg != 0i32" } else { "is_truthy(r$cond_reg)" }
+}
+
+priv fn try_inline_while_cond(b: Block, cond_reg: u32, cond_is_i32: bool, negate: bool) -> Option<str> {
+    if !cond_is_i32 || b.ops.len() != 1u64 { return .None }
+    let parts: Option<(u32, str, str)> = match b.ops[0] {
+        .LtI32 { dst, lhs, rhs } => .Some((dst, "i$lhs < i$rhs", "i$lhs >= i$rhs"))
+        .LeI32 { dst, lhs, rhs } => .Some((dst, "i$lhs <= i$rhs", "i$lhs > i$rhs"))
+        .EqI32 { dst, lhs, rhs } => .Some((dst, "i$lhs == i$rhs", "i$lhs != i$rhs"))
+        .NeI32 { dst, lhs, rhs } => .Some((dst, "i$lhs != i$rhs", "i$lhs == i$rhs"))
+        .LtF64 { dst, lhs, rhs } => .Some((dst, "f$lhs < f$rhs", "!(f$lhs < f$rhs)"))
+        .LeF64 { dst, lhs, rhs } => .Some((dst, "f$lhs <= f$rhs", "!(f$lhs <= f$rhs)"))
+        .EqF64 { dst, lhs, rhs } => .Some((dst, "f$lhs == f$rhs", "f$lhs != f$rhs"))
+        .NeF64 { dst, lhs, rhs } => .Some((dst, "f$lhs != f$rhs", "f$lhs == f$rhs"))
+        _ => .None
+    }
+    let .Some((dst, pos_e, neg_e)) = parts else { return .None }
+    if dst != cond_reg { return .None }
+    if negate { .Some(neg_e) } else { .Some(pos_e) }
+}
+
+priv struct RegionScope { fallthrough: Option<u32>, loop_hdr: Option<u32>, loop_exit: Option<u32>, enclosing_stops: Set<u32> }
+
+priv fn scope_for_loop_body(scope: RegionScope, hdr: u32, exit_bb: u32) -> RegionScope {
+    let enclosing = scope.enclosing_stops.clone()
+    if scope.fallthrough is .Some(ft) { enclosing.insert(ft) }
+    if scope.loop_hdr is .Some(lh) { enclosing.insert(lh) }
+    if scope.loop_exit is .Some(le) { enclosing.insert(le) }
+    RegionScope { fallthrough: .Some(hdr), loop_hdr: .Some(hdr), loop_exit: .Some(exit_bb), enclosing_stops: enclosing }
+}
+
+priv fn scope_with_fallthrough(scope: RegionScope, next_ft: u32) -> RegionScope {
+    let enclosing = scope.enclosing_stops.clone()
+    if scope.fallthrough is .Some(old_ft) && old_ft != next_ft { enclosing.insert(old_ft) }
+    RegionScope { fallthrough: .Some(next_ft), loop_hdr: scope.loop_hdr, loop_exit: scope.loop_exit, enclosing_stops: enclosing }
+}
+
+priv fn is_scope_boundary(scope: RegionScope, bb: u32) -> bool {
+    scope.fallthrough == .Some(bb) || scope.loop_hdr == .Some(bb) || scope.loop_exit == .Some(bb) || scope.enclosing_stops.contains(bb)
+}
+
+priv fn region_converges_to(ctx: EmitCtx, start_bb: u32, target_bb: u32, scope: RegionScope) -> bool {
+    let arm_scope = scope_with_fallthrough(scope, target_bb)
+    let (visited, queue, head, reached): (Set<u32>, Vec<u32>, u64, bool) = (Set.new(), [start_bb], 0u64, false)
+    while head < queue.len() {
+        let u = queue[head]; head += 1u64
+        if u == target_bb { reached = true; continue }
+        if arm_scope.loop_hdr == .Some(u) || arm_scope.loop_exit == .Some(u) || visited.contains(u) { continue }
+        if arm_scope.enclosing_stops.contains(u) { return false }
+        visited.insert(u)
+        for nxt in ctx.cfg.succs[u.to_u64()] { queue.push(nxt) }
+    }
+    reached
+}
+
+priv fn collect_region_reachable(ctx: EmitCtx, start_bb: u32, scope: RegionScope) -> Vec<u32> {
+    let (seen, order, queue, head): (Set<u32>, Vec<u32>, Vec<u32>, u64) = (Set.new(), [], [start_bb], 0u64)
+    while head < queue.len() {
+        let u = queue[head]; head += 1u64
+        if is_scope_boundary(scope, u) || seen.contains(u) { continue }
+        seen.insert(u); order.push(u)
+        for nxt in ctx.cfg.succs[u.to_u64()] { queue.push(nxt) }
+    }
+    order
+}
+
+priv fn find_branch_merge(ctx: EmitCtx, then_bb: u32, else_bb: u32, scope: RegionScope) -> Option<u32> {
+    if !is_scope_boundary(scope, else_bb) && region_converges_to(ctx, then_bb, else_bb, scope) { return .Some(else_bb) }
+    if !is_scope_boundary(scope, then_bb) && region_converges_to(ctx, else_bb, then_bb, scope) { return .Some(then_bb) }
+    let then_order = collect_region_reachable(ctx, then_bb, scope)
+    let else_set: Set<u32> = Set.new()
+    for b in collect_region_reachable(ctx, else_bb, scope) { else_set.insert(b) }
+    for cand in then_order {
+        if cand != then_bb && cand != else_bb && else_set.contains(cand) && region_converges_to(ctx, then_bb, cand, scope) && region_converges_to(ctx, else_bb, cand, scope) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+priv fn emit_guarded_arm(mut ctx: EmitCtx, mut out: std.bytes.Bytes, cond: str, arm_bb: u32, arm_scope: RegionScope, depth: u32, fuel: u32) -> bool {
+    let saved_lanes = ctx.live_lane.clone()
+    emit_line(mut out, depth, "if $cond {")
+    if !emit_structured_region(mut ctx, mut out, arm_bb, arm_scope, depth + 1u32, fuel - 1u32) { return false }
+    ctx.live_lane = saved_lanes
+    emit_line(mut out, depth, "}"); true
+}
+
+priv fn emit_if_else_arms(mut ctx: EmitCtx, mut out: std.bytes.Bytes, cond: str, then_bb: u32, else_bb: u32, arm_scope: RegionScope, depth: u32, fuel: u32) -> bool {
+    let saved_lanes = ctx.live_lane.clone()
+    emit_line(mut out, depth, "if $cond {")
+    if !emit_structured_region(mut ctx, mut out, then_bb, arm_scope, depth + 1u32, fuel - 1u32) { return false }
+    ctx.live_lane = saved_lanes.clone()
+    emit_line(mut out, depth, "} else {")
+    if !emit_structured_region(mut ctx, mut out, else_bb, arm_scope, depth + 1u32, fuel - 1u32) { return false }
+    ctx.live_lane = saved_lanes
+    emit_line(mut out, depth, "}"); true
+}
+
+priv fn emit_structured_branch(mut ctx: EmitCtx, mut out: std.bytes.Bytes, cond_reg: u32, cond_is_i32: bool, then_bb: u32, else_bb: u32, scope: RegionScope, depth: u32, fuel: u32) -> bool {
+    if then_bb == else_bb { return emit_structured_region(mut ctx, mut out, then_bb, scope, depth, fuel - 1u32) }
+    let cond = cond_expr(cond_reg, cond_is_i32)
+    if scope.fallthrough == .Some(else_bb) { return emit_guarded_arm(mut ctx, mut out, cond, then_bb, scope, depth, fuel) }
+    if scope.fallthrough == .Some(then_bb) { return emit_guarded_arm(mut ctx, mut out, "!($cond)", else_bb, scope, depth, fuel) }
+    if scope.loop_hdr == .Some(then_bb) { emit_line(mut out, depth, "if $cond { continue }"); return emit_structured_region(mut ctx, mut out, else_bb, scope, depth, fuel - 1u32) }
+    if scope.loop_hdr == .Some(else_bb) { emit_line(mut out, depth, "if !($cond) { continue }"); return emit_structured_region(mut ctx, mut out, then_bb, scope, depth, fuel - 1u32) }
+    if scope.loop_exit == .Some(then_bb) { emit_line(mut out, depth, "if $cond { break }"); return emit_structured_region(mut ctx, mut out, else_bb, scope, depth, fuel - 1u32) }
+    if scope.loop_exit == .Some(else_bb) { emit_line(mut out, depth, "if !($cond) { break }"); return emit_structured_region(mut ctx, mut out, then_bb, scope, depth, fuel - 1u32) }
+    let merge = find_branch_merge(ctx, then_bb, else_bb, scope)
+    if merge == .Some(else_bb) {
+        return emit_guarded_arm(mut ctx, mut out, cond, then_bb, scope_with_fallthrough(scope, else_bb), depth, fuel) && emit_structured_region(mut ctx, mut out, else_bb, scope, depth, fuel - 1u32)
+    }
+    if merge == .Some(then_bb) {
+        return emit_guarded_arm(mut ctx, mut out, "!($cond)", else_bb, scope_with_fallthrough(scope, then_bb), depth, fuel) && emit_structured_region(mut ctx, mut out, then_bb, scope, depth, fuel - 1u32)
+    }
+    if merge is .Some(m) {
+        emit_if_else_arms(mut ctx, mut out, cond, then_bb, else_bb, scope_with_fallthrough(scope, m), depth, fuel) && emit_structured_region(mut ctx, mut out, m, scope, depth, fuel - 1u32)
+    } else { emit_if_else_arms(mut ctx, mut out, cond, then_bb, else_bb, scope, depth, fuel) }
+}
+
+priv fn emit_structured_region(mut ctx: EmitCtx, mut out: std.bytes.Bytes, cur_bb: u32, scope: RegionScope, depth: u32, fuel: u32) -> bool {
+    if scope.fallthrough == .Some(cur_bb) { return true }
+    if scope.loop_hdr == .Some(cur_bb) { emit_line(mut out, depth, "continue"); return true }
+    if scope.loop_exit == .Some(cur_bb) { emit_line(mut out, depth, "break"); return true }
+    let scaled = ctx.spec.blocks.len() * 4u64
+    let limit = if scaled < 64u64 { 64u32 } else if scaled > 2048u64 { 2048u32 } else { scaled.to_u32() }
+    if scope.enclosing_stops.contains(cur_bb) || fuel == 0u32 || ctx.struct_steps >= limit { return false }
+    ctx.struct_steps += 1u32
+    let b = ctx.spec.blocks[block_by_id(ctx.cfg.block_order, cur_bb)]
+    if ctx.cfg.loop_bodies.get_cloned(cur_bb) is .Some(body) {
+        let .Branch { cond_reg, cond_is_i32, then_bb, else_bb } = b.term else { return false }
+        let (then_in, else_in) = (body.contains(then_bb), body.contains(else_bb))
+        let (body_bb, exit_bb, neg) = if then_in && !else_in { (then_bb, else_bb, false) } else if else_in && !then_in { (else_bb, then_bb, true) } else { return false }
+        ctx.structured_loops += 1u32
+        if try_inline_while_cond(b, cond_reg, cond_is_i32, neg) is .Some(wcond) { emit_line(mut out, depth, "while $wcond {") }
+        else {
+            emit_line(mut out, depth, "loop {")
+            for op in b.ops { emit_op(mut ctx, mut out, depth + 1u32, op) }
+            let ce = cond_expr(cond_reg, cond_is_i32)
+            emit_line(mut out, depth + 1u32, if neg { "if $ce { break }" } else { "if !($ce) { break }" })
+        }
+        if !emit_structured_region(mut ctx, mut out, body_bb, scope_for_loop_body(scope, cur_bb, exit_bb), depth + 1u32, fuel - 1u32) { return false }
+        emit_line(mut out, depth, "}")
+        return emit_structured_region(mut ctx, mut out, exit_bb, scope, depth, fuel - 1u32)
+    }
+    for op in b.ops { emit_op(mut ctx, mut out, depth, op) }
+    match b.term {
+        .Jump { target } => emit_structured_region(mut ctx, mut out, target, scope, depth, fuel - 1u32)
+        .Branch { cond_reg, cond_is_i32, then_bb, else_bb } => emit_structured_branch(mut ctx, mut out, cond_reg, cond_is_i32, then_bb, else_bb, scope, depth, fuel)
+        .Return { reg, kind } => { emit_value_return(ctx, mut out, depth, reg, kind); true }
+        .Deopt { pc } => { emit_deopt_return(mut ctx, mut out, depth, pc); true }
+    }
+}
+
+priv fn emit_state_machine(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32) {
+    emit_lines(mut out, depth, ["let bb = 0u32", "loop {", "    match bb {"])
+    for b in ctx.spec.blocks {
+        if !ctx.cfg.reachable[b.id.to_u64()] { continue }
+        emit_line(mut out, depth + 2u32, "${b.id}u32 => {")
+        for op in b.ops { emit_op(mut ctx, mut out, depth + 3u32, op) }
+        match b.term {
+            .Jump { target } => emit_line(mut out, depth + 3u32, "bb = ${target}u32")
+            .Branch { cond_reg, cond_is_i32, then_bb, else_bb } => emit_line(mut out, depth + 3u32, "bb = if ${cond_expr(cond_reg, cond_is_i32)} { ${then_bb}u32 } else { ${else_bb}u32 }")
+            .Return { reg, kind } => emit_value_return(ctx, mut out, depth + 3u32, reg, kind)
+            .Deopt { pc } => emit_deopt_return(mut ctx, mut out, depth + 3u32, pc)
+        }
+        emit_line(mut out, depth + 2u32, "}")
+    }
+    emit_line(mut out, depth + 2u32, "_ => {")
+    emit_deopt_return(mut ctx, mut out, depth + 3u32, 0u32)
+    emit_lines(mut out, depth, ["        }", "    }", "}"])
+}
+
+// ============================================================================
+// Single-Function & Batched Module Emitters
+// ============================================================================
+
+priv fn emit_ic_guards(spec: FnSpec, max_slot_offs: Map<u32, u64>, immut_obj: Set<u32>, mut out: std.bytes.Bytes, depth: u32, is_tuple: bool) {
+    let g_idx = 0u32
+    for g in spec.ic_guards {
+        let code = encode_deopt_pc(g.deopt_pc)
+        let reg_e = if is_tuple { "r${g.reg}" } else { "regs[${g.reg}]" }
+        let ret_e = if is_tuple { "(${code}i64, 0u64)" } else { "${code}i64" }
+        match g.kind {
+            .Int32 => emit_line(mut out, depth, "if !is_i32($reg_e) { return $ret_e }")
+            .Float64 => emit_line(mut out, depth, "if !is_f64($reg_e) { return $ret_e }")
+            .Shape { expected_shape } => {
+                let max_off = if is_tuple && immut_obj.contains(g.reg) { max_slot_offs.get_cloned(g.reg) ?? 0u64 } else { 0u64 }
+                let bound = if max_off > 0u64 { "eg_$g_idx + ${max_off}u64 >= slots.len" } else { "eg_$g_idx >= slots.len" }
+                emit_lines(mut out, depth, ["if !is_obj($reg_e) { return $ret_e }", "let eg_$g_idx = obj_base($reg_e)", "if $bound || slots[eg_$g_idx] != ${expected_shape}u64 { return $ret_e }"])
+            }
+            .HostBrand { brand_min, brand_max } => emit_lines(mut out, depth, [
+                "if !is_obj($reg_e) { return $ret_e }", "let eg_$g_idx = obj_base($reg_e)"
+                "if eg_$g_idx >= slots.len { return $ret_e }", "let egb_$g_idx = slots[eg_$g_idx]"
+                "if egb_$g_idx < ${brand_min}u64 || egb_$g_idx > ${brand_max}u64 { return $ret_e }"
+            ])
+        }
+        g_idx += 1u32
+    }
+}
+
+priv fn emit_body_cfg(mut ctx: EmitCtx, depth: u32) -> (str, bool, u32) {
+    if ctx.cfg.is_reducible {
+        let trial = std.bytes.Bytes.with_capacity(512u64)
+        let saved_tmp = ctx.tmp_id
+        ctx.structured_loops = 0u32; ctx.struct_steps = 0u32; ctx.live_lane = Map.new()
+        let root_scope = RegionScope { fallthrough: .None, loop_hdr: .None, loop_exit: .None, enclosing_stops: Set.new() }
+        if emit_structured_region(mut ctx, mut trial, 0u32, root_scope, depth, 512u32) { return (trial.into_str_lossy(), true, ctx.structured_loops) }
+        ctx.tmp_id = saved_tmp
+    }
+    let sm = std.bytes.Bytes.with_capacity(512u64)
+    ctx.structured_loops = 0u32; ctx.live_lane = Map.new()
+    emit_state_machine(mut ctx, mut sm, depth)
+    (sm.into_str_lossy(), false, 0u32)
+}
+
+priv fn buf_param_and_arg(name: str, ty: str, is_write: bool, is_read: bool, body_text: str) -> (str, str) {
+    if is_write { ("mut $name: $ty", "mut $name") }
+    else if is_read || source_uses_ident(body_text, name) { ("$name: $ty", name.clone()) }
+    else { ("_$name: $ty", "_$name") }
+}
+
+priv fn emit_container_local_decls(mut out: std.bytes.Bytes, body_str: str) {
+    for aid in 0u32..8u32 { if source_uses_ident(body_str, "va$aid") { out.push_str("    let va$aid: Vec<i32> = Vec.with_capacity(1024u64)\n") } }
+    for mid in 0u32..4u32 { if source_uses_ident(body_str, "hm$mid") { out.push_str("    let hm$mid = js_map_new(1024u64)\n") } }
+    for sid in 0u32..4u32 { if source_uses_ident(body_str, "hs$sid") { out.push_str("    let hs$sid = js_set_new(1024u64)\n") } }
+    for bid in 0u32..4u32 { if source_uses_ident(body_str, "sb$bid") { out.push_str("    let sb$bid = std.bytes.Bytes.with_capacity(1024u64)\n") } }
+    if source_uses_ident(body_str, "alloc_top") { out.push_str("    let alloc_top = slots.len\n") }
+}
+
+priv struct CdylibSig { regs_param: str, regs_arg: str, slots_param: str, slots_arg: str, f64_param: str, f64_arg: str, out_param: str, out_arg: str, uses_bytes: bool }
+
+priv fn emit_single_cdylib_entries(mut fn_code: std.bytes.Bytes, body_str: str, c: CdylibSig) {
+    let sig = "    ${c.regs_param},\n    ${c.slots_param},\n    ${c.f64_param},\n    mut reg_written_mask: [u64],\n    mut slot_written_mask: [u64],\n"
+    let args = "${c.regs_arg}, ${c.slots_arg}, ${c.f64_arg}, mut reg_written_mask, mut slot_written_mask"
+    if c.uses_bytes {
+        fn_code.push_str("@export(\"js_entry_bytes\")\npub fn js_entry_bytes(\n$sig    bytes: [u8],\n    ${c.out_param},\n) -> i64 {\n${body_str}}\n\n@export(\"js_entry\")\npub fn js_entry(\n$sig    ${c.out_param},\n) -> i64 {\n    let empty_b: Vec<u8> = []\n    js_entry_bytes($args, empty_b, ${c.out_arg})\n}\n\n@export(\"js_mod_call\")\npub fn js_mod_call(\n    fn_idx: u32,\n$sig    ${c.out_param},\n) -> i64 {\n    if fn_idx != 0u32 { return -1i64 }\n    js_entry($args, ${c.out_arg})\n}\n")
+    } else {
+        fn_code.push_str("@export(\"js_entry\")\npub fn js_entry(\n$sig    ${c.out_param},\n) -> i64 {\n${body_str}}\n\n@export(\"js_mod_call\")\npub fn js_mod_call(\n    fn_idx: u32,\n$sig    ${c.out_param},\n) -> i64 {\n    if fn_idx != 0u32 { return -1i64 }\n    js_entry($args, ${c.out_arg})\n}\n\n@export(\"js_entry_bytes\")\npub fn js_entry_bytes(\n$sig    _bytes: [u8],\n    ${c.out_param},\n) -> i64 {\n    js_entry($args, ${c.out_arg})\n}\n")
+    }
+}
+
+priv fn emit_extra_buf_params(mut fn_code: std.bytes.Bytes, mut first_p: bool, regs_w: bool, slots_r: bool, slots_w: bool, f64_r: bool, f64_w: bool, bytes_r: bool) {
+    if regs_w { push_comma_item(mut fn_code, mut first_p, "mut regs: [u64]") }
+    if slots_w { push_comma_item(mut fn_code, mut first_p, "mut slots: [u64]") } else if slots_r { push_comma_item(mut fn_code, mut first_p, "slots: [u64]") }
+    if f64_w { push_comma_item(mut fn_code, mut first_p, "mut f64_buf: [f64]") } else if f64_r { push_comma_item(mut fn_code, mut first_p, "f64_buf: [f64]") }
+    if bytes_r { push_comma_item(mut fn_code, mut first_p, "bytes: [u8]") }
+    push_comma_item(mut fn_code, mut first_p, "mut reg_written_mask: [u64]")
+    push_comma_item(mut fn_code, mut first_p, "mut slot_written_mask: [u64]")
+}
+
+priv fn emit_arg_based_scalar_decls(mut out: std.bytes.Bytes, body_str: str, reg_count: u32, arg_count: u32, i32_fast: bool) {
+    for k in 0u32..reg_count {
+        if source_uses_ident(body_str, "r$k") { out.push_str(if !i32_fast && k < arg_count { "    let r$k = arg_$k\n" } else { "    let r$k = 0u64\n" }) }
+        if source_uses_ident(body_str, "i$k") { out.push_str(if i32_fast && k < arg_count { "    let i$k = arg_$k\n" } else { "    let i$k = 0i32\n" }) }
+        if source_uses_ident(body_str, "f$k") { out.push_str("    let f$k = 0.0\n") }
+    }
+}
+
+priv fn emit_aot_fn_wrapper(mut fn_code: std.bytes.Bytes, name: str, params_sig: str, body: str) {
+    fn_code.push_str("pub fn js_fn_$name(\n$params_sig) -> i64 {\n${body}}\n")
+}
+
+priv fn emit_module_self_recursive(move spec: FnSpec, move cfg: CfgInfo, move usage: UsageInfo, entry_known_i32: Set<u32>, is_cdylib: bool, mut fn_code: std.bytes.Bytes) -> (bool, u32) {
+    let i32_fast = usage.all_call_self_i32_fast
+    let ctx = EmitCtx { spec: move spec, cfg: move cfg, usage: move usage, target: if i32_fast { .SelfI32Kernel } else { .SelfTaggedKernel }, tmp_id: 0u32, structured_loops: 0u32, live_lane: Map.new() }
+    let (self_body, used_structured, structured_loops) = emit_body_cfg(mut ctx, 1u32)
+
+    fn_code.push_str("priv fn js_self(")
+    let first_p = true
+    for a in 0u32..ctx.spec.arg_count { push_comma_item(mut fn_code, mut first_p, if i32_fast { "arg_$a: i32" } else { "arg_$a: u64" }) }
+    if !i32_fast { emit_extra_buf_params(mut fn_code, mut first_p, false, ctx.usage.uses_slots_read, ctx.usage.uses_slots_write, ctx.usage.uses_f64_read, ctx.usage.uses_f64_write, false) }
+    else {
+        push_comma_item(mut fn_code, mut first_p, "mut reg_written_mask: [u64]")
+        push_comma_item(mut fn_code, mut first_p, "mut slot_written_mask: [u64]")
+    }
+    fn_code.push_str(if i32_fast { ") -> i64 {\n" } else { ") -> (i64, u64) {\n" })
+    emit_arg_based_scalar_decls(mut fn_code, self_body, ctx.spec.reg_count, ctx.spec.arg_count, i32_fast)
+    fn_code.push_str("${self_body}}\n\n")
+
+    let wb = std.bytes.Bytes.with_capacity(512u64)
+    let min_regs = min_regs_for_entry(ctx.spec, ctx.usage)
+    wb.push_str("    if regs.len < ${min_regs}u64${if is_cdylib { " || out_val.len == 0u64" } else { "" }} { return -1i64 }\n")
+    emit_ic_guards(ctx.spec, Map.new(), Set.new(), mut wb, 1u32, false)
+    if i32_fast { for a in 0u32..ctx.spec.arg_count { if !entry_known_i32.contains(a) { wb.push_str("    if !is_i32(regs[$a]) { return -1i64 }\n") } } }
+    wb.push_str("    let res = js_self(")
+    let first_a = true
+    for a in 0u32..ctx.spec.arg_count { push_comma_item(mut wb, mut first_a, if i32_fast { "unbox_i32(regs[$a])" } else { "regs[$a]" }) }
+    if !i32_fast { emit_extra_buf_args(mut wb, mut first_a, false, ctx.usage.uses_slots_read, ctx.usage.uses_slots_write, ctx.usage.uses_f64_read, ctx.usage.uses_f64_write, false) }
+    else {
+        push_comma_item(mut wb, mut first_a, "mut reg_written_mask")
+        push_comma_item(mut wb, mut first_a, "mut slot_written_mask")
+    }
+    let ret_val = if i32_fast { "box_i32(res.cast_unsigned().to_u32().cast_signed())" } else { "res.1" }
+    wb.push_str(")\n    ${if i32_fast { "if res < 0i64 { return res }" } else { "if res.0 != 0i64 { return res.0 }" }}\n    ${if is_cdylib { "out_val[0]" } else { "regs[0]" }} = $ret_val\n    0i64\n")
+    let wb_str = wb.into_str_lossy()
+    let regs_param = if !is_cdylib { "mut regs: [u64]" } else { "regs: [u64]" }
+    let (slots_param, slots_arg) = buf_param_and_arg("slots", "[u64]", ctx.usage.uses_slots_write, ctx.usage.uses_slots_read, wb_str)
+    let (f64_param, f64_arg) = buf_param_and_arg("f64_buf", "[f64]", ctx.usage.uses_f64_write, ctx.usage.uses_f64_read, wb_str)
+    if is_cdylib { emit_single_cdylib_entries(mut fn_code, wb_str, CdylibSig { regs_param, regs_arg: "regs", slots_param, slots_arg, f64_param, f64_arg, out_param: "mut out_val: [u64]", out_arg: "mut out_val", uses_bytes: false }) }
+    else { emit_aot_fn_wrapper(mut fn_code, ctx.spec.name, "    $regs_param,\n    $slots_param,\n    $f64_param,\n    mut reg_written_mask: [u64],\n    mut slot_written_mask: [u64],\n", wb_str) }
+    (used_structured, structured_loops)
+}
+
+priv fn emit_module_flat(move spec: FnSpec, move cfg: CfgInfo, move usage: UsageInfo, is_cdylib: bool, mut fn_code: std.bytes.Bytes) -> (bool, u32) {
+    let ctx = EmitCtx { spec: move spec, cfg: move cfg, usage: move usage, target: if is_cdylib { .CdylibEntry } else { .AotStatic }, tmp_id: 0u32, structured_loops: 0u32, live_lane: Map.new() }
+    let (body_str, used_structured, structured_loops) = emit_body_cfg(mut ctx, 1u32)
+    let full_body = std.bytes.Bytes.with_capacity(body_str.len() + 256u64)
+    let min_regs = min_regs_for_entry(ctx.spec, ctx.usage)
+    full_body.push_str("    if regs.len < ${min_regs}u64${if is_cdylib { " || out_val.len == 0u64" } else { "" }} { return -1i64 }\n")
+    emit_ic_guards(ctx.spec, Map.new(), Set.new(), mut full_body, 1u32, false)
+    for k in 0u32..ctx.spec.reg_count {
+        if source_uses_ident(body_str, "r$k") { full_body.push_str(if k < min_regs { "    let r$k = regs[$k]\n" } else { "    let r$k = 0u64\n" }) }
+        if source_uses_ident(body_str, "i$k") { full_body.push_str("    let i$k = 0i32\n") }
+        if source_uses_ident(body_str, "f$k") { full_body.push_str("    let f$k = 0.0\n") }
+    }
+    emit_container_local_decls(mut full_body, body_str); full_body.push_str(body_str)
+    let fb_str = full_body.into_str_lossy()
+    let regs_written = !is_cdylib
+    if !regs_written { for k in 0u32..ctx.spec.reg_count { if fb_str.contains("regs[$k] =") { regs_written = true } } }
+    let (regs_param, regs_arg) = if regs_written { ("mut regs: [u64]", "mut regs") } else { ("regs: [u64]", "regs") }
+    let (slots_param, slots_arg) = buf_param_and_arg("slots", "[u64]", ctx.usage.uses_slots_write, ctx.usage.uses_slots_read, fb_str)
+    let (f64_param, f64_arg) = buf_param_and_arg("f64_buf", "[f64]", ctx.usage.uses_f64_write, ctx.usage.uses_f64_read, fb_str)
+    let (out_param, out_arg) = if fb_str.contains("out_val[0] =") { ("mut out_val: [u64]", "mut out_val") } else { ("out_val: [u64]", "out_val") }
+    if is_cdylib { emit_single_cdylib_entries(mut fn_code, fb_str, CdylibSig { regs_param, regs_arg, slots_param, slots_arg, f64_param, f64_arg, out_param, out_arg, uses_bytes: ctx.usage.uses_bytes_read || source_uses_ident(fb_str, "bytes") }) }
+    else { emit_aot_fn_wrapper(mut fn_code, ctx.spec.name, "    $regs_param,\n    $slots_param,\n    $f64_param,\n    mut reg_written_mask: [u64],\n    mut slot_written_mask: [u64],\n", fb_str) }
+    (used_structured, structured_loops)
+}
+
+priv fn finalize_emitted_ns(ns: str, fn_text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(fn_text.len() + 512u64)
+    out.push_str("namespace $ns\n\n"); emit_helpers(mut out, fn_text); out.push_str(fn_text)
+    out.into_str_lossy()
+}
+
+priv fn cdylib_manifest(pkg_name: str) -> str {
+    "Package {\n    name: \"$pkg_name\"\n    caps: []\n    ffi: Ffi {\n        symbols: [\"js_entry\", \"js_mod_call\", \"js_entry_bytes\"]\n    }\n}\n"
+}
+
+priv fn emit_module_core(move opt: OptResult, ns: str, is_cdylib: bool) -> (str, OptStats) {
+    let OptResult { spec, stats: s_in, entry_known_i32, entry_known_f64: _, entry_known_shape: _ } = move opt
+    let (cfg, usage) = (analyze_cfg(spec.blocks), analyze_usage(spec))
+    let fn_code = std.bytes.Bytes.with_capacity(1024u64)
+    let (used_structured, structured_loops) = if usage.has_call_self {
+        emit_module_self_recursive(move spec, move cfg, move usage, entry_known_i32, is_cdylib, mut fn_code)
+    } else { emit_module_flat(move spec, move cfg, move usage, is_cdylib, mut fn_code) }
+    (finalize_emitted_ns(ns, fn_code.into_str_lossy()), OptStats { eliminated_guards: s_in.eliminated_guards, eliminated_unboxes: s_in.eliminated_unboxes, structured_loops, vectorized_loops: s_in.vectorized_loops, used_structured_cfg: used_structured, eliminated_ovf_checks: s_in.eliminated_ovf_checks, eliminated_bounds_checks: s_in.eliminated_bounds_checks, pea_virtualized_allocs: s_in.pea_virtualized_allocs, slp_vectorized_groups: s_in.slp_vectorized_groups })
+}
+
+/// Emit a pure-Blood static AOT module (`caps: []`, zero `unsafe`, zero FFI).
+pub fn emit_aot_module(spec: FnSpec, module_ns: str) -> EmittedAot fails { VerifyError } {
+    let vf = verify_fn(spec)?
+    let res = emit_module_core(move optimize_verified_fn(vf), module_ns, false)
+    EmittedAot { module_ns: module_ns.clone(), fn_name: "js_fn_${spec.name}", blood_source: res.0, opt_stats: res.1 }
+}
+
+/// Emit a self-contained Tier-2 `cdylib` Blood package (`caps: []`, zero `unsafe`).
+pub fn emit_cdylib_package(spec: FnSpec, pkg_name: str) -> EmittedCdylib fails { VerifyError } {
+    let vf = verify_fn(spec)?
+    let res = emit_module_core(move optimize_verified_fn(vf), pkg_name, true)
+    EmittedCdylib { pkg_name: pkg_name.clone(), package_manifest: cdylib_manifest(pkg_name), mod_source: res.0, opt_stats: res.1 }
+}
+
+// ============================================================================
+// Multi-Function Module Batching Emitter (`ModuleSpec` -> Single LLVM-O3 Unit)
+// ============================================================================
+
+priv fn compute_max_slot_offsets(spec: FnSpec) -> Map<u32, u64> {
+    let m: Map<u32, u64> = Map.new()
+    for b in spec.blocks {
+        for op in b.ops {
+            if op is .LoadSlot { obj_reg, slot_offset, .. } | .StoreSlot { obj_reg, slot_offset, .. } {
+                let off = slot_offset.to_u64() + 1u64
+                if off > (m.get_cloned(obj_reg) ?? 0u64) { m.insert(obj_reg, off) }
+            }
+        }
+    }
+    m
+}
+
+priv fn fn_returns_only_i32(spec: FnSpec) -> bool {
+    let saw_ret = false
+    for b in spec.blocks { if b.term is .Return { kind, .. } { saw_ret = true; if kind != .Int32 { return false } } }
+    saw_ret
+}
+
+priv fn compute_module_sigs(opts: [OptResult], usages: [UsageInfo]) -> Vec<ModuleFnSig> {
+    let n = opts.len
+    let (has_i32, has_tag): (Vec<bool>, Vec<bool>) = (Vec.filled(n, false), Vec.filled(n, false))
+    for i in 0u64..n {
+        for b in opts[i].spec.blocks {
+            for op in b.ops { if op is .CallFn { fn_idx, i32_fast, .. } { if i32_fast { has_i32[fn_idx.to_u64()] = true } else { has_tag[fn_idx.to_u64()] = true } } }
+        }
+    }
+    let sigs: Vec<ModuleFnSig> = []
+    for i in 0u64..n {
+        let u = usages[i]
+        let can_i32 = !u.uses_slots_read && !u.uses_slots_write && !u.uses_f64_read && !u.uses_f64_write && !u.uses_bytes_read && !has_tag[i] && fn_returns_only_i32(opts[i].spec) && (u.all_call_self_i32_fast || has_i32[i])
+        sigs.push(ModuleFnSig { i32_fast: can_i32, uses_slots_read: u.uses_slots_read, uses_slots_write: u.uses_slots_write, uses_f64_read: u.uses_f64_read, uses_f64_write: u.uses_f64_write, uses_bytes_read: u.uses_bytes_read, uses_regs_write: u.uses_regs_write })
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0u64..n { if propagate_call_fn_sigs(opts[i].spec, i, mut sigs) { changed = true } }
+    }
+    sigs
+}
+
+priv fn propagate_call_fn_sigs(spec: FnSpec, i: u64, mut sigs: Vec<ModuleFnSig>) -> bool {
+    let changed = false
+    for b in spec.blocks {
+        for op in b.ops {
+            let .CallFn { fn_idx, .. } = op else { continue }
+            let (c, cur) = (sigs[fn_idx.to_u64()], sigs[i])
+            let (sr, sw, fr, fw, br, rw) = (cur.uses_slots_read || c.uses_slots_read, cur.uses_slots_write || c.uses_slots_write, cur.uses_f64_read || c.uses_f64_read, cur.uses_f64_write || c.uses_f64_write, cur.uses_bytes_read || c.uses_bytes_read, cur.uses_regs_write || c.uses_regs_write)
+            let ni32 = cur.i32_fast && !sr && !sw && !fr && !fw && !br
+            if sr != cur.uses_slots_read || sw != cur.uses_slots_write || fr != cur.uses_f64_read || fw != cur.uses_f64_write || br != cur.uses_bytes_read || rw != cur.uses_regs_write || ni32 != cur.i32_fast {
+                sigs[i] = ModuleFnSig { i32_fast: ni32, uses_slots_read: sr, uses_slots_write: sw, uses_f64_read: fr, uses_f64_write: fw, uses_bytes_read: br, uses_regs_write: rw }
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+priv fn emit_batch_fn_impl(i: u64, opt: OptResult, sig: ModuleFnSig, sigs: [ModuleFnSig], mut fn_code: std.bytes.Bytes) -> (bool, u32) {
+    let fn_spec = opt.spec.clone()
+    let (fn_cfg, fn_usage) = (analyze_cfg(fn_spec.blocks), analyze_usage(fn_spec))
+    let (immut_i32, immut_obj): (Set<u32>, Set<u32>) = (Set.new(), Set.new())
+    for r in opt.entry_known_i32.items_view() { if !fn_usage.r_write.contains(r) { immut_i32.insert(r) } }
+    for r in opt.entry_known_shape.keys_view() { if !fn_usage.r_write.contains(r) { immut_obj.insert(r) } }
+    let max_slot_offs = compute_max_slot_offsets(fn_spec)
+    let hoisted_obj: Map<u32, (str, u64)> = Map.new()
+    if !sig.i32_fast {
+        let g_i = 0u32
+        for g in fn_spec.ic_guards {
+            if g.kind is .Shape { .. } && immut_obj.contains(g.reg) {
+                let mo = max_slot_offs.get_cloned(g.reg) ?? 0u64
+                if mo > 0u64 { hoisted_obj.insert(g.reg, ("eg_$g_i", mo)) }
+            }
+            g_i += 1u32
+        }
+    }
+    let sigs_vec: Vec<ModuleFnSig> = []
+    for s in sigs { sigs_vec.push(s) }
+    let ctx = EmitCtx { spec: move fn_spec, cfg: move fn_cfg, usage: move fn_usage, target: if sig.i32_fast { .SelfI32Kernel } else { .SelfTaggedKernel }, tmp_id: 0u32, structured_loops: 0u32, live_lane: Map.new(), self_fn_name: "js_mfn_$i", module_sigs: move sigs_vec, immut_known_i32: immut_i32, immut_known_obj: immut_obj.clone(), hoisted_obj_base: hoisted_obj }
+    let (raw_body, is_structured, n_loops) = emit_body_cfg(mut ctx, 1u32)
+    let full_body = std.bytes.Bytes.with_capacity(raw_body.len() + 256u64)
+    if !sig.i32_fast { emit_ic_guards(ctx.spec, max_slot_offs, immut_obj, mut full_body, 1u32, true) }
+    full_body.push_str(raw_body)
+    let fb_str = full_body.into_str_lossy()
+    fn_code.push_str("priv fn js_mfn_$i(")
+    let first_p = true
+    for a in 0u32..ctx.spec.arg_count {
+        let used = source_uses_ident(fb_str, if sig.i32_fast { "i$a" } else { "r$a" })
+        let pname = if used { "arg_$a" } else { "_arg_$a" }
+        push_comma_item(mut fn_code, mut first_p, if sig.i32_fast { "$pname: i32" } else { "$pname: u64" })
+    }
+    emit_extra_buf_params(mut fn_code, mut first_p, sig.uses_regs_write, sig.uses_slots_read, sig.uses_slots_write, sig.uses_f64_read, sig.uses_f64_write, sig.uses_bytes_read)
+    fn_code.push_str(if sig.i32_fast { ") -> i64 {\n" } else { ") -> (i64, u64) {\n" })
+    emit_arg_based_scalar_decls(mut fn_code, fb_str, ctx.spec.reg_count, ctx.spec.arg_count, sig.i32_fast)
+    emit_container_local_decls(mut fn_code, fb_str)
+    fn_code.push_str("${fb_str}}\n\n")
+    (is_structured, n_loops)
+}
+
+priv fn emit_batch_dispatch_arm(i: u64, opt: OptResult, usage: UsageInfo, sig: ModuleFnSig, is_cdylib: bool, mut disp: std.bytes.Bytes) {
+    let fspec = opt.spec
+    disp.push_str("        ${i}u32 => {\n            if regs.len < ${min_regs_for_entry(fspec, usage)}u64 { return -1i64 }\n")
+    if sig.i32_fast {
+        emit_ic_guards(fspec, Map.new(), Set.new(), mut disp, 3u32, false)
+        for a in 0u32..fspec.arg_count { if !opt.entry_known_i32.contains(a) { disp.push_str("            if !is_i32(regs[$a]) { return -1i64 }\n") } }
+    }
+    if sig.uses_regs_write {
+        for a in 0u32..fspec.arg_count { disp.push_str(if sig.i32_fast { "            let ma_$a = unbox_i32(regs[$a])\n" } else { "            let ma_$a = regs[$a]\n" }) }
+    }
+    disp.push_str("            let res = js_mfn_$i(")
+    let first_a = true
+    for a in 0u32..fspec.arg_count {
+        push_comma_item(mut disp, mut first_a, if sig.uses_regs_write { "ma_$a" } else if sig.i32_fast { "unbox_i32(regs[$a])" } else { "regs[$a]" })
+    }
+    emit_extra_buf_args(mut disp, mut first_a, sig.uses_regs_write, sig.uses_slots_read, sig.uses_slots_write, sig.uses_f64_read, sig.uses_f64_write, sig.uses_bytes_read)
+    let ret_expr = if sig.i32_fast { "box_i32(res.cast_unsigned().to_u32().cast_signed())" } else { "res.1" }
+    disp.push_str(")\n            ${if sig.i32_fast { "if res < 0i64 { return res }" } else { "if res.0 != 0i64 { return res.0 }" }}\n            ${if is_cdylib { "out_val[0]" } else { "regs[0]" }} = $ret_expr\n            0i64\n        }\n")
+}
+
+priv fn emit_batch_cdylib_entries(mut fn_code: std.bytes.Bytes, entry_fn: u32, disp_str: str, c: CdylibSig) {
+    let sig = "    ${c.regs_param},\n    ${c.slots_param},\n    ${c.f64_param},\n    mut reg_written_mask: [u64],\n    mut slot_written_mask: [u64],\n"
+    let args = "${c.regs_arg}, ${c.slots_arg}, ${c.f64_arg}, mut reg_written_mask, mut slot_written_mask"
+    if c.uses_bytes {
+        fn_code.push_str("priv fn js_mod_dispatch(\n    fn_idx: u32,\n$sig    bytes: [u8],\n    mut out_val: [u64],\n) -> i64 {\n${disp_str}}\n\n@export(\"js_entry_bytes\")\npub fn js_entry_bytes(\n$sig    bytes: [u8],\n    mut out_val: [u64],\n) -> i64 {\n    js_mod_dispatch(${entry_fn}u32, $args, bytes, mut out_val)\n}\n\n@export(\"js_mod_call\")\npub fn js_mod_call(\n    fn_idx: u32,\n$sig    mut out_val: [u64],\n) -> i64 {\n    let empty_b: Vec<u8> = []\n    js_mod_dispatch(fn_idx, $args, empty_b, mut out_val)\n}\n\n@export(\"js_entry\")\npub fn js_entry(\n$sig    mut out_val: [u64],\n) -> i64 {\n    let empty_b: Vec<u8> = []\n    js_mod_dispatch(${entry_fn}u32, $args, empty_b, mut out_val)\n}\n")
+    } else {
+        fn_code.push_str("@export(\"js_mod_call\")\npub fn js_mod_call(\n    fn_idx: u32,\n$sig    mut out_val: [u64],\n) -> i64 {\n${disp_str}}\n\n@export(\"js_entry\")\npub fn js_entry(\n$sig    mut out_val: [u64],\n) -> i64 {\n    js_mod_call(${entry_fn}u32, $args, mut out_val)\n}\n\n@export(\"js_entry_bytes\")\npub fn js_entry_bytes(\n$sig    _bytes: [u8],\n    mut out_val: [u64],\n) -> i64 {\n    js_mod_call(${entry_fn}u32, $args, mut out_val)\n}\n")
+    }
+}
+
+priv fn emit_module_batch_core(mspec: ModuleSpec, ns: str, is_cdylib: bool) -> (str, OptStats) {
+    let (opts, usages): (Vec<OptResult>, Vec<UsageInfo>) = ([], [])
+    let st = OptStats { eliminated_guards: 0u32, eliminated_unboxes: 0u32, structured_loops: 0u32, used_structured_cfg: true }
+    for f in mspec.fns {
+        let o = optimize_fn(f)
+        st.eliminated_guards += o.stats.eliminated_guards; st.eliminated_unboxes += o.stats.eliminated_unboxes
+        st.vectorized_loops += o.stats.vectorized_loops; st.eliminated_ovf_checks += o.stats.eliminated_ovf_checks
+        st.eliminated_bounds_checks += o.stats.eliminated_bounds_checks; st.pea_virtualized_allocs += o.stats.pea_virtualized_allocs
+        st.slp_vectorized_groups += o.stats.slp_vectorized_groups
+        usages.push(analyze_usage(o.spec)); opts.push(move o)
+    }
+    let sigs = compute_module_sigs(opts, usages)
+    let fn_code = std.bytes.Bytes.with_capacity(2048u64)
+    let (sr, sw, fr, fw, br, rw) = (false, false, false, false, false, false)
+    for i in 0u64..mspec.fns.len() {
+        let s = sigs[i]
+        sr = sr || s.uses_slots_read; sw = sw || s.uses_slots_write; fr = fr || s.uses_f64_read
+        fw = fw || s.uses_f64_write; br = br || s.uses_bytes_read; rw = rw || s.uses_regs_write
+        let (is_s, nl) = emit_batch_fn_impl(i, opts[i], s, sigs, mut fn_code)
+        if !is_s { st.used_structured_cfg = false }
+        st.structured_loops += nl
+    }
+    let disp = std.bytes.Bytes.with_capacity(512u64)
+    if is_cdylib { disp.push_str("    if out_val.len == 0u64 { return -1i64 }\n") }
+    disp.push_str("    match fn_idx {\n")
+    for i in 0u64..mspec.fns.len() { emit_batch_dispatch_arm(i, opts[i], usages[i], sigs[i], is_cdylib, mut disp) }
+    disp.push_str("        _ => -1i64\n    }\n")
+    let disp_str = disp.into_str_lossy()
+    let (regs_param, regs_arg) = if !is_cdylib || rw { ("mut regs: [u64]", "mut regs") } else { ("regs: [u64]", "regs") }
+    let (slots_param, slots_arg) = buf_param_and_arg("slots", "[u64]", sw, sr, disp_str)
+    let (f64_param, f64_arg) = buf_param_and_arg("f64_buf", "[f64]", fw, fr, disp_str)
+    if is_cdylib {
+        emit_batch_cdylib_entries(mut fn_code, mspec.entry_fn, disp_str, CdylibSig { regs_param, regs_arg, slots_param, slots_arg, f64_param, f64_arg, out_param: "mut out_val: [u64]", out_arg: "mut out_val", uses_bytes: br })
+    } else {
+        fn_code.push_str("pub fn js_mod_${mspec.name}(\n    fn_idx: u32,\n    $regs_param,\n    $slots_param,\n    $f64_param,\n    mut reg_written_mask: [u64],\n    mut slot_written_mask: [u64],\n) -> i64 {\n${disp_str}}\n\n")
+        emit_aot_fn_wrapper(mut fn_code, mspec.name, "    $regs_param,\n    $slots_param,\n    $f64_param,\n    mut reg_written_mask: [u64],\n    mut slot_written_mask: [u64],\n", "    js_mod_${mspec.name}(${mspec.entry_fn}u32, $regs_arg, $slots_arg, $f64_arg, mut reg_written_mask, mut slot_written_mask)\n")
+    }
+    (finalize_emitted_ns(ns, fn_code.into_str_lossy()), st)
+}
+
+/// Emit a pure-Blood multi-function static AOT module (`caps: []`, zero `unsafe`, zero FFI).
+pub fn emit_module_aot(mspec: ModuleSpec, module_ns: str) -> EmittedAot fails { VerifyError } {
+    verify_module(mspec)?
+    let res = emit_module_batch_core(mspec, module_ns, false)
+    EmittedAot { module_ns: module_ns.clone(), fn_name: "js_fn_${mspec.name}", blood_source: res.0, opt_stats: res.1 }
+}
+
+/// Emit a self-contained multi-function Tier-2 `cdylib` Blood package (`caps: []`, zero `unsafe`).
+pub fn emit_module_cdylib_package(mspec: ModuleSpec, pkg_name: str) -> EmittedCdylib fails { VerifyError } {
+    verify_module(mspec)?
+    let res = emit_module_batch_core(mspec, pkg_name, true)
+    EmittedCdylib { pkg_name: pkg_name.clone(), package_manifest: cdylib_manifest(pkg_name), mod_source: res.0, opt_stats: res.1 }
+}

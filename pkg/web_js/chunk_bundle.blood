@@ -1,0 +1,680 @@
+namespace web_js
+
+// ============================================================================
+// BJCB v1 — Self-Contained Portable Precompiled Chunk Bundle Codec (caps: [])
+// ============================================================================
+
+pub const BJCB_VERSION: u16 = 1u16
+pub const BJCB_HEADER_LEN: u64 = 32u64
+priv const BJCB_MAGIC_0: u8 = 0x42u8
+priv const BJCB_MAGIC_1: u8 = 0x4Au8
+priv const BJCB_MAGIC_2: u8 = 0x43u8
+priv const BJCB_MAGIC_3: u8 = 0x42u8
+priv const BJCB_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const BJCB_MAX_CHUNKS: u64 = 65535u64
+priv const BJCB_MAX_ITEMS: u64 = 4_000_000u64
+priv const BJCB_MAX_STR_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const BJCB_MAX_CACHE_ENTRIES: u64 = 64u64
+
+@derive(Eq, Show)
+pub struct CompileError { pub message: str }
+
+/// Self-contained precompiled bytecode blob plus the source fingerprint that produced it.
+pub struct ChunkBundle {
+    pub bytes: Vec<u8>,
+    pub source_hash: u64,
+}
+
+priv fn bjcb_fnv64(s: view str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0u64..s.len() {
+        h = h ^ s.byte(i).to_u64()
+        h = h.wrapping_mul(1099511628211u64)
+    }
+    h
+}
+
+priv fn bjcb_snap_text(e: SnapshotError) -> str {
+    match e {
+        .InvalidMagic => "invalid chunk bundle magic"
+        .UnsupportedVersion { found, supported } => "unsupported chunk bundle version $found (want $supported)"
+        .ChecksumMismatch { .. } => "chunk bundle checksum mismatch"
+        .Truncated { .. } => "truncated chunk bundle"
+        .InvalidData(m) => "invalid chunk bundle: $m"
+        .UnsupportedSection(tag) => "unsupported chunk bundle section $tag"
+        .NonQuiescentVm(m) => "invalid chunk bundle vm state: $m"
+    }
+}
+
+// --- Minimal binary writer / bounds-checked reader ---
+
+priv struct BbW { buf: std.bytes.Bytes }
+
+priv fn BbW.new(cap: u64) -> BbW { BbW { buf: std.bytes.Bytes.with_capacity(cap) } }
+@inline(always) priv fn BbW.u8(mut w: BbW, v: u8) { w.buf.push_byte(v) }
+@inline(always) priv fn BbW.b(mut w: BbW, v: bool) { w.buf.push_byte(if v { 1u8 } else { 0u8 }) }
+@inline(always) priv fn BbW.u16(mut w: BbW, v: u16) { w.buf.push_u16_le(v) }
+@inline(always) priv fn BbW.u32(mut w: BbW, v: u32) { w.buf.push_u32_le(v) }
+@inline(always) priv fn BbW.u64(mut w: BbW, v: u64) { w.buf.push_u64_le(v) }
+@inline(always) priv fn BbW.i32(mut w: BbW, v: i32) { w.buf.push_u32_le(std.i32.cast_unsigned(v)) }
+priv fn BbW.s(mut w: BbW, s: view str) {
+    w.u32(s.len().to_u32())
+    w.buf.push_str(s)
+}
+priv fn BbW.sv(mut w: BbW, xs: [str]) {
+    w.u32(xs.len().to_u32())
+    for x in xs { w.s(x) }
+}
+
+@derive(Copy)
+priv struct BbR { pos: u64, end: u64 }
+@inline(always)
+priv fn BbR.ensure(r: BbR, need: u64) fails { SnapshotError } {
+    if need > r.end - r.pos { fail .Truncated { offset: r.pos, needed: need, total: r.end } }
+}
+@inline(always) priv fn BbR.u8(mut r: BbR, b: view [u8]) -> u8 fails { SnapshotError } { r.ensure(1u64)?; let v = b[r.pos]; r.pos += 1u64; v }
+@inline(always) priv fn BbR.b(mut r: BbR, b: view [u8]) -> bool fails { SnapshotError } { let v = r.u8(b)?; if v > 1u8 { fail .InvalidData("invalid bool byte") }; v == 1u8 }
+@inline(always) priv fn BbR.u16(mut r: BbR, b: view [u8]) -> u16 fails { SnapshotError } { r.ensure(2u64)?; let v = std.bytes.load_u16_le(b, r.pos); r.pos += 2u64; v }
+@inline(always) priv fn BbR.u32(mut r: BbR, b: view [u8]) -> u32 fails { SnapshotError } { r.ensure(4u64)?; let v = std.bytes.load_u32_le(b, r.pos); r.pos += 4u64; v }
+@inline(always) priv fn BbR.u64(mut r: BbR, b: view [u8]) -> u64 fails { SnapshotError } { r.ensure(8u64)?; let v = std.bytes.load_u64_le(b, r.pos); r.pos += 8u64; v }
+@inline(always) priv fn BbR.i32(mut r: BbR, b: view [u8]) -> i32 fails { SnapshotError } { r.ensure(4u64)?; let v = std.bytes.load_i32_le(b, r.pos); r.pos += 4u64; v }
+priv fn BbR.cnt(mut r: BbR, b: view [u8], max_items: u64, min_elem: u64) -> u64 fails { SnapshotError } {
+    let n = r.u32(b)?.to_u64()
+    if n > max_items { fail .InvalidData("collection count exceeds bundle limit") }
+    if min_elem > 0u64 && n > (r.end - r.pos) / min_elem {
+        fail .Truncated { offset: r.pos, needed: n * min_elem, total: r.end }
+    }
+    n
+}
+priv fn BbR.s(mut r: BbR, b: view [u8]) -> str fails { SnapshotError } {
+    let len = r.u32(b)?.to_u64()
+    if len > BJCB_MAX_STR_BYTES { fail .InvalidData("string length exceeds bundle limit") }
+    r.ensure(len)?
+    let start = r.pos
+    r.pos += len
+    if len == 0u64 { return "" }
+    std.bytes.to_str(b[start..(start + len)]) catch { std.Malformed { .. } => fail .InvalidData("invalid utf-8 in bundle string") }
+}
+priv fn BbR.sv(mut r: BbR, b: view [u8]) -> Vec<str> fails { SnapshotError } {
+    let n = r.cnt(b, BJCB_MAX_ITEMS, 4u64)?
+    let out: Vec<str> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(r.s(b)?) }
+    out
+}
+
+// --- Stack Op codec ---
+
+@inline(always) priv fn bjcb_op_1u(mut w: BbW, t: u8, a: u32) { w.u8(t); w.u32(a) }
+@inline(always) priv fn bjcb_op_1b(mut w: BbW, t: u8, a: bool) { w.u8(t); w.b(a) }
+@inline(always) priv fn bjcb_op_1u8(mut w: BbW, t: u8, a: u8) { w.u8(t); w.u8(a) }
+@inline(always) priv fn bjcb_op_ub(mut w: BbW, t: u8, a: u32, b: bool) { w.u8(t); w.u32(a); w.b(b) }
+@inline(always) priv fn bjcb_op_2u(mut w: BbW, t: u8, a: u32, b: u32) { w.u8(t); w.u32(a); w.u32(b) }
+@inline(always) priv fn bjcb_op_ubb(mut w: BbW, t: u8, a: u32, b: bool, c: bool) { w.u8(t); w.u32(a); w.b(b); w.b(c) }
+@inline(always) priv fn bjcb_op_2ub(mut w: BbW, t: u8, a: u32, b: u32, c: bool) { w.u8(t); w.u32(a); w.u32(b); w.b(c) }
+
+priv const BJCB_OP_SHAPE: [u8; 231] = [
+    // bandage-ignore-next-line code-duplication -- standalone BJCB wire shape table mirrors Snapshot tags
+    1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 4u8, 4u8, 1u8, 1u8, 6u8, 4u8, 255u8, 7u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 4u8, 0u8, 1u8, 1u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 1u8, 0u8, 1u8, 0u8, 1u8, 1u8, 0u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 2u8, 4u8, 1u8, 0u8, 5u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 6u8, 4u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8, 3u8, 1u8, 1u8,
+    4u8, 4u8, 4u8, 2u8, 2u8, 2u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 5u8, 1u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 5u8, 1u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 1u8, 1u8, 1u8, 1u8, 255u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 1u8, 0u8, 0u8
+]
+
+priv fn bjcb_write_op(mut w: BbW, op: Op) {
+    match op {
+        .Const(a) => bjcb_op_1u(mut w, 0u8, a), .Null => w.u8(1u8), .Undefined => w.u8(2u8)
+        .Hole => w.u8(3u8), .True => w.u8(4u8), .False => w.u8(5u8)
+        .Pop => w.u8(6u8), .Dup => w.u8(7u8), .Dup2 => w.u8(8u8)
+        .StoreResult => w.u8(9u8), .LoadResult => w.u8(10u8), .PushEnv => w.u8(11u8)
+        .PushSimpleCatchEnv => w.u8(12u8), .PushVarEnv => w.u8(13u8), .PushWith => w.u8(14u8)
+        .PopEnv => w.u8(15u8), .DefineLet(a) => bjcb_op_1u(mut w, 16u8, a), .DefineConst(a) => bjcb_op_1u(mut w, 17u8, a)
+        .DefineLetUninit(a) => bjcb_op_1u(mut w, 18u8, a), .DefineVar(a) => bjcb_op_1u(mut w, 19u8, a), .DefineVarIfAbsent(a) => bjcb_op_1u(mut w, 20u8, a)
+        .AnnexBHoistFn(a) => bjcb_op_1u(mut w, 21u8, a), .AnnexBUpdateFn(a) => bjcb_op_1u(mut w, 22u8, a), .LoadVar(a) => bjcb_op_1u(mut w, 23u8, a)
+        .LoadCallIdent(a) => bjcb_op_1u(mut w, 24u8, a), .TypeOfVar(a) => bjcb_op_1u(mut w, 25u8, a), .StoreVar(a) => bjcb_op_1u(mut w, 26u8, a)
+        .StoreVarPop(a) => bjcb_op_1u(mut w, 27u8, a), .StoreVarResult(a) => bjcb_op_1u(mut w, 28u8, a), .LoadLocal(a) => bjcb_op_1u(mut w, 29u8, a)
+        .LoadLocalFast(a) => bjcb_op_1u(mut w, 30u8, a), .StoreLocal(a, b) => bjcb_op_ub(mut w, 31u8, a, b), .StoreLocalPop(a, b) => bjcb_op_ub(mut w, 32u8, a, b)
+        .InitLocal(a) => bjcb_op_1u(mut w, 33u8, a), .InitLocalUninit(a) => bjcb_op_1u(mut w, 34u8, a), .UpdateLocal(a, b, c) => bjcb_op_ubb(mut w, 35u8, a, b, c)
+        .UpdateLocalDiscard(a, b) => bjcb_op_ub(mut w, 36u8, a, b), .AddAssignLocal(a, b, c) => bjcb_op_2ub(mut w, 38u8, a, b, c), .Neg => w.u8(58u8)
+        .Pos => w.u8(59u8), .Not => w.u8(60u8), .BitNot => w.u8(61u8)
+        .Void => w.u8(62u8), .TypeOf => w.u8(63u8), .Await => w.u8(64u8)
+        .Yield => w.u8(65u8), .DeleteProp(a) => bjcb_op_1u(mut w, 66u8, a), .DeleteIndex => w.u8(67u8)
+        .DeleteVar(a) => bjcb_op_1u(mut w, 68u8, a), .DeleteSuper => w.u8(69u8), .Add => w.u8(70u8)
+        .Sub => w.u8(72u8), .Mul => w.u8(74u8), .Div => w.u8(76u8)
+        .Rem => w.u8(77u8), .Pow => w.u8(78u8), .BitAnd => w.u8(79u8)
+        .BitOr => w.u8(81u8), .BitXor => w.u8(82u8), .Shl => w.u8(83u8)
+        .Shr => w.u8(84u8), .Ushr => w.u8(85u8), .Eq => w.u8(86u8)
+        .Ne => w.u8(87u8), .StrictEq => w.u8(88u8), .StrictNe => w.u8(89u8)
+        .Lt => w.u8(90u8), .Le => w.u8(92u8), .Gt => w.u8(93u8)
+        .Ge => w.u8(94u8), .InstanceOf => w.u8(95u8), .In => w.u8(96u8)
+        .NewObject => w.u8(97u8), .SetPropInit(a) => bjcb_op_1u(mut w, 98u8, a), .DefineGetterInit(a) => bjcb_op_1u(mut w, 99u8, a)
+        .DefineSetterInit(a) => bjcb_op_1u(mut w, 100u8, a), .DefineGetterComputed => w.u8(101u8), .DefineSetterComputed => w.u8(102u8)
+        .SetIndexInit => w.u8(103u8), .ToPropKey => w.u8(104u8), .ToString => w.u8(105u8)
+        .CheckIndexBase => w.u8(106u8), .GetAsyncIterator => w.u8(107u8), .ResolveWithRef(a) => bjcb_op_1u(mut w, 108u8, a)
+        .GetWithRef(a) => bjcb_op_1u(mut w, 109u8, a), .PutWithRef(a) => bjcb_op_1u(mut w, 110u8, a), .PostUpdateWithRef(a, b) => bjcb_op_ub(mut w, 111u8, a, b)
+        .ObjectSpread => w.u8(112u8), .ObjectRest(a) => bjcb_op_1u(mut w, 113u8, a), .NewArray(a) => bjcb_op_1u(mut w, 114u8, a)
+        .ArrayPush => w.u8(115u8), .ArraySpread => w.u8(116u8), .ArraySliceFrom => w.u8(117u8)
+        .ToIterable => w.u8(118u8), .EnumKeys => w.u8(119u8), .EnumKeyAlive => w.u8(120u8)
+        .GetIterator => w.u8(121u8), .IterStep => w.u8(122u8), .IterNextOrJump(a) => bjcb_op_1u(mut w, 123u8, a)
+        .AsyncIterNextCall => w.u8(124u8), .AsyncIterCheckDone(a) => bjcb_op_1u(mut w, 125u8, a), .AsyncIterClosePrep(a) => bjcb_op_1u(mut w, 126u8, a)
+        .AsyncIterCloseCheck => w.u8(127u8), .JumpIfGenReturnSentinel(a) => bjcb_op_1u(mut w, 128u8, a), .MakeGenReturnSentinel => w.u8(129u8)
+        .YieldStarNext(a) => bjcb_op_1u(mut w, 130u8, a), .YieldStarThrow(a) => bjcb_op_1u(mut w, 131u8, a), .YieldStarNextPrep => w.u8(132u8)
+        .YieldStarCheckDone(a) => bjcb_op_1u(mut w, 133u8, a), .YieldStarCheckAbrupt(a) => bjcb_op_1u(mut w, 134u8, a), .YieldStarThrowPrep(a) => bjcb_op_1u(mut w, 135u8, a)
+        .YieldStarReturnPrep(a) => bjcb_op_1u(mut w, 136u8, a), .ThrowNoThrowMethod => w.u8(137u8), .ThrowInvalidLhs => w.u8(138u8)
+        .IterRest => w.u8(139u8), .IterClose => w.u8(140u8), .IterCloseOnThrow => w.u8(141u8)
+        .NewDisposeScope => w.u8(142u8), .AddDisposable(a) => bjcb_op_1b(mut w, 143u8, a), .DisposeScopeSync(a) => bjcb_op_1b(mut w, 144u8, a)
+        .DisposeScopeAsync(a, b) => bjcb_op_ub(mut w, 145u8, a, b), .PushFinally(a) => bjcb_op_1u(mut w, 146u8, a), .RequireObj => w.u8(147u8)
+        .MakeRegExp(a, b) => bjcb_op_2u(mut w, 148u8, a, b), .GetProp(a) => bjcb_op_1u(mut w, 149u8, a), .SetProp(a) => bjcb_op_1u(mut w, 150u8, a)
+        .SetPropPop(a) => bjcb_op_1u(mut w, 151u8, a), .GetIndex => w.u8(152u8), .SetIndex => w.u8(153u8)
+        .SetIndexDiscard => w.u8(154u8), .PostIncProp(a) => bjcb_op_1u(mut w, 155u8, a), .PostDecProp(a) => bjcb_op_1u(mut w, 156u8, a)
+        .PostIncIndex => w.u8(157u8), .PostDecIndex => w.u8(158u8), .UpdateVar(a, b, c) => bjcb_op_ubb(mut w, 159u8, a, b, c)
+        .UpdateVarDiscard(a, b) => bjcb_op_ub(mut w, 160u8, a, b), .ToNumeric => w.u8(161u8), .Inc => w.u8(162u8)
+        .Dec => w.u8(163u8), .MakeClosure(a) => bjcb_op_1u(mut w, 164u8, a), .SetupClass => w.u8(165u8)
+        .ApplyClassDecorator(a) => bjcb_op_1u(mut w, 166u8, a), .LoadModule(a) => bjcb_op_1u(mut w, 167u8, a), .ExportBinding(a) => bjcb_op_1u(mut w, 168u8, a)
+        .ExportStar => w.u8(169u8), .ImportMeta => w.u8(170u8), .DynamicImport(a) => bjcb_op_1u8(mut w, 171u8, a)
+        .SetFieldInitChunk(a) => bjcb_op_1u(mut w, 172u8, a), .RunStaticFields(a) => bjcb_op_1u(mut w, 173u8, a), .DefineClassMethod(a, b) => bjcb_op_ub(mut w, 174u8, a, b)
+        .DefineClassGetter(a, b) => bjcb_op_ub(mut w, 175u8, a, b), .DefineClassSetter(a, b) => bjcb_op_ub(mut w, 176u8, a, b), .DefineClassMethodComputed(a) => bjcb_op_1b(mut w, 177u8, a)
+        .DefineClassGetterComputed(a) => bjcb_op_1b(mut w, 178u8, a), .DefineClassSetterComputed(a) => bjcb_op_1b(mut w, 179u8, a), .BeginArgs => w.u8(180u8)
+        .PushArg => w.u8(181u8), .SpreadArg => w.u8(182u8), .Call(a) => bjcb_op_1u(mut w, 183u8, a)
+        .CallSpread => w.u8(184u8), .DirectEval(a) => bjcb_op_1u(mut w, 185u8, a), .DirectEvalSpread => w.u8(186u8)
+        .CallMethod(a, b) => bjcb_op_2u(mut w, 187u8, a, b), .CallMethodSpread(a) => bjcb_op_1u(mut w, 188u8, a), .CallBound(a) => bjcb_op_1u(mut w, 189u8, a)
+        .CallBoundSpread => w.u8(190u8), .TailCall(a) => bjcb_op_1u(mut w, 191u8, a), .TailCallSpread => w.u8(192u8)
+        .TailDirectEval(a) => bjcb_op_1u(mut w, 193u8, a), .TailDirectEvalSpread => w.u8(194u8), .TailCallMethod(a, b) => bjcb_op_2u(mut w, 195u8, a, b)
+        .TailCallMethodSpread(a) => bjcb_op_1u(mut w, 196u8, a), .TailCallBound(a) => bjcb_op_1u(mut w, 197u8, a), .TailCallBoundSpread => w.u8(198u8)
+        .Construct(a) => bjcb_op_1u(mut w, 199u8, a), .ConstructSpread => w.u8(200u8), .SuperCall(a) => bjcb_op_1u(mut w, 201u8, a)
+        .SuperCallSpread => w.u8(202u8), .SuperGetProp(a) => bjcb_op_1u(mut w, 203u8, a), .SuperGetIndex => w.u8(204u8)
+        .SuperSetProp(a) => bjcb_op_1u(mut w, 205u8, a), .SuperSetIndex => w.u8(206u8), .SuperGetBase => w.u8(207u8)
+        .SuperGetIndexWithBase => w.u8(208u8), .SuperSetIndexWithBase => w.u8(209u8), .SuperCheckThis => w.u8(210u8)
+        .SuperCallMethod(a, b) => bjcb_op_2u(mut w, 211u8, a, b), .SuperCallMethodSpread(a) => bjcb_op_1u(mut w, 212u8, a), .Jump(a) => bjcb_op_1u(mut w, 213u8, a)
+        .JumpIfFalse(a) => bjcb_op_1u(mut w, 214u8, a), .LtJumpIfFalse(a) => bjcb_op_1u(mut w, 215u8, a), .LeJumpIfFalse(a) => bjcb_op_1u(mut w, 217u8, a)
+        .GtJumpIfFalse(a) => bjcb_op_1u(mut w, 218u8, a), .GeJumpIfFalse(a) => bjcb_op_1u(mut w, 219u8, a), .StrictEqJumpIfFalse(a) => bjcb_op_1u(mut w, 220u8, a)
+        .JumpIfTrue(a) => bjcb_op_1u(mut w, 221u8, a), .JumpIfFalseKeep(a) => bjcb_op_1u(mut w, 222u8, a), .JumpIfTrueKeep(a) => bjcb_op_1u(mut w, 223u8, a)
+        .JumpIfNullish(a) => bjcb_op_1u(mut w, 224u8, a), .JumpIfNullishPop2(a) => bjcb_op_1u(mut w, 225u8, a), .JumpIfNotNullishKeep(a) => bjcb_op_1u(mut w, 226u8, a)
+        .Return => w.u8(227u8), .PushTry(a) => bjcb_op_1u(mut w, 228u8, a), .PopTry => w.u8(229u8)
+        .Throw => w.u8(230u8)
+    }
+}
+
+priv fn bjcb_read_op(b: view [u8], mut r: BbR) -> Op fails { SnapshotError } {
+    let tag = r.u8(b)?
+    if tag.to_u64() >= BJCB_OP_SHAPE.len() { fail .InvalidData("unknown opcode tag") }
+    let sh = BJCB_OP_SHAPE[tag.to_u64()]
+    // bandage-ignore-next-line code-duplication -- standalone BJCB opcode decoder mirrors Snapshot tags
+    if sh == 255u8 { fail .InvalidData("unknown opcode tag") }
+    let u1 = 0u32; let u2 = 0u32; let b1 = false; let b2 = false; let x8 = 0u8
+    match sh {
+        0u8 => {}, 1u8 => { u1 = r.u32(b)? }, 2u8 => { b1 = r.b(b)? }, 3u8 => { x8 = r.u8(b)? }
+        4u8 => { u1 = r.u32(b)?; b1 = r.b(b)? }, 5u8 => { u1 = r.u32(b)?; u2 = r.u32(b)? }
+        6u8 => { u1 = r.u32(b)?; b1 = r.b(b)?; b2 = r.b(b)? }, 7u8 => { u1 = r.u32(b)?; u2 = r.u32(b)?; b1 = r.b(b)? }
+        _ => fail .InvalidData("unknown opcode tag")
+    }
+    match tag {
+        0u8 => .Const(u1), 1u8 => .Null, 2u8 => .Undefined, 3u8 => .Hole
+        4u8 => .True, 5u8 => .False, 6u8 => .Pop, 7u8 => .Dup
+        8u8 => .Dup2, 9u8 => .StoreResult, 10u8 => .LoadResult, 11u8 => .PushEnv
+        12u8 => .PushSimpleCatchEnv, 13u8 => .PushVarEnv, 14u8 => .PushWith, 15u8 => .PopEnv
+        16u8 => .DefineLet(u1), 17u8 => .DefineConst(u1), 18u8 => .DefineLetUninit(u1), 19u8 => .DefineVar(u1)
+        20u8 => .DefineVarIfAbsent(u1), 21u8 => .AnnexBHoistFn(u1), 22u8 => .AnnexBUpdateFn(u1), 23u8 => .LoadVar(u1)
+        24u8 => .LoadCallIdent(u1), 25u8 => .TypeOfVar(u1), 26u8 => .StoreVar(u1), 27u8 => .StoreVarPop(u1)
+        28u8 => .StoreVarResult(u1), 29u8 => .LoadLocal(u1), 30u8 => .LoadLocalFast(u1), 31u8 => .StoreLocal(u1, b1)
+        32u8 => .StoreLocalPop(u1, b1), 33u8 => .InitLocal(u1), 34u8 => .InitLocalUninit(u1), 35u8 => .UpdateLocal(u1, b1, b2)
+        36u8 => .UpdateLocalDiscard(u1, b1), 38u8 => .AddAssignLocal(u1, u2, b1), 58u8 => .Neg, 59u8 => .Pos
+        60u8 => .Not, 61u8 => .BitNot, 62u8 => .Void, 63u8 => .TypeOf
+        64u8 => .Await, 65u8 => .Yield, 66u8 => .DeleteProp(u1), 67u8 => .DeleteIndex
+        68u8 => .DeleteVar(u1), 69u8 => .DeleteSuper, 70u8 => .Add, 72u8 => .Sub
+        74u8 => .Mul, 76u8 => .Div, 77u8 => .Rem, 78u8 => .Pow
+        79u8 => .BitAnd, 81u8 => .BitOr, 82u8 => .BitXor, 83u8 => .Shl
+        84u8 => .Shr, 85u8 => .Ushr, 86u8 => .Eq, 87u8 => .Ne
+        88u8 => .StrictEq, 89u8 => .StrictNe, 90u8 => .Lt, 92u8 => .Le
+        93u8 => .Gt, 94u8 => .Ge, 95u8 => .InstanceOf, 96u8 => .In
+        97u8 => .NewObject, 98u8 => .SetPropInit(u1), 99u8 => .DefineGetterInit(u1), 100u8 => .DefineSetterInit(u1)
+        101u8 => .DefineGetterComputed, 102u8 => .DefineSetterComputed, 103u8 => .SetIndexInit, 104u8 => .ToPropKey
+        105u8 => .ToString, 106u8 => .CheckIndexBase, 107u8 => .GetAsyncIterator, 108u8 => .ResolveWithRef(u1)
+        109u8 => .GetWithRef(u1), 110u8 => .PutWithRef(u1), 111u8 => .PostUpdateWithRef(u1, b1), 112u8 => .ObjectSpread
+        113u8 => .ObjectRest(u1), 114u8 => .NewArray(u1), 115u8 => .ArrayPush, 116u8 => .ArraySpread
+        117u8 => .ArraySliceFrom, 118u8 => .ToIterable, 119u8 => .EnumKeys, 120u8 => .EnumKeyAlive
+        121u8 => .GetIterator, 122u8 => .IterStep, 123u8 => .IterNextOrJump(u1), 124u8 => .AsyncIterNextCall
+        125u8 => .AsyncIterCheckDone(u1), 126u8 => .AsyncIterClosePrep(u1), 127u8 => .AsyncIterCloseCheck, 128u8 => .JumpIfGenReturnSentinel(u1)
+        129u8 => .MakeGenReturnSentinel, 130u8 => .YieldStarNext(u1), 131u8 => .YieldStarThrow(u1), 132u8 => .YieldStarNextPrep
+        133u8 => .YieldStarCheckDone(u1), 134u8 => .YieldStarCheckAbrupt(u1), 135u8 => .YieldStarThrowPrep(u1), 136u8 => .YieldStarReturnPrep(u1)
+        137u8 => .ThrowNoThrowMethod, 138u8 => .ThrowInvalidLhs, 139u8 => .IterRest, 140u8 => .IterClose
+        141u8 => .IterCloseOnThrow, 142u8 => .NewDisposeScope, 143u8 => .AddDisposable(b1), 144u8 => .DisposeScopeSync(b1)
+        145u8 => .DisposeScopeAsync(u1, b1), 146u8 => .PushFinally(u1), 147u8 => .RequireObj, 148u8 => .MakeRegExp(u1, u2)
+        149u8 => .GetProp(u1), 150u8 => .SetProp(u1), 151u8 => .SetPropPop(u1), 152u8 => .GetIndex
+        153u8 => .SetIndex, 154u8 => .SetIndexDiscard, 155u8 => .PostIncProp(u1), 156u8 => .PostDecProp(u1)
+        157u8 => .PostIncIndex, 158u8 => .PostDecIndex, 159u8 => .UpdateVar(u1, b1, b2), 160u8 => .UpdateVarDiscard(u1, b1)
+        161u8 => .ToNumeric, 162u8 => .Inc, 163u8 => .Dec, 164u8 => .MakeClosure(u1)
+        165u8 => .SetupClass, 166u8 => .ApplyClassDecorator(u1), 167u8 => .LoadModule(u1), 168u8 => .ExportBinding(u1)
+        169u8 => .ExportStar, 170u8 => .ImportMeta, 171u8 => .DynamicImport(x8), 172u8 => .SetFieldInitChunk(u1)
+        173u8 => .RunStaticFields(u1), 174u8 => .DefineClassMethod(u1, b1), 175u8 => .DefineClassGetter(u1, b1), 176u8 => .DefineClassSetter(u1, b1)
+        177u8 => .DefineClassMethodComputed(b1), 178u8 => .DefineClassGetterComputed(b1), 179u8 => .DefineClassSetterComputed(b1), 180u8 => .BeginArgs
+        181u8 => .PushArg, 182u8 => .SpreadArg, 183u8 => .Call(u1), 184u8 => .CallSpread
+        185u8 => .DirectEval(u1), 186u8 => .DirectEvalSpread, 187u8 => .CallMethod(u1, u2), 188u8 => .CallMethodSpread(u1)
+        189u8 => .CallBound(u1), 190u8 => .CallBoundSpread, 191u8 => .TailCall(u1), 192u8 => .TailCallSpread
+        193u8 => .TailDirectEval(u1), 194u8 => .TailDirectEvalSpread, 195u8 => .TailCallMethod(u1, u2), 196u8 => .TailCallMethodSpread(u1)
+        197u8 => .TailCallBound(u1), 198u8 => .TailCallBoundSpread, 199u8 => .Construct(u1), 200u8 => .ConstructSpread
+        201u8 => .SuperCall(u1), 202u8 => .SuperCallSpread, 203u8 => .SuperGetProp(u1), 204u8 => .SuperGetIndex
+        205u8 => .SuperSetProp(u1), 206u8 => .SuperSetIndex, 207u8 => .SuperGetBase, 208u8 => .SuperGetIndexWithBase
+        209u8 => .SuperSetIndexWithBase, 210u8 => .SuperCheckThis, 211u8 => .SuperCallMethod(u1, u2), 212u8 => .SuperCallMethodSpread(u1)
+        213u8 => .Jump(u1), 214u8 => .JumpIfFalse(u1), 215u8 => .LtJumpIfFalse(u1), 217u8 => .LeJumpIfFalse(u1)
+        218u8 => .GtJumpIfFalse(u1), 219u8 => .GeJumpIfFalse(u1), 220u8 => .StrictEqJumpIfFalse(u1), 221u8 => .JumpIfTrue(u1)
+        222u8 => .JumpIfFalseKeep(u1), 223u8 => .JumpIfTrueKeep(u1), 224u8 => .JumpIfNullish(u1), 225u8 => .JumpIfNullishPop2(u1)
+        226u8 => .JumpIfNotNullishKeep(u1), 227u8 => .Return, 228u8 => .PushTry(u1), 229u8 => .PopTry
+        230u8 => .Throw
+        _ => fail .InvalidData("unknown opcode tag")
+    }
+}
+
+// --- Portable constant descriptors ---
+
+priv fn bjcb_write_const(mut w: BbW, v: Value, heap: Heap) -> bool {
+    match v {
+        .Undefined => { w.u8(0u8); true }
+        .Null => { w.u8(1u8); true }
+        .Bool(b) => { w.u8(2u8); w.b(b); true }
+        .Number(x) => { w.u8(3u8); w.u64(std.f64.to_bits(x)); true }
+        .Str(sid) => { w.u8(4u8); w.s(heap.get_str(sid)); true }
+        .BigInt(id) => { w.u8(5u8); w.s(heap.bigint_to_str(id)); true }
+        .Uninitialized => { w.u8(6u8); true }
+        _ => false,
+    }
+}
+
+priv fn bjcb_write_consts(mut w: BbW, vals: [Value], heap: Heap) -> bool {
+    w.u32(vals.len().to_u32())
+    for v in vals { if !bjcb_write_const(mut w, v, heap) { return false } }
+    true
+}
+
+priv fn bjcb_read_const(b: view [u8], mut r: BbR, mut heap: Heap) -> Value fails { SnapshotError } {
+    let tag = r.u8(b)?
+    match tag {
+        0u8 => .Undefined
+        1u8 => .Null
+        2u8 => .Bool(r.b(b)?)
+        3u8 => .Number(std.f64.from_bits(r.u64(b)?))
+        4u8 => .Str(heap.alloc_str(r.s(b)?))
+        5u8 => {
+            let text = r.s(b)?
+            let big = match try std.bigint.BigInt.parse(text) {
+                .Ok(v) => v,
+                .Err(_) => fail .InvalidData("invalid bigint constant text"),
+            }
+            .BigInt(heap.alloc_bigint_val(move big))
+        }
+        6u8 => .Uninitialized
+        _ => fail .InvalidData("unknown constant descriptor tag"),
+    }
+}
+
+priv fn bjcb_read_consts(b: view [u8], mut r: BbR, mut heap: Heap) -> Vec<Value> fails { SnapshotError } {
+    let n = r.cnt(b, BJCB_MAX_ITEMS, 1u64)?
+    let out: Vec<Value> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(bjcb_read_const(b, mut r, mut heap)?) }
+    out
+}
+
+// --- Chunk codec ---
+
+priv fn bjcb_write_chunk(mut w: BbW, c: Chunk, heap: Heap) -> bool {
+    w.s(c.name); w.s(c.self_name); w.s(c.source_text); w.s(c.rest_param); w.s(c.source_name); w.s(c.eval_origin)
+    let flags: u16 = (if c.is_arrow { 1u16 } else { 0u16 })
+        | (if c.is_method { 2u16 } else { 0u16 }) | (if c.is_async { 4u16 } else { 0u16 })
+        | (if c.is_generator { 8u16 } else { 0u16 }) | (if c.is_strict { 16u16 } else { 0u16 })
+        | (if c.uses_arguments { 32u16 } else { 0u16 }) | (if c.has_param_exprs { 64u16 } else { 0u16 })
+        | (if c.is_fast_frame { 128u16 } else { 0u16 }) | (if c.is_eval { 256u16 } else { 0u16 })
+        | (if c.is_toplevel { 512u16 } else { 0u16 }) | (if c.is_module { 1024u16 } else { 0u16 })
+        | (if c.arity.is_some() { 2048u16 } else { 0u16 }) | (if c.this_slot.is_some() { 4096u16 } else { 0u16 })
+    w.u16(flags); w.u32(c.num_locals); w.u32(c.num_params)
+    if c.arity is .Some(a) { w.u32(a) }
+    if c.this_slot is .Some(ts) { w.u32(ts) }
+    w.u64(c.cur_loc); w.sv(c.param_bound_names); w.sv(c.params)
+    if !bjcb_write_consts(mut w, c.consts, heap) { return false }
+    w.sv(c.names)
+    w.u32(c.ops.len().to_u32())
+    for op in c.ops { bjcb_write_op(mut w, op) }
+    w.u32(c.op_locs.len().to_u32())
+    for loc in c.op_locs { w.u64(loc) }
+    w.sv(c.script_lex_names); w.sv(c.script_var_names); w.sv(c.script_fn_names); w.sv(c.script_annex_b_fns)
+    w.u32(c.priv_scopes.len().to_u32())
+    for ps in c.priv_scopes { w.u32(ps.class_id); w.sv(ps.names) }
+    true
+}
+
+priv fn bjcb_read_chunk(b: view [u8], mut r: BbR, mut heap: Heap) -> Chunk fails { SnapshotError } {
+    let name = r.s(b)?; let self_name = r.s(b)?; let source_text = r.s(b)?; let rest_param = r.s(b)?; let source_name = r.s(b)?; let eval_origin = r.s(b)?
+    let f = r.u16(b)?
+    if (f & ~8191u16) != 0u16 { fail .InvalidData("unknown chunk flags") }
+    let num_locals = r.u32(b)?; let num_params = r.u32(b)?
+    let arity: Option<u32> = if (f & 2048u16) != 0u16 { .Some(r.u32(b)?) } else { .None }
+    let this_slot: Option<u32> = if (f & 4096u16) != 0u16 { .Some(r.u32(b)?) } else { .None }
+    let cur_loc = r.u64(b)?; let param_bound_names = r.sv(b)?; let params = r.sv(b)?
+    let consts = bjcb_read_consts(b, mut r, mut heap)?
+    let names = r.sv(b)?
+    let nops = r.cnt(b, BJCB_MAX_ITEMS, 1u64)?
+    let ops: Vec<Op> = Vec.with_capacity(nops)
+    for _ in 0u64..nops { ops.push(bjcb_read_op(b, mut r)?) }
+    let nlocs = r.cnt(b, BJCB_MAX_ITEMS, 8u64)?
+    let op_locs: Vec<u64> = Vec.with_capacity(nlocs)
+    for _ in 0u64..nlocs { op_locs.push(r.u64(b)?) }
+    let script_lex_names = r.sv(b)?; let script_var_names = r.sv(b)?; let script_fn_names = r.sv(b)?; let script_annex_b_fns = r.sv(b)?
+    let nps = r.cnt(b, BJCB_MAX_ITEMS, 8u64)?
+    let priv_scopes: Vec<ClassPrivScope> = Vec.with_capacity(nps)
+    for _ in 0u64..nps { priv_scopes.push(ClassPrivScope { class_id: r.u32(b)?, names: r.sv(b)? }) }
+    let ch = Chunk {
+        name: move name, self_name: move self_name, source_text: move source_text,
+        is_arrow: (f & 1u16) != 0u16, is_method: (f & 2u16) != 0u16, is_async: (f & 4u16) != 0u16, is_generator: (f & 8u16) != 0u16,
+        is_strict: (f & 16u16) != 0u16, uses_arguments: (f & 32u16) != 0u16, has_param_exprs: (f & 64u16) != 0u16,
+        param_bound_names: move param_bound_names, arity, params: move params, rest_param: move rest_param,
+        ops: move ops, consts: move consts, names: move names, num_locals, num_params, this_slot,
+        is_fast_frame: (f & 128u16) != 0u16, is_eval: (f & 256u16) != 0u16, is_toplevel: (f & 512u16) != 0u16, is_module: (f & 1024u16) != 0u16,
+        source_name: move source_name, eval_origin: move eval_origin, op_locs: move op_locs, cur_loc,
+        script_lex_names: move script_lex_names, script_var_names: move script_var_names,
+        script_fn_names: move script_fn_names, script_annex_b_fns: move script_annex_b_fns,
+        priv_scopes: move priv_scopes,
+    }
+    if ch.verify_error() is .Some(msg) { fail .InvalidData("malformed chunk: $msg") }
+    ch
+}
+
+// --- RegChunk wire format ---
+
+priv fn bjcb_read_ic(b: view [u8], mut r: BbR) -> IcEntry fails { SnapshotError } {
+    // Consume the encoded cache entry but start the target heap cold: shape/env ids are heap-local.
+    let _ = r.u8(b)?; let _ = r.u8(b)?; let _ = r.u32(b)?
+    for _ in 0u64..16u64 { let _ = r.u32(b)? }
+    IcEntry {}
+}
+
+priv fn bjcb_write_ic(mut w: BbW, ic: IcEntry) {
+    w.u8(ic.kind); w.u8(ic.count); w.u32(ic.epoch)
+    w.u32(ic.shape0); w.u32(ic.slot0); w.u32(ic.target0); w.u32(ic.proto0)
+    w.u32(ic.shape1); w.u32(ic.slot1); w.u32(ic.target1); w.u32(ic.proto1)
+    w.u32(ic.shape2); w.u32(ic.slot2); w.u32(ic.target2); w.u32(ic.proto2)
+    w.u32(ic.shape3); w.u32(ic.slot3); w.u32(ic.target3); w.u32(ic.proto3)
+}
+
+priv fn bjcb_write_reg_chunk(mut w: BbW, rc: RegChunk, has_rc: bool, heap: Heap) -> bool {
+    w.b(has_rc)
+    if !has_rc { return true }
+    let lk: u8 = if rc.leaf_kind == LEAF_KIND_NUMERIC || rc.leaf_kind == LEAF_KIND_INLINE { rc.leaf_kind } else { LEAF_KIND_NONE }
+    w.u8(lk); w.u16(rc.num_regs); w.u16(rc.num_locals); w.u16(rc.num_params)
+    match rc.this_slot {
+        .Some(ts) => { w.b(true); w.u16(ts) }
+        .None => { w.b(false); w.u16(0u16) }
+    }
+    w.b(rc.is_fast_frame); w.b(rc.is_strict); w.u16(rc.num_names); w.u32(rc.num_chunks)
+    let nops = rc.ops.len()
+    w.u32(nops.to_u32())
+    for i in 0u64..nops {
+        let (tag, d) = encode_reg_op_flat(rc.ops[i])
+        w.u8(tag); w.u16(d.a); w.u16(d.b); w.u16(d.c); w.u16(d.d); w.i32(d.imm0); w.i32(d.imm1)
+    }
+    w.u32(rc.src_pcs.len().to_u32())
+    for pc in rc.src_pcs { w.u32(pc) }
+    let cvals: Vec<Value> = Vec.with_capacity(rc.consts.len())
+    for nv in rc.consts { cvals.push(nv.to_value()) }
+    if !bjcb_write_consts(mut w, cvals, heap) { return false }
+    w.u32(rc.ics.len().to_u32())
+    for ic in rc.ics { bjcb_write_ic(mut w, ic) }
+    true
+}
+
+priv fn bjcb_read_reg_chunk(b: view [u8], mut r: BbR, mut heap: Heap) -> RegChunk fails { SnapshotError } {
+    let lk = r.u8(b)?
+    if lk > LEAF_KIND_INLINE { fail .InvalidData("invalid precomputed leaf kind") }
+    let num_regs = r.u16(b)?; let num_locals = r.u16(b)?; let num_params = r.u16(b)?
+    let has_ts = r.b(b)?; let ts_raw = r.u16(b)?
+    let this_slot: Option<u16> = if has_ts { .Some(ts_raw) } else { .None }
+    let is_fast_frame = r.b(b)?; let is_strict = r.b(b)?; let num_names = r.u16(b)?; let num_chunks = r.u32(b)?
+    let nops = r.cnt(b, BJCB_MAX_ITEMS, 17u64)?
+    let ops: Vec<RegOp> = Vec.with_capacity(nops)
+    let tags: Vec<u8> = Vec.with_capacity(nops)
+    let datas: Vec<RegOpData> = Vec.with_capacity(nops)
+    for _ in 0u64..nops {
+        let tag = r.u8(b)?
+        let d = RegOpData { a: r.u16(b)?, b: r.u16(b)?, c: r.u16(b)?, d: r.u16(b)?, imm0: r.i32(b)?, imm1: r.i32(b)? }
+        let .Some(op) = decode_reg_op_flat(tag, d) else { fail .InvalidData("unknown register opcode tag") }
+        ops.push(op); tags.push(tag); datas.push(d)
+    }
+    let nsrc = r.cnt(b, BJCB_MAX_ITEMS, 4u64)?
+    let src_pcs: Vec<u32> = Vec.with_capacity(nsrc)
+    for _ in 0u64..nsrc { src_pcs.push(r.u32(b)?) }
+    let vals = bjcb_read_consts(b, mut r, mut heap)?
+    let consts: Vec<NanVal> = Vec.with_capacity(vals.len())
+    for v in vals { consts.push(v.to_nan()) }
+    let nics = r.cnt(b, BJCB_MAX_ITEMS, 68u64)?
+    let ics: Vec<IcEntry> = Vec.with_capacity(nics)
+    for _ in 0u64..nics { ics.push(bjcb_read_ic(b, mut r)?) }
+    RegChunk {
+        ops: move ops, src_pcs: move src_pcs, op_tags: move tags, op_data: move datas, consts: move consts,
+        num_locals, num_params, num_regs, this_slot, is_fast_frame, is_strict,
+        is_numeric_leaf: lk == LEAF_KIND_NUMERIC, is_inline_leaf: lk == LEAF_KIND_INLINE, leaf_kind: lk,
+        rec_leaf: .None, cb_fast: .None, cb_fast_arms: [],
+        num_loops: [], num_loop_by_pc: [], str_loops: [], str_loop_by_pc: [],
+        hot_calls: 0u32, hot_loop_iters: 0u32, tier2_id: TIER2_NONE,
+        ics: move ics, chain_ics: [], num_names, num_chunks,
+    }
+}
+
+// --- Bundle encode / decode ---
+
+priv fn bjcb_write_header(mut w: BbW, source_hash: u64, root_cid: u32, chunk_count: u32) {
+    w.u8(BJCB_MAGIC_0); w.u8(BJCB_MAGIC_1); w.u8(BJCB_MAGIC_2); w.u8(BJCB_MAGIC_3)
+    w.u16(BJCB_VERSION); w.u16(0u16); w.u64(source_hash); w.u32(root_cid); w.u32(chunk_count)
+    w.u32(0u32); w.u32(0u32)
+}
+
+priv fn bjcb_encode_bytes(vm: Vm, root_cid: u32, has_reg: [bool], source_hash: u64) -> Option<Vec<u8>> {
+    let n = vm.chunks.len()
+    if n == 0u64 || n > BJCB_MAX_CHUNKS || root_cid.to_u64() >= n { return .None }
+    let w = BbW.new(4096u64)
+    bjcb_write_header(mut w, source_hash, root_cid, n.to_u32())
+    for i in 0u64..n {
+        let ch = vm.chunks[i]
+        if !bjcb_write_chunk(mut w, ch, vm.heap) { return .None }
+        let rc = vm.reg_chunks[i]
+        if !bjcb_write_reg_chunk(mut w, rc, has_reg[i], vm.heap) { return .None }
+    }
+    let total_len = w.buf.len()
+    if total_len > BJCB_MAX_BYTES || total_len > 0xFFFF_FFFFu64 { return .None }
+    let bytes_view = w.buf.view_of()
+    let crc = std.hash.crc32c(bytes_view[BJCB_HEADER_LEN..total_len])
+    w.buf.put_u32_le(24u64, total_len.to_u32())
+    w.buf.put_u32_le(28u64, crc)
+    .Some(w.buf.into_vec())
+}
+
+priv fn bjcb_parse_header(bytes: [u8]) -> (u32, u32) fails { SnapshotError } {
+    let total = bytes.len()
+    if total < BJCB_HEADER_LEN { fail .Truncated { offset: 0u64, needed: BJCB_HEADER_LEN, total } }
+    if bytes[0] != BJCB_MAGIC_0 || bytes[1] != BJCB_MAGIC_1 || bytes[2] != BJCB_MAGIC_2 || bytes[3] != BJCB_MAGIC_3 {
+        fail .InvalidMagic
+    }
+    if total > BJCB_MAX_BYTES { fail .InvalidData("bundle exceeds maximum size") }
+    let version = std.bytes.load_u16_le(bytes, 4u64)
+    if version != BJCB_VERSION { fail .UnsupportedVersion { found: version, supported: BJCB_VERSION } }
+    let flags = std.bytes.load_u16_le(bytes, 6u64)
+    if flags != 0u16 { fail .InvalidData("unsupported bundle header flags") }
+    let root_cid = std.bytes.load_u32_le(bytes, 16u64)
+    let chunk_count = std.bytes.load_u32_le(bytes, 20u64)
+    let total_len = std.bytes.load_u32_le(bytes, 24u64).to_u64()
+    let expected_crc = std.bytes.load_u32_le(bytes, 28u64)
+    if total_len != total { fail .InvalidData("bundle length does not match header") }
+    let actual_crc = std.hash.crc32c(bytes[BJCB_HEADER_LEN..total])
+    if actual_crc != expected_crc { fail .ChecksumMismatch { expected: expected_crc, actual: actual_crc } }
+    if chunk_count == 0u32 || chunk_count.to_u64() > BJCB_MAX_CHUNKS { fail .InvalidData("invalid bundle chunk count") }
+    if root_cid >= chunk_count { fail .InvalidData("bundle root chunk id out of range") }
+    (root_cid, chunk_count)
+}
+
+priv fn bjcb_remap_stack_op(op: Op, base: u32) -> Op {
+    match op {
+        .MakeClosure(cid) => .MakeClosure(cid + base),
+        .SetFieldInitChunk(cid) => .SetFieldInitChunk(cid + base),
+        .RunStaticFields(cid) => .RunStaticFields(cid + base),
+        _ => op,
+    }
+}
+
+priv fn bjcb_remap_reg_op(op: RegOp, base: u32) -> RegOp {
+    match op {
+        .MakeClosureR(a, cid) => .MakeClosureR(a, cid + base),
+        .SetFieldInitChunkR(a, cid) => .SetFieldInitChunkR(a, cid + base),
+        .RunStaticFieldsR(a, cid) => .RunStaticFieldsR(a, cid + base),
+        _ => op,
+    }
+}
+
+priv fn bjcb_remap_chunk(move ch: Chunk, base: u32, total: u64, mut heap: Heap) -> Chunk fails { SnapshotError } {
+    let out = ch
+    let nops = out.ops.len()
+    for i in 0u64..nops { out.ops[i] = bjcb_remap_stack_op(out.ops[i], base) }
+    out.finalize_ics(mut heap)
+    if out.verify_with_chunk_count(total) is .Some(msg) { fail .InvalidData("malformed bundle chunk: $msg") }
+    out
+}
+
+priv fn bjcb_remap_reg_chunk(move rc: RegChunk, base: u32, total: u64) -> RegChunk fails { SnapshotError } {
+    let out = rc
+    let old_ops = out.ops
+    let nops = old_ops.len()
+    let new_ops: Vec<RegOp> = Vec.with_capacity(nops)
+    for i in 0u64..nops { new_ops.push(bjcb_remap_reg_op(old_ops[i], base)) }
+    out.ops = move new_ops
+    let (tags, data) = encode_reg_ops_flat(out.ops)
+    out.op_tags = move tags; out.op_data = move data; out.num_chunks = total.to_u32()
+    if out.verify_error_with_chunk_count(total) is .Some(msg) { fail .InvalidData("malformed precompiled reg chunk: $msg") }
+    out
+}
+
+priv fn bjcb_decode_into_vm(bytes: [u8], mut vm: Vm) -> u32 fails { SnapshotError } {
+    let (root_cid, chunk_count) = bjcb_parse_header(bytes)?
+    let r = BbR { pos: BJCB_HEADER_LEN, end: bytes.len() }
+    let chunks: Vec<Chunk> = Vec.with_capacity(chunk_count.to_u64())
+    let reg_opts: Vec<Option<RegChunk>> = Vec.with_capacity(chunk_count.to_u64())
+    for _ in 0u32..chunk_count {
+        let ch = bjcb_read_chunk(bytes, mut r, mut vm.heap)?
+        chunks.push(move ch)
+        let present = r.b(bytes)?
+        if present { reg_opts.push(.Some(bjcb_read_reg_chunk(bytes, mut r, mut vm.heap)?)) }
+        else { reg_opts.push(.None) }
+    }
+    if r.pos != r.end { fail .InvalidData("trailing bytes in bundle payload") }
+    let base = vm.chunks.len()
+    if base + chunk_count.to_u64() > 0xFFFF_FFFFu64 { fail .InvalidData("chunk table exceeds u32 universe") }
+    let base_u32 = base.to_u32()
+    let total = base + chunk_count.to_u64()
+    let mut_chunks: Vec<Chunk> = Vec.with_capacity(chunk_count.to_u64())
+    while chunks.try_pop() is .Some(ch) {
+        mut_chunks.push(bjcb_remap_chunk(move ch, base_u32, total, mut vm.heap)?)
+    }
+    let mut_regs: Vec<Option<RegChunk>> = Vec.with_capacity(chunk_count.to_u64())
+    while reg_opts.try_pop() is .Some(ropt) {
+        match move ropt {
+            .Some(rc) => mut_regs.push(.Some(bjcb_remap_reg_chunk(move rc, base_u32, total)?)),
+            .None => mut_regs.push(.None),
+        }
+    }
+    while mut_chunks.try_pop() is .Some(ch) { vm.chunks.push(move ch) }
+    let appended: u64 = 0u64
+    while mut_regs.try_pop() is .Some(opt) {
+        let cid = base + appended
+        install_precompiled_reg_chunk(mut vm, cid, move opt)
+        appended += 1u64
+    }
+    base_u32 + root_cid
+}
+
+// --- Public API ---
+
+pub fn compile_source_to_bundle(src: view str, name: view str) -> ChunkBundle fails { CompileError } {
+    let vm = Vm.new()
+    let src_owned = src.to_owned()
+    let name_owned = name.to_owned()
+    let root_res = try compile_source_named(src_owned, name_owned, mut vm.ast, mut vm.chunks, mut vm.heap)
+    let root_cid = match move root_res {
+        .Ok(c) => c,
+        .Err(e) => fail CompileError { message: e.message() },
+    }
+    let i: u64 = 0u64
+    while i < vm.chunks.len() {
+        let res = try ensure_chunk_compiled(mut vm, i)
+        match move res {
+            .Ok(_) => {}
+            .Err(_) => fail CompileError { message: "lazy chunk compile failed" },
+        }
+        i += 1u64
+    }
+    let has_reg: Vec<bool> = Vec.with_capacity(vm.chunks.len())
+    for ci in 0u64..vm.chunks.len() {
+        has_reg.push(ensure_reg_chunk(mut vm, ci))
+    }
+    let hash = bjcb_fnv64(src)
+    let .Some(bytes) = bjcb_encode_bytes(vm, root_cid, has_reg, hash) else {
+        fail CompileError { message: "source contains a constant kind unsupported by BJCB" }
+    }
+    ChunkBundle { bytes, source_hash: hash }
+}
+
+pub fn install_chunk_bundle(mut vm: Vm, bytes: [u8]) -> u64 fails { ExecError } {
+    let res = try bjcb_decode_into_vm(bytes, mut vm)
+    match move res {
+        .Ok(cid) => cid.to_u64(),
+        .Err(e) => fail ExecError.VmError(Error.Runtime(bjcb_snap_text(e))),
+    }
+}
+
+pub fn eval_chunk_bundle(mut vm: Vm, bytes: [u8]) -> Value needs { HostBridge } fails { ExecError } {
+    let cid = install_chunk_bundle(mut vm, bytes)?
+    let _ = vm.heap.delete_prop(vm.global_obj, "length")
+    let gle = vm.global_lex_env
+    let ge = vm.global_env
+    let rv = run_chunk(mut vm, cid.to_u32(), gle, ge)?
+    let dr = try vm.drain_microtasks_es()
+    match move dr {
+        .Ok(_) => {}
+        .Err(e) => fail ExecError.VmError(e),
+    }
+    rv
+}
+
+pub struct CompiledScriptCache {
+    priv entries: Map<u64, ChunkBundle> = Map.new(),
+    priv sources: Map<u64, str> = Map.new(),
+    priv names: Map<u64, str> = Map.new(),
+    priv order: Vec<u64> = [],
+}
+
+pub fn CompiledScriptCache.new() -> CompiledScriptCache { CompiledScriptCache {} }
+
+pub fn CompiledScriptCache.compile_or_get(mut cache: CompiledScriptCache, src: view str, name: view str) -> ChunkBundle fails { CompileError } {
+    let key = bjcb_fnv64(src)
+    if cache.entries.lookup(key) is .Some(cached) {
+        let same_src = if cache.sources.lookup(key) is .Some(prev) { prev == src } else { false }
+        let same_name = if cache.names.lookup(key) is .Some(prev) { prev == name } else { false }
+        if same_src && same_name {
+            return ChunkBundle { bytes: cached.bytes.clone(), source_hash: cached.source_hash }
+        }
+    }
+    if cache.entries.len() >= BJCB_MAX_CACHE_ENTRIES {
+        cache.entries = Map.new()
+        cache.sources = Map.new()
+        cache.names = Map.new()
+        cache.order.clear()
+    }
+    let b = compile_source_to_bundle(src, name)?
+    cache.entries.insert(key, ChunkBundle { bytes: b.bytes.clone(), source_hash: b.source_hash })
+    cache.sources.insert(key, src.to_owned())
+    cache.names.insert(key, name.to_owned())
+    cache.order.push(key)
+    b
+}
+
+pub fn CompiledScriptCache.eval_cached(mut cache: CompiledScriptCache, mut vm: Vm, src: view str, name: view str) -> Value needs { HostBridge } fails { ExecError } {
+    let bres = try cache.compile_or_get(src, name)
+    let bundle = match move bres {
+        .Ok(b) => b,
+        .Err(e) => fail ExecError.VmError(Error.Runtime("compile error: ${e.message}")),
+    }
+    eval_chunk_bundle(mut vm, bundle.bytes)?
+}

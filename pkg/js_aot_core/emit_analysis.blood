@@ -1,0 +1,229 @@
+namespace js_aot_core
+
+// ============================================================================
+// CFG Analysis: Dominators, Reducibility, Natural Loops & Usage Tracking
+// ============================================================================
+
+priv struct CfgInfo {
+    block_order: Vec<u64>, succs: Vec<Vec<u32>>, preds: Vec<Vec<u32>>
+    reachable: Vec<bool>, dom: Vec<Vec<bool>>, is_reducible: bool, loop_bodies: Map<u32, Set<u32>>
+}
+
+priv fn block_by_id(order: [u64], id: u32) -> u64 { order[id.to_u64()] }
+
+priv fn dfs_check_reducible(u: u32, succs: [Vec<u32>], dom: [Vec<bool>], mut color: Vec<u8>) -> bool {
+    color[u.to_u64()] = 1u8
+    for v in succs[u.to_u64()] {
+        let c = color[v.to_u64()]
+        if (c == 1u8 && !dom[u.to_u64()][v.to_u64()]) || (c == 0u8 && !dfs_check_reducible(v, succs, dom, mut color)) { return false }
+    }
+    color[u.to_u64()] = 2u8; true
+}
+
+priv fn analyze_cfg(blocks: [Block]) -> CfgInfo {
+    let n = blocks.len
+    let block_order: Vec<u64> = Vec.filled(n, 0u64)
+    let (succs, preds): (Vec<Vec<u32>>, Vec<Vec<u32>>) = ([], [])
+    for _ in 0u64..n { succs.push([]); preds.push([]) }
+    for idx in 0u64..n { block_order[blocks[idx].id.to_u64()] = idx }
+    for id in 0u64..n {
+        match blocks[block_order[id]].term {
+            .Jump { target } => { succs[id].push(target); preds[target.to_u64()].push(id.to_u32()) }
+            .Branch { then_bb, else_bb, .. } => {
+                succs[id].push(then_bb); preds[then_bb.to_u64()].push(id.to_u32())
+                if else_bb != then_bb { succs[id].push(else_bb); preds[else_bb.to_u64()].push(id.to_u32()) }
+            }
+            .Return { .. } | .Deopt { .. } => {}
+        }
+    }
+    let reachable: Vec<bool> = Vec.filled(n, false)
+    let (queue, q_head): (Vec<u32>, u64) = ([0u32], 0u64)
+    reachable[0] = true
+    while q_head < queue.len() {
+        let cur = queue[q_head]; q_head += 1u64
+        for nxt in succs[cur.to_u64()] { if !reachable[nxt.to_u64()] { reachable[nxt.to_u64()] = true; queue.push(nxt) } }
+    }
+    let dom = compute_cfg_dominators(n, preds, reachable)
+    let color: Vec<u8> = Vec.filled(n, 0u8)
+    let is_reducible = dfs_check_reducible(0u32, succs, dom, mut color)
+    let loop_bodies = collect_natural_loops(n, succs, preds, reachable, dom)
+    if is_reducible {
+        for h in loop_bodies.keys_view() {
+            if loop_bodies.get_view(h) is .Some(body) && !loop_body_is_single_entry(h, body, preds, reachable) { is_reducible = false; break }
+        }
+    }
+    CfgInfo { block_order, succs, preds, reachable, dom, is_reducible, loop_bodies }
+}
+
+priv fn dom_cell(b: u64, d: u64, preds_b: [u32], reachable: [bool], dom: [Vec<bool>]) -> bool {
+    if d == b { return true }
+    let (all_p, saw) = (true, false)
+    for p in preds_b { if reachable[p.to_u64()] { saw = true; if !dom[p.to_u64()][d] { all_p = false } } }
+    saw && all_p
+}
+
+priv fn compute_cfg_dominators(n: u64, preds: [Vec<u32>], reachable: [bool]) -> Vec<Vec<bool>> {
+    let dom: Vec<Vec<bool>> = []
+    for i in 0u64..n {
+        let row: Vec<bool> = []
+        for j in 0u64..n { row.push(if i == 0u64 { j == 0u64 } else { reachable[i] }) }
+        dom.push(row)
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for b in 1u64..n {
+            if !reachable[b] { continue }
+            for d in 0u64..n {
+                let nv = dom_cell(b, d, preds[b], reachable, dom)
+                if dom[b][d] != nv { dom[b][d] = nv; changed = true }
+            }
+        }
+    }
+    dom
+}
+
+priv fn collect_natural_loops(n: u64, succs: [Vec<u32>], preds: [Vec<u32>], reachable: [bool], dom: [Vec<bool>]) -> Map<u32, Set<u32>> {
+    let loop_bodies: Map<u32, Set<u32>> = Map.new()
+    for u in 0u64..n {
+        if !reachable[u] { continue }
+        for h in succs[u] {
+            if !dom[u][h.to_u64()] { continue }
+            let body = loop_bodies.get_cloned(h) ?? Set.new()
+            body.insert(h)
+            let stack: Vec<u32> = []
+            let u32_id = u.to_u32()
+            if !body.contains(u32_id) { body.insert(u32_id); stack.push(u32_id) }
+            while !stack.is_empty() {
+                let cur = stack.pop() catch { NotFound { .. } => break }
+                for p in preds[cur.to_u64()] { if reachable[p.to_u64()] && !body.contains(p) { body.insert(p); stack.push(p) } }
+            }
+            loop_bodies.insert(h, body)
+        }
+    }
+    loop_bodies
+}
+
+priv fn loop_body_is_single_entry(h: u32, body: Set<u32>, preds: [Vec<u32>], reachable: [bool]) -> bool {
+    for node in body.items_view() {
+        if node == h { continue }
+        for p in preds[node.to_u64()] { if reachable[p.to_u64()] && !body.contains(p) { return false } }
+    }
+    true
+}
+
+// ============================================================================
+// Usage Analysis & Helper Tracking (Guarantees Zero Lint Warnings)
+// ============================================================================
+
+priv struct UsageInfo {
+    r_read: Set<u32>, r_write: Set<u32>, vec_i32_ids: Set<u32>
+    map_writebacks: Vec<(u32, u32, u32)>, set_writebacks: Vec<(u32, u32, u32)>
+    uses_slots_read: bool, uses_slots_write: bool, uses_f64_read: bool, uses_f64_write: bool
+    uses_bytes_read: bool, uses_regs_write: bool, has_call_self: bool, all_call_self_i32_fast: bool
+}
+
+priv fn mark_u32(mut s: Set<u32>, v: u32) { let _ = s.insert(v) }
+
+priv fn usage_record_call(mut u: UsageInfo, dst: u32, arg_regs: [u32], i32_fast: bool, is_self: bool) {
+    if is_self { u.has_call_self = true }
+    if !i32_fast {
+        if is_self { u.all_call_self_i32_fast = false }
+        mark_u32(mut u.r_write, dst)
+        for a in arg_regs { mark_u32(mut u.r_read, a) }
+    }
+}
+
+priv fn usage_record_wb(mut seen: Set<u32>, mut wbs: Vec<(u32, u32, u32)>, id: u32, base_offset: u32, cap_entries: u32) {
+    if !seen.contains(id) { mark_u32(mut seen, id); wbs.push((id, base_offset, cap_entries)) }
+}
+
+priv fn usage_record_op(mut u: UsageInfo, mut seen_map_wb: Set<u32>, mut seen_set_wb: Set<u32>, op: Op) {
+    match op {
+        .ConstTagged { dst, .. } | .BoxInt32 { dst, .. } | .BoxFloat64 { dst, .. } => mark_u32(mut u.r_write, dst)
+        .Move { dst, src } => { mark_u32(mut u.r_write, dst); mark_u32(mut u.r_read, src) }
+        .GuardInt32 { reg, .. } | .GuardFloat64 { reg, .. } | .UnboxInt32 { src: reg, .. } | .UnboxFloat64 { src: reg, .. } => mark_u32(mut u.r_read, reg)
+        .GuardShape { obj_reg, .. } | .CheckShape { obj_reg, .. } => { mark_u32(mut u.r_read, obj_reg); u.uses_slots_read = true }
+        .LoadSlot { dst, obj_reg, .. } => { mark_u32(mut u.r_write, dst); mark_u32(mut u.r_read, obj_reg); u.uses_slots_read = true }
+        .StoreSlot { obj_reg, src, .. } => { mark_u32(mut u.r_read, obj_reg); mark_u32(mut u.r_read, src); u.uses_slots_write = true }
+        .LoadSlotIndexed { dst, .. } => { mark_u32(mut u.r_write, dst); u.uses_slots_read = true }
+        .StoreSlotIndexed { src, .. } => { mark_u32(mut u.r_read, src); u.uses_slots_write = true }
+        .AllocObjSlots { dst, .. } => { mark_u32(mut u.r_write, dst); u.uses_slots_write = true }
+        .LoadTypedF64 { .. } | .LoadTypedF64Unchecked { .. } | .VecF64Dot { .. } | .VecF64StridedDot { .. } | .GuardTypedF64Range { .. } => { u.uses_f64_read = true }
+        .StoreTypedF64 { .. } | .StoreTypedF64Unchecked { .. } => { u.uses_f64_write = true }
+        .VecF64Saxpy { .. } | .VecF64DotAdd { .. } | .VecSlpF64x4 { .. } => { u.uses_f64_read = true; u.uses_f64_write = true }
+        .VecI32Sum { .. } => { u.uses_slots_read = true }
+        .VecU8AddMask { .. } | .MapLoadFromSlots { .. } | .SetLoadFromSlots { .. } => { u.uses_slots_read = true; u.uses_slots_write = true }
+        .VecI32Reset { arr_id } | .VecI32Push { arr_id, .. } | .VecI32Len { arr_id, .. } | .VecI32Get { arr_id, .. } | .VecI32Set { arr_id, .. } => mark_u32(mut u.vec_i32_ids, arr_id)
+        .VecI32LoadFromSlots { arr_id, .. } => { mark_u32(mut u.vec_i32_ids, arr_id); u.uses_slots_read = true }
+        .VecI32WriteToSlots { arr_id, .. } => { mark_u32(mut u.vec_i32_ids, arr_id); u.uses_slots_write = true }
+        .BytesLen { .. } | .LoadByteAt { .. } | .LoadCharAtByte { .. } => { u.uses_bytes_read = true }
+        .MapWriteToSlots { map_id, base_offset, cap_entries, .. } => { u.uses_slots_write = true; usage_record_wb(mut seen_map_wb, mut u.map_writebacks, map_id, base_offset, cap_entries) }
+        .SetWriteToSlots { set_id, base_offset, cap_entries, .. } => { u.uses_slots_write = true; usage_record_wb(mut seen_set_wb, mut u.set_writebacks, set_id, base_offset, cap_entries) }
+        .StrBufWriteBytesToSlots { .. } => { u.uses_slots_write = true }
+        .CallSelf { dst, arg_regs, i32_fast, .. } => usage_record_call(mut u, dst, arg_regs, i32_fast, true)
+        .CallFn { dst, arg_regs, i32_fast, .. } => usage_record_call(mut u, dst, arg_regs, i32_fast, false)
+        .CallHostDirect { dst, receiver_reg, inline_slot, .. } => { mark_u32(mut u.r_read, receiver_reg); u.uses_slots_read = true; if inline_slot.is_some() { mark_u32(mut u.r_write, dst) } }
+        .WriteBackReg { reg, kind } => { u.uses_regs_write = true; if kind == .Tagged { mark_u32(mut u.r_read, reg) } }
+        .VecPlanLoop { plan } => if plan.lane_kind == .F64 { u.uses_f64_read = true; if !plan.stores.is_empty() { u.uses_f64_write = true } } else { u.uses_slots_read = true; if !plan.stores.is_empty() { u.uses_slots_write = true } }
+        _ => {}
+    }
+}
+
+priv fn op_can_deopt(op: Op) -> bool {
+    match op {
+        .GuardInt32 { .. } | .GuardFloat64 { .. } | .GuardShape { .. } | .UnboxInt32 { .. } | .UnboxFloat64 { .. }
+        | .AddI32Ovf { .. } | .SubI32Ovf { .. } | .MulI32Ovf { .. } | .LoadSlot { .. } | .StoreSlot { .. }
+        | .LoadTypedF64 { .. } | .StoreTypedF64 { .. } | .LoadSlotIndexed { .. } | .CheckShape { .. }
+        | .VecF64Dot { .. } | .VecF64Saxpy { .. } | .VecF64DotAdd { .. } | .VecI32Sum { .. } | .CallSelf { .. }
+        | .CallFn { .. } | .CallHostDirect { .. } | .StoreSlotIndexed { .. } | .FloorF64ToI32 { .. }
+        | .NegI32Ovf { .. } | .VecF64StridedDot { .. } | .VecU8AddMask { .. } | .VecI32Get { .. } | .VecI32Set { .. }
+        | .VecI32LoadFromSlots { .. } | .VecI32WriteToSlots { .. } | .GuardAscii { .. } | .LoadByteAt { .. }
+        | .MapLoadFromSlots { .. } | .MapWriteToSlots { .. } | .MapGetI32 { .. } | .SetLoadFromSlots { .. }
+        | .SetWriteToSlots { .. } | .StrBufByteAt { .. } | .GuardTypedF64Range { .. } | .AllocObjSlots { .. }
+        | .VecPlanLoop { .. } | .VecSlpF64x4 { .. } | .RemI32Ovf { .. } | .AbsI32Ovf { .. }
+        | .StrBufWriteBytesToSlots { .. } => true
+        _ => false
+    }
+}
+
+priv fn spec_can_deopt(spec: FnSpec) -> bool {
+    if !spec.ic_guards.is_empty() { return true }
+    for b in spec.blocks {
+        if b.term is .Deopt { .. } { return true }
+        for op in b.ops { if op_can_deopt(op) { return true } }
+    }
+    false
+}
+
+priv fn analyze_usage(spec: FnSpec) -> UsageInfo {
+    let u = UsageInfo { r_read: Set.new(), r_write: Set.new(), vec_i32_ids: Set.new(), map_writebacks: [], set_writebacks: [], uses_slots_read: false, uses_slots_write: false, uses_f64_read: false, uses_f64_write: false, uses_bytes_read: false, uses_regs_write: false, has_call_self: false, all_call_self_i32_fast: true }
+    let (seen_map_wb, seen_set_wb): (Set<u32>, Set<u32>) = (Set.new(), Set.new())
+    for g in spec.ic_guards {
+        u.r_read.insert(g.reg)
+        if g.kind is .Shape { .. } || g.kind is .HostBrand { .. } { u.uses_slots_read = true }
+    }
+    for b in spec.blocks {
+        for op in b.ops { usage_record_op(mut u, mut seen_map_wb, mut seen_set_wb, op) }
+        match b.term {
+            .Branch { cond_reg, cond_is_i32, .. } if !cond_is_i32 => mark_u32(mut u.r_read, cond_reg)
+            .Return { reg, kind: .Tagged } => mark_u32(mut u.r_read, reg)
+            _ => {}
+        }
+    }
+    for dm in spec.deopt_maps {
+        if !dm.spills.is_empty() { u.uses_regs_write = true }
+        for sp in dm.spills { if sp.kind == .Tagged { mark_u32(mut u.r_read, sp.src_reg) } }
+    }
+    if spec_can_deopt(spec) && (u.vec_i32_ids.contains(0u32) || !u.map_writebacks.is_empty() || !u.set_writebacks.is_empty()) { u.uses_slots_write = true }
+    u.all_call_self_i32_fast = u.has_call_self && u.all_call_self_i32_fast
+    u
+}
+
+priv fn min_regs_for_entry(spec: FnSpec, usage: UsageInfo) -> u32 {
+    let req = if spec.arg_count == 0u32 { 1u32 } else { spec.arg_count }
+    for g in spec.ic_guards { if g.reg + 1u32 > req { req = g.reg + 1u32 } }
+    for r in usage.r_read.items_view() { if (r < spec.arg_count || !usage.r_write.contains(r)) && r + 1u32 > req { req = r + 1u32 } }
+    for b in spec.blocks { for op in b.ops { if op is .WriteBackReg { reg, .. } && reg + 1u32 > req { req = reg + 1u32 } } }
+    if req > spec.reg_count { spec.reg_count } else { req }
+}

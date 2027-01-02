@@ -1,0 +1,440 @@
+namespace css
+
+/// Errors produced when validating or registering a CSS custom property
+/// via CSS Properties and Values Level 1 (`@property` / `CSS.registerProperty`).
+@derive(Copy, Eq, Show)
+pub enum PropertyError {
+    /// Property name is not a valid `<custom-property-name>` (must start with `--`
+    /// and have at least one valid identifier character after `--`).
+    InvalidName
+    /// Syntax definition string is malformed or unsupported.
+    InvalidSyntax
+    /// Non-universal syntax (`syntax != "*"`) requires an `initial-value`.
+    MissingInitialValue
+    /// `initial-value` either fails to match `syntax` or is not computationally independent.
+    InvalidInitialValue
+    /// A custom property with this name was already registered via `register_property`.
+    AlreadyRegistered
+}
+
+/// Registered CSS custom property definition (CSS Properties and Values Level 1).
+@derive(Eq, Show)
+pub struct PropertyDefinition { pub name: str, pub syntax: str, pub inherits: bool, pub initial_value: Option<str> = .None }
+
+/// Registry of CSS custom property definitions from both `@property` stylesheet rules
+/// and imperative `CSS.registerProperty(...)` registrations.
+///
+/// Per CSS Properties and Values Level 1:
+/// - Imperative (`register_property`) registrations take precedence over `@property` rules.
+/// - Later `@property` rules in stylesheet order override earlier `@property` rules.
+pub struct PropertyRegistry {
+    priv at_rules: std.SecureMap<str, PropertyDefinition> = new_css_secure_map()
+    priv js_regs: std.SecureMap<str, PropertyDefinition> = new_css_secure_map()
+}
+pub fn PropertyRegistry.new() -> PropertyRegistry { PropertyRegistry {} }
+
+/// A validated CSS `<custom-property-name>` (CSS Custom Properties Level 1).
+@derive(Eq, Show)
+pub struct CustomPropertyName { pub name: str }
+
+/// Parse a CSS `<custom-property-name>` (CSS Custom Properties Level 1).
+/// Rejects `"--"` (empty name after `--`), non-`--` prefixes, and unescaped
+/// whitespace / syntax-breaking characters.
+pub fn parse_custom_property_name(name: str) -> Option<CustomPropertyName> {
+    let b: [u8] = name; let n = b.len(); if n < 3 || b[0] != '-' || b[1] != '-' { return .None }; let i: u64 = 2
+    while i < n {
+        let ch = b[i]
+        if ch == '\\' {
+            if i + 1 >= n { return .None }; let next = b[i + 1]; if next == '\n' || next == '\r' || next == 0x0c { return .None }; i += 2; continue
+        }
+        if is_ws(ch) || ch == 0 || ch == ':' || ch == ';' || ch == '{' || ch == '}' || ch == '(' || ch == ')'
+            || ch == '[' || ch == ']' || ch == '"' || ch == '\'' || ch == ',' || ch == '/' || ch == '!'
+        {
+            return .None
+        }
+        i += 1
+    }
+    .Some(CustomPropertyName { name: name.clone() })
+}
+priv fn prop_is_valid_custom_ident(raw: str) -> bool {
+    let t = raw.trim(); let b: [u8] = t; let n = b.len(); if n == 0 { return false }; let lw = ascii_lower_fast(t)
+    if cs_is_wide_keyword(lw) || lw == "default" { return false }
+    // CSS ident start: alpha, '_', non-ASCII, escape, or '-' followed by non-digit/non-end (or '--')
+    let i: u64 = 0
+    if b[0] == '-' { if n == 1 { return false }; if is_ascii_digit(b[1]) { return false }; i = 1 } else if is_ascii_digit(b[0]) { return false }
+    while i < n {
+        let ch = b[i]
+        if ch == '\\' {
+            if i + 1 >= n { return false }; let next = b[i + 1]; if next == '\n' || next == '\r' || next == 0x0c { return false }; i += 2; continue
+        }
+        if !is_ident_char(ch) { return false }; i += 1
+    }
+    true
+}
+priv fn prop_is_supported_data_type(tok: str) -> bool {
+    match tok {
+        "<length>" | "<number>" | "<percentage>" | "<length-percentage>" | "<color>"
+        | "<integer>" | "<angle>" | "<time>" | "<resolution>" | "<image>" | "<url>"
+        | "<custom-ident>" | "<string>" | "<transform-function>" | "<transform-list>" => true, _ => false
+    }
+}
+priv fn prop_skip_quoted_str(b: [u8], open_idx: u64) -> u64 {
+    let n = b.len(); let q = b[open_idx]; let i = open_idx + 1
+    while i < n { let ch = b[i]; if ch == '\\' && i + 1 < n { i += 2; continue }; i += 1; if ch == q { break } }; i
+}
+priv fn prop_validate_single_syntax_component(raw_comp: str) -> Option<str> {
+    let comp = raw_comp.trim(); let n = comp.len(); if n == 0 { return .None }; if comp == "*" { return .None }; let mult = ""
+    let base = comp.clone(); let last_b = comp.byte(n - 1)
+    if last_b == '+' || last_b == '#' {
+        if n < 2 { return .None }; let prev_b = comp.byte(n - 2); if is_ws(prev_b) { return .None }
+        mult = if last_b == '+' { "+" } else { "#" }; let bv: view str = comp[0..(n - 1)]; base = bv.to_owned()
+    }
+    if base.is_empty() { return .None }
+    if base.starts_with("<") {
+        if !base.ends_with(">") { return .None }; let base_lw = ascii_lower_fast(base); if !prop_is_supported_data_type(base_lw) { return .None }
+        // Per CSS Properties & Values 1 §3.1: `<transform-list>` is already a pre-multiplied
+        // type and cannot be followed by `+` or `#`.
+        if base_lw == "<transform-list>" && !mult.is_empty() { return .None }; return .Some("$base_lw$mult")
+    }
+    if !prop_is_valid_custom_ident(base) { return .None }; .Some("$base$mult")
+}
+
+/// Validate and normalize a CSS Properties and Values Level 1 syntax definition string.
+/// Returns `.Some(normalized_syntax)` on success, or `.None` if malformed.
+pub fn normalize_property_syntax(syntax: str) -> Option<str> {
+    let t = syntax.trim(); if t.is_empty() { return .None }; if t == "*" { return .Some("*") }
+    let parts = css_split_top_level(t, '|'); if parts.is_empty() { return .None }; let norm_parts: Vec<str> = Vec.with_capacity(parts.len())
+    for p in parts { let .Some(nc) = prop_validate_single_syntax_component(p) else { return .None }; norm_parts.push(nc) }
+    .Some(std.text.join(norm_parts, " | "))
+}
+
+priv fn prop_parse_num_and_unit(raw: str) -> Option<(f64, str)> {
+    let .Some((nv, nu)) = css_parse_number_and_unit(raw) else { return .None }; if std.f64.is_finite(nv) { .Some((nv, nu)) } else { .None }
+}
+priv fn prop_is_abs_length_unit(u: str) -> bool { match u { "px" | "cm" | "mm" | "q" | "in" | "pt" | "pc" => true, _ => false } }
+priv fn prop_is_rel_length_unit(u: str) -> bool {
+    match u {
+        "em" | "rem" | "ex" | "rex" | "cap" | "rcap" | "ch" | "rch" | "ic" | "ric" | "lh" | "rlh"
+        | "vw" | "vh" | "vi" | "vb" | "vmin" | "vmax" | "svw" | "svh" | "svi" | "svb" | "svmin" | "svmax"
+        | "lvw" | "lvh" | "lvi" | "lvb" | "lvmin" | "lvmax" | "dvw" | "dvh" | "dvi" | "dvb" | "dvmin" | "dvmax"
+        | "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax" => true, _ => false
+    }
+}
+priv fn prop_abs_length_to_px(v: f64, u: str) -> Option<f64> {
+    if u == "px" { return .Some(v) }; if u == "in" { return .Some(v * 96.0) }; if u == "cm" { return .Some(v * 96.0 / 2.54) }
+    if u == "mm" { return .Some(v * 96.0 / 25.4) }; if u == "q" { return .Some(v * 96.0 / 101.6) }
+    if u == "pt" { return .Some(v * 96.0 / 72.0) }; if u == "pc" { return .Some(v * 16.0) }; .None
+}
+priv fn prop_angle_to_deg(v: f64, u: str) -> Option<f64> {
+    if u == "deg" { return .Some(v) }; if u == "grad" { return .Some(v * 0.9) }; if u == "turn" { return .Some(v * 360.0) }
+    if u == "rad" { return .Some(v * 180.0 / 3.14159265358979323846) }; .None
+}
+priv fn prop_time_to_sec(v: f64, u: str) -> Option<f64> { if u == "s" { return .Some(v) }; if u == "ms" { return .Some(v / 1000.0) }; .None }
+priv fn prop_res_to_dppx(v: f64, u: str) -> Option<f64> {
+    if v < 0.0 { return .None }; if u == "dppx" || u == "x" { return .Some(v) }; if u == "dpi" { return .Some(v / 96.0) }
+    if u == "dpcm" { return .Some(v * 2.54 / 96.0) }; .None
+}
+priv fn prop_has_subst_fn(raw: str) -> bool {
+    let b: [u8] = raw; if contains_var_call_bytes(b) { return true }; let lw = ascii_lower_fast(raw)
+    lw.contains("env(") || lw.contains("attr(") || lw.contains("if(")
+}
+priv fn prop_calc_has_relative_unit(raw: str) -> bool {
+    let b: [u8] = raw; let n = b.len(); let i: u64 = 0
+    while i < n {
+        if is_ascii_digit(b[i]) || (b[i] == '.' && i + 1 < n && is_ascii_digit(b[i + 1])) {
+            while i < n && (is_ascii_digit(b[i]) || b[i] == '.') { i += 1 }; let us = i; while i < n && is_ascii_alpha(b[i]) { i += 1 }
+            if i > us { let uv: view str = raw[us..i]; let ulw = ascii_lower_fast(uv.to_owned()); if prop_is_rel_length_unit(ulw) { return true } }
+            continue
+        }
+        i += 1
+    }
+    false
+}
+priv fn prop_eval_simple_calc(raw: str, want_kind: u8, require_indep: bool) -> Option<str> {
+    // want_kind: 0=length, 1=length-percentage, 2=number, 3=integer, 4=percentage, 5=angle, 6=time
+    let t = raw.trim(); if !css_has_balanced_delims(t) { return .None }
+    if require_indep && prop_calc_has_relative_unit(t) { return .None }; if !is_math_func_str(t) { return .None }
+    if css_eval_math_sum(t, CssMathCtx {}, 0) is .Some(mv) && std.f64.is_finite(mv.val) {
+        return match want_kind {
+            0 => if mv.unit == .Px { .Some("${css_format_f64(mv.val)}px") } else { .None }
+            1 => match mv.unit {
+                .Px => .Some("${css_format_f64(mv.val)}px"), .Percent => .Some("${css_format_f64(mv.val)}%"), _ => .None
+            }
+            2 => if mv.unit == .Number { .Some(css_format_f64(mv.val)) } else { .None },
+            3 => if mv.unit == .Number { .Some("${std.f64.round(mv.val).to_i64()}") } else { .None },
+            4 => if mv.unit == .Percent { .Some("${css_format_f64(mv.val)}%") } else { .None },
+            5 => if mv.unit == .Deg { .Some("${css_format_f64(mv.val)}deg") } else { .None },
+            6 => if mv.unit == .Sec { .Some("${css_format_f64(mv.val)}s") } else { .None }, _ => .None
+        }
+    }
+    // Preserve unresolvable mixed length+percentage calc() for <length-percentage> (and relative lengths when !require_indep)
+    if want_kind == 1 && css_validate_length_or_pct_opts(t, CssLengthOpts { allow_pct: true, allow_neg: true }).is_some() {
+        return .Some(t.clone())
+    }
+    if want_kind == 0 && !require_indep && css_validate_length_or_pct_opts(t, CssLengthOpts { allow_pct: false, allow_neg: true }).is_some() {
+        return .Some(t.clone())
+    }
+    .None
+}
+priv fn prop_validate_list(syn: str, t: str, require_indep: bool, comma: bool) -> Option<str> {
+    let prev_b = syn.byte(syn.len() - 2); if is_ws(prev_b) { return .None }; let bv: view str = syn[0..(syn.len() - 1)]
+    let base = bv.to_owned().trim(); let items = if comma { css_split_top_level(t, ',') } else { css_split_ws_top_level(t) }
+    if items.is_empty() { return .None }; let out: Vec<str> = Vec.with_capacity(items.len())
+    for item in items { let .Some(cv) = prop_validate_value_inner(base, item, require_indep) else { return .None }; out.push(cv) }
+    .Some(std.text.join(out, if comma { ", " } else { " " }))
+}
+priv fn prop_validate_length_value(t: str, allow_pct: bool, require_indep: bool) -> Option<str> {
+    if is_math_func_str(t) { return prop_eval_simple_calc(t, if allow_pct { 1 } else { 0 }, require_indep) }
+    let .Some((nv, nu)) = prop_parse_num_and_unit(t) else { return .None }; if nu.is_empty() { return if nv == 0.0 { .Some("0px") } else { .None } }
+    if allow_pct && nu == "%" { return .Some("${css_format_f64(nv)}%") }
+    if prop_abs_length_to_px(nv, nu) is .Some(px) { return .Some("${css_format_f64(px)}px") }
+    if !require_indep && prop_is_rel_length_unit(nu) { return .Some("${css_format_f64(nv)}$nu") }; .None
+}
+priv fn prop_validate_integer_value(t: str, require_indep: bool) -> Option<str> {
+    if is_math_func_str(t) { return prop_eval_simple_calc(t, 3, require_indep) }
+    // Strict CSS integer: optional sign + digits only (no decimal point or exponent)
+    let tb: [u8] = t; let tn = tb.len(); let ti: u64 = 0; if ti < tn && (tb[ti] == '+' || tb[ti] == '-') { ti += 1 }
+    if ti >= tn { return .None }; while ti < tn { if !is_ascii_digit(tb[ti]) { return .None }; ti += 1 }
+    let iv = (try std.num.parse_i64(t)).ok(); if iv is .Some(n) { return .Some("$n") }; .None
+}
+priv fn prop_validate_dim_type(syn_lw: str, t: str, require_indep: bool) -> Option<str> {
+    if syn_lw == "<length>" { return prop_validate_length_value(t, false, require_indep) }
+    if syn_lw == "<length-percentage>" { return prop_validate_length_value(t, true, require_indep) }
+    if syn_lw == "<integer>" { return prop_validate_integer_value(t, require_indep) }
+    if syn_lw == "<number>" {
+        if is_math_func_str(t) { return prop_eval_simple_calc(t, 2, require_indep) }
+        let .Some((nv, nu)) = prop_parse_num_and_unit(t) else { return .None }; return if nu.is_empty() { .Some(css_format_f64(nv)) } else { .None }
+    }
+    if syn_lw == "<percentage>" {
+        if is_math_func_str(t) { return prop_eval_simple_calc(t, 4, require_indep) }
+        let .Some((nv, nu)) = prop_parse_num_and_unit(t) else { return .None }
+        return if nu == "%" { .Some("${css_format_f64(nv)}%") } else { .None }
+    }
+    if syn_lw == "<angle>" {
+        if is_math_func_str(t) { return prop_eval_simple_calc(t, 5, require_indep) }
+        let .Some((nv, nu)) = prop_parse_num_and_unit(t) else { return .None }
+        if nu.is_empty() { return if nv == 0.0 { .Some("0deg") } else { .None } }
+        return prop_angle_to_deg(nv, nu).map { move deg => "${css_format_f64(deg)}deg" }
+    }
+    if syn_lw == "<time>" {
+        if is_math_func_str(t) { return prop_eval_simple_calc(t, 6, require_indep) }
+        let .Some((nv, nu)) = prop_parse_num_and_unit(t) else { return .None }
+        return prop_time_to_sec(nv, nu).map { move sec => "${css_format_f64(sec)}s" }
+    }
+    if syn_lw == "<resolution>" {
+        let .Some((nv, nu)) = prop_parse_num_and_unit(t) else { return .None }
+        return prop_res_to_dppx(nv, nu).map { move dppx => "${css_format_f64(dppx)}dppx" }
+    }
+    .None
+}
+priv fn prop_validate_image_value(t: str) -> Option<str> {
+    let lw = ascii_lower_fast(t); let is_img = lw.starts_with("url(") || lw.starts_with("linear-gradient(")
+        || lw.starts_with("radial-gradient(") || lw.starts_with("conic-gradient(")
+        || lw.starts_with("repeating-linear-gradient(") || lw.starts_with("repeating-radial-gradient(")
+        || lw.starts_with("repeating-conic-gradient(")
+    if is_img && lw.ends_with(")") && css_has_balanced_delims(t) { return .Some(t.clone()) }; .None
+}
+priv fn prop_validate_transform_list(t: str, require_indep: bool) -> Option<str> {
+    if ascii_lower_fast(t) == "none" || (require_indep && prop_calc_has_relative_unit(t)) { return .None }
+    if css_validate_transform_list(t).is_some() { .Some(t.clone()) } else { .None }
+}
+priv fn prop_validate_string_value(t: str) -> Option<str> {
+    let tn = t.len(); if tn < 2 { return .None }; let first = t.byte(0); let last = t.byte(tn - 1)
+    let matched = (first == '"' && last == '"') || (first == '\'' && last == '\''); if !matched { return .None }
+    let iv: view str = t[1..(tn - 1)]; .Some("\"${iv.to_owned()}\"")
+}
+priv fn prop_validate_non_dim_type(syn_lw: str, t: str, require_indep: bool) -> Option<str> {
+    if syn_lw == "<color>" {
+        if ascii_lower_fast(t) == "currentcolor" {
+            // `currentcolor` depends on the element's computed `color`, so it is NOT
+            // computationally independent for `initial-value`!
+            return if require_indep { .None } else { .Some("currentcolor") }
+        }
+        return parse_color(t).map { move rgba => css_format_rgba(rgba) }
+    }
+    if syn_lw == "<custom-ident>" || syn_lw == "<ident>" { return if prop_is_valid_custom_ident(t) { .Some(t.clone()) } else { .None } }
+    if syn_lw == "<string>" { return prop_validate_string_value(t) }
+    if syn_lw == "<url>" {
+        let lw = ascii_lower_fast(t)
+        return if lw.starts_with("url(") && lw.ends_with(")") && css_has_balanced_delims(t) {
+            .Some(t.clone())
+        } else { .None }
+    }
+    if syn_lw == "<image>" { return prop_validate_image_value(t) }
+    if syn_lw == "<transform-function>" {
+        if ascii_lower_fast(t) != "none" && css_split_ws_top_level(t).len() == 1 && css_validate_transform_list(t).is_some() && !(require_indep && prop_calc_has_relative_unit(t)) {
+            return .Some(t.clone())
+        }
+        return .None
+    }
+    if syn_lw == "<transform-list>" { return prop_validate_transform_list(t, require_indep) }; .None
+}
+priv fn prop_validate_value_inner(syntax: str, raw_val: str, require_indep: bool) -> Option<str> {
+    let syn = syntax.trim()
+    if syn == "*" {
+        if !css_has_balanced_delims(raw_val) { return .None }; if require_indep && prop_has_subst_fn(raw_val) { return .None }
+        return .Some(raw_val.clone())
+    }
+    let t = raw_val.trim(); if t.is_empty() || prop_has_subst_fn(t) { return .None }
+    // Handle `|` alternation
+    if syn.contains("|") {
+        let alts = css_split_top_level(syn, '|'); for alt in alts { if alt.trim().is_empty() { return .None } }
+        for alt in alts { if prop_validate_value_inner(alt, t, require_indep) is .Some(cv) { return .Some(cv) } }; return .None
+    }
+    // Handle `+` (space-separated list) and `#` (comma-separated list)
+    if syn.len() > 1 && (syn.ends_with("+") || syn.ends_with("#")) { return prop_validate_list(syn, t, require_indep, syn.ends_with("#")) }
+    if syn.starts_with("<") {
+        let syn_lw = ascii_lower_fast(syn); if prop_validate_dim_type(syn_lw, t, require_indep) is .Some(cv) { return .Some(cv) }
+        return prop_validate_non_dim_type(syn_lw, t, require_indep)
+    }
+    // Literal `<custom-ident>` keyword syntax (case-sensitive per CSS Properties & Values 1)
+    if prop_is_valid_custom_ident(syn) && t == syn { return .Some(t.clone()) }; .None
+}
+
+/// Validate and canonicalize a custom property value against `syntax`.
+/// Returns `.Some(canonical_value)` if valid, or `.None` on type mismatch.
+pub fn validate_property_value(syntax: str, raw_val: str) -> Option<str> {
+    let .Some(norm_syn) = normalize_property_syntax(syntax) else { return .None }; prop_validate_value_inner(norm_syn, raw_val, false)
+}
+
+/// Check whether `initial_value` is both valid for `syntax` and computationally independent
+/// (contains no font-relative / viewport-relative / container-relative units, no `currentcolor`,
+/// and no `var()`/`env()`/`attr()` substitution functions).
+pub fn is_computationally_independent(syntax: str, initial_value: str) -> bool {
+    let .Some(norm_syn) = normalize_property_syntax(syntax) else { return false }
+    prop_validate_value_inner(norm_syn, initial_value, true).is_some()
+}
+priv fn validate_property_definition(def: PropertyDefinition) -> PropertyDefinition fails { PropertyError } {
+    if parse_custom_property_name(def.name) is .None { fail .InvalidName }
+    let .Some(norm_syn) = normalize_property_syntax(def.syntax) else { fail .InvalidSyntax }
+    if norm_syn == "*" {
+        let iv_out: Option<str> = match def.initial_value {
+            .Some(iv) => { if !css_has_balanced_delims(iv) || prop_has_subst_fn(iv) { fail .InvalidInitialValue }; .Some(iv.clone()) }
+            .None => .None
+        }
+        return PropertyDefinition { name: def.name.clone(), syntax: norm_syn, inherits: def.inherits, initial_value: iv_out }
+    }
+    let .Some(iv) = def.initial_value else { fail .MissingInitialValue }
+    let .Some(canon_iv) = prop_validate_value_inner(norm_syn, iv, true) else { fail .InvalidInitialValue }
+    PropertyDefinition { name: def.name.clone(), syntax: norm_syn, inherits: def.inherits, initial_value: .Some(canon_iv) }
+}
+
+/// Imperatively register a custom property (equivalent to `CSS.registerProperty(definition)`).
+/// Fails with `PropertyError` if the name, syntax, or initial value is invalid, or if the
+/// property was already registered imperatively.
+pub fn PropertyRegistry.register_property(mut reg: PropertyRegistry, def: PropertyDefinition) fails { PropertyError } {
+    let valid = validate_property_definition(def)?; if reg.js_regs.contains(valid.name) { fail .AlreadyRegistered }
+    let key = valid.name.clone(); reg.js_regs.insert(key, move valid)
+}
+
+/// Register a property definition originating from an `@property` stylesheet rule.
+/// Later `@property` rules overwrite earlier `@property` rules, while imperative
+/// `register_property` definitions continue to take precedence on lookup.
+pub fn PropertyRegistry.register_at_property(mut reg: PropertyRegistry, def: PropertyDefinition) -> bool {
+    let valid = try { validate_property_definition(def)? } catch {
+        PropertyError.InvalidName | PropertyError.InvalidSyntax
+        | PropertyError.MissingInitialValue | PropertyError.InvalidInitialValue | PropertyError.AlreadyRegistered => return false
+    }
+    let key = valid.name.clone(); reg.at_rules.insert(key, move valid); true
+}
+
+/// Look up a registered custom property by exact name (`--*`).
+/// Imperative `register_property` registrations take precedence over `@property` rules.
+pub fn PropertyRegistry.lookup(reg: PropertyRegistry, name: str) -> Option<PropertyDefinition> {
+    if reg.js_regs.get_cloned_str(name) is .Some(d) { return .Some(d) }; if reg.at_rules.get_cloned_str(name) is .Some(d) { return .Some(d) }; .None
+}
+pub fn PropertyRegistry.contains(reg: PropertyRegistry, name: str) -> bool { reg.js_regs.contains(name) || reg.at_rules.contains(name) }
+pub fn PropertyRegistry.len(reg: PropertyRegistry) -> u64 {
+    let count = reg.js_regs.len(); let keys = reg.at_rules.keys_view()
+    for i in 0..keys.len() { if !reg.js_regs.contains(keys[i]) { count += 1 } }; count
+}
+priv fn unquote_css_string_token(raw: str) -> Option<str> {
+    let t = raw.trim(); let b: [u8] = t; let n = b.len(); if n < 2 { return .None }; let q = b[0]
+    if (q != '"' && q != '\'') || b[n - 1] != q { return .None }; let out = std.bytes.Bytes.with_capacity(n - 2); let i: u64 = 1
+    while i < n - 1 {
+        let ch = b[i]; if ch == '\\' && i + 1 < n - 1 { out.push_byte(b[i + 1]); i += 2; continue }
+        if ch == q {
+            // Unescaped quote in the middle -> multiple tokens, not a single string token
+            return .None
+        }
+        out.push_byte(ch); i += 1
+    }
+    .Some(out.to_str() ?? "")
+}
+
+/// Parse a single `@property --name { syntax: "..."; inherits: true|false; initial-value: ...; }` rule.
+/// Returns `.Some(PropertyDefinition)` if the rule and all required descriptors are valid
+/// (including computational independence of `initial-value`), or `.None` otherwise.
+pub fn parse_at_property_rule(rule_css: str) -> Option<PropertyDefinition> {
+    let cleaned = strip_css_comments(rule_css); let t = cleaned.trim(); let lw = ascii_lower_fast(t)
+    if !lw.starts_with("@property") { return .None }; let tb: [u8] = t; let n = tb.len(); if n <= 9 || !is_ws(tb[9]) { return .None }
+    let brace_open: Option<u64> = .None; let i: u64 = 9; while i < n { if tb[i] == '{' { brace_open = .Some(i); break }; i += 1 }
+    let .Some(bo) = brace_open else { return .None }; let brace_close: Option<u64> = .None; let j = n
+    while j > bo { j -= 1; if !is_ws(tb[j]) { if tb[j] == '}' { brace_close = .Some(j) }; break } }
+    let .Some(bc) = brace_close else { return .None }; let name_v: view str = t[9..bo]; let prop_name = name_v.to_owned().trim()
+    if parse_custom_property_name(prop_name) is .None { return .None }
+    let body_v: view str = t[(bo + 1)..bc]; let body = body_v.to_owned(); let decls = parse_declarations(body)
+    let syn_opt: Option<str> = .None; let inh_opt: Option<bool> = .None; let iv_opt: Option<str> = .None
+    for d in decls {
+        // Descriptors inside @property do NOT allow !important per spec.
+        if d.important { continue }; let dk = ascii_lower_fast(d.property.trim())
+        if dk == "syntax" { if unquote_css_string_token(d.value) is .Some(unq) { syn_opt = .Some(unq) } }
+        else if dk == "inherits" {
+            let ilw = ascii_lower_fast(d.value.trim()); if ilw == "true" { inh_opt = .Some(true) } else if ilw == "false" { inh_opt = .Some(false) }
+        } else if dk == "initial-value" {
+            iv_opt = .Some(d.value.clone())
+        }
+    }
+    let .Some(syn) = syn_opt else { return .None }; let .Some(inh) = inh_opt else { return .None }
+    let raw_def = PropertyDefinition { name: prop_name, syntax: syn, inherits: inh, initial_value: iv_opt }
+    let valid = try { validate_property_definition(raw_def)? } catch {
+        PropertyError.InvalidName | PropertyError.InvalidSyntax
+        | PropertyError.MissingInitialValue | PropertyError.InvalidInitialValue | PropertyError.AlreadyRegistered => return .None
+    }
+    .Some(valid)
+}
+
+/// Extract all valid `@property` rules from a CSS stylesheet string in source order.
+pub fn parse_at_property_rules(stylesheet_css: str) -> Vec<PropertyDefinition> {
+    let out: Vec<PropertyDefinition> = []; if !contains_ascii_ci(stylesheet_css, "@property") { return out }
+    let cleaned = strip_css_comments(stylesheet_css); let b: [u8] = cleaned; let n = b.len(); let i: u64 = 0
+    while i < n {
+        let ch = b[i]; if ch == '"' || ch == '\'' { i = prop_skip_quoted_str(b, i); continue }
+        if ch == '@' && i + 9 < n && bytes_eq_ascii_ci(b, i, i + 9, "@property") && is_ws(b[i + 9]) {
+            let j = css_core_scan_at_header_end(cleaned, i + 9)
+            if j < n && b[j] == '{' {
+                let (_, k) = css_core_scan_brace_block(cleaned, j, false); let rule_v: view str = cleaned[i..k]
+                if parse_at_property_rule(rule_v.to_owned()) is .Some(def) { out.push(move def) }; i = k; continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Parse all valid `@property` rules from `stylesheet_css` and register them into `reg`.
+/// Returns the number of valid `@property` rules registered.
+pub fn PropertyRegistry.register_from_stylesheet(mut reg: PropertyRegistry, stylesheet_css: str) -> u64 {
+    let defs = parse_at_property_rules(stylesheet_css); let count: u64 = 0; for d in defs { if reg.register_at_property(d) { count += 1 } }; count
+}
+
+/// Resolve a custom property's computed value using `registry` (CSS Properties and Values Level 1):
+/// - For registered properties: handles `initial`, `inherit`, `unset`, `revert`, `revert-layer`,
+///   typed syntax validation & canonicalization, non-inheriting fallback to `initial_value`,
+///   and invalid-at-computed-value-time fallback to `inherited_val` (if `inherits`) or `initial_value`.
+/// - For unregistered properties: always inherits; `initial` resets to guaranteed-invalid (`.None`).
+pub fn resolve_custom_property(registry: PropertyRegistry, name: str, raw_val: Option<str>, inherited_val: Option<str>) -> Option<str> {
+    if registry.lookup(name) is .Some(def) {
+        let fallback: Option<str> = if def.inherits && inherited_val.is_some() { inherited_val.clone() } else { def.initial_value.clone() }
+        let .Some(rv) = raw_val else { return fallback }; let trimmed = rv.trim(); let lw = ascii_lower_fast(trimmed)
+        if lw == "initial" { return def.initial_value.clone() }
+        if lw == "inherit" { return if inherited_val.is_some() { inherited_val.clone() } else { def.initial_value.clone() } }
+        if lw == "unset" || lw == "revert" || lw == "revert-layer" { return fallback }; if def.syntax == "*" { return .Some(rv.clone()) }
+        if prop_validate_value_inner(def.syntax, rv, false) is .Some(canon) { return .Some(canon) }
+        // Invalid at computed-value time -> fall back to inherited value (if inherits) else initial value.
+        return fallback
+    }
+    // Unregistered custom property: inherits by default, initial value is guaranteed-invalid (.None).
+    let .Some(rv) = raw_val else { return inherited_val.clone() }; let lw = ascii_lower_fast(rv.trim()); if lw == "initial" { return .None }
+    if lw == "inherit" || lw == "unset" || lw == "revert" || lw == "revert-layer" { return inherited_val.clone() }; .Some(rv.clone())
+}

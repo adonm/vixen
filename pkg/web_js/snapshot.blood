@@ -1,0 +1,2438 @@
+namespace web_js
+
+// BJSS v1 — Pure-Blood Checksummed Binary Snapshot Container (caps: [])
+pub const BJSS_VERSION: u16 = 1u16
+priv const BJSS_MAGIC_0: u8 = 0x42u8
+priv const BJSS_MAGIC_1: u8 = 0x4Au8
+priv const BJSS_MAGIC_2: u8 = 0x53u8
+priv const BJSS_MAGIC_3: u8 = 0x53u8
+priv const BJSS_HEADER_LEN: u64 = 20u64
+priv const BJSS_SEC_ENTRY_LEN: u64 = 12u64
+priv const BJSS_FLAG_NONE: u16 = 0u16
+priv const BJSS_FLAG_STARTUP: u16 = 1u16
+priv const BJSS_KNOWN_FLAGS: u16 = 1u16
+priv const SEC_FLAG_REQUIRED: u16 = 1u16
+
+@derive(Copy, Eq, Show)
+pub enum SectionTag {
+    VmCore, HeapMeta, Atoms, Strings, Shapes, Objects, ObjSide, Functions, Envs, Symbols,
+    Arrays, Collections, Buffers, AsyncGen, Regexps, ExtraArenas, Chunks, ModulesRealms, TracesHost,
+}
+
+pub fn SectionTag.id(t: SectionTag) -> u16 {
+    match t {
+        .VmCore => 1u16, .HeapMeta => 2u16, .Atoms => 3u16, .Strings => 4u16, .Shapes => 5u16,
+        .Objects => 6u16, .ObjSide => 7u16, .Functions => 8u16, .Envs => 9u16, .Symbols => 10u16,
+        .Arrays => 11u16, .Collections => 12u16, .Buffers => 13u16, .AsyncGen => 14u16,
+        .Regexps => 15u16, .ExtraArenas => 16u16, .Chunks => 17u16, .ModulesRealms => 18u16,
+        .TracesHost => 19u16,
+    }
+}
+
+pub fn section_tag_from_id(id: u16) -> Option<SectionTag> {
+    match id {
+        1u16 => .Some(.VmCore), 2u16 => .Some(.HeapMeta), 3u16 => .Some(.Atoms), 4u16 => .Some(.Strings),
+        5u16 => .Some(.Shapes), 6u16 => .Some(.Objects), 7u16 => .Some(.ObjSide), 8u16 => .Some(.Functions),
+        9u16 => .Some(.Envs), 10u16 => .Some(.Symbols), 11u16 => .Some(.Arrays), 12u16 => .Some(.Collections),
+        13u16 => .Some(.Buffers), 14u16 => .Some(.AsyncGen), 15u16 => .Some(.Regexps), 16u16 => .Some(.ExtraArenas),
+        17u16 => .Some(.Chunks), 18u16 => .Some(.ModulesRealms), 19u16 => .Some(.TracesHost), _ => .None,
+    }
+}
+
+priv const MAX_SNAPSHOT_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+priv const MAX_SECTIONS: u64 = 64u64
+priv const MAX_SNAPSHOT_ITEMS: u64 = 2_000_000u64
+priv const MAX_STRING_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_BUFFER_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const MAX_BIGINT_HEX_LEN: u64 = 1_048_576u64
+priv const MIN_WELL_KNOWN_ATOMS: u64 = 35u64
+priv const VM_CORE_OBJ_ID_COUNT: u64 = 68u64
+priv const VM_CORE_FN_ID_COUNT: u64 = 8u64
+priv const VM_CORE_SYM_ID_COUNT: u64 = 15u64
+priv const SENTINEL_U32: u32 = 4294967295u32
+
+@derive(Eq, Show)
+pub enum SnapshotError {
+    InvalidMagic
+    UnsupportedVersion { found: u16, supported: u16 }
+    ChecksumMismatch { expected: u32, actual: u32 }
+    Truncated { offset: u64, needed: u64, total: u64 }
+    InvalidData(str)
+    UnsupportedSection(u16)
+    NonQuiescentVm(str)
+}
+
+// Castagnoli CRC32C over header prefix + payload while skipping the CRC field
+pub fn crc32c(data: [u8]) -> u32 { std.hash.crc32c(data) }
+
+priv fn bjss_compute_crc32c(bytes: [u8], total_end: u64) -> u32 {
+    let n = bytes.len()
+    let head_end = if n < 16u64 { n } else { 16u64 }
+    let crc = std.hash.crc32c(bytes[0u64..head_end])
+    let end = if total_end <= n { total_end } else { n }
+    if end <= BJSS_HEADER_LEN { return crc }
+    std.hash.crc32c_from(crc, bytes[BJSS_HEADER_LEN..end])
+}
+
+// Binary Writer, Bounds-Checked Reader & Shared Helpers
+priv fn pack_bits(bs: [bool]) -> u32 {
+    let m = 0u32
+    for i in 0u64..bs.len { if bs[i] { m |= 1u32 << i.to_u32() } }
+    m
+}
+
+priv struct SnapWriter { buf: std.bytes.Bytes }
+
+priv fn SnapWriter.with_capacity(cap: u64) -> SnapWriter { SnapWriter { buf: std.bytes.Bytes.with_capacity(cap) } }
+@inline(always) priv fn SnapWriter.u8(mut w: SnapWriter, v: u8) { w.buf.push_byte(v) }
+@inline(always) priv fn SnapWriter.b(mut w: SnapWriter, v: bool) { w.buf.push_byte(if v { 1u8 } else { 0u8 }) }
+@inline(always) priv fn SnapWriter.u16(mut w: SnapWriter, v: u16) { w.buf.push_u16_le(v) }
+@inline(always) priv fn SnapWriter.u32(mut w: SnapWriter, v: u32) { w.buf.push_u32_le(v) }
+@inline(always) priv fn SnapWriter.u64(mut w: SnapWriter, v: u64) { w.buf.push_u64_le(v) }
+@inline(always) priv fn SnapWriter.i32(mut w: SnapWriter, v: i32) { w.buf.push_u32_le(std.i32.cast_unsigned(v)) }
+@inline(always) priv fn SnapWriter.i64(mut w: SnapWriter, v: i64) { w.buf.push_u64_le(std.i64.cast_unsigned(v)) }
+@inline(always) priv fn SnapWriter.f64(mut w: SnapWriter, v: f64) { w.buf.push_u64_le(std.f64.to_bits(v)) }
+@inline(always) priv fn SnapWriter.val(mut w: SnapWriter, v: Value) { w.buf.push_u64_le(v.to_nan().raw) }
+
+priv fn SnapWriter.s(mut w: SnapWriter, s: view str) {
+    let n = s.len()
+    if n < 128u64 { w.buf.push_byte(n.to_u8()) } else { w.buf.push_byte(0xFFu8); w.buf.push_u32_le(n.to_u32()) }
+    w.buf.push_str(s)
+}
+
+priv fn SnapWriter.is(mut w: SnapWriter, s: view str, heap: Heap) {
+    if heap.lookup_atom(s) is .Some(a) && a.raw < 16384u32 {
+        w.buf.push_byte((0x80u32 | (a.raw >> 8u32)).to_u8()); w.buf.push_byte((a.raw & 0xFFu32).to_u8()); return
+    }
+    w.s(s)
+}
+
+priv fn SnapWriter.blob(mut w: SnapWriter, xs: [u8]) { w.u32(xs.len.to_u32()); w.buf.push_bytes(xs) }
+priv fn SnapWriter.sv(mut w: SnapWriter, xs: [str]) { w.u32(xs.len.to_u32()); for x in xs { w.s(x) } }
+priv fn SnapWriter.uv(mut w: SnapWriter, xs: [u32]) { w.u32(xs.len.to_u32()); for x in xs { w.u32(x) } }
+priv fn SnapWriter.ss(mut w: SnapWriter, s: Set<str>) { w.sv(s.items_view()) }
+priv fn SnapWriter.vv(mut w: SnapWriter, xs: [Value]) { w.u32(xs.len.to_u32()); for v in xs { w.val(v) } }
+priv fn SnapWriter.ou32(mut w: SnapWriter, has: bool, raw: u32) { if has { w.u8(1u8); w.u32(raw) } else { w.u8(0u8) } }
+priv fn SnapWriter.oo(mut w: SnapWriter, v: Option<ObjId>) { match v { .Some(id) => w.ou32(true, id.raw), .None => w.u8(0u8) } }
+priv fn SnapWriter.of(mut w: SnapWriter, v: Option<FnId>) { match v { .Some(id) => w.ou32(true, id.raw), .None => w.u8(0u8) } }
+priv fn SnapWriter.oe(mut w: SnapWriter, v: Option<EnvId>) { match v { .Some(id) => w.ou32(true, id.raw), .None => w.u8(0u8) } }
+priv fn SnapWriter.ov(mut w: SnapWriter, v: Option<Value>) { match v { .Some(val) => { w.u8(1u8); w.val(val) }, .None => w.u8(0u8) } }
+
+@derive(Copy)
+priv struct SnapReader { pos: u64, end: u64 }
+
+@inline(always)
+priv fn SnapReader.ensure(r: SnapReader, need: u64) fails { SnapshotError } {
+    if need > r.end - r.pos { fail .Truncated { offset: r.pos, needed: need, total: r.end } }
+}
+
+@inline(always) priv fn SnapReader.u8(mut r: SnapReader, b: [u8]) -> u8 fails { SnapshotError } { r.ensure(1u64)?; let v = b[r.pos]; r.pos += 1u64; v }
+@inline(always) priv fn SnapReader.b(mut r: SnapReader, b: [u8]) -> bool fails { SnapshotError } { let v = r.u8(b)?; if v > 1u8 { fail .InvalidData("invalid boolean byte") }; v == 1u8 }
+@inline(always) priv fn SnapReader.u16(mut r: SnapReader, b: [u8]) -> u16 fails { SnapshotError } { r.ensure(2u64)?; let v = std.bytes.load_u16_le(b, r.pos); r.pos += 2u64; v }
+@inline(always) priv fn SnapReader.u32(mut r: SnapReader, b: [u8]) -> u32 fails { SnapshotError } { r.ensure(4u64)?; let v = std.bytes.load_u32_le(b, r.pos); r.pos += 4u64; v }
+@inline(always) priv fn SnapReader.u64(mut r: SnapReader, b: [u8]) -> u64 fails { SnapshotError } { r.ensure(8u64)?; let v = std.bytes.load_u64_le(b, r.pos); r.pos += 8u64; v }
+@inline(always) priv fn SnapReader.i32(mut r: SnapReader, b: [u8]) -> i32 fails { SnapshotError } { r.ensure(4u64)?; let v = std.bytes.load_i32_le(b, r.pos); r.pos += 4u64; v }
+@inline(always) priv fn SnapReader.i64(mut r: SnapReader, b: [u8]) -> i64 fails { SnapshotError } { r.ensure(8u64)?; let v = std.bytes.load_i64_le(b, r.pos); r.pos += 8u64; v }
+@inline(always) priv fn SnapReader.f64(mut r: SnapReader, b: [u8]) -> f64 fails { SnapshotError } { std.f64.from_bits(r.u64(b)?) }
+
+priv fn SnapReader.cnt(mut r: SnapReader, b: [u8], max_items: u64, min_elem: u64) -> u64 fails { SnapshotError } {
+    let n = r.u32(b)?.to_u64()
+    if n > max_items { fail .InvalidData("collection count exceeds snapshot limit") }
+    if min_elem > 0u64 && n > (r.end - r.pos) / min_elem { fail .Truncated { offset: r.pos, needed: n * min_elem, total: r.end } }
+    n
+}
+
+priv fn SnapReader.s_len(mut r: SnapReader, b: [u8], len: u64) -> str fails { SnapshotError } {
+    if len > MAX_STRING_BYTES { fail .InvalidData("string length exceeds snapshot limit") }
+    r.ensure(len)?; let start = r.pos; r.pos += len
+    if len == 0u64 { return "" }
+    std.bytes.to_str(b[start..(start + len)]) catch { std.Malformed { .. } => fail .InvalidData("invalid utf-8 in snapshot string") }
+}
+
+priv fn SnapReader.s(mut r: SnapReader, b: [u8]) -> str fails { SnapshotError } {
+    let b0 = r.u8(b)?
+    let len = if b0 < 128u8 { b0.to_u64() } else if b0 == 0xFFu8 { r.u32(b)?.to_u64() } else { fail .InvalidData("invalid string length tag") }
+    r.s_len(b, len)?
+}
+
+priv fn SnapReader.is(mut r: SnapReader, b: [u8], atoms: [str]) -> str fails { SnapshotError } {
+    let b0 = r.u8(b)?
+    if b0 < 128u8 { return r.s_len(b, b0.to_u64())? }
+    if b0 == 0xFFu8 { let len = r.u32(b)?.to_u64(); return r.s_len(b, len)? }
+    if b0 < 0xC0u8 {
+        let idx = (((b0 & 0x3Fu8).to_u64()) << 8u64) | r.u8(b)?.to_u64()
+        if idx >= atoms.len { fail .InvalidData("interned atom index out of bounds") }
+        return atoms[idx].clone()
+    }
+    fail .InvalidData("invalid interned string tag")
+}
+
+priv fn SnapReader.blob(mut r: SnapReader, b: [u8], max_len: u64) -> Vec<u8> fails { SnapshotError } {
+    let len = r.cnt(b, max_len, 1u64)?
+    let out: Vec<u8> = Vec.with_capacity(len); let start = r.pos
+    for i in 0u64..len { out.push(b[start + i]) }
+    r.pos += len; out
+}
+
+priv fn SnapReader.sv(mut r: SnapReader, b: [u8]) -> Vec<str> fails { SnapshotError } {
+    let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let out: Vec<str> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(r.s(b)?) }; out
+}
+
+priv fn SnapReader.uv(mut r: SnapReader, b: [u8]) -> Vec<u32> fails { SnapshotError } {
+    let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 4u64)?; let out: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(r.u32(b)?) }; out
+}
+
+priv fn SnapReader.ss(mut r: SnapReader, b: [u8]) -> Set<str> fails { SnapshotError } {
+    let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let out: Set<str> = Set.with_capacity(n)
+    for _ in 0u64..n { let _ = out.insert(r.s(b)?) }; out
+}
+
+priv fn SnapReader.val(mut r: SnapReader, b: [u8]) -> Value fails { SnapshotError } {
+    let raw = r.u64(b)?
+    if raw == NAN_TAG_EMPTY { fail .InvalidData("empty sentinel where Value expected") }
+    NanVal.from_raw(raw).to_value()
+}
+
+priv fn SnapReader.vv(mut r: SnapReader, b: [u8]) -> Vec<Value> fails { SnapshotError } {
+    let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let out: Vec<Value> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(r.val(b)?) }; out
+}
+
+priv fn SnapReader.oo(mut r: SnapReader, b: [u8]) -> Option<ObjId> fails { SnapshotError } { if r.b(b)? { .Some(ObjId { raw: r.u32(b)? }) } else { .None } }
+priv fn SnapReader.of(mut r: SnapReader, b: [u8]) -> Option<FnId> fails { SnapshotError } { if r.b(b)? { .Some(FnId { raw: r.u32(b)? }) } else { .None } }
+priv fn SnapReader.oe(mut r: SnapReader, b: [u8]) -> Option<EnvId> fails { SnapshotError } { if r.b(b)? { .Some(EnvId { raw: r.u32(b)? }) } else { .None } }
+priv fn SnapReader.ov(mut r: SnapReader, b: [u8]) -> Option<Value> fails { SnapshotError } { if r.b(b)? { .Some(r.val(b)?) } else { .None } }
+priv fn SnapReader.coo(mut r: SnapReader, b: [u8], c: bool) -> Option<ObjId> fails { SnapshotError } { if c { .Some(ObjId { raw: r.u32(b)? }) } else { .None } }
+priv fn SnapReader.cov(mut r: SnapReader, b: [u8], c: bool) -> Option<Value> fails { SnapshotError } { if c { .Some(r.val(b)?) } else { .None } }
+priv fn SnapReader.eof(r: SnapReader, label: view str) fails { SnapshotError } { if r.pos != r.end { fail .InvalidData("trailing bytes in section $label") } }
+
+priv fn write_env_str_set_map(mut w: SnapWriter, m: Map<u32, Set<str>>) {
+    let ks = m.keys_view(); let vs = m.values_view(); w.u32(ks.len.to_u32())
+    for i in 0u64..ks.len { w.u32(ks[i]); w.ss(vs[i]) }
+}
+
+priv fn read_env_str_set_map(b: [u8], mut r: SnapReader, limit: u64) -> Map<u32, Set<str>> fails { SnapshotError } {
+    let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let out: Map<u32, Set<str>> = Map.with_capacity(n)
+    for _ in 0u64..n {
+        let id = r.u32(b)?
+        if id.to_u64() >= limit { fail .InvalidData("env side-table id out of bounds") }
+        out.insert(id, r.ss(b)?)
+    }
+    out
+}
+
+// Section 1: VM Core Intrinsic IDs & Configuration
+priv struct VmCoreSnap {
+    obj_ids: Vec<ObjId>, fn_ids: Vec<FnId>, sym_ids: Vec<SymId>
+    global_env: EnvId, global_lex_env: EnvId, regexp_result_shape: ShapeId
+    species_key: str, epoch_ms: f64, tz_name: str, tz_offset_minutes: i32
+    instructions: u64, max_instructions: u64, ic_hits: u64, ic_misses: u64, perf_calls: u64, now_ms: u64
+    has_host: bool, has_lazy_globals: bool, has_exotic_arrays: bool, can_block: bool, annex_b: bool
+    current_realm_global: Option<ObjId>, current_priv_env: Option<EnvId>
+    abstract_module_source_ctor: Option<FnId>, abstract_module_source_proto: Option<ObjId>
+    console_logs: Vec<str>, ast_next_class_id: u32
+}
+
+priv fn vm_collect_core_obj_ids(vm: Vm) -> [ObjId; 68] {
+    [
+        vm.global_obj, vm.console_obj, vm.math_obj, vm.object_obj,
+        vm.object_proto, vm.function_proto, vm.async_function_proto, vm.generator_function_proto,
+        vm.async_generator_function_proto, vm.array_obj, vm.array_proto, vm.string_proto,
+        vm.number_proto, vm.boolean_proto, vm.symbol_proto, vm.bigint_proto,
+        vm.regexp_proto, vm.map_proto, vm.set_proto, vm.weak_map_proto,
+        vm.weak_set_proto, vm.promise_proto, vm.array_buffer_proto, vm.data_view_proto,
+        vm.typed_array_proto, vm.int8_array_proto, vm.uint8_array_proto, vm.uint8_clamped_array_proto,
+        vm.int16_array_proto, vm.uint16_array_proto, vm.int32_array_proto, vm.uint32_array_proto,
+        vm.float16_array_proto, vm.float32_array_proto, vm.float64_array_proto, vm.bigint64_array_proto,
+        vm.biguint64_array_proto, vm.generator_proto, vm.async_generator_proto, vm.iterator_proto,
+        vm.wrap_for_valid_iter_proto, vm.iterator_helper_proto, vm.async_iterator_proto, vm.async_from_sync_iter_proto,
+        vm.array_iter_proto, vm.map_iter_proto, vm.set_iter_proto, vm.string_iter_proto,
+        vm.regexp_string_iter_proto, vm.reflect_obj, vm.json_obj, vm.error_proto,
+        vm.call_site_proto, vm.type_error_proto, vm.syntax_error_proto, vm.range_error_proto,
+        vm.reference_error_proto, vm.uri_error_proto, vm.eval_error_proto, vm.aggregate_error_proto,
+        vm.suppressed_error_proto, vm.disposable_stack_proto, vm.async_disposable_stack_proto, vm.weak_ref_proto,
+        vm.finalization_registry_proto, vm.date_proto, vm.intl_obj, vm.intl_dtf_proto,
+    ]
+}
+
+priv fn vm_collect_core_fn_ids(vm: Vm) -> [FnId; 8] {
+    [vm.function_proto_fn, vm.throw_type_error_fn, vm.generator_fn_ctor, vm.async_generator_fn_ctor, vm.promise_ctor, vm.typed_array_ctor, vm.iterator_ctor, vm.error_ctor]
+}
+
+priv fn vm_collect_core_sym_ids(vm: Vm) -> [SymId; 15] {
+    [
+        vm.sym_iterator, vm.sym_to_string_tag, vm.sym_to_primitive, vm.sym_species, vm.sym_has_instance,
+        vm.sym_unscopables, vm.sym_async_iterator, vm.sym_match, vm.sym_match_all, vm.sym_replace,
+        vm.sym_search, vm.sym_split, vm.sym_is_concat_spreadable, vm.sym_dispose, vm.sym_async_dispose,
+    ]
+}
+
+priv fn write_sec_vm_core(mut w: SnapWriter, vm: Vm) {
+    w.u32(vm.global_env.raw); w.u32(vm.global_lex_env.raw); w.u32(vm.regexp_result_shape.raw)
+    for id in vm_collect_core_obj_ids(vm) { w.u32(id.raw) }
+    for id in vm_collect_core_fn_ids(vm) { w.u32(id.raw) }
+    for id in vm_collect_core_sym_ids(vm) { w.u32(id.raw) }
+    w.s(vm.species_key); w.f64(vm.epoch_ms); w.s(vm.tz_name); w.i32(vm.tz_offset_minutes)
+    w.u64(vm.instructions); w.u64(vm.max_instructions); w.u64(vm.ic_hits); w.u64(vm.ic_misses); w.u64(vm.perf_calls); w.u64(vm.now_ms)
+    w.u8(pack_bits([vm.has_host, vm.has_lazy_globals, vm.has_exotic_arrays, vm.can_block, vm.annex_b]).to_u8())
+    w.oo(vm.current_realm_global); w.oe(vm.current_priv_env); w.of(vm.abstract_module_source_ctor); w.oo(vm.abstract_module_source_proto)
+    w.sv(vm.console_logs); w.u32(vm.ast.next_class_id)
+}
+
+priv fn read_sec_vm_core(b: [u8], mut r: SnapReader) -> VmCoreSnap fails { SnapshotError } {
+    let global_env = EnvId { raw: r.u32(b)? }; let global_lex_env = EnvId { raw: r.u32(b)? }; let regexp_result_shape = ShapeId { raw: r.u32(b)? }
+    let obj_ids: Vec<ObjId> = Vec.with_capacity(VM_CORE_OBJ_ID_COUNT)
+    for _ in 0u64..VM_CORE_OBJ_ID_COUNT { obj_ids.push(ObjId { raw: r.u32(b)? }) }
+    let fn_ids: Vec<FnId> = Vec.with_capacity(VM_CORE_FN_ID_COUNT)
+    for _ in 0u64..VM_CORE_FN_ID_COUNT { fn_ids.push(FnId { raw: r.u32(b)? }) }
+    let sym_ids: Vec<SymId> = Vec.with_capacity(VM_CORE_SYM_ID_COUNT)
+    for _ in 0u64..VM_CORE_SYM_ID_COUNT { sym_ids.push(SymId { raw: r.u32(b)? }) }
+    let species_key = r.s(b)?; let epoch_ms = r.f64(b)?; let tz_name = r.s(b)?; let tz_offset_minutes = r.i32(b)?
+    let instructions = r.u64(b)?; let max_instructions = r.u64(b)?; let ic_hits = r.u64(b)?; let ic_misses = r.u64(b)?; let perf_calls = r.u64(b)?; let now_ms = r.u64(b)?
+    let flags = r.u8(b)?
+    if (flags & ~31u8) != 0u8 { fail .InvalidData("unknown vm core flags") }
+    let current_realm_global = r.oo(b)?; let current_priv_env = r.oe(b)?
+    let abstract_module_source_ctor = r.of(b)?; let abstract_module_source_proto = r.oo(b)?
+    let console_logs = r.sv(b)?; let ast_next_class_id = r.u32(b)?
+    r.eof("vm_core")?
+    VmCoreSnap {
+        obj_ids: move obj_ids, fn_ids: move fn_ids, sym_ids: move sym_ids, global_env, global_lex_env, regexp_result_shape
+        species_key: move species_key, epoch_ms, tz_name: move tz_name, tz_offset_minutes
+        instructions, max_instructions, ic_hits, ic_misses, perf_calls, now_ms
+        has_host: (flags & 1u8) != 0u8, has_lazy_globals: (flags & 2u8) != 0u8, has_exotic_arrays: (flags & 4u8) != 0u8
+        can_block: (flags & 8u8) != 0u8, annex_b: (flags & 16u8) != 0u8
+        current_realm_global, current_priv_env, abstract_module_source_ctor, abstract_module_source_proto
+        console_logs: move console_logs, ast_next_class_id
+    }
+}
+
+// Section 2: Heap Metadata & Intrinsic Prototypes
+priv fn heap_proto_objs(h: Heap) -> [Option<ObjId>; 30] {
+    [
+        h.main_annex_b_re_state,
+        h.temporal_protos.instant, h.temporal_protos.duration, h.temporal_protos.plain_date, h.temporal_protos.plain_time,
+        h.temporal_protos.plain_dt, h.temporal_protos.plain_ym, h.temporal_protos.plain_md, h.temporal_protos.zoned_dt,
+        h.wasm_protos.compile_err, h.wasm_protos.link_err, h.wasm_protos.runtime_err, h.wasm_protos.module,
+        h.wasm_protos.instance, h.wasm_protos.memory, h.wasm_protos.table, h.wasm_protos.global,
+        h.default_object_proto, h.default_fn_proto, h.err_proto, h.type_err_proto, h.syntax_err_proto,
+        h.range_err_proto, h.ref_err_proto, h.uri_err_proto, h.eval_err_proto, h.agg_err_proto,
+        h.suppressed_err_proto, h.gen_proto, h.async_gen_proto,
+    ]
+}
+
+priv fn read_fixed_str_ids(b: [u8], mut r: SnapReader, exact: u64, msg: view str) -> Vec<StrId> fails { SnapshotError } {
+    let n = r.cnt(b, exact, 4u64)?
+    if n > 0u64 && n != exact { fail .InvalidData(msg.to_owned()) }
+    let out: Vec<StrId> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(StrId { raw: r.u32(b)? }) }; out
+}
+
+priv fn write_sec_heap_meta(mut w: SnapWriter, h: Heap) {
+    for p in heap_proto_objs(h) { w.oo(p) }
+    match h.legacy_re_pending { .Some((rid, sid)) => { w.u8(1u8); w.u32(rid.raw); w.u32(sid.raw) }, .None => w.u8(0u8) }
+    w.u32(h.env_epoch); w.u32(h.proto_epoch); w.u32(h.next_class_id)
+    w.u8(pack_bits([h.building_builtins, h.array_proto_has_indices]).to_u8())
+    w.u32(h.regexp_match_shape.raw); w.u32(h.empty_str_cache)
+    w.u32(h.small_int_strs.len().to_u32()); for sid in h.small_int_strs { w.u32(sid.raw) }
+    w.u32(h.ascii_char_ids.len().to_u32()); for sid in h.ascii_char_ids { w.u32(sid.raw) }
+    w.uv(h.str_real_unicode.items_view())
+    w.u8(h.json_shape_cache_len); for i in 0u64..8u64 { w.u32(h.json_shape_cache[i]) }
+    w.u32(h.nursery_limit); w.u32(h.next_full_gc_allocs); w.u64(h.minor_gc_count); w.u64(h.safepoint_gc_count)
+    w.u32(h.wasm_mem_objs.len().to_u32()); for oid in h.wasm_mem_objs { w.u32(oid.raw) }
+    w.u32(h.wasm_externrefs.len().to_u32())
+    for slot in h.wasm_externrefs {
+        match slot {
+            .Some(v) => { w.u8(1u8); w.val(v) }
+            .None => w.u8(0u8),
+        }
+    }
+    w.uv(h.wasm_externref_free)
+}
+
+priv fn read_sec_heap_meta(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    let ps: Vec<Option<ObjId>> = Vec.with_capacity(30u64)
+    for _ in 0u64..30u64 { ps.push(r.oo(b)?) }
+    h.main_annex_b_re_state = ps[0]
+    h.temporal_protos = TemporalProtos { instant: ps[1], duration: ps[2], plain_date: ps[3], plain_time: ps[4], plain_dt: ps[5], plain_ym: ps[6], plain_md: ps[7], zoned_dt: ps[8] }
+    h.wasm_protos = WasmProtos { compile_err: ps[9], link_err: ps[10], runtime_err: ps[11], module: ps[12], instance: ps[13], memory: ps[14], table: ps[15], global: ps[16] }
+    h.default_object_proto = ps[17]; h.default_fn_proto = ps[18]; h.err_proto = ps[19]; h.type_err_proto = ps[20]
+    h.syntax_err_proto = ps[21]; h.range_err_proto = ps[22]; h.ref_err_proto = ps[23]; h.uri_err_proto = ps[24]
+    h.eval_err_proto = ps[25]; h.agg_err_proto = ps[26]; h.suppressed_err_proto = ps[27]; h.gen_proto = ps[28]; h.async_gen_proto = ps[29]
+    if r.b(b)? { let rid = RegExpId { raw: r.u32(b)? }; h.legacy_re_pending = .Some((rid, StrId { raw: r.u32(b)? })) }
+    h.env_epoch = r.u32(b)?; h.proto_epoch = r.u32(b)?; h.next_class_id = r.u32(b)?
+    let hf = r.u8(b)?; if (hf & ~3u8) != 0u8 { fail .InvalidData("unknown heap meta flags") }
+    h.building_builtins = (hf & 1u8) != 0u8; h.array_proto_has_indices = (hf & 2u8) != 0u8
+    h.regexp_match_shape = ShapeId { raw: r.u32(b)? }; h.empty_str_cache = r.u32(b)?
+    h.small_int_strs = read_fixed_str_ids(b, mut r, 256u64, "small_int_strs must be empty or length 256")?
+    h.ascii_char_ids = read_fixed_str_ids(b, mut r, 128u64, "ascii_char_ids must be empty or length 128")?
+    let ru_vec = r.uv(b)?; let ru_set: Set<u32> = Set.with_capacity(ru_vec.len())
+    for x in ru_vec { let _ = ru_set.insert(x) }; h.str_real_unicode = move ru_set
+    let jcl = r.u8(b)?; if jcl > 8u8 { fail .InvalidData("json_shape_cache_len > 8") }
+    h.json_shape_cache_len = jcl; for i in 0u64..8u64 { h.json_shape_cache[i] = r.u32(b)? }
+    h.nursery_limit = r.u32(b)?; h.next_full_gc_allocs = r.u32(b)?; h.minor_gc_count = r.u64(b)?; h.safepoint_gc_count = r.u64(b)?
+    let n_wm = r.cnt(b, MAX_SNAPSHOT_ITEMS, 4u64)?; let wms: Vec<ObjId> = Vec.with_capacity(n_wm)
+    for _ in 0u64..n_wm { wms.push(ObjId { raw: r.u32(b)? }) }; h.wasm_mem_objs = move wms
+    let n_er = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let ers: Vec<Option<Value>> = Vec.with_capacity(n_er)
+    for _ in 0u64..n_er {
+        let tag = r.u8(b)?
+        match tag { 0u8 => ers.push(.None), 1u8 => ers.push(.Some(r.val(b)?)), _ => fail .InvalidData("invalid wasm_externrefs slot tag") }
+    }
+    h.wasm_externrefs = move ers
+    h.wasm_externref_free = r.uv(b)?
+    r.eof("heap_meta")?
+}
+
+// Section 3: Interned Atoms
+priv fn write_sec_atoms(mut w: SnapWriter, h: Heap) { w.sv(h.atom_to_str) }
+
+priv fn read_sec_atoms(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?
+    if n < MIN_WELL_KNOWN_ATOMS { fail .InvalidData("missing well-known atoms") }
+    let atoms: Vec<str> = Vec.with_capacity(n)
+    let map = std.SecureMap.with_key_and_capacity<str, AtomId>(h.hash_key, n)
+    for i in 0u64..n { let s = r.s(b)?; map.insert(s.clone(), AtomId { raw: i.to_u32() }); atoms.push(move s) }
+    r.eof("atoms")?; h.atom_to_str = move atoms; h.str_to_atom = move map
+}
+
+// Section 4: Strings (Flat, Rope, and Zero-Copy Slice)
+priv fn write_sec_strings(mut w: SnapWriter, h: Heap) {
+    let n = h.strings.len(); w.u32(n.to_u32())
+    for i in 0u64..n {
+        let f = if i < h.str_flags.len() { h.str_flags[i] } else { STR_FLAG_UNKNOWN }
+        if is_rope_flag(f) && i < h.str_rope_idx.len() && h.str_rope_idx[i].to_u64() < h.str_rope_nodes.len() {
+            let rn = h.str_rope_nodes[h.str_rope_idx[i].to_u64()]
+            w.u8(f); w.u32(rn.left.raw); w.u32(rn.right.raw); w.u32(rn.byte_len)
+        } else if is_slice_flag(f) && i < h.str_slice_idx.len() && h.str_slice_idx[i].to_u64() < h.str_slices.len() {
+            let sl = h.str_slices[h.str_slice_idx[i].to_u64()]
+            w.u8(f); w.u32(sl.base.raw); w.u32(sl.off); w.u32(sl.len)
+        } else {
+            w.u8(if f <= STR_FLAG_FLAT_NONASCII { f } else { STR_FLAG_UNKNOWN }); w.s(h.strings[i])
+        }
+    }
+}
+
+priv fn pad_sentinel_u32(mut v: Vec<u32>, idx: u64, slot: u32) {
+    if v.len() <= idx { v.reserve(idx + 1u64 - v.len()); while v.len() <= idx { v.push(SENTINEL_U32) } }
+    v[idx] = slot
+}
+
+priv fn read_str_rope_entry(b: [u8], mut r: SnapReader, i: u64, flag: u8, lens: [u64], mut h: Heap) -> u64 fails { SnapshotError } {
+    let lr = r.u32(b)?; let rr = r.u32(b)?; let blen = r.u32(b)?
+    if lr.to_u64() >= i || rr.to_u64() >= i { fail .InvalidData("rope child out of topological order") }
+    let exp = lens[lr.to_u64()] + lens[rr.to_u64()]
+    if exp > MAX_STRING_BYTES || exp != blen.to_u64() { fail .InvalidData("rope byte_len mismatch or overflow") }
+    let slot = h.str_rope_nodes.len().to_u32()
+    h.str_rope_nodes.push(StrRope { left: StrId { raw: lr }, right: StrId { raw: rr }, byte_len: blen })
+    pad_sentinel_u32(mut h.str_rope_idx, i, slot)
+    h.str_rope_count += 1u32; h.has_ropes = true; h.strings.push(""); h.str_flags.push(flag); exp
+}
+
+priv fn read_str_slice_entry(b: [u8], mut r: SnapReader, i: u64, flag: u8, mut h: Heap) -> u64 fails { SnapshotError } {
+    let br = r.u32(b)?; let off = r.u32(b)?; let slen = r.u32(b)?; let bi = br.to_u64()
+    if bi >= i { fail .InvalidData("slice base out of topological order") }
+    let bf = h.str_flags[bi]
+    if is_rope_flag(bf) || is_slice_flag(bf) { fail .InvalidData("slice base must be a flat string") }
+    let end_u = off.to_u64() + slen.to_u64()
+    if end_u > h.strings[bi].len() || !h.strings[bi].is_char_boundary(off.to_u64()) || !h.strings[bi].is_char_boundary(end_u) {
+        fail .InvalidData("invalid slice bounds or utf-8 boundary")
+    }
+    let slot = h.str_slices.len().to_u32()
+    h.str_slices.push(StrSlice { base: StrId { raw: br }, off, len: slen })
+    pad_sentinel_u32(mut h.str_slice_idx, i, slot)
+    h.str_slice_count += 1u32; h.has_slices = true; h.strings.push(""); h.str_flags.push(flag); slen.to_u64()
+}
+
+priv fn read_sec_strings(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 2u64)?
+    h.strings = Vec.with_capacity(n); h.str_flags = Vec.with_capacity(n); let lens: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let f = r.u8(b)?; if f > STR_FLAG_SLICE_NONASCII { fail .InvalidData("unknown string flag") }
+        if is_rope_flag(f) { lens.push(read_str_rope_entry(b, mut r, i, f, lens, mut h)?) }
+        else if is_slice_flag(f) { lens.push(read_str_slice_entry(b, mut r, i, f, mut h)?) }
+        else { let s = r.s(b)?; lens.push(s.len()); h.strings.push(move s); h.str_flags.push(f) }
+    }
+    r.eof("strings")?
+}
+
+// Section 5: Hidden Classes (Shapes)
+priv fn write_sec_shapes(mut w: SnapWriter, h: Heap) {
+    w.u32(h.shapes.len().to_u32())
+    for sh in h.shapes {
+        let has_t0 = sh.trans_atom0 != SHAPE_NO_TRANS; let has_t1 = sh.trans_atom1 != SHAPE_NO_TRANS; let has_tm = !sh.transitions.is_empty()
+        w.u8(pack_bits([sh.plain_shape, sh.json_plain_ok, sh.json_keys_ascii_safe, sh.owned_shape, has_t0, has_t1, has_tm]).to_u8())
+        w.uv(sh.prop_atoms)
+        if has_t0 { w.u32(sh.trans_atom0); w.u32(sh.trans_next0) }
+        if has_t1 { w.u32(sh.trans_atom1); w.u32(sh.trans_next1) }
+        if has_tm {
+            let ks = sh.transitions.keys_view(); let vs = sh.transitions.values_view(); w.u32(ks.len.to_u32())
+            for i in 0u64..ks.len { w.u32(ks[i]); w.u32(vs[i].raw) }
+        }
+    }
+}
+
+priv fn read_shape_trans_pair(b: [u8], mut r: SnapReader, present: bool, ac: u64, sc: u64) -> (u32, u32) fails { SnapshotError } {
+    if !present { return (SHAPE_NO_TRANS, SHAPE_NO_TRANS) }
+    let a = r.u32(b)?; let nxt = r.u32(b)?
+    if a.to_u64() >= ac || nxt.to_u64() >= sc { fail .InvalidData("shape transition out of bounds") }
+    (a, nxt)
+}
+
+priv fn read_one_shape_into(b: [u8], mut r: SnapReader, atoms: [str], key: std.crypto.SipKey, sc: u64, mut out: Vec<Shape>) fails { SnapshotError } {
+    let flags = r.u8(b)?; if (flags & ~127u8) != 0u8 { fail .InvalidData("unknown shape flags") }
+    let np = r.cnt(b, MAX_SNAPSHOT_ITEMS, 4u64)?
+    let prop_atoms: Vec<u32> = Vec.with_capacity(np); let prop_names: Vec<str> = Vec.with_capacity(np)
+    let ac = atoms.len
+    for _ in 0u64..np {
+        let a = r.u32(b)?; if a.to_u64() >= ac { fail .InvalidData("shape property atom out of bounds") }
+        prop_atoms.push(a); prop_names.push(atoms[a.to_u64()].clone())
+    }
+    let prop_indices: Option<std.SecureMap<u32, u32>> = if np > 8u64 {
+        let pm = std.SecureMap.with_key_and_capacity<u32, u32>(key, np)
+        for j in 0u64..np { pm.insert(prop_atoms[j], j.to_u32()) }
+        .Some(move pm)
+    } else { .None }
+    let (trans_atom0, trans_next0) = read_shape_trans_pair(b, mut r, (flags & 16u8) != 0u8, ac, sc)?
+    let (trans_atom1, trans_next1) = read_shape_trans_pair(b, mut r, (flags & 32u8) != 0u8, ac, sc)?
+    let transitions: Map<u32, ShapeId> = if (flags & 64u8) != 0u8 {
+        let tn = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let tm: Map<u32, ShapeId> = Map.with_capacity(tn)
+        for _ in 0u64..tn {
+            let ta = r.u32(b)?; let ts = r.u32(b)?
+            if ta.to_u64() >= ac || ts.to_u64() >= sc { fail .InvalidData("shape transition map entry out of bounds") }
+            tm.insert(ta, ShapeId { raw: ts })
+        }
+        move tm
+    } else { Map.new() }
+    out.push(Shape {
+        prop_indices: move prop_indices, prop_atoms: move prop_atoms, prop_names: move prop_names
+        plain_shape: (flags & 1u8) != 0u8, json_plain_ok: (flags & 2u8) != 0u8
+        json_keys_ascii_safe: (flags & 4u8) != 0u8, owned_shape: (flags & 8u8) != 0u8
+        trans_atom0, trans_next0, trans_atom1, trans_next1, transitions: move transitions
+    })
+}
+
+priv fn read_sec_shapes(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 5u64)?; if n == 0u64 { fail .InvalidData("shapes section must include ROOT_SHAPE") }
+    let shapes: Vec<Shape> = Vec.with_capacity(n)
+    for _ in 0u64..n { read_one_shape_into(b, mut r, h.atom_to_str, h.hash_key, n, mut shapes)? }
+    r.eof("shapes")?; h.shapes = move shapes
+}
+
+// Section 6: Objects & Inline/Overflow Slots
+priv fn obj_slot_tag(slot: ObjSlot) -> u16 {
+    match slot { .Plain => 0u16, .Date(_) => 1u16, .UrlParams(_) => 2u16, .Headers(_) => 3u16, .DataView(_) => 4u16, .AnnexBRegExpState(_) => 5u16, .Temporal(_) => 6u16, .Wasm(_) => 7u16 }
+}
+
+priv fn write_obj_slot_payload(mut w: SnapWriter, slot: ObjSlot) {
+    match slot {
+        .Plain => {}, .Date(ms) => w.f64(ms), .UrlParams(id) => w.u32(id.raw), .Headers(id) => w.u32(id.raw)
+        .DataView(id) => w.u32(id.raw), .AnnexBRegExpState(id) => w.u32(id.raw), .Temporal(id) => w.u32(id.raw), .Wasm(id) => w.u32(id.raw)
+    }
+}
+
+priv fn read_obj_slot_payload(b: [u8], mut r: SnapReader, tag: u16) -> ObjSlot fails { SnapshotError } {
+    match tag {
+        0u16 => .Plain, 1u16 => .Date(r.f64(b)?), 2u16 => .UrlParams(UrlParamsId { raw: r.u32(b)? })
+        3u16 => .Headers(HeadersId { raw: r.u32(b)? }), 4u16 => .DataView(DataViewId { raw: r.u32(b)? })
+        5u16 => .AnnexBRegExpState(AnnexBReId { raw: r.u32(b)? }), 6u16 => .Temporal(TemporalId { raw: r.u32(b)? })
+        7u16 => .Wasm(WasmObjId { raw: r.u32(b)? }), _ => fail .InvalidData("invalid ObjSlot tag")
+    }
+}
+
+priv fn write_sec_objects(mut w: SnapWriter, h: Heap) {
+    let n = h.objects.len(); w.u32(n.to_u32())
+    for i in 0u64..n {
+        let o = h.objects[i]
+        if !o.alive { w.u16(0u16); continue }
+        let flags = pack_bits([
+            true, o.extensible, o.is_exotic, o.has_meta, o.is_raw_json,
+            (o.obj_flags & OBJ_FLAG_IS_PROTO) != 0u16, (o.obj_flags & OBJ_FLAG_EXOTIC_PROTO) != 0u16,
+            (o.obj_flags & OBJ_FLAG_HAS_PROP_META) != 0u16, (o.obj_flags & OBJ_FLAG_HAS_SLOT_FLAGS) != 0u16,
+            o.proto.is_some(), o.proto_proxy.is_some(), o.proto_arr.is_some(), o.proto_val.is_some(),
+        ]).to_u16() | (obj_slot_tag(o.slot) << 13u16)
+        w.u16(flags); w.u32(o.shape.raw); w.u32(o.slot_len)
+        if o.proto is .Some(p) { w.u32(p.raw) }
+        if o.proto_proxy is .Some(pp) { w.u32(pp.raw) }
+        if o.proto_arr is .Some(pa) { w.u32(pa.raw) }
+        if o.proto_val is .Some(pv) { w.val(pv) }
+        write_obj_slot_payload(mut w, o.slot)
+        let slen = o.slot_len.to_u64(); let inl = if slen < OBJ_INLINE_CAP { slen } else { OBJ_INLINE_CAP }
+        let ibase = i << OBJ_INLINE_SHIFT
+        for j in 0u64..inl { w.u64(h.inline_slots[ibase + j].raw) }
+        if slen > OBJ_INLINE_CAP {
+            for j in 0u64..(slen - OBJ_INLINE_CAP) { w.u64(if j < o.overflow_slots.len() { o.overflow_slots[j].raw } else { NAN_UNDEF.raw }) }
+        }
+    }
+}
+
+priv fn read_one_object(b: [u8], mut r: SnapReader, mut inline_slots: Vec<NanVal>) -> Object fails { SnapshotError } {
+    let f = r.u16(b)?
+    if f == 0u16 { for _ in 0u64..OBJ_INLINE_CAP { inline_slots.push(NAN_UNDEF) }; return Object { alive: false, obj_flags: OBJ_FLAG_OLD_MARK } }
+    if (f & 1u16) == 0u16 { fail .InvalidData("dead object has non-zero flags") }
+    let shape = ShapeId { raw: r.u32(b)? }; let slot_len = r.u32(b)?; let slen = slot_len.to_u64()
+    if slen > MAX_SNAPSHOT_ITEMS { fail .InvalidData("object slot_len exceeds limit") }
+    let proto = r.coo(b, (f & 512u16) != 0u16)?
+    let proto_proxy: Option<ProxyId> = if (f & 1024u16) != 0u16 { .Some(ProxyId { raw: r.u32(b)? }) } else { .None }
+    let proto_arr: Option<ArrId> = if (f & 2048u16) != 0u16 { .Some(ArrId { raw: r.u32(b)? }) } else { .None }
+    let proto_val = r.cov(b, (f & 4096u16) != 0u16)?
+    let stag = (f >> 13u16) & 7u16; let slot = read_obj_slot_payload(b, mut r, stag)?
+    r.ensure(slen * 8u64)?
+    let inl = if slen < OBJ_INLINE_CAP { slen } else { OBJ_INLINE_CAP }
+    for _ in 0u64..inl { inline_slots.push(NanVal.from_raw(r.u64(b)?)) }
+    for _ in inl..OBJ_INLINE_CAP { inline_slots.push(NAN_UNDEF) }
+    let overflow_slots: Vec<NanVal> = if slen > OBJ_INLINE_CAP {
+        let ov = slen - OBJ_INLINE_CAP; let v: Vec<NanVal> = Vec.with_capacity(ov)
+        for _ in 0u64..ov { v.push(NanVal.from_raw(r.u64(b)?)) }; move v
+    } else { [] }
+    let obj_flags = OBJ_FLAG_OLD_MARK | (if (f & 32u16) != 0u16 { OBJ_FLAG_IS_PROTO } else { 0u16 })
+        | (if (f & 64u16) != 0u16 { OBJ_FLAG_EXOTIC_PROTO } else { 0u16 }) | (if stag != 0u16 { OBJ_FLAG_HAS_SLOT } else { 0u16 })
+    Object {
+        alive: true, extensible: (f & 2u16) != 0u16, is_exotic: (f & 4u16) != 0u16, has_meta: (f & 8u16) != 0u16, is_raw_json: (f & 16u16) != 0u16
+        obj_flags, proto, proto_proxy, proto_arr, proto_val, shape, slot_len, overflow_slots: move overflow_slots, slot
+    }
+}
+
+priv fn read_sec_objects(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 2u64)?
+    let objs: Vec<Object> = Vec.with_capacity(n); let inl: Vec<NanVal> = Vec.with_capacity(n * OBJ_INLINE_CAP)
+    for _ in 0u64..n { objs.push(read_one_object(b, mut r, mut inl)?) }
+    r.eof("objects")?; h.objects = move objs; h.inline_slots = move inl
+}
+
+// Section 7: Object Side-Tables (PropMeta, SlotFlags, DictProps, Deletes)
+priv fn write_snap_prop_meta(mut w: SnapWriter, pm: PropMeta) {
+    w.u8(pack_bits([pm.writable, pm.enumerable, pm.configurable, pm.is_accessor, pm.getter.is_some(), pm.setter.is_some()]).to_u8())
+    if pm.getter is .Some(g) { w.val(g) }
+    if pm.setter is .Some(s) { w.val(s) }
+}
+
+priv fn read_snap_prop_meta(b: [u8], mut r: SnapReader) -> PropMeta fails { SnapshotError } {
+    let mf = r.u8(b)?; if (mf & ~63u8) != 0u8 { fail .InvalidData("unknown PropMeta flags") }
+    let getter = r.cov(b, (mf & 16u8) != 0u8)?; let setter = r.cov(b, (mf & 32u8) != 0u8)?
+    PropMeta { getter, setter, writable: (mf & 1u8) != 0u8, enumerable: (mf & 2u8) != 0u8, configurable: (mf & 4u8) != 0u8, is_accessor: (mf & 8u8) != 0u8 }
+}
+
+priv fn write_slot_arena_data(mut w: SnapWriter, arena: Vec<SlotTable>, free: Vec<u32>) {
+    w.u32(arena.len().to_u32())
+    for t in arena {
+        w.b(t.alive); if !t.alive { continue }
+        w.u32(t.slots.len().to_u32())
+        for e in t.slots { w.u32(e.0); w.u64(e.1.raw) }
+        match t.keyed {
+            .Some(km) => {
+                w.u8(1u8)
+                let kk = km.keys_view(); let vv = km.values_view(); w.u32(kk.len.to_u32())
+                for j in 0u64..kk.len {
+                    w.u32(kk[j]); let inner = vv[j]; let ik = inner.keys_view(); let iv = inner.values_view(); w.u32(ik.len.to_u32())
+                    for m in 0u64..ik.len { w.s(ik[m]); w.u64(iv[m].raw) }
+                }
+            }
+            .None => w.u8(0u8)
+        }
+    }
+    w.uv(free)
+}
+
+priv fn read_slot_arena_data(b: [u8], mut r: SnapReader) -> (Vec<SlotTable>, Vec<u32>) fails { SnapshotError } {
+    let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let arena: Vec<SlotTable> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        if !r.b(b)? { arena.push(SlotTable { alive: false }); continue }
+        let np = r.cnt(b, MAX_SNAPSHOT_ITEMS, 12u64)?; let slots: Vec<(u32, NanVal)> = Vec.with_capacity(np)
+        for _ in 0u64..np { let sl = r.u32(b)?; let nv = NanVal.from_raw(r.u64(b)?); slots.push((sl, nv)) }
+        let keyed_flag = r.u8(b)?; if keyed_flag > 1u8 { fail .InvalidData("invalid SlotTable keyed flag") }
+        let keyed: Option<Map<u32, Map<str, NanVal>>> = if keyed_flag == 1u8 {
+            let nk = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let km: Map<u32, Map<str, NanVal>> = Map.with_capacity(nk)
+            for _ in 0u64..nk {
+                let slot = r.u32(b)?; let ni = r.cnt(b, MAX_SNAPSHOT_ITEMS, 9u64)?; let inner: Map<str, NanVal> = Map.with_capacity(ni)
+                for _ in 0u64..ni { let k = r.s(b)?; inner.insert(move k, NanVal.from_raw(r.u64(b)?)) }
+                km.insert(slot, move inner)
+            }
+            .Some(move km)
+        } else { .None }
+        arena.push(SlotTable { alive: true, slots: move slots, keyed: move keyed })
+    }
+    let nf = r.cnt(b, MAX_SNAPSHOT_ITEMS, 4u64)?; let frees: Vec<u32> = Vec.with_capacity(nf)
+    for _ in 0u64..nf { frees.push(r.u32(b)?) }
+    (move arena, move frees)
+}
+
+priv fn write_u32_u32_map_snap(mut w: SnapWriter, m: Map<u32, u32>) {
+    let mk = m.keys_view(); let mv = m.values_view(); w.u32(mk.len.to_u32())
+    for j in 0u64..mk.len { w.u32(mk[j]); w.u32(mv[j]) }
+}
+
+priv fn read_u32_u32_map_snap(b: [u8], mut r: SnapReader, limit: u64, label: view str) -> Map<u32, u32> fails { SnapshotError } {
+    let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let m: Map<u32, u32> = Map.with_capacity(n)
+    for _ in 0u64..n { let k = r.u32(b)?; let v = r.u32(b)?; if k.to_u64() >= limit { fail .InvalidData("$label key out of bounds") }; m.insert(k, v) }
+    m
+}
+
+priv fn has_obj_side_data(h: Heap) -> bool {
+    !h.obj_prop_meta.is_empty() || !h.obj_slot_flags.is_empty() || !h.dict_arena.is_empty() || !h.obj_dict_id.is_empty() || !h.obj_delete_counts.is_empty()
+        || !h.obj_sym_props.is_empty() || !h.obj_priv_fields.is_empty() || !h.obj_priv_brands.is_empty()
+        || !h.host_slot_arena.is_empty() || !h.vm_slot_arena.is_empty()
+}
+
+priv fn write_sec_obj_side(mut w: SnapWriter, h: Heap) {
+    let pmk = h.obj_prop_meta.keys_view(); let pmv = h.obj_prop_meta.values_view(); w.u32(pmk.len.to_u32())
+    for i in 0u64..pmk.len {
+        w.u32(pmk[i]); let mks = pmv[i].keys_view(); let mvs = pmv[i].values_view(); w.u32(mks.len.to_u32())
+        for j in 0u64..mks.len {
+            let pm = mvs[j]; w.is(mks[j], h)
+            w.u8(pack_bits([pm.writable, pm.enumerable, pm.configurable, pm.is_accessor, pm.getter.is_some(), pm.setter.is_some()]).to_u8())
+            if pm.getter is .Some(g) { w.val(g) }; if pm.setter is .Some(s) { w.val(s) }
+        }
+    }
+    let sfk = h.obj_slot_flags.keys_view(); let sfv = h.obj_slot_flags.values_view(); w.u32(sfk.len.to_u32())
+    for i in 0u64..sfk.len { w.u32(sfk[i]); w.blob(sfv[i]) }
+    w.u32(h.dict_arena.len().to_u32())
+    for d in h.dict_arena { w.u32(d.live_count); w.u32(d.keys.len().to_u32()); for j in 0u64..d.keys.len() { w.u32(d.keys[j]); w.u64(d.vals[j].raw) } }
+    let dk = h.obj_dict_id.keys_view(); let dv = h.obj_dict_id.values_view(); w.u32(dk.len.to_u32())
+    for i in 0u64..dk.len { w.u32(dk[i]); w.u32(dv[i]) }
+    let dck = h.obj_delete_counts.keys_view(); let dcv = h.obj_delete_counts.values_view(); w.u32(dck.len.to_u32())
+    for i in 0u64..dck.len { w.u32(dck[i]); w.u8(dcv[i]) }
+    let sk = h.obj_sym_props.keys_view(); let sv = h.obj_sym_props.values_view(); w.u32(sk.len.to_u32())
+    for i in 0u64..sk.len {
+        w.u32(sk[i]); let list = sv[i]; w.u32(list.len().to_u32())
+        for e in list { w.u32(e.sym.raw); w.u64(e.val.raw); write_snap_prop_meta(mut w, e.meta) }
+    }
+    let pfk = h.obj_priv_fields.keys_view(); let pfv = h.obj_priv_fields.values_view(); w.u32(pfk.len.to_u32())
+    for i in 0u64..pfk.len {
+        w.u32(pfk[i]); let list = pfv[i]; w.u32(list.len().to_u32())
+        for e in list { w.u32(e.class_id); w.s(e.name); w.u64(e.val.raw); write_snap_prop_meta(mut w, e.meta) }
+    }
+    let pbk = h.obj_priv_brands.keys_view(); let pbv = h.obj_priv_brands.values_view(); w.u32(pbk.len.to_u32())
+    for i in 0u64..pbk.len {
+        w.u32(pbk[i]); let list = pbv[i]; w.u32(list.len().to_u32())
+        for cid in list { w.u32(cid) }
+    }
+    write_slot_arena_data(mut w, h.host_slot_arena, h.free_host_slots)
+    write_u32_u32_map_snap(mut w, h.obj_host_slots)
+    write_u32_u32_map_snap(mut w, h.arr_host_slots)
+    write_slot_arena_data(mut w, h.vm_slot_arena, h.free_vm_slots)
+    write_u32_u32_map_snap(mut w, h.obj_vm_slots)
+}
+
+priv fn read_dict_arena(b: [u8], mut r: SnapReader, key: std.crypto.SipKey, atom_count: u64) -> Vec<DictProps> fails { SnapshotError } {
+    let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let out: Vec<DictProps> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let live_count = r.u32(b)?; let len = r.cnt(b, MAX_SNAPSHOT_ITEMS, 12u64)?
+        let keys: Vec<u32> = Vec.with_capacity(len); let vals: Vec<NanVal> = Vec.with_capacity(len)
+        let idx = std.SecureMap.with_key_and_capacity<u32, u32>(key, len); let actual_live = 0u32
+        for j in 0u64..len {
+            let k = r.u32(b)?; let v = NanVal.from_raw(r.u64(b)?)
+            if k != DICT_TOMBSTONE {
+                if k.to_u64() >= atom_count { fail .InvalidData("dict key atom out of bounds") }
+                idx.insert(k, j.to_u32()); actual_live += 1u32
+            }
+            keys.push(k); vals.push(v)
+        }
+        if actual_live != live_count { fail .InvalidData("dict live_count mismatch") }
+        out.push(DictProps { keys: move keys, vals: move vals, index: move idx, live_count })
+    }
+    out
+}
+
+priv fn read_obj_prop_meta_side(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    let olen = h.objects.len()
+    let npm = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let pmm: Map<u32, std.SecureMap<str, PropMeta>> = Map.with_capacity(npm)
+    for _ in 0u64..npm {
+        let oid = r.u32(b)?; if oid.to_u64() >= olen { fail .InvalidData("obj_prop_meta oid out of bounds") }
+        let mlen = r.cnt(b, MAX_SNAPSHOT_ITEMS, 2u64)?; let inner = std.SecureMap.with_key_and_capacity<str, PropMeta>(h.hash_key, mlen)
+        for _ in 0u64..mlen {
+            let k = r.is(b, h.atom_to_str)?; let mf = r.u8(b)?; if (mf & ~63u8) != 0u8 { fail .InvalidData("unknown PropMeta flags") }
+            let getter = r.cov(b, (mf & 16u8) != 0u8)?; let setter = r.cov(b, (mf & 32u8) != 0u8)?
+            inner.insert(move k, PropMeta { getter, setter, writable: (mf & 1u8) != 0u8, enumerable: (mf & 2u8) != 0u8, configurable: (mf & 4u8) != 0u8, is_accessor: (mf & 8u8) != 0u8 })
+        }
+        pmm.insert(oid, move inner); h.objects[oid.to_u64()].obj_flags |= OBJ_FLAG_HAS_PROP_META
+    }
+    h.obj_prop_meta = move pmm
+    let nsf = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let sfm: Map<u32, Vec<u8>> = Map.with_capacity(nsf)
+    for _ in 0u64..nsf {
+        let oid = r.u32(b)?; if oid.to_u64() >= olen { fail .InvalidData("obj_slot_flags oid out of bounds") }
+        sfm.insert(oid, r.blob(b, MAX_SNAPSHOT_ITEMS)?); h.objects[oid.to_u64()].obj_flags |= OBJ_FLAG_HAS_SLOT_FLAGS
+    }
+    h.obj_slot_flags = move sfm
+}
+
+priv fn read_obj_dict_side(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    let olen = h.objects.len()
+    h.dict_arena = read_dict_arena(b, mut r, h.hash_key, h.atom_to_str.len())?
+    let ndi = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let dim: Map<u32, u32> = Map.with_capacity(ndi)
+    let used: Vec<bool> = Vec.filled<bool>(h.dict_arena.len(), false)
+    for _ in 0u64..ndi {
+        let oid = r.u32(b)?; let did = r.u32(b)?
+        if oid.to_u64() >= olen || did.to_u64() >= h.dict_arena.len() { fail .InvalidData("obj_dict_id handle out of bounds") }
+        dim.insert(oid, did); used[did.to_u64()] = true
+    }
+    h.obj_dict_id = move dim; for di in 0u64..used.len() { if !used[di] { h.free_dicts.push(di.to_u32()) } }
+    let ndc = r.cnt(b, MAX_SNAPSHOT_ITEMS, 5u64)?; let dcm: Map<u32, u8> = Map.with_capacity(ndc)
+    for _ in 0u64..ndc {
+        let oid = r.u32(b)?; let cnt = r.u8(b)?; if oid.to_u64() >= olen { fail .InvalidData("obj_delete_counts oid out of bounds") }
+        dcm.insert(oid, cnt)
+    }
+    h.obj_delete_counts = move dcm
+}
+
+priv fn read_obj_sym_priv_side(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    let olen = h.objects.len()
+    let nsym = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let symm: Map<u32, Vec<SymPropEntry>> = Map.with_capacity(nsym)
+    for _ in 0u64..nsym {
+        let oid = r.u32(b)?; if oid.to_u64() >= olen { fail .InvalidData("obj_sym_props oid out of bounds") }
+        let nl = r.cnt(b, MAX_SNAPSHOT_ITEMS, 13u64)?; let list: Vec<SymPropEntry> = Vec.with_capacity(nl)
+        for _ in 0u64..nl { let sym = SymId { raw: r.u32(b)? }; let val = NanVal.from_raw(r.u64(b)?); let meta = read_snap_prop_meta(b, mut r)?; list.push(SymPropEntry { sym, val, meta }) }
+        if !list.is_empty() { symm.insert(oid, move list); h.objects[oid.to_u64()].obj_flags |= OBJ_FLAG_HAS_SYMS }
+    }
+    h.obj_sym_props = move symm
+    let npf = r.cnt(b, MAX_SNAPSHOT_ITEMS, 12u64)?; let pfm: Map<u32, Vec<PrivFieldEntry>> = Map.with_capacity(npf)
+    for _ in 0u64..npf {
+        let oid = r.u32(b)?; if oid.to_u64() >= olen { fail .InvalidData("obj_priv_fields oid out of bounds") }
+        let nl = r.cnt(b, MAX_SNAPSHOT_ITEMS, 14u64)?; let list: Vec<PrivFieldEntry> = Vec.with_capacity(nl)
+        for _ in 0u64..nl { let class_id = r.u32(b)?; let name = r.s(b)?; let val = NanVal.from_raw(r.u64(b)?); let meta = read_snap_prop_meta(b, mut r)?; list.push(PrivFieldEntry { class_id, name: move name, val, meta }) }
+        if !list.is_empty() { pfm.insert(oid, move list); h.objects[oid.to_u64()].obj_flags |= OBJ_FLAG_HAS_PRIV }
+    }
+    h.obj_priv_fields = move pfm
+    let npb = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let pbm: Map<u32, Vec<u32>> = Map.with_capacity(npb)
+    for _ in 0u64..npb {
+        let oid = r.u32(b)?; if oid.to_u64() >= olen { fail .InvalidData("obj_priv_brands oid out of bounds") }
+        let nl = r.cnt(b, MAX_SNAPSHOT_ITEMS, 4u64)?; let list: Vec<u32> = Vec.with_capacity(nl)
+        for _ in 0u64..nl { list.push(r.u32(b)?) }
+        if !list.is_empty() { pbm.insert(oid, move list); h.objects[oid.to_u64()].obj_flags |= OBJ_FLAG_HAS_PRIV }
+    }
+    h.obj_priv_brands = move pbm
+}
+
+priv fn read_obj_slot_side(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    let olen = h.objects.len()
+    let (host_arena, free_host) = read_slot_arena_data(b, mut r)?
+    h.host_slot_arena = move host_arena
+    h.free_host_slots = move free_host
+    let nhost_lim = h.host_slot_arena.len()
+    h.obj_host_slots = read_u32_u32_map_snap(b, mut r, olen, "obj_host_slots")?
+    for oid in h.obj_host_slots.keys_view() { if h.obj_host_slots.get_view(oid) is .Some(tid) { if tid.to_u64() >= nhost_lim { fail .InvalidData("obj_host_slots table out of bounds") }; h.objects[oid.to_u64()].obj_flags |= OBJ_FLAG_HAS_HOST_SLOTS } }
+    h.arr_host_slots = read_u32_u32_map_snap(b, mut r, MAX_SNAPSHOT_ITEMS, "arr_host_slots")?
+    for tid in h.arr_host_slots.values_view() { if tid.to_u64() >= nhost_lim { fail .InvalidData("arr_host_slots table out of bounds") } }
+    let (vm_arena, free_vm) = read_slot_arena_data(b, mut r)?
+    h.vm_slot_arena = move vm_arena
+    h.free_vm_slots = move free_vm
+    let nvm_lim = h.vm_slot_arena.len()
+    h.obj_vm_slots = read_u32_u32_map_snap(b, mut r, olen, "obj_vm_slots")?
+    for oid in h.obj_vm_slots.keys_view() { if h.obj_vm_slots.get_view(oid) is .Some(tid) { if tid.to_u64() >= nvm_lim { fail .InvalidData("obj_vm_slots table out of bounds") }; h.objects[oid.to_u64()].obj_flags |= OBJ_FLAG_HAS_VM_SLOTS } }
+}
+
+priv fn read_sec_obj_side(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    read_obj_prop_meta_side(b, mut r, mut h)?
+    read_obj_dict_side(b, mut r, mut h)?
+    read_obj_sym_priv_side(b, mut r, mut h)?
+    read_obj_slot_side(b, mut r, mut h)?
+    r.eof("obj_side")?
+}
+
+// Section 8: Functions & NativeFn Encoding
+priv fn module_fn_to_u8(f: ModuleFn) -> u8 {
+    match f {
+        .NsGet => 0u8, .NsSet => 1u8, .NsHas => 2u8, .NsDelete => 3u8, .NsGetOwnDesc => 4u8, .NsDefineProp => 5u8
+        .NsOwnKeys => 6u8, .NsGetProto => 7u8, .NsSetProto => 8u8, .NsIsExt => 9u8, .NsPreventExt => 10u8, .AsyncFulfilled => 11u8
+        .AsyncRejected => 12u8, .DynFulfilled => 13u8, .DynRejected => 14u8, .DynLoad => 15u8, .AbstractSourceCtor => 16u8, .AbstractSourceTagGet => 17u8
+    }
+}
+
+priv fn u8_to_module_fn(v: u8) -> ModuleFn fails { SnapshotError } {
+    match v {
+        0u8 => .NsGet, 1u8 => .NsSet, 2u8 => .NsHas, 3u8 => .NsDelete, 4u8 => .NsGetOwnDesc, 5u8 => .NsDefineProp
+        6u8 => .NsOwnKeys, 7u8 => .NsGetProto, 8u8 => .NsSetProto, 9u8 => .NsIsExt, 10u8 => .NsPreventExt, 11u8 => .AsyncFulfilled
+        12u8 => .AsyncRejected, 13u8 => .DynFulfilled, 14u8 => .DynRejected, 15u8 => .DynLoad, 16u8 => .AbstractSourceCtor, 17u8 => .AbstractSourceTagGet
+        _ => fail .InvalidData("invalid ModuleFn tag")
+    }
+}
+
+priv fn atomics_fn_to_u8(f: AtomicsFn) -> u8 {
+    match f {
+        .SabCtor => 0u8, .SabByteLengthGet => 1u8, .SabMaxByteLenGet => 2u8, .SabGrowableGet => 3u8, .SabGrow => 4u8
+        .SabSlice => 5u8, .Load => 6u8, .Store => 7u8, .Add => 8u8, .Sub => 9u8, .And => 10u8, .Or => 11u8
+        .Xor => 12u8, .Exchange => 13u8, .CompareExchange => 14u8, .IsLockFree => 15u8, .Wait => 16u8
+        .WaitAsync => 17u8, .Notify => 18u8, .Pause => 19u8, .WaitTimeoutJob => 20u8
+    }
+}
+
+priv fn u8_to_atomics_fn(v: u8) -> AtomicsFn fails { SnapshotError } {
+    match v {
+        0u8 => .SabCtor, 1u8 => .SabByteLengthGet, 2u8 => .SabMaxByteLenGet, 3u8 => .SabGrowableGet, 4u8 => .SabGrow
+        5u8 => .SabSlice, 6u8 => .Load, 7u8 => .Store, 8u8 => .Add, 9u8 => .Sub, 10u8 => .And, 11u8 => .Or
+        12u8 => .Xor, 13u8 => .Exchange, 14u8 => .CompareExchange, 15u8 => .IsLockFree, 16u8 => .Wait
+        17u8 => .WaitAsync, 18u8 => .Notify, 19u8 => .Pause, 20u8 => .WaitTimeoutJob, _ => fail .InvalidData("invalid AtomicsFn tag")
+    }
+}
+
+priv fn write_native_payload(mut w: SnapWriter, nat: Option<NativeFn>) {
+    match nat {
+        .None => {}, .Some(.Legacy(id)) | .Some(.Host(id)) => w.u32(id)
+        .Some(.ShadowRealm(f)) => w.u8(match f { .Ctor => 0u8, .Evaluate => 1u8, .ImportValue => 2u8, .WrappedFn => 3u8 })
+        .Some(.Module(f)) => w.u8(module_fn_to_u8(f)), .Some(.Atomics(f)) => w.u8(atomics_fn_to_u8(f))
+    }
+}
+
+priv fn read_native_payload(b: [u8], mut r: SnapReader, kind: u32) -> Option<NativeFn> fails { SnapshotError } {
+    match kind {
+        0u32 => .None, 1u32 => .Some(.Legacy(r.u32(b)?)), 5u32 => .Some(.Host(r.u32(b)?))
+        2u32 => .Some(.ShadowRealm(match r.u8(b)? { 0u8 => .Ctor, 1u8 => .Evaluate, 2u8 => .ImportValue, 3u8 => .WrappedFn, _ => fail .InvalidData("invalid ShadowRealmFn tag") }))
+        3u32 => .Some(.Module(u8_to_module_fn(r.u8(b)?)?)), 4u32 => .Some(.Atomics(u8_to_atomics_fn(r.u8(b)?)?))
+        _ => fail .InvalidData("invalid NativeFn kind")
+    }
+}
+
+priv fn fn_pack_flags(f: Function) -> u32 {
+    let nk: u32 = match f.native { .None => 0u32, .Some(.Legacy(_)) => 1u32, .Some(.ShadowRealm(_)) => 2u32, .Some(.Module(_)) => 3u32, .Some(.Atomics(_)) => 4u32, .Some(.Host(_)) => 5u32 }
+    let lo = pack_bits([true, f.is_async, f.is_generator, f.is_arrow, f.is_constructor, f.is_class_ctor, f.is_derived_ctor, f.length_deleted, f.name_deleted, f.is_html_dda])
+    let hi = pack_bits([
+        !f.params.is_empty(), f.env.is_some(), f.chunk_id != 0u32, !f.source_text.is_empty(), f.props.is_some(),
+        f.super_ctor.is_some(), f.home_obj.is_some(), f.bound_data.is_some(), f.arity.is_some(),
+        f.fn_proto_override.is_some(), f.field_init_chunk.is_some(), f.promise_gen != 0u32, !f.name.is_empty(),
+    ])
+    lo | (nk << 10u32) | (hi << 13u32)
+}
+
+priv fn write_one_function(mut w: SnapWriter, f: Function, h: Heap) {
+    if !f.alive { w.u8(0u8); return }
+    let flags = fn_pack_flags(f)
+    if (flags & ~(1u32 | (1u32 << 10u32) | (1u32 << 21u32) | (1u32 << 25u32))) == 0u32 {
+        if f.native is .Some(.Legacy(id)) && id <= 65535u32 && f.arity is .Some(a) && a <= 255u32 {
+            w.u8(1u8); w.u16(id.to_u16()); w.u8(a.to_u8()); w.is(f.name, h); return
+        }
+    }
+    w.u8(2u8); w.u32(flags); write_native_payload(mut w, f.native)
+    if !f.name.is_empty() { w.is(f.name, h) }
+    if f.arity is .Some(a) { w.u32(a) }; if f.props is .Some(p) { w.u32(p.raw) }
+    if !f.params.is_empty() { w.sv(f.params) }; if f.env is .Some(e) { w.u32(e.raw) }
+    if f.chunk_id != 0u32 { w.u32(f.chunk_id) }; if !f.source_text.is_empty() { w.s(f.source_text) }
+    if f.super_ctor is .Some(sc) { w.u32(sc.raw) }; if f.home_obj is .Some(ho) { w.u32(ho.raw) }
+    if f.bound_data is .Some(bd) { w.val(bd) }; if f.fn_proto_override is .Some(fp) { w.val(fp) }
+    if f.field_init_chunk is .Some(fc) { w.u32(fc) }; if f.promise_gen != 0u32 { w.u32(f.promise_gen) }
+}
+
+priv fn write_sec_functions(mut w: SnapWriter, h: Heap) { w.u32(h.functions.len().to_u32()); for f in h.functions { write_one_function(mut w, f, h) } }
+
+priv fn read_full_function(b: [u8], mut r: SnapReader, atoms: [str]) -> Function fails { SnapshotError } {
+    let f = r.u32(b)?; if (f & 1u32) == 0u32 || (f & ~0x03FF_FFFFu32) != 0u32 { fail .InvalidData("invalid Function flags") }
+    let native = read_native_payload(b, mut r, (f >> 10u32) & 7u32)?
+    let name = if (f & (1u32 << 25u32)) != 0u32 { r.is(b, atoms)? } else { "" }
+    let arity: Option<u32> = if (f & (1u32 << 21u32)) != 0u32 { .Some(r.u32(b)?) } else { .None }
+    let props = r.coo(b, (f & (1u32 << 17u32)) != 0u32)?
+    let params = if (f & (1u32 << 13u32)) != 0u32 { r.sv(b)? } else { [] }
+    let env: Option<EnvId> = if (f & (1u32 << 14u32)) != 0u32 { .Some(EnvId { raw: r.u32(b)? }) } else { .None }
+    let chunk_id = if (f & (1u32 << 15u32)) != 0u32 { r.u32(b)? } else { 0u32 }
+    let source_text = if (f & (1u32 << 16u32)) != 0u32 { r.s(b)? } else { "" }
+    let super_ctor: Option<FnId> = if (f & (1u32 << 18u32)) != 0u32 { .Some(FnId { raw: r.u32(b)? }) } else { .None }
+    let home_obj = r.coo(b, (f & (1u32 << 19u32)) != 0u32)?
+    let bound_data = r.cov(b, (f & (1u32 << 20u32)) != 0u32)?
+    let fn_proto_override = r.cov(b, (f & (1u32 << 22u32)) != 0u32)?
+    let field_init_chunk: Option<u32> = if (f & (1u32 << 23u32)) != 0u32 { .Some(r.u32(b)?) } else { .None }
+    let promise_gen = if (f & (1u32 << 24u32)) != 0u32 { r.u32(b)? } else { 0u32 }
+    Function {
+        alive: true, params: move params, env, chunk_id, native, name: move name, source_text: move source_text
+        props, super_ctor, home_obj, bound_data, arity, fn_proto_override, field_init_chunk, promise_gen
+        is_async: (f & 2u32) != 0u32, is_generator: (f & 4u32) != 0u32, is_arrow: (f & 8u32) != 0u32
+        is_constructor: (f & 16u32) != 0u32, is_class_ctor: (f & 32u32) != 0u32, is_derived_ctor: (f & 64u32) != 0u32
+        length_deleted: (f & 128u32) != 0u32, name_deleted: (f & 256u32) != 0u32, is_html_dda: (f & 512u32) != 0u32
+    }
+}
+
+priv fn read_sec_functions(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let fns: Vec<Function> = Vec.with_capacity(n); let atoms: [str] = h.atom_to_str
+    for _ in 0u64..n {
+        match r.u8(b)? {
+            0u8 => fns.push(Function { alive: false })
+            1u8 => {
+                let id = r.u16(b)?.to_u32(); let a = r.u8(b)?.to_u32(); let name = r.is(b, atoms)?
+                fns.push(Function { alive: true, native: .Some(.Legacy(id)), name: move name, is_constructor: false, arity: .Some(a) })
+            }
+            2u8 => fns.push(read_full_function(b, mut r, atoms)?)
+            _ => fail .InvalidData("invalid Function mode byte")
+        }
+    }
+    r.eof("functions")?; h.functions = move fns
+}
+
+// Section 9: Lexical & Variable Environments + Side-Tables
+priv fn write_sec_envs(mut w: SnapWriter, h: Heap) {
+    w.u32(h.envs.len().to_u32())
+    for e in h.envs {
+        if !e.alive { w.u8(0u8); continue }
+        w.u8(pack_bits([true, e.is_param_scope, e.is_simple_catch, e.parent.is_some(), !e.lexical_bindings.is_empty(), e.meta.is_some()]).to_u8())
+        w.u8(e.env_flags & ~ENV_FLAG_REMEMBERED)
+        if e.parent is .Some(p) { w.u32(p.raw) }
+        let ks = e.bindings.keys_view(); let vs = e.bindings.values_view(); w.u32(ks.len.to_u32())
+        for i in 0u64..ks.len { w.is(ks[i], h); w.u64(vs[i].raw) }
+        if !e.lexical_bindings.is_empty() { w.ss(e.lexical_bindings) }
+        if e.meta is .Some(mid) { w.u32(mid.raw) }
+    }
+    write_env_str_set_map(mut w, h.env_const_bindings); write_env_str_set_map(mut w, h.env_sloppy_immut); write_env_str_set_map(mut w, h.env_configurable)
+    let wk = h.env_with_vals.keys_view(); let wv = h.env_with_vals.values_view(); w.u32(wk.len.to_u32())
+    for i in 0u64..wk.len { w.u32(wk[i]); w.val(wv[i]) }
+    w.u32(h.env_metas.len().to_u32())
+    for m in h.env_metas {
+        w.b(m.alive); if !m.alive { continue }
+        w.ov(m.new_target); w.ov(m.home_obj); w.ov(m.super_val); w.ov(m.derived_inst); w.ov(m.ctor)
+        w.b(m.in_field_init); w.ou32(m.module_id.is_some(), m.module_id ?? 0u32); w.oo(m.module_exports)
+        w.ss(m.ab_skip)
+        let ck = m.priv_ctors.keys_view(); let cv = m.priv_ctors.values_view(); w.u32(ck.len.to_u32())
+        for j in 0u64..ck.len { w.u32(ck[j]); w.u32(cv[j].raw) }
+        let pk = m.priv_protos.keys_view(); let pv = m.priv_protos.values_view(); w.u32(pk.len.to_u32())
+        for j in 0u64..pk.len { w.u32(pk[j]); w.u32(pv[j].raw) }
+    }
+    w.uv(h.free_env_metas)
+}
+
+priv fn read_one_env(b: [u8], mut r: SnapReader, atoms: [str]) -> Env fails { SnapshotError } {
+    let f = r.u8(b)?; if f == 0u8 { return Env { alive: false } }
+    if (f & 1u8) == 0u8 || (f & ~63u8) != 0u8 { fail .InvalidData("invalid Env flags") }
+    let env_flags = r.u8(b)? & (ENV_FLAG_IS_VAR | ENV_FLAG_HAS_INDIRECT)
+    let parent: Option<EnvId> = if (f & 8u8) != 0u8 { .Some(EnvId { raw: r.u32(b)? }) } else { .None }
+    let nb = r.cnt(b, MAX_SNAPSHOT_ITEMS, 9u64)?; let bindings: Map<str, NanVal> = Map.with_capacity(nb)
+    for _ in 0u64..nb { let k = r.is(b, atoms)?; bindings.insert(move k, NanVal.from_raw(r.u64(b)?)) }
+    let lexical_bindings = if (f & 16u8) != 0u8 { r.ss(b)? } else { Set.new() }
+    let meta: Option<EnvMetaId> = if (f & 32u8) != 0u8 { .Some(EnvMetaId { raw: r.u32(b)? }) } else { .None }
+    Env { alive: true, is_param_scope: (f & 2u8) != 0u8, is_simple_catch: (f & 4u8) != 0u8, env_flags, parent, bindings: move bindings, lexical_bindings: move lexical_bindings, meta }
+}
+
+priv fn read_sec_envs(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let envs: Vec<Env> = Vec.with_capacity(n)
+    for _ in 0u64..n { envs.push(read_one_env(b, mut r, h.atom_to_str)?) }
+    let elen = envs.len(); h.envs = move envs
+    h.env_const_bindings = read_env_str_set_map(b, mut r, elen)?; for eid in h.env_const_bindings.keys_view() { h.envs[eid.to_u64()].env_flags |= ENV_FLAG_HAS_CONST }
+    h.env_sloppy_immut = read_env_str_set_map(b, mut r, elen)?; for eid in h.env_sloppy_immut.keys_view() { h.envs[eid.to_u64()].env_flags |= ENV_FLAG_HAS_SLOPPY_IMMUT }
+    h.env_configurable = read_env_str_set_map(b, mut r, elen)?; for eid in h.env_configurable.keys_view() { h.envs[eid.to_u64()].env_flags |= ENV_FLAG_HAS_CONFIGURABLE }
+    let nw = r.cnt(b, MAX_SNAPSHOT_ITEMS, 12u64)?; let wm: Map<u32, Value> = Map.with_capacity(nw)
+    for _ in 0u64..nw {
+        let eid = r.u32(b)?; if eid.to_u64() >= elen { fail .InvalidData("env_with_vals eid out of bounds") }
+        wm.insert(eid, r.val(b)?); h.envs[eid.to_u64()].env_flags |= ENV_FLAG_HAS_WITH
+    }
+    h.env_with_vals = move wm
+    let nmetas = r.cnt(b, MAX_SNAPSHOT_ITEMS, 4u64)?; let metas: Vec<EnvMeta> = Vec.with_capacity(nmetas)
+    for _ in 0u64..nmetas {
+        if !r.b(b)? { metas.push(EnvMeta { alive: false }); continue }
+        let new_target = r.ov(b)?; let home_obj = r.ov(b)?; let super_val = r.ov(b)?; let derived_inst = r.ov(b)?; let ctor = r.ov(b)?
+        let in_field_init = r.b(b)?; let module_id: Option<u32> = if r.b(b)? { .Some(r.u32(b)?) } else { .None }; let module_exports = r.coo(b, r.b(b)?)?
+        let ab_skip = r.ss(b)?
+        let nck = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let priv_ctors: Map<u32, FnId> = Map.with_capacity(nck)
+        for _ in 0u64..nck { priv_ctors.insert(r.u32(b)?, FnId { raw: r.u32(b)? }) }
+        let npk = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let priv_protos: Map<u32, ObjId> = Map.with_capacity(npk)
+        for _ in 0u64..npk { priv_protos.insert(r.u32(b)?, ObjId { raw: r.u32(b)? }) }
+        metas.push(EnvMeta { alive: true, new_target, home_obj, super_val, derived_inst, ctor, in_field_init, module_id, module_exports, ab_skip: move ab_skip, priv_ctors: move priv_ctors, priv_protos: move priv_protos })
+    }
+    h.env_metas = move metas
+    let nfree = r.cnt(b, MAX_SNAPSHOT_ITEMS, 4u64)?; let frees: Vec<u32> = Vec.with_capacity(nfree)
+    for _ in 0u64..nfree { let raw = r.u32(b)?; frees.push(raw) }
+    h.free_env_metas = move frees
+    r.eof("envs")?
+}
+
+// Section 10: Symbols & Global Symbol Registry
+priv fn write_sec_symbols(mut w: SnapWriter, h: Heap) {
+    w.u32(h.symbols.len().to_u32())
+    for sym in h.symbols { match sym.desc { .Some(d) => { w.u8(1u8); w.s(d) }, .None => w.u8(0u8) } }
+    let rk = h.sym_registry.keys_view(); let rv = h.sym_registry.values_view(); w.u32(rk.len.to_u32())
+    for i in 0u64..rk.len { w.s(rk[i]); w.u32(rv[i].raw) }
+}
+
+priv fn read_sec_symbols(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let syms: Vec<SymbolData> = Vec.with_capacity(n)
+    for _ in 0u64..n { let desc: Option<str> = if r.b(b)? { .Some(r.s(b)?) } else { .None }; syms.push(SymbolData { desc: move desc }) }
+    let nr = r.cnt(b, MAX_SNAPSHOT_ITEMS, 5u64)?; let reg = std.SecureMap.with_key_and_capacity<str, SymId>(h.hash_key, nr)
+    for _ in 0u64..nr {
+        let k = r.s(b)?; let sid = r.u32(b)?
+        if sid.to_u64() >= syms.len() { fail .InvalidData("sym_registry SymId out of bounds") }
+        reg.insert(move k, SymId { raw: sid })
+    }
+    r.eof("symbols")?; h.symbols = move syms; h.sym_registry = move reg
+}
+
+// Section 11: Arrays
+priv fn write_sec_arrays(mut w: SnapWriter, h: Heap) {
+    w.u32(h.arrays.len().to_u32())
+    for a in h.arrays {
+        if !a.alive { w.u16(0u16); continue }
+        let has_mm = (a.arr_flags & ARR_FLAG_HAS_MATCH_META) != 0u8
+        w.u16(pack_bits([true, a.proto_is_null, a.virtual_len.is_some(), a.sparse.is_some(), a.extra_props.is_some(), a.custom_proto.is_some(), a.proto_proxy.is_some(), a.proto_val.is_some(), has_mm, a.is_observable_array]).to_u16())
+        w.u32(a.items.len().to_u32()); for nv in a.items { w.u64(nv.raw) }
+        if a.virtual_len is .Some(vl) { w.u64(vl) }
+        if a.sparse is .Some(sp) {
+            let sk = sp.keys_view(); let sv = sp.values_view(); w.u32(sk.len.to_u32())
+            for j in 0u64..sk.len { w.u64(sk[j]); w.val(sv[j]) }
+        }
+        if a.extra_props is .Some(ep) { w.u32(ep.raw) }; if a.custom_proto is .Some(cp) { w.u32(cp.raw) }
+        if a.proto_proxy is .Some(pp) { w.u32(pp.raw) }; if a.proto_val is .Some(pv) { w.val(pv) }
+        if has_mm { w.u32(a.match_index); w.u32(a.match_input) }
+    }
+}
+
+priv fn read_one_array(b: [u8], mut r: SnapReader) -> Array fails { SnapshotError } {
+    let f = r.u16(b)?; if f == 0u16 { return Array { alive: false, arr_flags: ARR_FLAG_OLD_MARK } }
+    if (f & 1u16) == 0u16 || (f & ~1023u16) != 0u16 { fail .InvalidData("invalid Array flags") }
+    let ni = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let items: Vec<NanVal> = Vec.with_capacity(ni)
+    for _ in 0u64..ni { items.push(NanVal.from_raw(r.u64(b)?)) }
+    let virtual_len: Option<u64> = if (f & 4u16) != 0u16 { .Some(r.u64(b)?) } else { .None }
+    let sparse: Option<Map<u64, Value>> = if (f & 8u16) != 0u16 {
+        let ns = r.cnt(b, MAX_SNAPSHOT_ITEMS, 16u64)?; let sm: Map<u64, Value> = Map.with_capacity(ns)
+        for _ in 0u64..ns { let k = r.u64(b)?; sm.insert(k, r.val(b)?) }; .Some(move sm)
+    } else { .None }
+    let extra_props = r.coo(b, (f & 16u16) != 0u16)?; let custom_proto = r.coo(b, (f & 32u16) != 0u16)?
+    let proto_proxy: Option<ProxyId> = if (f & 64u16) != 0u16 { .Some(ProxyId { raw: r.u32(b)? }) } else { .None }
+    let proto_val = r.cov(b, (f & 128u16) != 0u16)?; let has_mm = (f & 256u16) != 0u16
+    let match_index = if has_mm { r.u32(b)? } else { 0u32 }; let match_input = if has_mm { r.u32(b)? } else { 0u32 }
+    Array {
+        alive: true, items: move items, virtual_len, sparse: move sparse, extra_props, custom_proto, proto_proxy, proto_val
+        proto_is_null: (f & 2u16) != 0u16, is_observable_array: (f & 512u16) != 0u16,
+        arr_flags: ARR_FLAG_OLD_MARK | (if has_mm { ARR_FLAG_HAS_MATCH_META } else { 0u8 }), match_index, match_input
+    }
+}
+
+priv fn read_sec_arrays(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 2u64)?; let arrs: Vec<Array> = Vec.with_capacity(n)
+    for _ in 0u64..n { arrs.push(read_one_array(b, mut r)?) }; r.eof("arrays")?; h.arrays = move arrs
+}
+
+// Section 12: Map, Set, WeakMap, WeakSet
+priv fn write_map_entries(mut w: SnapWriter, entries: [MapEntry]) { w.u32(entries.len.to_u32()); for e in entries { w.val(e.key); w.val(e.value) } }
+
+priv fn read_map_entries(b: [u8], mut r: SnapReader) -> Vec<MapEntry> fails { SnapshotError } {
+    let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 16u64)?; let out: Vec<MapEntry> = Vec.with_capacity(n)
+    for _ in 0u64..n { let key = r.val(b)?; out.push(MapEntry { key, value: r.val(b)? }) }; out
+}
+
+priv fn has_collections_data(h: Heap) -> bool { !h.maps.is_empty() || !h.sets.is_empty() || !h.weak_maps.is_empty() || !h.weak_sets.is_empty() }
+
+priv fn write_sec_collections(mut w: SnapWriter, h: Heap) {
+    w.u32(h.maps.len().to_u32())
+    for m in h.maps { w.b(m.alive); if m.alive { w.u64(m.live_count); w.oo(m.custom_proto); w.oo(m.extra_props); write_map_entries(mut w, m.entries) } }
+    w.u32(h.sets.len().to_u32())
+    for s in h.sets { w.b(s.alive); if s.alive { w.u64(s.live_count); w.oo(s.custom_proto); w.oo(s.extra_props); w.vv(s.items) } }
+    w.u32(h.weak_maps.len().to_u32())
+    for wm in h.weak_maps { w.b(wm.alive); if wm.alive { w.oo(wm.custom_proto); w.oo(wm.extra_props); write_map_entries(mut w, wm.entries) } }
+    w.u32(h.weak_sets.len().to_u32())
+    for ws in h.weak_sets { w.b(ws.alive); if ws.alive { w.oo(ws.custom_proto); w.oo(ws.extra_props); w.vv(ws.items) } }
+}
+
+priv fn read_sec_collections(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    let nm = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let maps: Vec<ValueMap> = Vec.with_capacity(nm)
+    for _ in 0u64..nm {
+        if !r.b(b)? { maps.push(ValueMap { alive: false, key_index: std.SecureMap.with_key(h.hash_key) }) }
+        else { let lc = r.u64(b)?; let cp = r.oo(b)?; let ep = r.oo(b)?; maps.push(ValueMap { alive: true, entries: read_map_entries(b, mut r)?, live_count: lc, custom_proto: cp, extra_props: ep, key_index: std.SecureMap.with_key(h.hash_key), map_flags: MAP_FLAG_OLD_MARK }) }
+    }
+    let ns = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let sets: Vec<ValueSet> = Vec.with_capacity(ns)
+    for _ in 0u64..ns {
+        if !r.b(b)? { sets.push(ValueSet { alive: false, key_index: std.SecureMap.with_key(h.hash_key) }) }
+        else { let lc = r.u64(b)?; let cp = r.oo(b)?; let ep = r.oo(b)?; sets.push(ValueSet { alive: true, items: r.vv(b)?, live_count: lc, custom_proto: cp, extra_props: ep, key_index: std.SecureMap.with_key(h.hash_key), set_flags: SET_FLAG_OLD_MARK }) }
+    }
+    let nwm = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let wms: Vec<WeakMapData> = Vec.with_capacity(nwm)
+    for _ in 0u64..nwm {
+        if !r.b(b)? { wms.push(WeakMapData { alive: false }) }
+        else { let cp = r.oo(b)?; let ep = r.oo(b)?; wms.push(WeakMapData { alive: true, entries: read_map_entries(b, mut r)?, custom_proto: cp, extra_props: ep }) }
+    }
+    let nws = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let wss: Vec<WeakSetData> = Vec.with_capacity(nws)
+    for _ in 0u64..nws {
+        if !r.b(b)? { wss.push(WeakSetData { alive: false }) }
+        else { let cp = r.oo(b)?; let ep = r.oo(b)?; wss.push(WeakSetData { alive: true, items: r.vv(b)?, custom_proto: cp, extra_props: ep }) }
+    }
+    r.eof("collections")?; h.maps = move maps; h.sets = move sets; h.weak_maps = move wms; h.weak_sets = move wss
+}
+
+// Section 13: ArrayBuffer, TypedArray, DataView
+priv fn ta_kind_to_u8(k: TypedArrayKind) -> u8 {
+    match k { .Int8 => 0u8, .Uint8 => 1u8, .Uint8Clamped => 2u8, .Int16 => 3u8, .Uint16 => 4u8, .Int32 => 5u8, .Uint32 => 6u8, .Float16 => 7u8, .Float32 => 8u8, .Float64 => 9u8, .BigInt64 => 10u8, .BigUint64 => 11u8 }
+}
+
+priv fn u8_to_ta_kind(v: u8) -> TypedArrayKind fails { SnapshotError } {
+    match v { 0u8 => .Int8, 1u8 => .Uint8, 2u8 => .Uint8Clamped, 3u8 => .Int16, 4u8 => .Uint16, 5u8 => .Int32, 6u8 => .Uint32, 7u8 => .Float16, 8u8 => .Float32, 9u8 => .Float64, 10u8 => .BigInt64, 11u8 => .BigUint64, _ => fail .InvalidData("invalid TypedArrayKind") }
+}
+
+priv fn has_buffers_data(h: Heap) -> bool { !h.array_buffers.is_empty() || !h.uint8_arrays.is_empty() || !h.data_views.is_empty() }
+
+priv fn write_sec_buffers(mut w: SnapWriter, h: Heap) {
+    w.u32(h.array_buffers.len().to_u32())
+    for ab in h.array_buffers {
+        if !ab.alive { w.u8(0u8); continue }
+        w.u8(pack_bits([true, ab.detached, ab.non_detachable, ab.resizable, ab.immutable, ab.is_shared, ab.extra_props.is_some(), ab.custom_proto.is_some()]).to_u8())
+        w.u64(ab.max_byte_length); if ab.extra_props is .Some(ep) { w.u32(ep.raw) }; if ab.custom_proto is .Some(cp) { w.u32(cp.raw) }; w.blob(ab.bytes)
+    }
+    w.u32(h.uint8_arrays.len().to_u32())
+    for ta in h.uint8_arrays {
+        if !ta.alive { w.u8(0u8); continue }
+        w.u8(pack_bits([true, ta.is_auto_length, ta.extra_props.is_some(), ta.custom_proto.is_some()]).to_u8())
+        w.u8(ta_kind_to_u8(ta.kind)); w.u32(ta.buffer.raw); w.u64(ta.byte_offset); w.u64(ta.length)
+        if ta.extra_props is .Some(ep) { w.u32(ep.raw) }; if ta.custom_proto is .Some(cp) { w.u32(cp.raw) }
+    }
+    w.u32(h.data_views.len().to_u32())
+    for dv in h.data_views {
+        if !dv.alive { w.u8(0u8); continue }
+        w.u8(1u8 | (if dv.is_auto_length { 2u8 } else { 0u8 })); w.u32(dv.buffer.raw); w.u64(dv.byte_offset); w.u64(dv.byte_length)
+    }
+}
+
+priv fn read_sec_buffers(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    let nab = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let abs: Vec<ArrayBufferData> = Vec.with_capacity(nab)
+    for _ in 0u64..nab {
+        let f = r.u8(b)?
+        if f == 0u8 { abs.push(ArrayBufferData { alive: false }) }
+        else if (f & 1u8) == 0u8 { fail .InvalidData("invalid ArrayBuffer flags") }
+        else {
+            let mbl = r.u64(b)?; let ep = r.coo(b, (f & 64u8) != 0u8)?; let cp = r.coo(b, (f & 128u8) != 0u8)?
+            abs.push(ArrayBufferData { alive: true, bytes: r.blob(b, MAX_BUFFER_BYTES)?, detached: (f & 2u8) != 0u8, non_detachable: (f & 4u8) != 0u8, resizable: (f & 8u8) != 0u8, immutable: (f & 16u8) != 0u8, is_shared: (f & 32u8) != 0u8, max_byte_length: mbl, extra_props: ep, custom_proto: cp })
+        }
+    }
+    let nta = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let tas: Vec<Uint8ArrayData> = Vec.with_capacity(nta)
+    for _ in 0u64..nta {
+        let f = r.u8(b)?
+        if f == 0u8 { tas.push(Uint8ArrayData { alive: false, buffer: BufferId { raw: 0u32 } }) }
+        else if (f & 1u8) == 0u8 || (f & ~15u8) != 0u8 { fail .InvalidData("invalid TypedArray flags") }
+        else {
+            let kind = u8_to_ta_kind(r.u8(b)?)?; let buffer = BufferId { raw: r.u32(b)? }; let byte_offset = r.u64(b)?; let length = r.u64(b)?
+            let extra_props = r.coo(b, (f & 4u8) != 0u8)?; let custom_proto = r.coo(b, (f & 8u8) != 0u8)?
+            tas.push(Uint8ArrayData { alive: true, buffer, byte_offset, length, kind, is_auto_length: (f & 2u8) != 0u8, extra_props, custom_proto })
+        }
+    }
+    let ndv = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let dvs: Vec<DataViewData> = Vec.with_capacity(ndv)
+    for _ in 0u64..ndv {
+        let f = r.u8(b)?
+        if f == 0u8 { dvs.push(DataViewData { alive: false, buffer: BufferId { raw: 0u32 } }) }
+        else if (f & 1u8) == 0u8 || (f & ~3u8) != 0u8 { fail .InvalidData("invalid DataView flags") }
+        else { let buffer = BufferId { raw: r.u32(b)? }; let byte_offset = r.u64(b)?; dvs.push(DataViewData { alive: true, buffer, byte_offset, byte_length: r.u64(b)?, is_auto_length: (f & 2u8) != 0u8 }) }
+    }
+    r.eof("buffers")?; h.array_buffers = move abs; h.uint8_arrays = move tas; h.data_views = move dvs
+}
+
+// Section 14: Promises, Generators, Suspended Async Frames
+priv fn write_promise_reaction(mut w: SnapWriter, pr: PromiseReaction) {
+    w.ov(pr.on_fulfilled); w.ov(pr.on_rejected)
+    match pr.child { .Some(c) => w.ou32(true, c.raw), .None => w.u8(0u8) }
+    match pr.resume { .None => w.u8(0u8), .Frame(fid) => { w.u8(1u8); w.u32(fid) }, .Gen(gid) => { w.u8(2u8); w.u32(gid.raw) } }
+}
+
+priv fn read_promise_reaction(b: [u8], mut r: SnapReader) -> PromiseReaction fails { SnapshotError } {
+    let on_fulfilled = r.ov(b)?; let on_rejected = r.ov(b)?
+    let child: Option<PromiseId> = if r.b(b)? { .Some(PromiseId { raw: r.u32(b)? }) } else { .None }
+    let resume: PromiseResume = match r.u8(b)? { 0u8 => .None, 1u8 => .Frame(r.u32(b)?), 2u8 => .Gen(GeneratorId { raw: r.u32(b)? }), _ => fail .InvalidData("invalid PromiseResume tag") }
+    PromiseReaction { on_fulfilled, on_rejected, child, resume }
+}
+
+priv fn write_try_handlers(mut w: SnapWriter, hs: [TryHandler]) {
+    w.u32(hs.len.to_u32())
+    for th in hs { w.u32(th.catch_pc); w.u64(th.stack_len); w.u32(th.env.raw); w.b(th.is_finally); w.u64(th.frame_depth); w.u64(th.spread_depth) }
+}
+
+priv fn read_try_handlers(b: [u8], mut r: SnapReader) -> Vec<TryHandler> fails { SnapshotError } {
+    let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 33u64)?; let out: Vec<TryHandler> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        out.push(TryHandler { catch_pc: r.u32(b)?, stack_len: r.u64(b)?, env: EnvId { raw: r.u32(b)? }, is_finally: r.b(b)?, frame_depth: r.u64(b)?, spread_depth: r.u64(b)? })
+    }
+    out
+}
+
+priv fn has_async_gen_data(vm: Vm) -> bool { !vm.heap.promises.is_empty() || !vm.heap.generators.is_empty() || !vm.async_frames.is_empty() }
+
+priv fn write_sec_async_gen(mut w: SnapWriter, vm: Vm) {
+    w.u32(vm.heap.promises.len().to_u32())
+    for p in vm.heap.promises {
+        w.b(p.alive); if !p.alive { continue }
+        w.u8(match p.state { .Pending => 0u8, .Fulfilled => 1u8, .Rejected => 2u8 })
+        w.u32(p.resolve_gen); w.val(p.value)
+        match p.reaction0 { .Some(r0) => { w.u8(1u8); write_promise_reaction(mut w, r0) }, .None => w.u8(0u8) }
+        w.u32(p.reactions.len().to_u32()); for rx in p.reactions { write_promise_reaction(mut w, rx) }
+        w.oo(p.extra_props); w.oo(p.custom_proto)
+    }
+    w.u32(vm.heap.generators.len().to_u32())
+    for g in vm.heap.generators {
+        w.b(g.alive); if !g.alive { continue }
+        w.u8(match g.state { .SuspendedStart => 0u8, .SuspendedYield => 1u8, .Executing => 2u8, .AwaitingReturn => 3u8, .Completed => 4u8 })
+        w.b(g.is_async); w.u32(g.chunk_id); w.u64(g.pc); w.vv(g.stack); write_try_handlers(mut w, g.handlers)
+        w.u32(g.cur_env.raw); w.u32(g.fn_env.raw); w.oo(g.proto_override); w.oo(g.extra_props); w.u32(g.queue.len().to_u32())
+        for q in g.queue { w.u8(match q.kind { .Next => 0u8, .Return => 1u8, .Throw => 2u8 }); w.val(q.value); w.u32(q.promise.raw) }
+        w.u8(g.await_mode)
+    }
+    w.u32(vm.async_frames.len().to_u32())
+    for af in vm.async_frames {
+        w.b(af.alive); if !af.alive { continue }
+        w.u32(af.chunk_id); w.u64(af.pc); w.vv(af.stack); write_try_handlers(mut w, af.handlers)
+        w.u32(af.cur_env.raw); w.u32(af.fn_env.raw); w.u32(af.promise.raw); w.of(af.func); w.val(af.receiver)
+    }
+}
+
+priv fn read_one_promise(b: [u8], mut r: SnapReader) -> Promise fails { SnapshotError } {
+    if !r.b(b)? { return Promise { alive: false } }
+    let state: PromiseState = match r.u8(b)? { 0u8 => .Pending, 1u8 => .Fulfilled, 2u8 => .Rejected, _ => fail .InvalidData("invalid PromiseState") }
+    let resolve_gen = r.u32(b)?; let value = r.val(b)?
+    let reaction0: Option<PromiseReaction> = if r.b(b)? { .Some(read_promise_reaction(b, mut r)?) } else { .None }
+    let nr = r.cnt(b, MAX_SNAPSHOT_ITEMS, 4u64)?; let reactions: Vec<PromiseReaction> = Vec.with_capacity(nr)
+    for _ in 0u64..nr { reactions.push(read_promise_reaction(b, mut r)?) }
+    Promise { alive: true, state, resolve_gen, value, reaction0, reactions: move reactions, extra_props: r.oo(b)?, custom_proto: r.oo(b)?, promise_flags: PROMISE_FLAG_OLD_MARK }
+}
+
+priv fn read_one_generator(b: [u8], mut r: SnapReader) -> GeneratorData fails { SnapshotError } {
+    if !r.b(b)? { return GeneratorData { alive: false } }
+    let state: GeneratorState = match r.u8(b)? { 0u8 => .SuspendedStart, 1u8 => .SuspendedYield, 2u8 => .Executing, 3u8 => .AwaitingReturn, 4u8 => .Completed, _ => fail .InvalidData("invalid GeneratorState") }
+    let is_async = r.b(b)?; let chunk_id = r.u32(b)?; let pc = r.u64(b)?; let stack = r.vv(b)?; let handlers = read_try_handlers(b, mut r)?
+    let cur_env = EnvId { raw: r.u32(b)? }; let fn_env = EnvId { raw: r.u32(b)? }; let proto_override = r.oo(b)?; let extra_props = r.oo(b)?
+    let nq = r.cnt(b, MAX_SNAPSHOT_ITEMS, 13u64)?; let queue: Vec<AsyncGenReq> = Vec.with_capacity(nq)
+    for _ in 0u64..nq {
+        let kind: AsyncGenReqKind = match r.u8(b)? { 0u8 => .Next, 1u8 => .Return, 2u8 => .Throw, _ => fail .InvalidData("invalid AsyncGenReqKind") }
+        let value = r.val(b)?; queue.push(AsyncGenReq { kind, value, promise: PromiseId { raw: r.u32(b)? } })
+    }
+    GeneratorData { alive: true, extra_props, state, is_async, chunk_id, pc, stack: move stack, handlers: move handlers, cur_env, fn_env, proto_override, queue: move queue, await_mode: r.u8(b)? }
+}
+
+priv fn read_sec_async_gen(b: [u8], mut r: SnapReader, mut h: Heap, mut async_frames: Vec<AsyncFrame>) fails { SnapshotError } {
+    let np = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let ps: Vec<Promise> = Vec.with_capacity(np)
+    for _ in 0u64..np { ps.push(read_one_promise(b, mut r)?) }
+    let ng = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let gs: Vec<GeneratorData> = Vec.with_capacity(ng)
+    for _ in 0u64..ng { gs.push(read_one_generator(b, mut r)?) }
+    let naf = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let afs: Vec<AsyncFrame> = Vec.with_capacity(naf)
+    for _ in 0u64..naf {
+        if !r.b(b)? { afs.push(AsyncFrame { alive: false, chunk_id: 0u32, pc: 0u64, cur_env: EnvId { raw: 0u32 }, fn_env: EnvId { raw: 0u32 }, promise: PromiseId { raw: 0u32 } }) }
+        else { afs.push(AsyncFrame { alive: true, chunk_id: r.u32(b)?, pc: r.u64(b)?, stack: r.vv(b)?, handlers: read_try_handlers(b, mut r)?, cur_env: EnvId { raw: r.u32(b)? }, fn_env: EnvId { raw: r.u32(b)? }, promise: PromiseId { raw: r.u32(b)? }, func: r.of(b)?, receiver: r.val(b)? }) }
+    }
+    r.eof("async_gen")?; h.promises = move ps; h.generators = move gs; async_frames = move afs
+}
+
+// Section 15: RegExps
+priv fn write_sec_regexps(mut w: SnapWriter, h: Heap) {
+    w.u32(h.regexps.len().to_u32())
+    for re in h.regexps {
+        if !re.alive { w.u16(0u16); continue }
+        w.u16(pack_bits([
+            true, re.last_index_is_custom, re.matcher_idx.is_some(), re.ascii_fast.is_some(),
+            re.has_named_groups, re.use_bt, re.extra_props.is_some(), re.custom_proto.is_some(),
+            re.options.global, re.options.ignore_case, re.options.multiline, re.options.dot_all,
+            re.options.sticky, re.options.unicode, re.options.has_indices, re.options.unicode_sets,
+        ]).to_u16())
+        w.s(re.pattern); w.s(re.flags); w.u64(re.last_index); w.val(re.last_index_val); w.u8(re.fast_kind)
+        if re.extra_props is .Some(ep) { w.u32(ep.raw) }; if re.custom_proto is .Some(cp) { w.u32(cp.raw) }
+    }
+}
+
+priv fn read_one_regexp(b: [u8], mut r: SnapReader, mut h: Heap) -> RegExp fails { SnapshotError } {
+    let rf = r.u16(b)?; if rf == 0u16 { return RegExp { alive: false } }
+    if (rf & 1u16) == 0u16 { fail .InvalidData("dead regexp has non-zero flags") }
+    let pattern = r.s(b)?; let flags = r.s(b)?; let last_index = r.u64(b)?; let last_index_val = r.val(b)?; let fast_kind = r.u8(b)?
+    let extra_props = r.coo(b, (rf & 64u16) != 0u16)?; let custom_proto = r.coo(b, (rf & 128u16) != 0u16)?
+    let options = RegExpFlags {
+        global: (rf & 256u16) != 0u16, ignore_case: (rf & 512u16) != 0u16, multiline: (rf & 1024u16) != 0u16, dot_all: (rf & 2048u16) != 0u16
+        sticky: (rf & 4096u16) != 0u16, unicode: (rf & 8192u16) != 0u16, has_indices: (rf & 16384u16) != 0u16, unicode_sets: (rf & 32768u16) != 0u16
+    }
+    let matcher_idx: Option<u32> = if (rf & 4u16) != 0u16 {
+        let .Some(m) = compile_translated_re_matcher(pattern, options) else { fail .InvalidData("failed to recompile regexp matcher from snapshot") }
+        .Some(h.alloc_re_matcher(move m))
+    } else { .None }
+    let ascii_fast: Option<AsciiFastRe> = if (rf & 8u16) != 0u16 { compile_ascii_fast_re(pattern, options) } else { .None }
+    let use_bt = (rf & 32u16) != 0u16
+    let bt_prog: Option<BtProgram> = if use_bt {
+        match try bt_build_program(pattern, options) {
+            .Ok(p) => .Some(p),
+            .Err(_) => fail .InvalidData("failed to parse cached regexp BtProgram from snapshot"),
+        }
+    } else { .None }
+    RegExp {
+        alive: true, pattern: move pattern, flags: move flags, options, last_index, last_index_val
+        last_index_is_custom: (rf & 2u16) != 0u16, matcher_idx, ascii_fast: move ascii_fast
+        has_named_groups: (rf & 16u16) != 0u16, use_bt, fast_kind, bt_prog: move bt_prog, extra_props, custom_proto, regexp_flags: REGEXP_FLAG_OLD_MARK
+    }
+}
+
+priv fn read_sec_regexps(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 2u64)?; let out: Vec<RegExp> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(read_one_regexp(b, mut r, mut h)?) }; r.eof("regexps")?; h.regexps = move out
+}
+
+// Section 16: BigInt, Proxy, UrlParams, Headers, AnnexB, Temporal, Wasm
+priv fn write_temporal_data(mut w: SnapWriter, d: TemporalData) {
+    match d {
+        .Instant(bi) => { w.u8(0u8); w.u32(bi.raw) }
+        .Duration { years, months, weeks, days, hours, minutes, seconds, milliseconds, microseconds, nanoseconds } => {
+            w.u8(1u8); w.f64(years); w.f64(months); w.f64(weeks); w.f64(days); w.f64(hours); w.f64(minutes); w.f64(seconds); w.f64(milliseconds); w.f64(microseconds); w.f64(nanoseconds)
+        }
+        .PlainDate { year, month, day, cal } => { w.u8(2u8); w.i64(year); w.i64(month); w.i64(day); w.u32(cal.raw) }
+        .PlainTime { hour, minute, second, ms, us, ns } => { w.u8(3u8); w.i64(hour); w.i64(minute); w.i64(second); w.i64(ms); w.i64(us); w.i64(ns) }
+        .PlainDateTime { year, month, day, hour, minute, second, ms, us, ns, cal } => {
+            w.u8(4u8); w.i64(year); w.i64(month); w.i64(day); w.i64(hour); w.i64(minute); w.i64(second); w.i64(ms); w.i64(us); w.i64(ns); w.u32(cal.raw)
+        }
+        .PlainYearMonth { year, month, day, cal } => { w.u8(5u8); w.i64(year); w.i64(month); w.i64(day); w.u32(cal.raw) }
+        .PlainMonthDay { year, month, day, cal } => { w.u8(6u8); w.i64(year); w.i64(month); w.i64(day); w.u32(cal.raw) }
+        .ZonedDateTime { ns, tz, cal } => { w.u8(7u8); w.u32(ns.raw); w.u32(tz.raw); w.u32(cal.raw) }
+    }
+}
+
+priv fn read_temporal_data(b: [u8], mut r: SnapReader) -> TemporalData fails { SnapshotError } {
+    match r.u8(b)? {
+        0u8 => .Instant(BigIntId { raw: r.u32(b)? })
+        1u8 => .Duration { years: r.f64(b)?, months: r.f64(b)?, weeks: r.f64(b)?, days: r.f64(b)?, hours: r.f64(b)?, minutes: r.f64(b)?, seconds: r.f64(b)?, milliseconds: r.f64(b)?, microseconds: r.f64(b)?, nanoseconds: r.f64(b)? }
+        2u8 => .PlainDate { year: r.i64(b)?, month: r.i64(b)?, day: r.i64(b)?, cal: StrId { raw: r.u32(b)? } }
+        3u8 => .PlainTime { hour: r.i64(b)?, minute: r.i64(b)?, second: r.i64(b)?, ms: r.i64(b)?, us: r.i64(b)?, ns: r.i64(b)? }
+        4u8 => .PlainDateTime { year: r.i64(b)?, month: r.i64(b)?, day: r.i64(b)?, hour: r.i64(b)?, minute: r.i64(b)?, second: r.i64(b)?, ms: r.i64(b)?, us: r.i64(b)?, ns: r.i64(b)?, cal: StrId { raw: r.u32(b)? } }
+        5u8 => .PlainYearMonth { year: r.i64(b)?, month: r.i64(b)?, day: r.i64(b)?, cal: StrId { raw: r.u32(b)? } }
+        6u8 => .PlainMonthDay { year: r.i64(b)?, month: r.i64(b)?, day: r.i64(b)?, cal: StrId { raw: r.u32(b)? } }
+        7u8 => .ZonedDateTime { ns: BigIntId { raw: r.u32(b)? }, tz: StrId { raw: r.u32(b)? }, cal: StrId { raw: r.u32(b)? } }
+        _ => fail .InvalidData("invalid TemporalData tag")
+    }
+}
+
+priv fn wasm_vt_to_u8(vt: WasmValType) -> u8 { match vt { .I32 => 0u8, .I64 => 1u8, .F32 => 2u8, .F64 => 3u8, .FuncRef => 4u8, .ExternRef => 5u8, .V128 => 6u8 } }
+priv fn u8_to_wasm_vt(v: u8) -> WasmValType fails { SnapshotError } { match v { 0u8 => .I32, 1u8 => .I64, 2u8 => .F32, 3u8 => .F64, 4u8 => .FuncRef, 5u8 => .ExternRef, 6u8 => .V128, _ => fail .InvalidData("invalid WasmValType") } }
+priv fn wasm_ek_to_u8(k: WasmExternKind) -> u8 { match k { .Function => 0u8, .Table => 1u8, .Memory => 2u8, .Global => 3u8 } }
+priv fn u8_to_wasm_ek(v: u8) -> WasmExternKind fails { SnapshotError } { match v { 0u8 => .Function, 1u8 => .Table, 2u8 => .Memory, 3u8 => .Global, _ => fail .InvalidData("invalid WasmExternKind") } }
+
+priv fn write_wasm_obj_data(mut w: SnapWriter, d: WasmObjData) {
+    match d {
+        .Empty => w.u8(0u8)
+        .Module { handle, exports, imports } => {
+            w.u8(1u8); w.u32(handle.raw); w.u32(exports.len().to_u32())
+            for ex in exports { w.s(ex.name); w.u8(wasm_ek_to_u8(ex.kind)); w.u32(ex.idx) }
+            w.u32(imports.len().to_u32())
+            for im in imports { w.s(im.module); w.s(im.name); w.u8(wasm_ek_to_u8(im.kind)); w.u8(wasm_vt_to_u8(im.val_type)); w.b(im.mutable) }
+        }
+        .Instance { exports_obj } => { w.u8(2u8); w.u32(exports_obj.raw) }
+        .Memory { handle, buffer } => { w.u8(3u8); w.u32(handle.raw); match buffer { .Some(b) => w.ou32(true, b.raw), .None => w.u8(0u8) } }
+        .Table { handle, elem_type } => { w.u8(4u8); w.u32(handle.raw); w.u8(wasm_vt_to_u8(elem_type)) }
+        .Global { handle, val_type, mutable } => { w.u8(5u8); w.u32(handle.raw); w.u8(wasm_vt_to_u8(val_type)); w.b(mutable) }
+        .ExportFunc { inst, inst_obj, export_idx, param_types } => {
+            w.u8(6u8); w.u32(inst.raw); w.u32(inst_obj.raw); w.u32(export_idx); w.u32(param_types.len().to_u32())
+            for pt in param_types { w.u8(wasm_vt_to_u8(pt)) }
+        }
+    }
+}
+
+priv fn read_wasm_obj_data(b: [u8], mut r: SnapReader) -> WasmObjData fails { SnapshotError } {
+    match r.u8(b)? {
+        0u8 => .Empty
+        1u8 => {
+            let handle = WasmModuleHandle { raw: r.u32(b)? }
+            let nex = r.cnt(b, MAX_SNAPSHOT_ITEMS, 9u64)?; let exports: Vec<WasmExportDesc> = Vec.with_capacity(nex)
+            for _ in 0u64..nex { exports.push(WasmExportDesc { name: r.s(b)?, kind: u8_to_wasm_ek(r.u8(b)?)?, idx: r.u32(b)? }) }
+            let nim = r.cnt(b, MAX_SNAPSHOT_ITEMS, 11u64)?; let imports: Vec<WasmImportDesc> = Vec.with_capacity(nim)
+            for _ in 0u64..nim { imports.push(WasmImportDesc { module: r.s(b)?, name: r.s(b)?, kind: u8_to_wasm_ek(r.u8(b)?)?, val_type: u8_to_wasm_vt(r.u8(b)?)?, mutable: r.b(b)? }) }
+            .Module { handle, exports: move exports, imports: move imports }
+        }
+        2u8 => .Instance { exports_obj: ObjId { raw: r.u32(b)? } }
+        3u8 => { let handle = WasmMemoryHandle { raw: r.u32(b)? }; let buffer: Option<BufferId> = if r.b(b)? { .Some(BufferId { raw: r.u32(b)? }) } else { .None }; .Memory { handle, buffer } }
+        4u8 => .Table { handle: WasmTableHandle { raw: r.u32(b)? }, elem_type: u8_to_wasm_vt(r.u8(b)?)? }
+        5u8 => .Global { handle: WasmGlobalHandle { raw: r.u32(b)? }, val_type: u8_to_wasm_vt(r.u8(b)?)?, mutable: r.b(b)? }
+        6u8 => {
+            let inst = WasmInstanceHandle { raw: r.u32(b)? }; let inst_obj = ObjId { raw: r.u32(b)? }; let export_idx = r.u32(b)?
+            let npt = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let param_types: Vec<WasmValType> = Vec.with_capacity(npt)
+            for _ in 0u64..npt { param_types.push(u8_to_wasm_vt(r.u8(b)?)?) }
+            .ExportFunc { inst, inst_obj, export_idx, param_types: move param_types }
+        }
+        _ => fail .InvalidData("invalid WasmObjData tag")
+    }
+}
+
+priv fn has_extra_arenas_data(h: Heap) -> bool {
+    !h.bigints.is_empty() || !h.proxies.is_empty() || !h.url_params.is_empty() || !h.headers_list.is_empty() || !h.annex_b_re_states.is_empty() || !h.temporals.is_empty() || !h.wasm_objs.is_empty()
+}
+
+priv fn write_sec_extra_arenas(mut w: SnapWriter, h: Heap) {
+    w.u32(h.bigints.len().to_u32())
+    for bi in h.bigints {
+        w.b(bi.alive); if !bi.alive { continue }
+        if bi.val.is_zero() { w.u8(0u8) } else if bi.val.is_neg() { w.u8(2u8); w.s(bi.val.abs().to_str_radix(16u32)) } else { w.u8(1u8); w.s(bi.val.to_str_radix(16u32)) }
+    }
+    w.u32(h.proxies.len().to_u32())
+    for px in h.proxies { w.b(px.alive); if px.alive { w.val(px.target); w.val(px.handler); w.u8(pack_bits([px.revoked, px.is_callable, px.is_module_ns]).to_u8()); w.oo(px.priv_obj) } }
+    w.u32(h.url_params.len().to_u32())
+    for up in h.url_params { w.b(up.alive); if up.alive { w.oo(up.owner_url); w.u32(up.pairs.len().to_u32()); for pr in up.pairs { w.s(pr.key); w.s(pr.value) } } }
+    w.u32(h.headers_list.len().to_u32())
+    for hd in h.headers_list { w.b(hd.alive); if hd.alive { w.u32(hd.entries.len().to_u32()); for e in hd.entries { w.s(e.name); w.s(e.value) } } }
+    w.u32(h.annex_b_re_states.len().to_u32())
+    for ab in h.annex_b_re_states {
+        w.b(ab.alive); if !ab.alive { continue }
+        w.u32(ab.owner_ctor.raw); w.oo(ab.realm_global); w.u32(ab.input.raw); w.u32(ab.last_match.raw); w.u32(ab.last_paren.raw); w.u32(ab.left_context.raw); w.u32(ab.right_context.raw)
+        for p in ab.parens { w.u32(p.raw) }
+    }
+    w.u32(h.temporals.len().to_u32())
+    for te in h.temporals { w.b(te.alive); if te.alive { write_temporal_data(mut w, te.data) } }
+    write_wasm_entries(mut w, h)
+}
+
+priv fn write_wasm_entries(mut w: SnapWriter, h: Heap) {
+    w.u32(h.wasm_objs.len().to_u32())
+    for wo in h.wasm_objs {
+        w.b(wo.alive); if wo.alive {
+            write_wasm_obj_data(mut w, wo.data); w.vv(wo.table_funcs); w.vv(wo.imported_objs)
+            w.u32(wo.inst_handle.raw)
+            w.u32(wo.table_externrefs.len().to_u32())
+            for er in wo.table_externrefs { match er { .Some(x) => w.u32(x), .None => w.u32(SENTINEL_U32) } }
+            match wo.global_ref { .Some(x) => { w.u8(1u8); w.u32(x) }, .None => w.u8(0u8) }
+        }
+    }
+}
+
+priv fn read_one_bigint_val(b: [u8], mut r: SnapReader) -> std.bigint.BigInt fails { SnapshotError } {
+    let sign = r.u8(b)?
+    match sign {
+        0u8 => std.bigint.BigInt.zero()
+        1u8 | 2u8 => {
+            let hex = r.s(b)?; if hex.len() > MAX_BIGINT_HEX_LEN { fail .InvalidData("BigInt hex exceeds limit") }
+            let parsed = std.bigint.BigInt.parse_radix(hex, 16u32) catch { std.Malformed { .. } => fail .InvalidData("invalid BigInt hex in snapshot") }
+            if sign == 2u8 { parsed.neg() } else { move parsed }
+        }
+        _ => fail .InvalidData("invalid BigInt sign tag")
+    }
+}
+
+priv fn read_extra_arenas_part1(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    let nbi = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let bis: Vec<BigIntData> = Vec.with_capacity(nbi)
+    for _ in 0u64..nbi { bis.push(if !r.b(b)? { BigIntData { alive: false } } else { BigIntData { alive: true, val: read_one_bigint_val(b, mut r)? } }) }
+    let npx = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let pxs: Vec<ProxyData> = Vec.with_capacity(npx)
+    for _ in 0u64..npx {
+        if !r.b(b)? { pxs.push(ProxyData { alive: false }) } else {
+            let target = r.val(b)?; let handler = r.val(b)?; let pf = r.u8(b)?
+            if (pf & ~7u8) != 0u8 { fail .InvalidData("invalid Proxy flags") }
+            pxs.push(ProxyData { alive: true, target, handler, revoked: (pf & 1u8) != 0u8, is_callable: (pf & 2u8) != 0u8, is_module_ns: (pf & 4u8) != 0u8, priv_obj: r.oo(b)? })
+        }
+    }
+    let nup = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let ups: Vec<UrlParams> = Vec.with_capacity(nup)
+    for _ in 0u64..nup {
+        if !r.b(b)? { ups.push(UrlParams { alive: false }) } else {
+            let owner_url = r.oo(b)?; let np = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let pairs: Vec<UrlParamPair> = Vec.with_capacity(np)
+            for _ in 0u64..np { pairs.push(UrlParamPair { key: r.s(b)?, value: r.s(b)? }) }
+            ups.push(UrlParams { alive: true, pairs: move pairs, owner_url })
+        }
+    }
+    let nhd = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let hds: Vec<HeadersData> = Vec.with_capacity(nhd)
+    for _ in 0u64..nhd {
+        if !r.b(b)? { hds.push(HeadersData { alive: false }) } else {
+            let ne = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let entries: Vec<HeaderEntry> = Vec.with_capacity(ne)
+            for _ in 0u64..ne { entries.push(HeaderEntry { name: r.s(b)?, value: r.s(b)? }) }
+            hds.push(HeadersData { alive: true, entries: move entries })
+        }
+    }
+    h.bigints = move bis; h.proxies = move pxs; h.url_params = move ups; h.headers_list = move hds
+}
+
+priv fn read_sec_extra_arenas(b: [u8], mut r: SnapReader, mut h: Heap) fails { SnapshotError } {
+    read_extra_arenas_part1(b, mut r, mut h)?
+    let nab = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let abs: Vec<AnnexBReState> = Vec.with_capacity(nab)
+    for _ in 0u64..nab {
+        if !r.b(b)? { abs.push(AnnexBReState { alive: false }) } else {
+            let owner_ctor = FnId { raw: r.u32(b)? }; let realm_global = r.oo(b)?
+            let input = StrId { raw: r.u32(b)? }; let last_match = StrId { raw: r.u32(b)? }; let last_paren = StrId { raw: r.u32(b)? }
+            let left_context = StrId { raw: r.u32(b)? }; let right_context = StrId { raw: r.u32(b)? }
+            let parens: [StrId; 9] = [StrId { raw: 0u32 }; 9]
+            for j in 0u64..9u64 { parens[j] = StrId { raw: r.u32(b)? } }
+            abs.push(AnnexBReState { alive: true, owner_ctor, realm_global, input, last_match, last_paren, left_context, right_context, parens })
+        }
+    }
+    let nte = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let tes: Vec<TemporalEntry> = Vec.with_capacity(nte)
+    for _ in 0u64..nte { tes.push(if !r.b(b)? { TemporalEntry { alive: false, data: .Instant(BigIntId { raw: 0u32 }) } } else { TemporalEntry { alive: true, data: read_temporal_data(b, mut r)? } }) }
+    let nwo = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let wos: Vec<WasmObjEntry> = Vec.with_capacity(nwo)
+    for _ in 0u64..nwo {
+        if !r.b(b)? { wos.push(WasmObjEntry { alive: false }) } else {
+            let data = read_wasm_obj_data(b, mut r)?; let tf = r.vv(b)?; let io = r.vv(b)?
+            let ih = WasmInstanceHandle { raw: r.u32(b)? }
+            let n_er = r.cnt(b, MAX_SNAPSHOT_ITEMS, 4u64)?; let ers: Vec<Option<u32>> = Vec.with_capacity(n_er)
+            for _ in 0u64..n_er {
+                let x = r.u32(b)?
+                if x == SENTINEL_U32 { ers.push(.None) } else { ers.push(.Some(x)) }
+            }
+            let gr: Option<u32> = if r.b(b)? { .Some(r.u32(b)?) } else { .None }
+            wos.push(WasmObjEntry { alive: true, data: move data, table_funcs: move tf, imported_objs: move io, table_externrefs: move ers, global_ref: gr, inst_handle: ih })
+        }
+    }
+    r.eof("extra_arenas")?; h.annex_b_re_states = move abs; h.temporals = move tes; h.wasm_objs = move wos
+}
+// Section 17: Bytecode Chunks & Opcodes
+@inline(always) priv fn op_1u(mut w: SnapWriter, t: u8, a: u32) { w.u8(t); w.u32(a) }
+@inline(always) priv fn op_1b(mut w: SnapWriter, t: u8, a: bool) { w.u8(t); w.b(a) }
+@inline(always) priv fn op_1u8(mut w: SnapWriter, t: u8, a: u8) { w.u8(t); w.u8(a) }
+@inline(always) priv fn op_ub(mut w: SnapWriter, t: u8, a: u32, b: bool) { w.u8(t); w.u32(a); w.b(b) }
+@inline(always) priv fn op_2u(mut w: SnapWriter, t: u8, a: u32, b: u32) { w.u8(t); w.u32(a); w.u32(b) }
+@inline(always) priv fn op_ubb(mut w: SnapWriter, t: u8, a: u32, b: bool, c: bool) { w.u8(t); w.u32(a); w.b(b); w.b(c) }
+@inline(always) priv fn op_2ub(mut w: SnapWriter, t: u8, a: u32, b: u32, c: bool) { w.u8(t); w.u32(a); w.u32(b); w.b(c) }
+
+priv const OP_SHAPE: [u8; 231] = [
+    1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 4u8, 4u8, 1u8, 1u8, 6u8, 4u8, 255u8, 7u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 255u8,
+    0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 4u8, 0u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 1u8, 0u8, 1u8, 0u8, 1u8, 1u8, 0u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8,
+    2u8, 4u8, 1u8, 0u8, 5u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 6u8, 4u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 1u8,
+    1u8, 0u8, 0u8, 3u8, 1u8, 1u8, 4u8, 4u8, 4u8, 2u8, 2u8, 2u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 5u8, 1u8, 1u8, 0u8, 1u8,
+    0u8, 1u8, 0u8, 5u8, 1u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 1u8, 1u8, 1u8, 1u8,
+    255u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 1u8, 0u8, 0u8,
+]
+
+priv fn write_op(mut w: SnapWriter, op: Op) {
+    match op {
+        .Const(a) => op_1u(mut w, 0u8, a), .Null => w.u8(1u8), .Undefined => w.u8(2u8)
+        .Hole => w.u8(3u8), .True => w.u8(4u8), .False => w.u8(5u8)
+        .Pop => w.u8(6u8), .Dup => w.u8(7u8), .Dup2 => w.u8(8u8)
+        .StoreResult => w.u8(9u8), .LoadResult => w.u8(10u8), .PushEnv => w.u8(11u8)
+        .PushSimpleCatchEnv => w.u8(12u8), .PushVarEnv => w.u8(13u8), .PushWith => w.u8(14u8)
+        .PopEnv => w.u8(15u8), .DefineLet(a) => op_1u(mut w, 16u8, a), .DefineConst(a) => op_1u(mut w, 17u8, a)
+        .DefineLetUninit(a) => op_1u(mut w, 18u8, a), .DefineVar(a) => op_1u(mut w, 19u8, a), .DefineVarIfAbsent(a) => op_1u(mut w, 20u8, a)
+        .AnnexBHoistFn(a) => op_1u(mut w, 21u8, a), .AnnexBUpdateFn(a) => op_1u(mut w, 22u8, a), .LoadVar(a) => op_1u(mut w, 23u8, a)
+        .LoadCallIdent(a) => op_1u(mut w, 24u8, a), .TypeOfVar(a) => op_1u(mut w, 25u8, a), .StoreVar(a) => op_1u(mut w, 26u8, a)
+        .StoreVarPop(a) => op_1u(mut w, 27u8, a), .StoreVarResult(a) => op_1u(mut w, 28u8, a), .LoadLocal(a) => op_1u(mut w, 29u8, a)
+        .LoadLocalFast(a) => op_1u(mut w, 30u8, a), .StoreLocal(a, b) => op_ub(mut w, 31u8, a, b), .StoreLocalPop(a, b) => op_ub(mut w, 32u8, a, b)
+        .InitLocal(a) => op_1u(mut w, 33u8, a), .InitLocalUninit(a) => op_1u(mut w, 34u8, a), .UpdateLocal(a, b, c) => op_ubb(mut w, 35u8, a, b, c)
+        .UpdateLocalDiscard(a, b) => op_ub(mut w, 36u8, a, b), .AddAssignLocal(a, b, c) => op_2ub(mut w, 38u8, a, b, c), .Neg => w.u8(58u8)
+        .Pos => w.u8(59u8), .Not => w.u8(60u8), .BitNot => w.u8(61u8)
+        .Void => w.u8(62u8), .TypeOf => w.u8(63u8), .Await => w.u8(64u8)
+        .Yield => w.u8(65u8), .DeleteProp(a) => op_1u(mut w, 66u8, a), .DeleteIndex => w.u8(67u8)
+        .DeleteVar(a) => op_1u(mut w, 68u8, a), .DeleteSuper => w.u8(69u8), .Add => w.u8(70u8)
+        .Sub => w.u8(72u8), .Mul => w.u8(74u8), .Div => w.u8(76u8)
+        .Rem => w.u8(77u8), .Pow => w.u8(78u8), .BitAnd => w.u8(79u8)
+        .BitOr => w.u8(81u8), .BitXor => w.u8(82u8), .Shl => w.u8(83u8)
+        .Shr => w.u8(84u8), .Ushr => w.u8(85u8), .Eq => w.u8(86u8)
+        .Ne => w.u8(87u8), .StrictEq => w.u8(88u8), .StrictNe => w.u8(89u8)
+        .Lt => w.u8(90u8), .Le => w.u8(92u8), .Gt => w.u8(93u8)
+        .Ge => w.u8(94u8), .InstanceOf => w.u8(95u8), .In => w.u8(96u8)
+        .NewObject => w.u8(97u8), .SetPropInit(a) => op_1u(mut w, 98u8, a), .DefineGetterInit(a) => op_1u(mut w, 99u8, a)
+        .DefineSetterInit(a) => op_1u(mut w, 100u8, a), .DefineGetterComputed => w.u8(101u8), .DefineSetterComputed => w.u8(102u8)
+        .SetIndexInit => w.u8(103u8), .ToPropKey => w.u8(104u8), .ToString => w.u8(105u8)
+        .CheckIndexBase => w.u8(106u8), .GetAsyncIterator => w.u8(107u8), .ResolveWithRef(a) => op_1u(mut w, 108u8, a)
+        .GetWithRef(a) => op_1u(mut w, 109u8, a), .PutWithRef(a) => op_1u(mut w, 110u8, a), .PostUpdateWithRef(a, b) => op_ub(mut w, 111u8, a, b)
+        .ObjectSpread => w.u8(112u8), .ObjectRest(a) => op_1u(mut w, 113u8, a), .NewArray(a) => op_1u(mut w, 114u8, a)
+        .ArrayPush => w.u8(115u8), .ArraySpread => w.u8(116u8), .ArraySliceFrom => w.u8(117u8)
+        .ToIterable => w.u8(118u8), .EnumKeys => w.u8(119u8), .EnumKeyAlive => w.u8(120u8)
+        .GetIterator => w.u8(121u8), .IterStep => w.u8(122u8), .IterNextOrJump(a) => op_1u(mut w, 123u8, a)
+        .AsyncIterNextCall => w.u8(124u8), .AsyncIterCheckDone(a) => op_1u(mut w, 125u8, a), .AsyncIterClosePrep(a) => op_1u(mut w, 126u8, a)
+        .AsyncIterCloseCheck => w.u8(127u8), .JumpIfGenReturnSentinel(a) => op_1u(mut w, 128u8, a), .MakeGenReturnSentinel => w.u8(129u8)
+        .YieldStarNext(a) => op_1u(mut w, 130u8, a), .YieldStarThrow(a) => op_1u(mut w, 131u8, a), .YieldStarNextPrep => w.u8(132u8)
+        .YieldStarCheckDone(a) => op_1u(mut w, 133u8, a), .YieldStarCheckAbrupt(a) => op_1u(mut w, 134u8, a), .YieldStarThrowPrep(a) => op_1u(mut w, 135u8, a)
+        .YieldStarReturnPrep(a) => op_1u(mut w, 136u8, a), .ThrowNoThrowMethod => w.u8(137u8), .ThrowInvalidLhs => w.u8(138u8)
+        .IterRest => w.u8(139u8), .IterClose => w.u8(140u8), .IterCloseOnThrow => w.u8(141u8)
+        .NewDisposeScope => w.u8(142u8), .AddDisposable(a) => op_1b(mut w, 143u8, a), .DisposeScopeSync(a) => op_1b(mut w, 144u8, a)
+        .DisposeScopeAsync(a, b) => op_ub(mut w, 145u8, a, b), .PushFinally(a) => op_1u(mut w, 146u8, a), .RequireObj => w.u8(147u8)
+        .MakeRegExp(a, b) => op_2u(mut w, 148u8, a, b), .GetProp(a) => op_1u(mut w, 149u8, a), .SetProp(a) => op_1u(mut w, 150u8, a)
+        .SetPropPop(a) => op_1u(mut w, 151u8, a), .GetIndex => w.u8(152u8), .SetIndex => w.u8(153u8)
+        .SetIndexDiscard => w.u8(154u8), .PostIncProp(a) => op_1u(mut w, 155u8, a), .PostDecProp(a) => op_1u(mut w, 156u8, a)
+        .PostIncIndex => w.u8(157u8), .PostDecIndex => w.u8(158u8), .UpdateVar(a, b, c) => op_ubb(mut w, 159u8, a, b, c)
+        .UpdateVarDiscard(a, b) => op_ub(mut w, 160u8, a, b), .ToNumeric => w.u8(161u8), .Inc => w.u8(162u8)
+        .Dec => w.u8(163u8), .MakeClosure(a) => op_1u(mut w, 164u8, a), .SetupClass => w.u8(165u8)
+        .ApplyClassDecorator(a) => op_1u(mut w, 166u8, a), .LoadModule(a) => op_1u(mut w, 167u8, a), .ExportBinding(a) => op_1u(mut w, 168u8, a)
+        .ExportStar => w.u8(169u8), .ImportMeta => w.u8(170u8), .DynamicImport(a) => op_1u8(mut w, 171u8, a)
+        .SetFieldInitChunk(a) => op_1u(mut w, 172u8, a), .RunStaticFields(a) => op_1u(mut w, 173u8, a), .DefineClassMethod(a, b) => op_ub(mut w, 174u8, a, b)
+        .DefineClassGetter(a, b) => op_ub(mut w, 175u8, a, b), .DefineClassSetter(a, b) => op_ub(mut w, 176u8, a, b), .DefineClassMethodComputed(a) => op_1b(mut w, 177u8, a)
+        .DefineClassGetterComputed(a) => op_1b(mut w, 178u8, a), .DefineClassSetterComputed(a) => op_1b(mut w, 179u8, a), .BeginArgs => w.u8(180u8)
+        .PushArg => w.u8(181u8), .SpreadArg => w.u8(182u8), .Call(a) => op_1u(mut w, 183u8, a)
+        .CallSpread => w.u8(184u8), .DirectEval(a) => op_1u(mut w, 185u8, a), .DirectEvalSpread => w.u8(186u8)
+        .CallMethod(a, b) => op_2u(mut w, 187u8, a, b), .CallMethodSpread(a) => op_1u(mut w, 188u8, a), .CallBound(a) => op_1u(mut w, 189u8, a)
+        .CallBoundSpread => w.u8(190u8), .TailCall(a) => op_1u(mut w, 191u8, a), .TailCallSpread => w.u8(192u8)
+        .TailDirectEval(a) => op_1u(mut w, 193u8, a), .TailDirectEvalSpread => w.u8(194u8), .TailCallMethod(a, b) => op_2u(mut w, 195u8, a, b)
+        .TailCallMethodSpread(a) => op_1u(mut w, 196u8, a), .TailCallBound(a) => op_1u(mut w, 197u8, a), .TailCallBoundSpread => w.u8(198u8)
+        .Construct(a) => op_1u(mut w, 199u8, a), .ConstructSpread => w.u8(200u8), .SuperCall(a) => op_1u(mut w, 201u8, a)
+        .SuperCallSpread => w.u8(202u8), .SuperGetProp(a) => op_1u(mut w, 203u8, a), .SuperGetIndex => w.u8(204u8)
+        .SuperSetProp(a) => op_1u(mut w, 205u8, a), .SuperSetIndex => w.u8(206u8), .SuperGetBase => w.u8(207u8)
+        .SuperGetIndexWithBase => w.u8(208u8), .SuperSetIndexWithBase => w.u8(209u8), .SuperCheckThis => w.u8(210u8)
+        .SuperCallMethod(a, b) => op_2u(mut w, 211u8, a, b), .SuperCallMethodSpread(a) => op_1u(mut w, 212u8, a), .Jump(a) => op_1u(mut w, 213u8, a)
+        .JumpIfFalse(a) => op_1u(mut w, 214u8, a), .LtJumpIfFalse(a) => op_1u(mut w, 215u8, a), .LeJumpIfFalse(a) => op_1u(mut w, 217u8, a)
+        .GtJumpIfFalse(a) => op_1u(mut w, 218u8, a), .GeJumpIfFalse(a) => op_1u(mut w, 219u8, a), .StrictEqJumpIfFalse(a) => op_1u(mut w, 220u8, a)
+        .JumpIfTrue(a) => op_1u(mut w, 221u8, a), .JumpIfFalseKeep(a) => op_1u(mut w, 222u8, a), .JumpIfTrueKeep(a) => op_1u(mut w, 223u8, a)
+        .JumpIfNullish(a) => op_1u(mut w, 224u8, a), .JumpIfNullishPop2(a) => op_1u(mut w, 225u8, a), .JumpIfNotNullishKeep(a) => op_1u(mut w, 226u8, a)
+        .Return => w.u8(227u8), .PushTry(a) => op_1u(mut w, 228u8, a), .PopTry => w.u8(229u8)
+        .Throw => w.u8(230u8)
+    }
+}
+
+priv fn read_op(b: [u8], mut r: SnapReader) -> Op fails { SnapshotError } {
+    let tag = r.u8(b)?
+    if tag.to_u64() >= OP_SHAPE.len { fail .InvalidData("unknown opcode tag") }
+    let sh = OP_SHAPE[tag.to_u64()]
+    if sh == 255u8 { fail .InvalidData("unknown opcode tag") }
+    let u1 = 0u32; let u2 = 0u32; let b1 = false; let b2 = false; let x8 = 0u8
+    match sh {
+        0u8 => {}, 1u8 => { u1 = r.u32(b)? }, 2u8 => { b1 = r.b(b)? }, 3u8 => { x8 = r.u8(b)? }
+        4u8 => { u1 = r.u32(b)?; b1 = r.b(b)? }, 5u8 => { u1 = r.u32(b)?; u2 = r.u32(b)? }
+        6u8 => { u1 = r.u32(b)?; b1 = r.b(b)?; b2 = r.b(b)? }, 7u8 => { u1 = r.u32(b)?; u2 = r.u32(b)?; b1 = r.b(b)? }
+        _ => fail .InvalidData("unknown opcode tag")
+    }
+    match tag {
+        0u8 => .Const(u1), 1u8 => .Null, 2u8 => .Undefined, 3u8 => .Hole
+        4u8 => .True, 5u8 => .False, 6u8 => .Pop, 7u8 => .Dup
+        8u8 => .Dup2, 9u8 => .StoreResult, 10u8 => .LoadResult, 11u8 => .PushEnv
+        12u8 => .PushSimpleCatchEnv, 13u8 => .PushVarEnv, 14u8 => .PushWith, 15u8 => .PopEnv
+        16u8 => .DefineLet(u1), 17u8 => .DefineConst(u1), 18u8 => .DefineLetUninit(u1), 19u8 => .DefineVar(u1)
+        20u8 => .DefineVarIfAbsent(u1), 21u8 => .AnnexBHoistFn(u1), 22u8 => .AnnexBUpdateFn(u1), 23u8 => .LoadVar(u1)
+        24u8 => .LoadCallIdent(u1), 25u8 => .TypeOfVar(u1), 26u8 => .StoreVar(u1), 27u8 => .StoreVarPop(u1)
+        28u8 => .StoreVarResult(u1), 29u8 => .LoadLocal(u1), 30u8 => .LoadLocalFast(u1), 31u8 => .StoreLocal(u1, b1)
+        32u8 => .StoreLocalPop(u1, b1), 33u8 => .InitLocal(u1), 34u8 => .InitLocalUninit(u1), 35u8 => .UpdateLocal(u1, b1, b2)
+        36u8 => .UpdateLocalDiscard(u1, b1), 38u8 => .AddAssignLocal(u1, u2, b1), 58u8 => .Neg, 59u8 => .Pos
+        60u8 => .Not, 61u8 => .BitNot, 62u8 => .Void, 63u8 => .TypeOf
+        64u8 => .Await, 65u8 => .Yield, 66u8 => .DeleteProp(u1), 67u8 => .DeleteIndex
+        68u8 => .DeleteVar(u1), 69u8 => .DeleteSuper, 70u8 => .Add, 72u8 => .Sub
+        74u8 => .Mul, 76u8 => .Div, 77u8 => .Rem, 78u8 => .Pow
+        79u8 => .BitAnd, 81u8 => .BitOr, 82u8 => .BitXor, 83u8 => .Shl
+        84u8 => .Shr, 85u8 => .Ushr, 86u8 => .Eq, 87u8 => .Ne
+        88u8 => .StrictEq, 89u8 => .StrictNe, 90u8 => .Lt, 92u8 => .Le
+        93u8 => .Gt, 94u8 => .Ge, 95u8 => .InstanceOf, 96u8 => .In
+        97u8 => .NewObject, 98u8 => .SetPropInit(u1), 99u8 => .DefineGetterInit(u1), 100u8 => .DefineSetterInit(u1)
+        101u8 => .DefineGetterComputed, 102u8 => .DefineSetterComputed, 103u8 => .SetIndexInit, 104u8 => .ToPropKey
+        105u8 => .ToString, 106u8 => .CheckIndexBase, 107u8 => .GetAsyncIterator, 108u8 => .ResolveWithRef(u1)
+        109u8 => .GetWithRef(u1), 110u8 => .PutWithRef(u1), 111u8 => .PostUpdateWithRef(u1, b1), 112u8 => .ObjectSpread
+        113u8 => .ObjectRest(u1), 114u8 => .NewArray(u1), 115u8 => .ArrayPush, 116u8 => .ArraySpread
+        117u8 => .ArraySliceFrom, 118u8 => .ToIterable, 119u8 => .EnumKeys, 120u8 => .EnumKeyAlive
+        121u8 => .GetIterator, 122u8 => .IterStep, 123u8 => .IterNextOrJump(u1), 124u8 => .AsyncIterNextCall
+        125u8 => .AsyncIterCheckDone(u1), 126u8 => .AsyncIterClosePrep(u1), 127u8 => .AsyncIterCloseCheck, 128u8 => .JumpIfGenReturnSentinel(u1)
+        129u8 => .MakeGenReturnSentinel, 130u8 => .YieldStarNext(u1), 131u8 => .YieldStarThrow(u1), 132u8 => .YieldStarNextPrep
+        133u8 => .YieldStarCheckDone(u1), 134u8 => .YieldStarCheckAbrupt(u1), 135u8 => .YieldStarThrowPrep(u1), 136u8 => .YieldStarReturnPrep(u1)
+        137u8 => .ThrowNoThrowMethod, 138u8 => .ThrowInvalidLhs, 139u8 => .IterRest, 140u8 => .IterClose
+        141u8 => .IterCloseOnThrow, 142u8 => .NewDisposeScope, 143u8 => .AddDisposable(b1), 144u8 => .DisposeScopeSync(b1)
+        145u8 => .DisposeScopeAsync(u1, b1), 146u8 => .PushFinally(u1), 147u8 => .RequireObj, 148u8 => .MakeRegExp(u1, u2)
+        149u8 => .GetProp(u1), 150u8 => .SetProp(u1), 151u8 => .SetPropPop(u1), 152u8 => .GetIndex
+        153u8 => .SetIndex, 154u8 => .SetIndexDiscard, 155u8 => .PostIncProp(u1), 156u8 => .PostDecProp(u1)
+        157u8 => .PostIncIndex, 158u8 => .PostDecIndex, 159u8 => .UpdateVar(u1, b1, b2), 160u8 => .UpdateVarDiscard(u1, b1)
+        161u8 => .ToNumeric, 162u8 => .Inc, 163u8 => .Dec, 164u8 => .MakeClosure(u1)
+        165u8 => .SetupClass, 166u8 => .ApplyClassDecorator(u1), 167u8 => .LoadModule(u1), 168u8 => .ExportBinding(u1)
+        169u8 => .ExportStar, 170u8 => .ImportMeta, 171u8 => .DynamicImport(x8), 172u8 => .SetFieldInitChunk(u1)
+        173u8 => .RunStaticFields(u1), 174u8 => .DefineClassMethod(u1, b1), 175u8 => .DefineClassGetter(u1, b1), 176u8 => .DefineClassSetter(u1, b1)
+        177u8 => .DefineClassMethodComputed(b1), 178u8 => .DefineClassGetterComputed(b1), 179u8 => .DefineClassSetterComputed(b1), 180u8 => .BeginArgs
+        181u8 => .PushArg, 182u8 => .SpreadArg, 183u8 => .Call(u1), 184u8 => .CallSpread
+        185u8 => .DirectEval(u1), 186u8 => .DirectEvalSpread, 187u8 => .CallMethod(u1, u2), 188u8 => .CallMethodSpread(u1)
+        189u8 => .CallBound(u1), 190u8 => .CallBoundSpread, 191u8 => .TailCall(u1), 192u8 => .TailCallSpread
+        193u8 => .TailDirectEval(u1), 194u8 => .TailDirectEvalSpread, 195u8 => .TailCallMethod(u1, u2), 196u8 => .TailCallMethodSpread(u1)
+        197u8 => .TailCallBound(u1), 198u8 => .TailCallBoundSpread, 199u8 => .Construct(u1), 200u8 => .ConstructSpread
+        201u8 => .SuperCall(u1), 202u8 => .SuperCallSpread, 203u8 => .SuperGetProp(u1), 204u8 => .SuperGetIndex
+        205u8 => .SuperSetProp(u1), 206u8 => .SuperSetIndex, 207u8 => .SuperGetBase, 208u8 => .SuperGetIndexWithBase
+        209u8 => .SuperSetIndexWithBase, 210u8 => .SuperCheckThis, 211u8 => .SuperCallMethod(u1, u2), 212u8 => .SuperCallMethodSpread(u1)
+        213u8 => .Jump(u1), 214u8 => .JumpIfFalse(u1), 215u8 => .LtJumpIfFalse(u1), 217u8 => .LeJumpIfFalse(u1)
+        218u8 => .GtJumpIfFalse(u1), 219u8 => .GeJumpIfFalse(u1), 220u8 => .StrictEqJumpIfFalse(u1), 221u8 => .JumpIfTrue(u1)
+        222u8 => .JumpIfFalseKeep(u1), 223u8 => .JumpIfTrueKeep(u1), 224u8 => .JumpIfNullish(u1), 225u8 => .JumpIfNullishPop2(u1)
+        226u8 => .JumpIfNotNullishKeep(u1), 227u8 => .Return, 228u8 => .PushTry(u1), 229u8 => .PopTry
+        230u8 => .Throw
+        _ => fail .InvalidData("unknown opcode tag")
+    }
+}
+
+priv fn write_lazy_fn_desc(mut w: SnapWriter, ld: LazyFnDesc) {
+    w.s(ld.body_src); w.u32(ld.base_line); w.u32(ld.base_col)
+    w.u8(pack_bits([ld.allow_html_comments, ld.allow_new_target, ld.allow_super_call, ld.allow_super_prop, ld.in_field_init]).to_u8())
+}
+
+priv fn read_lazy_fn_desc(b: [u8], mut r: SnapReader) -> LazyFnDesc fails { SnapshotError } {
+    let body_src = r.s(b)?; let base_line = r.u32(b)?; let base_col = r.u32(b)?; let lf = r.u8(b)?
+    if (lf & ~31u8) != 0u8 { fail .InvalidData("unknown LazyFnDesc flags") }
+    LazyFnDesc { body_src: move body_src, base_line, base_col, allow_html_comments: (lf & 1u8) != 0u8, allow_new_target: (lf & 2u8) != 0u8, allow_super_call: (lf & 4u8) != 0u8, allow_super_prop: (lf & 8u8) != 0u8, in_field_init: (lf & 16u8) != 0u8 }
+}
+
+priv fn write_sec_chunks(mut w: SnapWriter, chunks: [Chunk]) {
+    w.u32(chunks.len.to_u32())
+    for c in chunks {
+        w.s(c.name); w.s(c.self_name); w.s(c.source_text); w.s(c.rest_param); w.s(c.source_name); w.s(c.eval_origin)
+        w.u16(pack_bits([
+            c.is_arrow, c.is_method, c.is_async, c.is_generator, c.is_strict, c.uses_arguments, c.has_param_exprs,
+            c.is_fast_frame, c.is_eval, c.is_toplevel, c.is_module, c.arity.is_some(), c.this_slot.is_some(), c.lazy_desc.is_some(),
+        ]).to_u16())
+        w.u32(c.num_locals); w.u32(c.num_params)
+        if c.arity is .Some(a) { w.u32(a) }; if c.this_slot is .Some(ts) { w.u32(ts) }
+        w.u64(c.cur_loc); w.sv(c.param_bound_names); w.sv(c.params); w.vv(c.consts); w.sv(c.names)
+        w.u32(c.ops.len().to_u32()); for op in c.ops { write_op(mut w, op) }
+        w.u32(c.op_locs.len().to_u32()); for loc in c.op_locs { w.u64(loc) }
+        w.sv(c.script_lex_names); w.sv(c.script_var_names); w.sv(c.script_fn_names); w.sv(c.script_annex_b_fns)
+        w.u32(c.priv_scopes.len().to_u32()); for ps in c.priv_scopes { w.u32(ps.class_id); w.sv(ps.names) }
+        if c.lazy_desc is .Some(ld) { write_lazy_fn_desc(mut w, ld) }
+    }
+}
+
+priv fn read_one_chunk(b: [u8], mut r: SnapReader, mut h: Heap) -> Chunk fails { SnapshotError } {
+    let name = r.s(b)?; let self_name = r.s(b)?; let source_text = r.s(b)?; let rest_param = r.s(b)?; let source_name = r.s(b)?; let eval_origin = r.s(b)?
+    let f = r.u16(b)?; if (f & ~16383u16) != 0u16 { fail .InvalidData("unknown Chunk flags") }
+    let num_locals = r.u32(b)?; let num_params = r.u32(b)?
+    let arity: Option<u32> = if (f & 2048u16) != 0u16 { .Some(r.u32(b)?) } else { .None }
+    let this_slot: Option<u32> = if (f & 4096u16) != 0u16 { .Some(r.u32(b)?) } else { .None }
+    let cur_loc = r.u64(b)?; let param_bound_names = r.sv(b)?; let params = r.sv(b)?; let consts = r.vv(b)?; let names = r.sv(b)?
+    let nops = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let ops: Vec<Op> = Vec.with_capacity(nops)
+    for _ in 0u64..nops { ops.push(read_op(b, mut r)?) }
+    let nlocs = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let op_locs: Vec<u64> = Vec.with_capacity(nlocs)
+    for _ in 0u64..nlocs { op_locs.push(r.u64(b)?) }
+    let script_lex_names = r.sv(b)?; let script_var_names = r.sv(b)?; let script_fn_names = r.sv(b)?; let script_annex_b_fns = r.sv(b)?
+    let nps = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let priv_scopes: Vec<ClassPrivScope> = Vec.with_capacity(nps)
+    for _ in 0u64..nps { priv_scopes.push(ClassPrivScope { class_id: r.u32(b)?, names: r.sv(b)? }) }
+    let lazy_desc: Option<LazyFnDesc> = if (f & 8192u16) != 0u16 { .Some(read_lazy_fn_desc(b, mut r)?) } else { .None }
+    let ch = Chunk {
+        name: move name, self_name: move self_name, source_text: move source_text
+        is_arrow: (f & 1u16) != 0u16, is_method: (f & 2u16) != 0u16, is_async: (f & 4u16) != 0u16, is_generator: (f & 8u16) != 0u16
+        is_strict: (f & 16u16) != 0u16, uses_arguments: (f & 32u16) != 0u16, has_param_exprs: (f & 64u16) != 0u16
+        param_bound_names: move param_bound_names, arity, params: move params, rest_param: move rest_param
+        ops: move ops, consts: move consts, names: move names, num_locals, num_params, this_slot
+        is_fast_frame: (f & 128u16) != 0u16, is_eval: (f & 256u16) != 0u16, is_toplevel: (f & 512u16) != 0u16, is_module: (f & 1024u16) != 0u16
+        source_name: move source_name, eval_origin: move eval_origin, op_locs: move op_locs, cur_loc
+        script_lex_names: move script_lex_names, script_var_names: move script_var_names, script_fn_names: move script_fn_names
+        script_annex_b_fns: move script_annex_b_fns, priv_scopes: move priv_scopes, lazy_desc: move lazy_desc
+    }
+    ch.finalize_ics(mut h)
+    if ch.verify_error() is .Some(msg) { fail .InvalidData("malformed chunk: $msg") }
+    ch
+}
+
+priv fn read_sec_chunks(b: [u8], mut r: SnapReader, mut h: Heap) -> Vec<Chunk> fails { SnapshotError } {
+    let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 20u64)?; let out: Vec<Chunk> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(read_one_chunk(b, mut r, mut h)?) }; r.eof("chunks")?
+    for i in 0u64..out.len() {
+        if out[i].verify_with_chunk_count(n) is .Some(msg) { fail .InvalidData("malformed chunk $i: $msg") }
+    }
+    out
+}
+
+// Section 18: ES Modules & Isolated Realms
+priv struct ModulesRealmsSnap {
+    modules: Map<str, ObjId> = Map.new(), module_sources: Map<str, str> = Map.new(), module_raw_bytes: Map<str, Vec<u8>> = Map.new()
+    module_records: Vec<ModuleRecord> = [], module_by_key: Map<str, u32> = Map.new()
+    module_indirect_bindings: Map<u32, Map<str, IndirectBindingTarget>> = Map.new(), module_async_eval_seq: u64 = 0u64
+    realm_envs: Map<u32, EnvId> = Map.new(), realm_lex_envs: Map<u32, EnvId> = Map.new(), realm_var_names: Map<u32, Set<str>> = Map.new()
+    realm_by_env: Map<u32, ObjId> = Map.new(), realm_globals: Map<u32, ObjId> = Map.new()
+}
+
+priv fn has_modules_realms_data(vm: Vm) -> bool {
+    !vm.modules.is_empty() || !vm.module_sources.is_empty() || !vm.module_raw_bytes.is_empty() || !vm.module_records.is_empty()
+        || !vm.module_by_key.is_empty() || !vm.module_indirect_bindings.is_empty() || vm.module_async_eval_seq != 0u64
+        || !vm.realm_envs.is_empty() || !vm.realm_lex_envs.is_empty() || !vm.realm_var_names.is_empty() || !vm.realm_by_env.is_empty() || !vm.realm_globals.is_empty()
+}
+
+priv fn write_module_meta(mut w: SnapWriter, mm: ModuleMeta) {
+    w.u32(mm.requested.len().to_u32()); for rq in mm.requested { w.s(rq.specifier); w.b(rq.is_defer); w.b(rq.is_source); w.s(rq.attr_type) }
+    w.u32(mm.import_entries.len().to_u32()); for ie in mm.import_entries { w.s(ie.specifier); w.s(ie.imported); w.s(ie.local); w.b(ie.is_defer); w.s(ie.attr_type) }
+    w.u32(mm.local_exports.len().to_u32()); for le in mm.local_exports { w.s(le.exported); w.s(le.local) }
+    w.u32(mm.indirect_exports.len().to_u32()); for ix in mm.indirect_exports { w.s(ix.specifier); w.s(ix.import_name); w.s(ix.exported); w.s(ix.attr_type) }
+    w.u32(mm.star_exports.len().to_u32()); for (sp, at) in mm.star_exports { w.s(sp); w.s(at) }
+    w.sv(mm.var_names); w.sv(mm.lex_names); w.sv(mm.const_names)
+    w.u32(mm.hoist_fns.len().to_u32()); for hf in mm.hoist_fns { w.s(hf.local_name); w.s(hf.js_name); w.u32(hf.chunk_id) }
+    w.b(mm.has_tla)
+}
+
+priv fn read_module_meta(b: [u8], mut r: SnapReader) -> ModuleMeta fails { SnapshotError } {
+    let nrq = r.cnt(b, MAX_SNAPSHOT_ITEMS, 10u64)?; let requested: Vec<ModuleImportReq> = Vec.with_capacity(nrq)
+    for _ in 0u64..nrq { requested.push(ModuleImportReq { specifier: r.s(b)?, is_defer: r.b(b)?, is_source: r.b(b)?, attr_type: r.s(b)? }) }
+    let nie = r.cnt(b, MAX_SNAPSHOT_ITEMS, 17u64)?; let import_entries: Vec<ModuleImportEntry> = Vec.with_capacity(nie)
+    for _ in 0u64..nie { import_entries.push(ModuleImportEntry { specifier: r.s(b)?, imported: r.s(b)?, local: r.s(b)?, is_defer: r.b(b)?, attr_type: r.s(b)? }) }
+    let nle = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let local_exports: Vec<ModuleLocalExport> = Vec.with_capacity(nle)
+    for _ in 0u64..nle { local_exports.push(ModuleLocalExport { exported: r.s(b)?, local: r.s(b)? }) }
+    let nix = r.cnt(b, MAX_SNAPSHOT_ITEMS, 16u64)?; let indirect_exports: Vec<ModuleIndirectExport> = Vec.with_capacity(nix)
+    for _ in 0u64..nix { indirect_exports.push(ModuleIndirectExport { specifier: r.s(b)?, import_name: r.s(b)?, exported: r.s(b)?, attr_type: r.s(b)? }) }
+    let nse = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let star_exports: Vec<(str, str)> = Vec.with_capacity(nse)
+    for _ in 0u64..nse { star_exports.push((r.s(b)?, r.s(b)?)) }
+    let var_names = r.sv(b)?; let lex_names = r.sv(b)?; let const_names = r.sv(b)?
+    let nhf = r.cnt(b, MAX_SNAPSHOT_ITEMS, 12u64)?; let hoist_fns: Vec<ModuleHoistFn> = Vec.with_capacity(nhf)
+    for _ in 0u64..nhf { hoist_fns.push(ModuleHoistFn { local_name: r.s(b)?, js_name: r.s(b)?, chunk_id: r.u32(b)? }) }
+    ModuleMeta { requested: move requested, import_entries: move import_entries, local_exports: move local_exports, indirect_exports: move indirect_exports, star_exports: move star_exports, var_names: move var_names, lex_names: move lex_names, const_names: move const_names, hoist_fns: move hoist_fns, has_tla: r.b(b)? }
+}
+
+priv fn write_module_record(mut w: SnapWriter, rec: ModuleRecord) {
+    w.u32(rec.id); w.s(rec.specifier); w.s(rec.cache_key)
+    w.u8(match rec.kind { .SourceText => 0u8, .Json => 1u8, .Bytes => 2u8, .Text => 3u8, .Source => 4u8 })
+    w.u8(match rec.status { .Unlinked => 0u8, .Linking => 1u8, .Linked => 2u8, .Evaluating => 3u8, .EvaluatingAsync => 4u8, .Evaluated => 5u8 })
+    w.u32(rec.chunk_id); write_module_meta(mut w, rec.meta)
+    w.u32(rec.mod_env.raw); w.b(rec.has_env); w.u32(rec.ns_oid.raw); w.b(rec.has_ns_oid)
+    match rec.ns_proxy { .Some(p) => w.ou32(true, p.raw), .None => w.u8(0u8) }
+    match rec.defer_ns_proxy { .Some(p) => w.ou32(true, p.raw), .None => w.u8(0u8) }
+    w.oo(rec.import_meta_oid); w.b(rec.has_tla); w.b(rec.async_eval); w.u64(rec.async_eval_order)
+    w.u32(rec.dfs_index); w.u32(rec.dfs_ancestor_index); w.u32(rec.cycle_root); w.u32(rec.pending_async_deps); w.uv(rec.async_parent_modules)
+    w.ov(rec.eval_error); match rec.top_level_capability { .Some(p) => w.ou32(true, p.raw), .None => w.u8(0u8) }
+    w.val(rec.synthetic_default); w.ov(rec.module_source); w.sv(rec.exported_names_sorted); w.b(rec.has_exported_names)
+}
+
+priv fn read_module_record(b: [u8], mut r: SnapReader) -> ModuleRecord fails { SnapshotError } {
+    let id = r.u32(b)?; let specifier = r.s(b)?; let cache_key = r.s(b)?
+    let kind: ModuleKind = match r.u8(b)? { 0u8 => .SourceText, 1u8 => .Json, 2u8 => .Bytes, 3u8 => .Text, 4u8 => .Source, _ => fail .InvalidData("invalid ModuleKind") }
+    let status: ModuleStatus = match r.u8(b)? { 0u8 => .Unlinked, 1u8 => .Linking, 2u8 => .Linked, 3u8 => .Evaluating, 4u8 => .EvaluatingAsync, 5u8 => .Evaluated, _ => fail .InvalidData("invalid ModuleStatus") }
+    let chunk_id = r.u32(b)?; let meta = read_module_meta(b, mut r)?
+    let mod_env = EnvId { raw: r.u32(b)? }; let has_env = r.b(b)?; let ns_oid = ObjId { raw: r.u32(b)? }; let has_ns_oid = r.b(b)?
+    let ns_proxy: Option<ProxyId> = if r.b(b)? { .Some(ProxyId { raw: r.u32(b)? }) } else { .None }
+    let defer_ns_proxy: Option<ProxyId> = if r.b(b)? { .Some(ProxyId { raw: r.u32(b)? }) } else { .None }
+    let import_meta_oid = r.oo(b)?; let has_tla = r.b(b)?; let async_eval = r.b(b)?; let async_eval_order = r.u64(b)?
+    let dfs_index = r.u32(b)?; let dfs_ancestor_index = r.u32(b)?; let cycle_root = r.u32(b)?; let pending_async_deps = r.u32(b)?
+    let async_parent_modules = r.uv(b)?; let eval_error = r.ov(b)?
+    let top_level_capability: Option<PromiseId> = if r.b(b)? { .Some(PromiseId { raw: r.u32(b)? }) } else { .None }
+    let synthetic_default = r.val(b)?; let module_source = r.ov(b)?; let exported_names_sorted = r.sv(b)?; let has_exported_names = r.b(b)?
+    ModuleRecord {
+        id, specifier: move specifier, cache_key: move cache_key, kind, status, chunk_id, meta: move meta, mod_env, has_env
+        ns_oid, has_ns_oid, ns_proxy, defer_ns_proxy, import_meta_oid, has_tla, async_eval, async_eval_order
+        dfs_index, dfs_ancestor_index, cycle_root, pending_async_deps, async_parent_modules: move async_parent_modules
+        eval_error, top_level_capability, synthetic_default, module_source, exported_names_sorted: move exported_names_sorted, has_exported_names
+    }
+}
+
+priv fn write_u32_env_map(mut w: SnapWriter, m: Map<u32, EnvId>) { let ks = m.keys_view(); let vs = m.values_view(); w.u32(ks.len.to_u32()); for i in 0u64..ks.len { w.u32(ks[i]); w.u32(vs[i].raw) } }
+priv fn read_u32_env_map(b: [u8], mut r: SnapReader) -> Map<u32, EnvId> fails { SnapshotError } { let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let m: Map<u32, EnvId> = Map.with_capacity(n); for _ in 0u64..n { m.insert(r.u32(b)?, EnvId { raw: r.u32(b)? }) }; m }
+priv fn write_u32_obj_map(mut w: SnapWriter, m: Map<u32, ObjId>) { let ks = m.keys_view(); let vs = m.values_view(); w.u32(ks.len.to_u32()); for i in 0u64..ks.len { w.u32(ks[i]); w.u32(vs[i].raw) } }
+priv fn read_u32_obj_map(b: [u8], mut r: SnapReader) -> Map<u32, ObjId> fails { SnapshotError } { let n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let m: Map<u32, ObjId> = Map.with_capacity(n); for _ in 0u64..n { m.insert(r.u32(b)?, ObjId { raw: r.u32(b)? }) }; m }
+
+priv fn write_sec_modules_realms(mut w: SnapWriter, vm: Vm) {
+    let mk = vm.modules.keys_view(); let mv = vm.modules.values_view(); w.u32(mk.len.to_u32()); for i in 0u64..mk.len { w.s(mk[i]); w.u32(mv[i].raw) }
+    let sk = vm.module_sources.keys_view(); let sv = vm.module_sources.values_view(); w.u32(sk.len.to_u32()); for i in 0u64..sk.len { w.s(sk[i]); w.s(sv[i]) }
+    let bk = vm.module_raw_bytes.keys_view(); let bv = vm.module_raw_bytes.values_view(); w.u32(bk.len.to_u32()); for i in 0u64..bk.len { w.s(bk[i]); w.blob(bv[i]) }
+    w.u32(vm.module_records.len().to_u32()); for rec in vm.module_records { write_module_record(mut w, rec) }
+    let kk = vm.module_by_key.keys_view(); let kv = vm.module_by_key.values_view(); w.u32(kk.len.to_u32()); for i in 0u64..kk.len { w.s(kk[i]); w.u32(kv[i]) }
+    let ik = vm.module_indirect_bindings.keys_view(); let iv = vm.module_indirect_bindings.values_view(); w.u32(ik.len.to_u32())
+    for i in 0u64..ik.len {
+        w.u32(ik[i]); let tk = iv[i].keys_view(); let tv = iv[i].values_view(); w.u32(tk.len.to_u32())
+        for j in 0u64..tk.len { w.s(tk[j]); w.u32(tv[j].env.raw); w.s(tv[j].name) }
+    }
+    w.u64(vm.module_async_eval_seq); write_u32_env_map(mut w, vm.realm_envs); write_u32_env_map(mut w, vm.realm_lex_envs)
+    write_env_str_set_map(mut w, vm.realm_var_names); write_u32_obj_map(mut w, vm.realm_by_env); write_u32_obj_map(mut w, vm.realm_globals)
+}
+
+priv fn read_sec_modules_realms(b: [u8], mut r: SnapReader, obj_len: u64) -> ModulesRealmsSnap fails { SnapshotError } {
+    let nm = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let modules: Map<str, ObjId> = Map.with_capacity(nm)
+    for _ in 0u64..nm { modules.insert(r.s(b)?, ObjId { raw: r.u32(b)? }) }
+    let ns = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let module_sources: Map<str, str> = Map.with_capacity(ns)
+    for _ in 0u64..ns { module_sources.insert(r.s(b)?, r.s(b)?) }
+    let nb = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let module_raw_bytes: Map<str, Vec<u8>> = Map.with_capacity(nb)
+    for _ in 0u64..nb { let k = r.s(b)?; module_raw_bytes.insert(move k, r.blob(b, MAX_BUFFER_BYTES)?) }
+    let nr = r.cnt(b, MAX_SNAPSHOT_ITEMS, 32u64)?; let module_records: Vec<ModuleRecord> = Vec.with_capacity(nr)
+    for _ in 0u64..nr { module_records.push(read_module_record(b, mut r)?) }
+    let nk = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let module_by_key: Map<str, u32> = Map.with_capacity(nk)
+    for _ in 0u64..nk { module_by_key.insert(r.s(b)?, r.u32(b)?) }
+    let ni = r.cnt(b, MAX_SNAPSHOT_ITEMS, 8u64)?; let module_indirect_bindings: Map<u32, Map<str, IndirectBindingTarget>> = Map.with_capacity(ni)
+    for _ in 0u64..ni {
+        let eid = r.u32(b)?; let in_n = r.cnt(b, MAX_SNAPSHOT_ITEMS, 12u64)?; let inner: Map<str, IndirectBindingTarget> = Map.with_capacity(in_n)
+        for _ in 0u64..in_n { let k = r.s(b)?; let env = EnvId { raw: r.u32(b)? }; inner.insert(move k, IndirectBindingTarget { env, name: r.s(b)? }) }
+        module_indirect_bindings.insert(eid, move inner)
+    }
+    let module_async_eval_seq = r.u64(b)?
+    let realm_envs = read_u32_env_map(b, mut r)?; let realm_lex_envs = read_u32_env_map(b, mut r)?
+    let realm_var_names = read_env_str_set_map(b, mut r, obj_len)?
+    let realm_by_env = read_u32_obj_map(b, mut r)?; let realm_globals = read_u32_obj_map(b, mut r)?
+    r.eof("modules_realms")?
+    ModulesRealmsSnap {
+        modules: move modules, module_sources: move module_sources, module_raw_bytes: move module_raw_bytes, module_records: move module_records
+        module_by_key: move module_by_key, module_indirect_bindings: move module_indirect_bindings, module_async_eval_seq
+        realm_envs: move realm_envs, realm_lex_envs: move realm_lex_envs, realm_var_names: move realm_var_names, realm_by_env: move realm_by_env, realm_globals: move realm_globals
+    }
+}
+
+// Section 19: Captured Error Traces & Host Bridges State
+priv struct TracesHostSnap {
+    error_traces: Vec<CapturedTrace> = [], error_trace_free: Vec<u32> = []
+    host_extra_props: Map<HostKey, ObjId> = Map.new(), host_roots: Vec<Option<Value>> = [], host_root_free: Vec<u32> = []
+}
+
+priv fn has_traces_host_data(vm: Vm) -> bool { !vm.error_traces.is_empty() || !vm.host_extra_props.is_empty() || !vm.host_roots.is_empty() }
+
+priv fn write_sec_traces_host(mut w: SnapWriter, vm: Vm) {
+    w.u32(vm.error_traces.len().to_u32())
+    for tr in vm.error_traces {
+        w.b(tr.alive); if !tr.alive { continue }
+        w.u32(tr.owner.raw); w.u32(tr.frames.len().to_u32())
+        for fr in tr.frames {
+            w.s(fr.func_name); w.s(fr.method_name); w.s(fr.type_name); w.s(fr.file_name); w.s(fr.eval_origin); w.u32(fr.line); w.u32(fr.col)
+            w.u8(pack_bits([fr.is_native, fr.is_constructor, fr.is_toplevel, fr.is_eval, fr.is_async]).to_u8())
+            w.of(fr.func); w.val(fr.receiver)
+        }
+    }
+    let hk = vm.host_extra_props.keys_view(); let hv = vm.host_extra_props.values_view(); w.u32(hk.len.to_u32())
+    for i in 0u64..hk.len { w.u8(hk[i].kind.raw); w.u32(hk[i].id.raw); w.u32(hv[i].raw) }
+    w.u32(vm.host_roots.len().to_u32()); for hr in vm.host_roots { w.ov(hr) }
+}
+
+priv fn read_sec_traces_host(b: [u8], mut r: SnapReader) -> TracesHostSnap fails { SnapshotError } {
+    let nt = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let error_traces: Vec<CapturedTrace> = Vec.with_capacity(nt); let error_trace_free: Vec<u32> = []
+    for i in 0u64..nt {
+        if !r.b(b)? { error_traces.push(CapturedTrace {}); error_trace_free.push(i.to_u32()) } else {
+            let owner = ObjId { raw: r.u32(b)? }; let nf = r.cnt(b, MAX_SNAPSHOT_ITEMS, 38u64)?; let frames: Vec<CapturedFrame> = Vec.with_capacity(nf)
+            for _ in 0u64..nf {
+                let func_name = r.s(b)?; let method_name = r.s(b)?; let type_name = r.s(b)?; let file_name = r.s(b)?; let eval_origin = r.s(b)?
+                let line = r.u32(b)?; let col = r.u32(b)?; let ff = r.u8(b)?
+                if (ff & ~31u8) != 0u8 { fail .InvalidData("invalid CapturedFrame flags") }
+                frames.push(CapturedFrame {
+                    func_name: move func_name, method_name: move method_name, type_name: move type_name, file_name: move file_name, eval_origin: move eval_origin, line, col
+                    is_native: (ff & 1u8) != 0u8, is_constructor: (ff & 2u8) != 0u8, is_toplevel: (ff & 4u8) != 0u8, is_eval: (ff & 8u8) != 0u8, is_async: (ff & 16u8) != 0u8
+                    func: r.of(b)?, receiver: r.val(b)?
+                })
+            }
+            error_traces.push(CapturedTrace { alive: true, owner, frames: move frames })
+        }
+    }
+    let nh = r.cnt(b, MAX_SNAPSHOT_ITEMS, 9u64)?; let host_extra_props: Map<HostKey, ObjId> = Map.with_capacity(nh)
+    for _ in 0u64..nh { let k = HostKind { raw: r.u8(b)? }; let id = HostId { raw: r.u32(b)? }; host_extra_props.insert(HostKey { kind: k, id }, ObjId { raw: r.u32(b)? }) }
+    let nr = r.cnt(b, MAX_SNAPSHOT_ITEMS, 1u64)?; let host_roots: Vec<Option<Value>> = Vec.with_capacity(nr); let host_root_free: Vec<u32> = []
+    for i in 0u64..nr { let rv = r.ov(b)?; if rv.is_none() { host_root_free.push(i.to_u32()) }; host_roots.push(rv) }
+    r.eof("traces_host")?
+    TracesHostSnap { error_traces: move error_traces, error_trace_free: move error_trace_free, host_extra_props: move host_extra_props, host_roots: move host_roots, host_root_free: move host_root_free }
+}
+
+// Post-Restore Handle Validation & Free-List Reconstruction
+@inline(always) priv fn check_handle(raw: u32, limit: u64, what: view str) fails { SnapshotError } { if raw.to_u64() >= limit { fail .InvalidData("$what handle out of bounds") } }
+@inline(always) priv fn check_opt_obj(v: Option<ObjId>, limit: u64, what: view str) fails { SnapshotError } { if v is .Some(id) { check_handle(id.raw, limit, what)? } }
+@inline(always) priv fn check_opt_fn(v: Option<FnId>, limit: u64, what: view str) fails { SnapshotError } { if v is .Some(id) { check_handle(id.raw, limit, what)? } }
+@inline(always) priv fn check_opt_env(v: Option<EnvId>, limit: u64, what: view str) fails { SnapshotError } { if v is .Some(id) { check_handle(id.raw, limit, what)? } }
+
+priv fn validate_nanval(nv: NanVal, h: Heap, allow_empty: bool) fails { SnapshotError } {
+    if nv.raw < NAN_TAG_BASE { return }
+    let hi = nv.raw >> 32u64; let lo = nv.raw & 0xFFFF_FFFFu64
+    if hi == NAN_HI_SMI || (hi >= NAN_HI_HOST_BASE && hi <= NAN_HI_HOST_END) { return }
+    if hi == NAN_HI_UNDEF || hi == NAN_HI_NULL || hi == NAN_HI_UNINIT { if lo != 0u64 { fail .InvalidData("non-zero payload on singleton NanVal") }; return }
+    if hi == NAN_HI_EMPTY { if !allow_empty || lo != 0u64 { fail .InvalidData("unexpected NAN_EMPTY sentinel") }; return }
+    if hi == NAN_HI_BOOL { if lo > 1u64 { fail .InvalidData("invalid bool NanVal payload") }; return }
+    let ok = match hi {
+        NAN_HI_SYMBOL => lo < h.symbols.len(), NAN_HI_STR => lo < h.strings.len(), NAN_HI_OBJECT => lo < h.objects.len()
+        NAN_HI_ARRAY => lo < h.arrays.len(), NAN_HI_FUNCTION => lo < h.functions.len(), NAN_HI_PROMISE => lo < h.promises.len()
+        NAN_HI_REGEXP => lo < h.regexps.len(), NAN_HI_MAP => lo < h.maps.len(), NAN_HI_SET => lo < h.sets.len()
+        NAN_HI_ARRAY_BUFFER => lo < h.array_buffers.len(), NAN_HI_UINT8_ARRAY => lo < h.uint8_arrays.len(), NAN_HI_WEAK_MAP => lo < h.weak_maps.len()
+        NAN_HI_WEAK_SET => lo < h.weak_sets.len(), NAN_HI_GENERATOR => lo < h.generators.len(), NAN_HI_BIGINT => lo < h.bigints.len()
+        NAN_HI_PROXY => lo < h.proxies.len(), _ => false
+    }
+    if !ok { fail .InvalidData("NanVal heap handle tag or index out of bounds") }
+}
+
+priv fn validate_val(v: Value, h: Heap) fails { SnapshotError } { validate_nanval(v.to_nan(), h, false)? }
+priv fn validate_opt_val(ov: Option<Value>, h: Heap) fails { SnapshotError } { if ov is .Some(v) { validate_val(v, h)? } }
+
+priv fn validate_vm_and_heap_meta(vm: Vm) fails { SnapshotError } {
+    let h = vm.heap; let olen = h.objects.len(); let flen = h.functions.len(); let slen = h.strings.len(); let elen = h.envs.len(); let shlen = h.shapes.len()
+    check_handle(vm.global_env.raw, elen, "global_env")?; check_handle(vm.global_lex_env.raw, elen, "global_lex_env")?; check_handle(vm.regexp_result_shape.raw, shlen, "regexp_result_shape")?
+    for oid in vm_collect_core_obj_ids(vm) { check_handle(oid.raw, olen, "vm intrinsic obj")? }
+    for fid in vm_collect_core_fn_ids(vm) { check_handle(fid.raw, flen, "vm intrinsic fn")? }
+    for sid in vm_collect_core_sym_ids(vm) { check_handle(sid.raw, h.symbols.len(), "vm intrinsic sym")? }
+    check_opt_obj(vm.current_realm_global, olen, "current_realm_global")?; check_opt_env(vm.current_priv_env, elen, "current_priv_env")?
+    check_opt_fn(vm.abstract_module_source_ctor, flen, "abstract_module_source_ctor")?; check_opt_obj(vm.abstract_module_source_proto, olen, "abstract_module_source_proto")?
+    for p in heap_proto_objs(h) { check_opt_obj(p, olen, "heap_proto")? }
+    if h.legacy_re_pending is .Some((rid, sid)) { check_handle(rid.raw, h.regexps.len(), "legacy_re_pending.rid")?; check_handle(sid.raw, slen, "legacy_re_pending.sid")? }
+    check_handle(h.regexp_match_shape.raw, shlen, "regexp_match_shape")?
+    if h.empty_str_cache != SENTINEL_U32 { check_handle(h.empty_str_cache, slen, "empty_str_cache")? }
+    for sid in h.small_int_strs { check_handle(sid.raw, slen, "small_int_strs")? }
+    for sid in h.ascii_char_ids { check_handle(sid.raw, slen, "ascii_char_ids")? }
+    for i in 0u64..h.json_shape_cache_len.to_u64() { check_handle(h.json_shape_cache[i], shlen, "json_shape_cache")? }
+    for oid in h.wasm_mem_objs { check_handle(oid.raw, olen, "wasm_mem_objs")? }
+    for slot in h.wasm_externrefs { if slot is .Some(v) { validate_val(v, h)? } }
+    for f in h.wasm_externref_free { check_handle(f, h.wasm_externrefs.len(), "wasm_externref_free")? }
+}
+
+priv fn validate_object_arena_handles(h: Heap) fails { SnapshotError } {
+    let olen = h.objects.len(); let shlen = h.shapes.len()
+    for i in 0u64..olen {
+        let o = h.objects[i]; if !o.alive { continue }
+        if o.shape == DICT_SHAPE { if !h.obj_dict_id.contains(i.to_u32()) { fail .InvalidData("DICT_SHAPE object missing obj_dict_id") } }
+        else {
+            check_handle(o.shape.raw, shlen, "object.shape")?
+            if o.slot_len.to_u64() > h.shapes[o.shape.raw.to_u64()].prop_atoms.len() { fail .InvalidData("object slot_len exceeds shape prop count") }
+        }
+        check_opt_obj(o.proto, olen, "object.proto")?
+        if o.proto_proxy is .Some(pp) { check_handle(pp.raw, h.proxies.len(), "object.proto_proxy")? }
+        if o.proto_arr is .Some(pa) { check_handle(pa.raw, h.arrays.len(), "object.proto_arr")? }
+        validate_opt_val(o.proto_val, h)?
+        match o.slot {
+            .Plain | .Date(_) => {}
+            .UrlParams(id) => check_handle(id.raw, h.url_params.len(), "ObjSlot.UrlParams")?
+            .Headers(id) => check_handle(id.raw, h.headers_list.len(), "ObjSlot.Headers")?
+            .DataView(id) => check_handle(id.raw, h.data_views.len(), "ObjSlot.DataView")?
+            .AnnexBRegExpState(id) => check_handle(id.raw, h.annex_b_re_states.len(), "ObjSlot.AnnexB")?
+            .Temporal(id) => check_handle(id.raw, h.temporals.len(), "ObjSlot.Temporal")?
+            .Wasm(id) => check_handle(id.raw, h.wasm_objs.len(), "ObjSlot.Wasm")?
+        }
+        let slen = o.slot_len.to_u64(); let inl = if slen < OBJ_INLINE_CAP { slen } else { OBJ_INLINE_CAP }; let ibase = i << OBJ_INLINE_SHIFT
+        for j in 0u64..inl { validate_nanval(h.inline_slots[ibase + j], h, true)? }
+        for nv in o.overflow_slots { validate_nanval(nv, h, true)? }
+    }
+}
+
+priv fn validate_obj_side_props(h: Heap) fails { SnapshotError } {
+    for pm in h.obj_prop_meta.values_view() { for m in pm.values_view() { validate_opt_val(m.getter, h)?; validate_opt_val(m.setter, h)? } }
+    for d in h.dict_arena { for nv in d.vals { validate_nanval(nv, h, true)? } }
+    for list in h.obj_sym_props.values_view() {
+        for e in list {
+            check_handle(e.sym.raw, h.symbols.len(), "sym_prop.sym")?
+            validate_nanval(e.val, h, true)?; validate_opt_val(e.meta.getter, h)?; validate_opt_val(e.meta.setter, h)?
+        }
+    }
+    for list in h.obj_priv_fields.values_view() {
+        for e in list { validate_nanval(e.val, h, true)?; validate_opt_val(e.meta.getter, h)?; validate_opt_val(e.meta.setter, h)? }
+    }
+}
+
+priv fn validate_slot_arena_side(h: Heap) fails { SnapshotError } {
+    for t in h.host_slot_arena {
+        if !t.alive { continue }
+        for e in t.slots { validate_nanval(e.1, h, true)? }
+        if t.keyed is .Some(km) { for inner in km.values_view() { for nv in inner.values_view() { validate_nanval(nv, h, true)? } } }
+    }
+    for t in h.vm_slot_arena {
+        if !t.alive { continue }
+        for e in t.slots { validate_nanval(e.1, h, true)? }
+        if t.keyed is .Some(km) { for inner in km.values_view() { for nv in inner.values_view() { validate_nanval(nv, h, true)? } } }
+    }
+}
+
+priv fn validate_objects_and_side_handles(h: Heap) fails { SnapshotError } {
+    validate_object_arena_handles(h)?
+    validate_obj_side_props(h)?
+    validate_slot_arena_side(h)?
+}
+
+priv fn validate_fn_arena_handles(vm: Vm) fails { SnapshotError } {
+    let h = vm.heap; let olen = h.objects.len(); let flen = h.functions.len(); let elen = h.envs.len(); let clen = vm.chunks.len()
+    for f in h.functions {
+        if !f.alive { continue }
+        check_opt_env(f.env, elen, "fn.env")?; if f.native.is_none() { check_handle(f.chunk_id, clen, "fn.chunk_id")? }
+        check_opt_obj(f.props, olen, "fn.props")?; check_opt_fn(f.super_ctor, flen, "fn.super_ctor")?; check_opt_obj(f.home_obj, olen, "fn.home_obj")?
+        validate_opt_val(f.bound_data, h)?; validate_opt_val(f.fn_proto_override, h)?
+        if f.field_init_chunk is .Some(fc) { check_handle(fc, clen, "fn.field_init_chunk")? }
+    }
+}
+
+priv fn validate_env_arena_handles(vm: Vm) fails { SnapshotError } {
+    let h = vm.heap; let olen = h.objects.len(); let flen = h.functions.len(); let elen = h.envs.len()
+    for e in h.envs {
+        if e.alive {
+            check_opt_env(e.parent, elen, "env.parent")?
+            for nv in e.bindings.values_view() { validate_nanval(nv, h, true)? }
+            if e.meta is .Some(mid) { check_handle(mid.raw, h.env_metas.len(), "env.meta")? }
+        }
+    }
+    for m in h.env_metas {
+        if !m.alive { continue }
+        validate_opt_val(m.new_target, h)?; validate_opt_val(m.home_obj, h)?; validate_opt_val(m.super_val, h)?
+        validate_opt_val(m.derived_inst, h)?; validate_opt_val(m.ctor, h)?
+        if m.module_exports is .Some(oid) { check_handle(oid.raw, olen, "env_meta.module_exports")? }
+        for fid in m.priv_ctors.values_view() { check_handle(fid.raw, flen, "env_meta.priv_ctors")? }
+        for oid in m.priv_protos.values_view() { check_handle(oid.raw, olen, "env_meta.priv_protos")? }
+    }
+    for wv in h.env_with_vals.values_view() { validate_val(wv, h)? }
+    for aid in h.arr_host_slots.keys_view() { check_handle(aid, h.arrays.len(), "arr_host_slots")? }
+    for oid in h.obj_host_slots.keys_view() { check_handle(oid, olen, "obj_host_slots")? }
+    for oid in h.obj_vm_slots.keys_view() { check_handle(oid, olen, "obj_vm_slots")? }
+}
+
+priv fn validate_array_arena_handles(vm: Vm) fails { SnapshotError } {
+    let h = vm.heap; let olen = h.objects.len()
+    for a in h.arrays {
+        if !a.alive { continue }
+        for nv in a.items { validate_nanval(nv, h, true)? }
+        if a.sparse is .Some(sp) { for v in sp.values_view() { validate_val(v, h)? } }
+        check_opt_obj(a.extra_props, olen, "array.extra_props")?; check_opt_obj(a.custom_proto, olen, "array.custom_proto")?
+        if a.proto_proxy is .Some(pp) { check_handle(pp.raw, h.proxies.len(), "array.proto_proxy")? }
+        validate_opt_val(a.proto_val, h)?
+        if (a.arr_flags & ARR_FLAG_HAS_MATCH_META) != 0u8 { check_handle(a.match_input, h.strings.len(), "array.match_input")? }
+    }
+}
+
+priv fn validate_fns_envs_arrs_handles(vm: Vm) fails { SnapshotError } {
+    validate_fn_arena_handles(vm)?
+    validate_env_arena_handles(vm)?
+    validate_array_arena_handles(vm)?
+}
+
+priv fn validate_collections_buffers_handles(vm: Vm) fails { SnapshotError } {
+    let h = vm.heap; let olen = h.objects.len(); let blen = h.array_buffers.len()
+    for m in h.maps { if m.alive { check_opt_obj(m.extra_props, olen, "map.extra_props")?; check_opt_obj(m.custom_proto, olen, "map.custom_proto")?; for e in m.entries { validate_val(e.key, h)?; validate_val(e.value, h)? } } }
+    for s in h.sets { if s.alive { check_opt_obj(s.extra_props, olen, "set.extra_props")?; check_opt_obj(s.custom_proto, olen, "set.custom_proto")?; for v in s.items { validate_val(v, h)? } } }
+    for wm in h.weak_maps { if wm.alive { check_opt_obj(wm.extra_props, olen, "weak_map.extra_props")?; check_opt_obj(wm.custom_proto, olen, "weak_map.custom_proto")?; for e in wm.entries { validate_val(e.key, h)?; validate_val(e.value, h)? } } }
+    for ws in h.weak_sets { if ws.alive { check_opt_obj(ws.extra_props, olen, "weak_set.extra_props")?; check_opt_obj(ws.custom_proto, olen, "weak_set.custom_proto")?; for v in ws.items { validate_val(v, h)? } } }
+    for ab in h.array_buffers { if ab.alive { check_opt_obj(ab.extra_props, olen, "ab.extra_props")?; check_opt_obj(ab.custom_proto, olen, "ab.custom_proto")? } }
+    for ta in h.uint8_arrays { if ta.alive { check_handle(ta.buffer.raw, blen, "ta.buffer")?; check_opt_obj(ta.extra_props, olen, "ta.extra_props")?; check_opt_obj(ta.custom_proto, olen, "ta.custom_proto")? } }
+    for dv in h.data_views { if dv.alive { check_handle(dv.buffer.raw, blen, "dv.buffer")? } }
+}
+
+priv fn validate_promise_reaction_handles(pr: PromiseReaction, vm: Vm) fails { SnapshotError } {
+    validate_opt_val(pr.on_fulfilled, vm.heap)?; validate_opt_val(pr.on_rejected, vm.heap)?
+    if pr.child is .Some(cid) { check_handle(cid.raw, vm.heap.promises.len(), "reaction.child")? }
+    match pr.resume { .None => {}, .Frame(fid) => check_handle(fid, vm.async_frames.len(), "reaction.resume.Frame")?, .Gen(gid) => check_handle(gid.raw, vm.heap.generators.len(), "reaction.resume.Gen")? }
+}
+
+priv fn validate_async_re_extra_handles(vm: Vm) fails { SnapshotError } {
+    let h = vm.heap; let olen = h.objects.len(); let elen = h.envs.len(); let clen = vm.chunks.len()
+    for p in h.promises {
+        if !p.alive { continue }
+        validate_val(p.value, h)?; if p.reaction0 is .Some(r0) { validate_promise_reaction_handles(r0, vm)? }
+        for rx in p.reactions { validate_promise_reaction_handles(rx, vm)? }
+        check_opt_obj(p.extra_props, olen, "promise.extra_props")?; check_opt_obj(p.custom_proto, olen, "promise.custom_proto")?
+    }
+    for g in h.generators {
+        if !g.alive { continue }
+        check_handle(g.chunk_id, clen, "gen.chunk_id")?; check_handle(g.cur_env.raw, elen, "gen.cur_env")?; check_handle(g.fn_env.raw, elen, "gen.fn_env")?; check_opt_obj(g.proto_override, olen, "gen.proto_override")?; check_opt_obj(g.extra_props, olen, "gen.extra_props")?
+        for v in g.stack { validate_val(v, h)? }; for th in g.handlers { check_handle(th.env.raw, elen, "gen.handler.env")? }
+        for q in g.queue { validate_val(q.value, h)?; check_handle(q.promise.raw, h.promises.len(), "gen.queue.promise")? }
+    }
+    for af in vm.async_frames {
+        if !af.alive { continue }
+        check_handle(af.chunk_id, clen, "af.chunk_id")?; check_handle(af.cur_env.raw, elen, "af.cur_env")?; check_handle(af.fn_env.raw, elen, "af.fn_env")?
+        check_handle(af.promise.raw, h.promises.len(), "af.promise")?; check_opt_fn(af.func, h.functions.len(), "af.func")?; validate_val(af.receiver, h)?
+        for v in af.stack { validate_val(v, h)? }; for th in af.handlers { check_handle(th.env.raw, elen, "af.handler.env")? }
+    }
+}
+
+priv fn validate_re_extra_handles(h: Heap) fails { SnapshotError } {
+    let olen = h.objects.len(); let slen = h.strings.len(); let bilen = h.bigints.len()
+    for re in h.regexps { if re.alive { validate_val(re.last_index_val, h)?; check_opt_obj(re.extra_props, olen, "re.extra_props")?; check_opt_obj(re.custom_proto, olen, "re.custom_proto")? } }
+    for px in h.proxies { if px.alive { validate_val(px.target, h)?; validate_val(px.handler, h)?; check_opt_obj(px.priv_obj, olen, "proxy.priv_obj")? } }
+    for up in h.url_params { if up.alive { check_opt_obj(up.owner_url, olen, "url_params.owner_url")? } }
+    for ab in h.annex_b_re_states {
+        if !ab.alive { continue }
+        check_handle(ab.owner_ctor.raw, h.functions.len(), "annex_b.owner_ctor")?; check_opt_obj(ab.realm_global, olen, "annex_b.realm_global")?
+        for sid in [ab.input, ab.last_match, ab.last_paren, ab.left_context, ab.right_context] { check_handle(sid.raw, slen, "annex_b.str")? }
+        for ps in ab.parens { check_handle(ps.raw, slen, "annex_b.paren")? }
+    }
+    for te in h.temporals {
+        if !te.alive { continue }
+        match te.data {
+            .Instant(bi) => check_handle(bi.raw, bilen, "temporal.instant")?, .Duration { .. } | .PlainTime { .. } => {}
+            .PlainDate { cal, .. } | .PlainDateTime { cal, .. } | .PlainYearMonth { cal, .. } | .PlainMonthDay { cal, .. } => check_handle(cal.raw, slen, "temporal.cal")?
+            .ZonedDateTime { ns, tz, cal } => { check_handle(ns.raw, bilen, "temporal.zdt.ns")?; check_handle(tz.raw, slen, "temporal.zdt.tz")?; check_handle(cal.raw, slen, "temporal.zdt.cal")? }
+        }
+    }
+    validate_wasm_obj_handles(h)?
+}
+
+priv fn validate_wasm_obj_handles(h: Heap) fails { SnapshotError } {
+    let olen = h.objects.len()
+    for wo in h.wasm_objs {
+        if !wo.alive { continue }
+        match wo.data {
+            .Instance { exports_obj } => check_handle(exports_obj.raw, olen, "wasm.exports_obj")?
+            .Memory { buffer, .. } => { if buffer is .Some(bid) { check_handle(bid.raw, h.array_buffers.len(), "wasm.mem.buffer")? } }
+            .ExportFunc { inst_obj, .. } => check_handle(inst_obj.raw, olen, "wasm.export_func.inst_obj")?, _ => {}
+        }
+        for v in wo.table_funcs { validate_val(v, h)? }; for v in wo.imported_objs { validate_val(v, h)? }
+        for er in wo.table_externrefs { if er is .Some(x) { check_handle(x, h.wasm_externrefs.len(), "wasm.table_externrefs")? } }
+        if wo.global_ref is .Some(x) { check_handle(x, h.wasm_externrefs.len(), "wasm.global_ref")? }
+    }
+}
+
+priv fn validate_chunks_modules_traces_handles(vm: Vm) fails { SnapshotError } {
+    let h = vm.heap; let olen = h.objects.len(); let elen = h.envs.len(); let flen = h.functions.len()
+    for ch in vm.chunks {
+        if ch.verify_with_chunk_count(vm.chunks.len()) is .Some(msg) { fail .InvalidData("chunk verification failed: $msg") }
+        for cv in ch.consts { validate_val(cv, h)? }
+    }
+    for oid in vm.modules.values_view() { check_handle(oid.raw, olen, "modules.oid")? }
+    for rec in vm.module_records {
+        if rec.has_env { check_handle(rec.mod_env.raw, elen, "mod.mod_env")? }
+        if rec.has_ns_oid { check_handle(rec.ns_oid.raw, olen, "mod.ns_oid")? }
+        if rec.ns_proxy is .Some(p) { check_handle(p.raw, h.proxies.len(), "mod.ns_proxy")? }
+        if rec.defer_ns_proxy is .Some(p) { check_handle(p.raw, h.proxies.len(), "mod.defer_ns_proxy")? }
+        check_opt_obj(rec.import_meta_oid, olen, "mod.import_meta_oid")?; validate_opt_val(rec.eval_error, h)?
+        if rec.top_level_capability is .Some(p) { check_handle(p.raw, h.promises.len(), "mod.top_level_cap")? }
+        validate_val(rec.synthetic_default, h)?; validate_opt_val(rec.module_source, h)?
+    }
+    for mid in vm.module_by_key.values_view() { check_handle(mid, vm.module_records.len(), "module_by_key")? }
+    for inner in vm.module_indirect_bindings.values_view() { for tgt in inner.values_view() { check_handle(tgt.env.raw, elen, "module_indirect.env")? } }
+    for eid in vm.realm_envs.values_view() { check_handle(eid.raw, elen, "realm_envs")? }
+    for eid in vm.realm_lex_envs.values_view() { check_handle(eid.raw, elen, "realm_lex_envs")? }
+    for oid in vm.realm_by_env.values_view() { check_handle(oid.raw, olen, "realm_by_env")? }
+    for oid in vm.realm_globals.values_view() { check_handle(oid.raw, olen, "realm_globals")? }
+    for tr in vm.error_traces {
+        if !tr.alive { continue }
+        check_handle(tr.owner.raw, olen, "trace.owner")?
+        for fr in tr.frames { check_opt_fn(fr.func, flen, "trace.frame.func")?; validate_val(fr.receiver, h)? }
+    }
+    for oid in vm.host_extra_props.values_view() { check_handle(oid.raw, olen, "host_extra_props")? }
+    for hr in vm.host_roots { validate_opt_val(hr, h)? }
+}
+
+priv fn rebuild_core_free_lists(mut h: Heap) {
+    for i in 0u64..h.objects.len() { if !h.objects[i].alive { h.free_objects.push(i.to_u32()) } }
+    for i in 0u64..h.arrays.len() { if !h.arrays[i].alive { h.free_arrays.push(i.to_u32()) } }
+    for i in 0u64..h.envs.len() { if !h.envs[i].alive { h.free_envs.push(i.to_u32()) } }
+    for i in 0u64..h.functions.len() { if !h.functions[i].alive { h.free_functions.push(i.to_u32()) } }
+    for i in 0u64..h.promises.len() { if !h.promises[i].alive { h.free_promises.push(i.to_u32()) } }
+    for i in 0u64..h.regexps.len() { if !h.regexps[i].alive { h.free_regexps.push(i.to_u32()) } }
+    for i in 0u64..h.maps.len() { if !h.maps[i].alive { h.free_maps.push(i.to_u32()) } }
+    for i in 0u64..h.sets.len() { if !h.sets[i].alive { h.free_sets.push(i.to_u32()) } }
+    for i in 0u64..h.url_params.len() { if !h.url_params[i].alive { h.free_url_params.push(i.to_u32()) } }
+    for i in 0u64..h.array_buffers.len() { if !h.array_buffers[i].alive { h.free_array_buffers.push(i.to_u32()) } }
+}
+
+priv fn rebuild_wasm_free_lists(mut h: Heap) {
+    for i in 0u64..h.wasm_objs.len() { if !h.wasm_objs[i].alive { h.free_wasm_objs.push(i.to_u32()) } }
+    h.wasm_externref_free.clear()
+    for i in 0u64..h.wasm_externrefs.len() { if h.wasm_externrefs[i] is .None { h.wasm_externref_free.push(i.to_u32()) } }
+}
+
+priv fn rebuild_heap_free_lists(mut h: Heap) {
+    rebuild_core_free_lists(mut h)
+    for i in 0u64..h.uint8_arrays.len() { if !h.uint8_arrays[i].alive { h.free_uint8_arrays.push(i.to_u32()) } }
+    for i in 0u64..h.data_views.len() { if !h.data_views[i].alive { h.free_data_views.push(i.to_u32()) } }
+    for i in 0u64..h.weak_maps.len() { if !h.weak_maps[i].alive { h.free_weak_maps.push(i.to_u32()) } }
+    for i in 0u64..h.weak_sets.len() { if !h.weak_sets[i].alive { h.free_weak_sets.push(i.to_u32()) } }
+    for i in 0u64..h.generators.len() { if !h.generators[i].alive { h.free_generators.push(i.to_u32()) } }
+    for i in 0u64..h.headers_list.len() { if !h.headers_list[i].alive { h.free_headers.push(i.to_u32()) } }
+    for i in 0u64..h.bigints.len() { if !h.bigints[i].alive { h.free_bigints.push(i.to_u32()) } }
+    for i in 0u64..h.proxies.len() { if !h.proxies[i].alive { h.free_proxies.push(i.to_u32()) } }
+    for i in 0u64..h.annex_b_re_states.len() { if !h.annex_b_re_states[i].alive { h.free_annex_b_re_states.push(i.to_u32()) } }
+    for i in 0u64..h.temporals.len() { if !h.temporals[i].alive { h.free_temporals.push(i.to_u32()) } }
+    rebuild_wasm_free_lists(mut h)
+    h.nursery_base_objects = h.objects.len().to_u32(); h.nursery_base_arrays = h.arrays.len().to_u32(); h.nursery_base_promises = h.promises.len().to_u32()
+    h.nursery_base_maps = h.maps.len().to_u32(); h.nursery_base_sets = h.sets.len().to_u32(); h.nursery_base_regexps = h.regexps.len().to_u32()
+}
+
+// Container Framing, Assembly & Public API
+priv struct PendingSection { tag: SectionTag, flags: u16, data: Vec<u8> }
+@derive(Copy) priv struct SecSpan { present: bool = false, offset: u64 = 0u64, len: u64 = 0u64 }
+
+priv fn check_vm_quiescent(vm: Vm) fails { SnapshotError } {
+    if vm.call_depth > 0u32 { fail .NonQuiescentVm("active call stack (call_depth > 0)") }
+    if vm.has_pending_microtasks() { fail .NonQuiescentVm("pending microtasks in queue") }
+    if vm.performing_microtask_checkpoint { fail .NonQuiescentVm("microtask checkpoint in progress") }
+    if vm.heap.inc_gc_active { fail .NonQuiescentVm("incremental GC cycle in progress") }
+    if vm.preparing_stack { fail .NonQuiescentVm("Error.prepareStackTrace in progress") }
+    if !vm.trace_frames.is_empty() { fail .NonQuiescentVm("active trace frames present") }
+    if !vm.gc_active_roots.is_empty() { fail .NonQuiescentVm("active GC roots present") }
+}
+
+priv fn push_section(mut secs: Vec<PendingSection>, tag: SectionTag, move w: SnapWriter) { secs.push(PendingSection { tag, flags: SEC_FLAG_REQUIRED, data: w.buf.into_vec() }) }
+
+priv fn collect_vm_sections(vm: Vm) -> Vec<PendingSection> {
+    let secs: Vec<PendingSection> = Vec.with_capacity(19u64); let h = vm.heap
+    let w1 = SnapWriter.with_capacity(512u64); write_sec_vm_core(mut w1, vm); push_section(mut secs, .VmCore, move w1)
+    let w2 = SnapWriter.with_capacity(256u64); write_sec_heap_meta(mut w2, h); push_section(mut secs, .HeapMeta, move w2)
+    let w3 = SnapWriter.with_capacity(h.atom_to_str.len() * 14u64 + 16u64); write_sec_atoms(mut w3, h); push_section(mut secs, .Atoms, move w3)
+    let w4 = SnapWriter.with_capacity(h.strings.len() * 16u64 + 16u64); write_sec_strings(mut w4, h); push_section(mut secs, .Strings, move w4)
+    let w5 = SnapWriter.with_capacity(h.shapes.len() * 32u64 + 16u64); write_sec_shapes(mut w5, h); push_section(mut secs, .Shapes, move w5)
+    let w6 = SnapWriter.with_capacity(h.objects.len() * 48u64 + 16u64); write_sec_objects(mut w6, h); push_section(mut secs, .Objects, move w6)
+    if has_obj_side_data(h) { let w = SnapWriter.with_capacity(16384u64); write_sec_obj_side(mut w, h); push_section(mut secs, .ObjSide, move w) }
+    let w8 = SnapWriter.with_capacity(h.functions.len() * 24u64 + 16u64); write_sec_functions(mut w8, h); push_section(mut secs, .Functions, move w8)
+    let w9 = SnapWriter.with_capacity(h.envs.len() * 64u64 + 1024u64); write_sec_envs(mut w9, h); push_section(mut secs, .Envs, move w9)
+    let w10 = SnapWriter.with_capacity(h.symbols.len() * 24u64 + 16u64); write_sec_symbols(mut w10, h); push_section(mut secs, .Symbols, move w10)
+    if !h.arrays.is_empty() { let w = SnapWriter.with_capacity(h.arrays.len() * 32u64 + 16u64); write_sec_arrays(mut w, h); push_section(mut secs, .Arrays, move w) }
+    if has_collections_data(h) { let w = SnapWriter.with_capacity(256u64); write_sec_collections(mut w, h); push_section(mut secs, .Collections, move w) }
+    if has_buffers_data(h) { let w = SnapWriter.with_capacity(256u64); write_sec_buffers(mut w, h); push_section(mut secs, .Buffers, move w) }
+    if has_async_gen_data(vm) { let w = SnapWriter.with_capacity(256u64); write_sec_async_gen(mut w, vm); push_section(mut secs, .AsyncGen, move w) }
+    if !h.regexps.is_empty() { let w = SnapWriter.with_capacity(256u64); write_sec_regexps(mut w, h); push_section(mut secs, .Regexps, move w) }
+    if has_extra_arenas_data(h) { let w = SnapWriter.with_capacity(256u64); write_sec_extra_arenas(mut w, h); push_section(mut secs, .ExtraArenas, move w) }
+    if !vm.chunks.is_empty() { let w = SnapWriter.with_capacity(vm.chunks.len() * 256u64 + 16u64); write_sec_chunks(mut w, vm.chunks); push_section(mut secs, .Chunks, move w) }
+    if has_modules_realms_data(vm) { let w = SnapWriter.with_capacity(512u64); write_sec_modules_realms(mut w, vm); push_section(mut secs, .ModulesRealms, move w) }
+    if has_traces_host_data(vm) { let w = SnapWriter.with_capacity(256u64); write_sec_traces_host(mut w, vm); push_section(mut secs, .TracesHost, move w) }
+    secs
+}
+
+priv fn pack_bjss_container(secs: [PendingSection], header_flags: u16) -> Vec<u8> fails { SnapshotError } {
+    let table_bytes = secs.len * BJSS_SEC_ENTRY_LEN; let body_bytes = 0u64
+    for s in secs { body_bytes += s.data.len() }
+    let payload_len = table_bytes + body_bytes; let total_len = BJSS_HEADER_LEN + payload_len
+    if total_len > MAX_SNAPSHOT_BYTES || payload_len > 0xFFFF_FFFFu64 { fail .InvalidData("serialized snapshot exceeds maximum size") }
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    out.push_bytes([BJSS_MAGIC_0, BJSS_MAGIC_1, BJSS_MAGIC_2, BJSS_MAGIC_3])
+    out.push_u16_le(BJSS_VERSION); out.push_u16_le(header_flags); out.push_u32_le(secs.len.to_u32()); out.push_u32_le(payload_len.to_u32()); out.push_u32_le(0u32)
+    let cur_off = BJSS_HEADER_LEN + table_bytes
+    for s in secs { out.push_u16_le(s.tag.id()); out.push_u16_le(s.flags); out.push_u32_le(cur_off.to_u32()); out.push_u32_le(s.data.len().to_u32()); cur_off += s.data.len() }
+    for s in secs { out.push_bytes(s.data) }
+    out.put_u32_le(16u64, bjss_compute_crc32c(out.view_of(), total_len)); out.into_vec()
+}
+
+priv fn parse_bjss_directory(bytes: [u8]) -> [SecSpan; 20] fails { SnapshotError } {
+    let total = bytes.len
+    if total < BJSS_HEADER_LEN { fail .Truncated { offset: 0u64, needed: BJSS_HEADER_LEN, total } }
+    if bytes[0] != BJSS_MAGIC_0 || bytes[1] != BJSS_MAGIC_1 || bytes[2] != BJSS_MAGIC_2 || bytes[3] != BJSS_MAGIC_3 { fail .InvalidMagic }
+    if total > MAX_SNAPSHOT_BYTES { fail .InvalidData("snapshot exceeds maximum allowed byte length") }
+    let version = std.bytes.load_u16_le(bytes, 4u64); let flags = std.bytes.load_u16_le(bytes, 6u64)
+    let sec_count = std.bytes.load_u32_le(bytes, 8u64).to_u64(); let payload_len = std.bytes.load_u32_le(bytes, 12u64).to_u64()
+    let expected_crc = std.bytes.load_u32_le(bytes, 16u64)
+    if payload_len > total - BJSS_HEADER_LEN { fail .Truncated { offset: BJSS_HEADER_LEN, needed: payload_len, total } }
+    let actual_crc = bjss_compute_crc32c(bytes, total)
+    if actual_crc != expected_crc { fail .ChecksumMismatch { expected: expected_crc, actual: actual_crc } }
+    if version != BJSS_VERSION { fail .UnsupportedVersion { found: version, supported: BJSS_VERSION } }
+    if BJSS_HEADER_LEN + payload_len != total { fail .InvalidData("trailing bytes past declared payload_len") }
+    if (flags & ~BJSS_KNOWN_FLAGS) != 0u16 { fail .InvalidData("unsupported snapshot header flags") }
+    if sec_count > MAX_SECTIONS { fail .InvalidData("section count exceeds snapshot limit") }
+    let table_len = sec_count * BJSS_SEC_ENTRY_LEN
+    if table_len > payload_len { fail .Truncated { offset: BJSS_HEADER_LEN, needed: table_len, total } }
+    let table_end = BJSS_HEADER_LEN + table_len; let dir: [SecSpan; 20] = [SecSpan {}; 20]
+    let spans: Vec<(u64, u64)> = Vec.with_capacity(sec_count)
+    let r = SnapReader { pos: BJSS_HEADER_LEN, end: table_end }
+    for _ in 0u64..sec_count {
+        let raw_tag = r.u16(bytes)?; let sflags = r.u16(bytes)?; let off = r.u32(bytes)?.to_u64(); let slen = r.u32(bytes)?.to_u64()
+        if off < table_end || off > total || slen > total - off { fail .Truncated { offset: off, needed: slen, total } }
+        let end = off + slen
+        if slen > 0u64 { for sp in spans { if off < sp.1 && sp.0 < end { fail .InvalidData("overlapping section spans in snapshot") } } }
+        spans.push((off, end))
+        let .Some(tag) = section_tag_from_id(raw_tag) else {
+            if (sflags & SEC_FLAG_REQUIRED) != 0u16 { fail .UnsupportedSection(raw_tag) }
+            continue
+        }
+        if (sflags & ~SEC_FLAG_REQUIRED) != 0u16 { fail .InvalidData("unsupported section flags") }
+        let ti = tag.id().to_u64(); if dir[ti].present { fail .InvalidData("duplicate section tag in snapshot") }
+        dir[ti] = SecSpan { present: true, offset: off, len: slen }
+    }
+    dir
+}
+
+priv fn sec_reader(dir: [SecSpan], tag: SectionTag) -> SnapReader fails { SnapshotError } {
+    let sp = dir[tag.id().to_u64()]; if !sp.present { fail .InvalidData("missing required snapshot section ${tag.id()}") }
+    SnapReader { pos: sp.offset, end: sp.offset + sp.len }
+}
+
+priv fn sec_opt_reader(dir: [SecSpan], tag: SectionTag) -> Option<SnapReader> {
+    let sp = dir[tag.id().to_u64()]; if sp.present { .Some(SnapReader { pos: sp.offset, end: sp.offset + sp.len }) } else { .None }
+}
+
+priv fn assemble_vm_from_parts(move core: VmCoreSnap, move heap: Heap, move chunks: Vec<Chunk>, move async_frames: Vec<AsyncFrame>, move mr: ModulesRealmsSnap, move th: TracesHostSnap) -> Vm {
+    let o = core.obj_ids; let f = core.fn_ids; let s = core.sym_ids
+    Vm {
+        heap: move heap, chunks: move chunks, console_logs: move core.console_logs, instructions: core.instructions, max_instructions: core.max_instructions
+        ic_hits: core.ic_hits, ic_misses: core.ic_misses, epoch_ms: core.epoch_ms, tz_name: move core.tz_name, tz_offset_minutes: core.tz_offset_minutes
+        modules: move mr.modules, has_host: core.has_host, has_lazy_globals: core.has_lazy_globals, has_exotic_arrays: core.has_exotic_arrays
+        module_sources: move mr.module_sources, module_raw_bytes: move mr.module_raw_bytes, abstract_module_source_ctor: core.abstract_module_source_ctor
+        abstract_module_source_proto: core.abstract_module_source_proto, module_records: move mr.module_records, module_by_key: move mr.module_by_key
+        module_indirect_bindings: move mr.module_indirect_bindings, module_async_eval_seq: mr.module_async_eval_seq
+        realm_envs: move mr.realm_envs, realm_lex_envs: move mr.realm_lex_envs, realm_var_names: move mr.realm_var_names
+        realm_by_env: move mr.realm_by_env, realm_globals: move mr.realm_globals, current_realm_global: core.current_realm_global
+        current_priv_env: core.current_priv_env, ast: AstArena { next_class_id: core.ast_next_class_id }, global_env: core.global_env
+        global_lex_env: core.global_lex_env, perf_calls: core.perf_calls, now_ms: core.now_ms, async_frames: move async_frames
+        error_traces: move th.error_traces, error_trace_free: move th.error_trace_free, host_extra_props: move th.host_extra_props
+        host_roots: move th.host_roots, host_root_free: move th.host_root_free
+        global_obj: o[0], console_obj: o[1], math_obj: o[2], object_obj: o[3], object_proto: o[4], function_proto: o[5]
+        function_proto_fn: f[0], throw_type_error_fn: f[1], async_function_proto: o[6], generator_fn_ctor: f[2], generator_function_proto: o[7]
+        async_generator_fn_ctor: f[3], async_generator_function_proto: o[8], array_obj: o[9], array_proto: o[10], string_proto: o[11]
+        number_proto: o[12], boolean_proto: o[13], symbol_proto: o[14], bigint_proto: o[15], regexp_proto: o[16], map_proto: o[17]
+        set_proto: o[18], weak_map_proto: o[19], weak_set_proto: o[20], promise_ctor: f[4], promise_proto: o[21], species_key: move core.species_key
+        array_buffer_proto: o[22], data_view_proto: o[23], typed_array_ctor: f[5], typed_array_proto: o[24], int8_array_proto: o[25]
+        uint8_array_proto: o[26], uint8_clamped_array_proto: o[27], int16_array_proto: o[28], uint16_array_proto: o[29], int32_array_proto: o[30]
+        uint32_array_proto: o[31], float16_array_proto: o[32], float32_array_proto: o[33], float64_array_proto: o[34], bigint64_array_proto: o[35]
+        biguint64_array_proto: o[36], generator_proto: o[37], async_generator_proto: o[38], iterator_ctor: f[6], iterator_proto: o[39]
+        wrap_for_valid_iter_proto: o[40], iterator_helper_proto: o[41], async_iterator_proto: o[42], async_from_sync_iter_proto: o[43]
+        array_iter_proto: o[44], map_iter_proto: o[45], set_iter_proto: o[46], string_iter_proto: o[47], regexp_string_iter_proto: o[48]
+        regexp_result_shape: core.regexp_result_shape, reflect_obj: o[49], json_obj: o[50], error_ctor: f[7], error_proto: o[51]
+        call_site_proto: o[52], type_error_proto: o[53], syntax_error_proto: o[54], range_error_proto: o[55], reference_error_proto: o[56]
+        uri_error_proto: o[57], eval_error_proto: o[58], aggregate_error_proto: o[59], suppressed_error_proto: o[60]
+        disposable_stack_proto: o[61], async_disposable_stack_proto: o[62], weak_ref_proto: o[63], finalization_registry_proto: o[64]
+        date_proto: o[65], intl_obj: o[66], intl_dtf_proto: o[67]
+        sym_iterator: s[0], sym_to_string_tag: s[1], sym_to_primitive: s[2], sym_species: s[3], sym_has_instance: s[4]
+        sym_unscopables: s[5], sym_async_iterator: s[6], sym_match: s[7], sym_match_all: s[8], sym_replace: s[9]
+        sym_search: s[10], sym_split: s[11], sym_is_concat_spreadable: s[12], sym_dispose: s[13], sym_async_dispose: s[14]
+        can_block: core.can_block, annex_b: core.annex_b
+    }
+}
+
+priv fn encode_vm_snapshot(vm: Vm, header_flags: u16) -> Vec<u8> fails { SnapshotError } {
+    check_vm_quiescent(vm)?; pack_bjss_container(collect_vm_sections(vm), header_flags)?
+}
+
+/// Serialize a quiescent `Vm` (and its complete `Heap`) into a checksummed `BJSS` v1 snapshot.
+pub fn Vm.to_snapshot(vm: Vm) -> Vec<u8> fails { SnapshotError } { encode_vm_snapshot(vm, BJSS_FLAG_NONE)? }
+
+/// Restore a `Vm` from a checksummed `BJSS` v1 snapshot, strictly validating framing, CRC32C, bounds, and handles.
+pub fn Vm.from_snapshot(bytes: [u8]) -> Vm fails { SnapshotError } {
+    let dir = parse_bjss_directory(bytes)?; let key = default_heap_sip_key()
+    let heap = Heap { hash_key: key, str_index: std.SecureMap.with_key(key), str_to_atom: std.SecureMap.with_key(key), sym_registry: std.SecureMap.with_key(key) }
+    let r = sec_reader(dir, .VmCore)?; let core = read_sec_vm_core(bytes, mut r)?
+    r = sec_reader(dir, .HeapMeta)?; read_sec_heap_meta(bytes, mut r, mut heap)?
+    r = sec_reader(dir, .Atoms)?; read_sec_atoms(bytes, mut r, mut heap)?
+    r = sec_reader(dir, .Strings)?; read_sec_strings(bytes, mut r, mut heap)?
+    r = sec_reader(dir, .Shapes)?; read_sec_shapes(bytes, mut r, mut heap)?
+    r = sec_reader(dir, .Objects)?; read_sec_objects(bytes, mut r, mut heap)?
+    if sec_opt_reader(dir, .ObjSide) is .Some(ro) { r = ro; read_sec_obj_side(bytes, mut r, mut heap)? }
+    r = sec_reader(dir, .Functions)?; read_sec_functions(bytes, mut r, mut heap)?
+    r = sec_reader(dir, .Envs)?; read_sec_envs(bytes, mut r, mut heap)?
+    r = sec_reader(dir, .Symbols)?; read_sec_symbols(bytes, mut r, mut heap)?
+    if sec_opt_reader(dir, .Arrays) is .Some(ro) { r = ro; read_sec_arrays(bytes, mut r, mut heap)? }
+    if sec_opt_reader(dir, .Collections) is .Some(ro) { r = ro; read_sec_collections(bytes, mut r, mut heap)? }
+    if sec_opt_reader(dir, .Buffers) is .Some(ro) { r = ro; read_sec_buffers(bytes, mut r, mut heap)? }
+    let async_frames: Vec<AsyncFrame> = []
+    if sec_opt_reader(dir, .AsyncGen) is .Some(ro) { r = ro; read_sec_async_gen(bytes, mut r, mut heap, mut async_frames)? }
+    if sec_opt_reader(dir, .Regexps) is .Some(ro) { r = ro; read_sec_regexps(bytes, mut r, mut heap)? }
+    if sec_opt_reader(dir, .ExtraArenas) is .Some(ro) { r = ro; read_sec_extra_arenas(bytes, mut r, mut heap)? }
+    let chunks: Vec<Chunk> = if sec_opt_reader(dir, .Chunks) is .Some(ro) { r = ro; read_sec_chunks(bytes, mut r, mut heap)? } else { [] }
+    let mr = if sec_opt_reader(dir, .ModulesRealms) is .Some(ro) { r = ro; read_sec_modules_realms(bytes, mut r, heap.objects.len())? } else { ModulesRealmsSnap {} }
+    let th = if sec_opt_reader(dir, .TracesHost) is .Some(ro) { r = ro; read_sec_traces_host(bytes, mut r)? } else { TracesHostSnap {} }
+    rebuild_heap_free_lists(mut heap)
+    let vm = assemble_vm_from_parts(move core, move heap, move chunks, move async_frames, move mr, move th)
+    validate_vm_and_heap_meta(vm)?; validate_objects_and_side_handles(vm.heap)?; validate_fns_envs_arrs_handles(vm)?
+    validate_collections_buffers_handles(vm)?; validate_async_re_extra_handles(vm)?; validate_re_extra_handles(vm.heap)?; validate_chunks_modules_traces_handles(vm)?
+    vm
+}
+
+/// Build a checksummed `BJSS` v1 startup snapshot capturing a pristine `Vm.new()` realm.
+pub fn build_startup_snapshot() -> Vec<u8> fails { SnapshotError } { encode_vm_snapshot(Vm.new(), BJSS_FLAG_STARTUP)? }
+
+/// Fast-boot a `Vm` from a startup snapshot produced by `build_startup_snapshot()`.
+pub fn Vm.from_startup_snapshot(bytes: [u8]) -> Vm fails { SnapshotError } { Vm.from_snapshot(bytes)? }

@@ -1,0 +1,453 @@
+namespace vixen_driver
+
+// Property-based codec, parser, route, guard, and CLI coverage for vixen_driver.
+
+priv fn pbt_ws_len(mut t: std.Tape, include_large: bool) -> u64 {
+    if include_large {
+        match t.pick(10u64) {
+            0u64 => 0u64,
+            1u64 => 1u64,
+            2u64 => 124u64,
+            3u64 => 125u64,
+            4u64 => 126u64,
+            5u64 => 127u64,
+            6u64 => 255u64,
+            7u64 => 65_535u64,
+            8u64 => 65_536u64,
+            _ => t.uint_span(0u64, 512u64),
+        }
+    } else {
+        match t.pick(8u64) {
+            0u64 => 0u64,
+            1u64 => 1u64,
+            2u64 => 125u64,
+            3u64 => 126u64,
+            4u64 => 127u64,
+            5u64 => 512u64,
+            6u64 => t.uint_span(0u64, 2048u64),
+            _ => t.uint_span(0u64, 128u64),
+        }
+    }
+}
+
+priv fn pbt_ws_frame_trial(mut t: std.Tape, mut reach: verify.ReachTracker, include_large: bool) -> bool {
+    let opcodes: [u8; 6] = [WS_OP_CONTINUATION, WS_OP_TEXT, WS_OP_BINARY, WS_OP_CLOSE, WS_OP_PING, WS_OP_PONG]
+    let opcode = opcodes[t.pick(6u64)]
+    let control = opcode >= 0x8u8
+    let plen = pbt_ws_len(mut t, include_large)
+    let eff_len = if control && plen > 125u64 { plen % 126u64 } else { plen }
+    let fin = if control { true } else { t.bool() }
+    let masked = t.bool()
+    let mask_key = if masked {
+        [t.uint_span(0u64, 255u64).to_u8(), t.uint_span(0u64, 255u64).to_u8(), t.uint_span(0u64, 255u64).to_u8(), t.uint_span(0u64, 255u64).to_u8()]
+    } else { [0u8, 0u8, 0u8, 0u8] }
+    let payload: Vec<u8> = Vec.with_capacity(eff_len)
+    for i in 0..eff_len { payload.push(((i * 31u64 + eff_len + 7u64) & 0xFFu64).to_u8()) }
+    let wire = encode_ws_frame(WsFrame { fin, opcode, masked, mask_key, payload: payload.clone() })
+    let wire_len = wire.len()
+    let wv = wire.view_of()
+    let len_code = wv[1] & 0x7Fu8
+    let header_ok = if eff_len < 126u64 { len_code == eff_len.to_u8() }
+        else if eff_len <= 65_535u64 { len_code == 126u8 && ((wv[2].to_u64() << 8u64) | wv[3].to_u64()) == eff_len }
+        else { len_code == 127u8 }
+    let _ = reach.always("encoded_length_boundary", header_ok)
+    if !header_ok { return false }
+    let decoded_ok = match decode_ws_frame(wv) {
+        .Frame { frame: got, consumed } => consumed == wire_len && got.fin == fin && got.opcode == opcode && got.masked == masked && got.mask_key == mask_key && got.payload == payload,
+        _ => false,
+    }
+    let _ = reach.always("frame_roundtrip", decoded_ok)
+    if !decoded_ok { return false }
+    let header_len = 2u64 + (if len_code < 126u8 { 0u64 } else if len_code == 126u8 { 2u64 } else { 8u64 }) + (if masked { 4u64 } else { 0u64 })
+    let prefix_specs: [u64; 4] = [0u64, 1u64, if header_len > 0u64 { header_len - 1u64 } else { 0u64 }, wire_len - 1u64]
+    let trunc_ok = for p in prefix_specs {
+        if p >= wire_len { break true }
+        decode_ws_frame(wv[0..p]) == .Incomplete
+    } else { true }
+    let _ = reach.always("truncation_incomplete", trunc_ok)
+    if !trunc_ok { return false }
+    let tail: Vec<u8> = wire.view_of().to_vec()
+    tail.push(0xAAu8); tail.push(0xBBu8)
+    let tail_ok = match decode_ws_frame(tail.view_of()) {
+        .Frame { frame: got, consumed } => consumed == wire_len && got.fin == fin && got.opcode == opcode && got.masked == masked && got.mask_key == mask_key && got.payload == payload,
+        _ => false,
+    }
+    let _ = reach.always("trailing_bytes_consumed", tail_ok)
+    if !tail_ok { return false }
+
+    let rsv_bad: Vec<u8> = wire.view_of().to_vec()
+    rsv_bad[0] = rsv_bad[0] | 0x40u8
+    let rsv_ok = decode_ws_frame(rsv_bad.view_of()) is .Invalid(_)
+    let _ = reach.always("rsv_invalid", rsv_ok)
+    let control_frag_ok = decode_ws_frame([0x09u8, 0x00u8]) is .Invalid(_)
+    let _ = reach.always("control_fragment_invalid", control_frag_ok)
+    let control_len_ok = decode_ws_frame([0x89u8, 126u8, 0x00u8, 0x7Eu8]) is .Invalid(_)
+    let _ = reach.always("control_payload_limit_invalid", control_len_ok)
+    let msb_ok = decode_ws_frame([0x82u8, 127u8, 0x80u8, 0, 0, 0, 0, 0, 0, 0]) is .Invalid(_)
+    let _ = reach.always("length_msb_invalid", msb_ok)
+    let oversize_ok = decode_ws_frame([0x82u8, 127u8, 0, 0, 0, 0, 1, 0, 0, 1]) is .Invalid(_)
+    let _ = reach.always("oversize_invalid", oversize_ok)
+    let reserved_ok = match decode_ws_frame([0x83u8, 0x00u8]) {
+        .Invalid(_) => true,
+        .Frame { frame: got, consumed } => got.opcode == 3u8 && consumed == 2u64 && got.payload.is_empty(),
+        .Incomplete => false,
+    }
+    let _ = reach.always("reserved_opcode_consistent", reserved_ok)
+    rsv_ok && control_frag_ok && control_len_ok && msb_ok && oversize_ok && reserved_ok
+}
+
+priv fn pbt_http_trial(mut t: std.Tape, mut reach: verify.ReachTracker) -> bool {
+    let methods: [str; 4] = ["GET", "POST", "PUT", "DELETE"]
+    let method = methods[t.pick(4u64)].clone()
+    let paths: [str; 4] = ["/", "/session", "/json/list", "/a/b"]
+    let path = paths[t.pick(4u64)].clone()
+    let query = if t.bool() { "k=v&x=${t.uint_span(0u64, 99u64)}" } else { "" }
+    let target = if query.is_empty() { path.clone() } else { "$path?$query" }
+    let body_len = match t.pick(9u64) {
+        0u64 => 0u64,
+        1u64 => 1u64,
+        2u64 => 8u64,
+        3u64 => 64u64,
+        _ => t.uint_span(0u64, 128u64),
+    }
+    let body = t.bytes(body_len)
+    let cl_name = if t.bool() { "Content-Length" } else { "content-length" }
+    let extra = if t.pick(3u64) == 0u64 { "X-Pbt: yes\r\n" } else { "" }
+    let buf = std.bytes.Bytes.with_capacity(body.len() + 192u64)
+    buf.push_str("$method $target HTTP/1.1\r\nHost: 127.0.0.1:4444\r\n${extra}${cl_name}: ${body.len()}\r\n\r\n")
+    buf.push_bytes(body.view_of())
+    let raw = buf.into_vec()
+    let parsed_ok = match parse_http_request(raw.view_of()) {
+        .Complete { req, consumed } => consumed == raw.len() && req.method == method && req.path == path && req.query == query
+            && req.version == "HTTP/1.1" && req.body == body && req.header("host") == .Some("127.0.0.1:4444"),
+        _ => false,
+    }
+    let _ = reach.always("http_roundtrip", parsed_ok)
+    if !parsed_ok { return false }
+    let header_end = raw.len() - body.len()
+    let prefixes: [u64; 5] = [0u64, 1u64, if header_end > 0u64 { header_end - 1u64 } else { 0u64 }, header_end, if raw.len() > 0u64 { raw.len() - 1u64 } else { 0u64 }]
+    let trunc_ok = for p in prefixes {
+        if p >= raw.len() { break true }
+        parse_http_request(raw.view_of()[0..p]) == .Incomplete
+    } else { true }
+    let _ = reach.always("http_truncation_incomplete", trunc_ok)
+    if !trunc_ok { return false }
+    let bad_line = parse_http_request(std.bytes.of_str("GET /only-two\r\n\r\n").view_of()) is .Invalid(_)
+    let bad_ver = parse_http_request(std.bytes.of_str("GET / HTTP/2.0\r\n\r\n").view_of()) is .Invalid(_)
+    let bad_cl = parse_http_request(std.bytes.of_str("POST / HTTP/1.1\r\nContent-Length: nope\r\n\r\n").view_of()) is .Invalid(_)
+    let oversize = parse_http_request(std.bytes.of_str("POST / HTTP/1.1\r\nContent-Length: 16777217\r\n\r\n").view_of()) is .Invalid(_)
+    let bad_utf8 = parse_http_request([0xFFu8, 0xFEu8, 0x0Du8, 0x0Au8, 0x0Du8, 0x0Au8]) is .Invalid(_)
+    let err_ok = bad_line && bad_ver && bad_cl && oversize && bad_utf8
+    let _ = reach.always("http_errors_invalid", err_ok)
+    err_ok
+}
+
+test "pbt vixen_driver HTTP header limit and Content-Length boundaries" {
+    let raw_limit: Vec<u8> = Vec.with_capacity(65_536u64)
+    for _ in 0..65_536u64 { raw_limit.push(65u8) }
+    assert parse_http_request(raw_limit.view_of()) == .Incomplete
+    let over: Vec<u8> = Vec.with_capacity(65_537u64)
+    for _ in 0..65_537u64 { over.push(65u8) }
+    assert parse_http_request(over.view_of()) is .Invalid(_)
+    assert parse_http_request(std.bytes.of_str("POST / HTTP/1.1\r\nContent-Length: 16777216\r\n\r\n").view_of()) == .Incomplete
+    assert parse_http_request(std.bytes.of_str("POST / HTTP/1.1\r\nContent-Length: 16777217\r\n\r\n").view_of()) is .Invalid(_)
+    assert parse_http_request(std.bytes.of_str("\r\n\r\n").view_of()) is .Invalid(_)
+}
+
+test "verify.property vixen_driver RFC6455 frame codec boundaries and HTTP request parser" {
+    let reach = verify.ReachTracker.new()
+    for name in [
+        "encoded_length_boundary", "frame_roundtrip", "truncation_incomplete", "trailing_bytes_consumed",
+        "rsv_invalid", "control_fragment_invalid", "control_payload_limit_invalid", "length_msb_invalid",
+        "oversize_invalid", "reserved_opcode_consistent",
+    ] { reach.expect(.Always, name) }
+    verify.property(name: "vixen_driver_ws_codec", seed: 6401u64, trials: 40u64) { mut t =>
+        pbt_ws_frame_trial(mut t, mut reach, true)
+    }
+    reach.assert_all()
+}
+
+test "verify.property vixen_driver HTTP request parsing roundtrip and invalid inputs" {
+    let reach = verify.ReachTracker.new()
+    for name in ["http_roundtrip", "http_truncation_incomplete", "http_errors_invalid"] { reach.expect(.Always, name) }
+    verify.property(name: "vixen_driver_http_parse", seed: 6402u64, trials: 48u64) { mut t =>
+        pbt_http_trial(mut t, mut reach)
+    }
+    reach.assert_all()
+}
+
+// --- Route matrix + Host/Origin guard differential tests --------------------
+
+@derive(Show)
+priv struct PbtRouteInput {
+    method: str
+    path: str
+    host: str
+    origin: str
+    upgrade: bool
+}
+
+priv fn pbt_route_valid_host(host: str) -> bool {
+    host == "127.0.0.1:4444" || host == "localhost:4444" || host == "[::1]:4444" || host == "127.0.0.1"
+}
+
+priv fn pbt_route_valid_origin(origin: str) -> bool {
+    origin.is_empty() || origin == "http://127.0.0.1:4444" || origin == "https://localhost:3000" || origin == "ws://[::1]:4444"
+}
+
+priv fn pbt_route_oracle(input: PbtRouteInput) -> str {
+    if !pbt_route_valid_host(input.host) { return "403" }
+    if !pbt_route_valid_origin(input.origin) { return "403" }
+    if input.upgrade {
+        if input.path == "/session" { return "upgrade:bidi" }
+        if input.path == "/devtools/browser" { return "upgrade:cdp" }
+        if input.path == "/mcp" { return "upgrade:mcp" }
+        return "404"
+    }
+    if input.method == "GET" && input.path == "/status" { return "200:status" }
+    if input.method == "GET" && input.path == "/json/version" { return "200:version" }
+    if input.method == "GET" && (input.path == "/json/list" || input.path == "/json") { return "200:list" }
+    if input.method == "GET" && input.path == "/json/protocol" { return "200:protocol" }
+    if input.method == "POST" && input.path == "/mcp" { return "200:mcp" }
+    if input.method == "POST" && input.path == "/session" { return "200:session" }
+    "404"
+}
+
+priv fn pbt_route_make_req(input: PbtRouteInput) -> HttpRequest {
+    let headers: Vec<HttpHeader> = [HttpHeader { name: "Host", value: input.host.clone() }]
+    if !input.origin.is_empty() { headers.push(HttpHeader { name: "Origin", value: input.origin.clone() }) }
+    if input.upgrade {
+        headers.push(HttpHeader { name: "Upgrade", value: "websocket" })
+        headers.push(HttpHeader { name: "Connection", value: "Upgrade" })
+        headers.push(HttpHeader { name: "Sec-WebSocket-Key", value: "dGhlIHNhbXBsZSBub25jZQ==" })
+        headers.push(HttpHeader { name: "Sec-WebSocket-Version", value: "13" })
+    }
+    let body = if input.method == "POST" && input.path == "/mcp" {
+        std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"pbt\",\"version\":\"0\"}}}")
+    } else { [] }
+    HttpRequest {
+        method: input.method.clone(),
+        target: input.path.clone(),
+        path: input.path.clone(),
+        query: "",
+        version: "HTTP/1.1",
+        headers,
+        body,
+    }
+}
+
+priv fn pbt_route_sig(action: RouteAction) -> str {
+    match action {
+        .Http(resp) => {
+            if resp.status == 403u16 { "403" }
+            else if resp.status != 200u16 { "${resp.status}" }
+            else if resp.body.contains("\"ready\":true") { "200:status" }
+            else if resp.body.contains("Protocol-Version") { "200:version" }
+            else if resp.body.contains("\"domains\"") { "200:protocol" }
+            else if resp.body.contains("\"protocolVersion\"") { "200:mcp" }
+            else if resp.body.contains("sessionId") { "200:session" }
+            else if resp.body.starts_with("[") { "200:list" }
+            else { "200:other" }
+        }
+        .Upgrade { proto, .. } => match proto {
+            .Bidi(_) => "upgrade:bidi",
+            .Cdp(_) => "upgrade:cdp",
+            .Mcp => "upgrade:mcp",
+        },
+    }
+}
+
+test "verify.compare vixen_driver route method/path matrix matches oracle" {
+    verify.compare<PbtRouteInput, str>(
+        .{ name: "vixen_driver_route_matrix", seed: 6403u64, trials: 64u64, shrink_replays: 32u64 },
+        { mut t =>
+            let hosts: [str; 6] = ["127.0.0.1:4444", "localhost:4444", "[::1]:4444", "evil.example:4444", "127.0.0.1.evil.com", ""]
+            let origins: [str; 5] = ["", "http://127.0.0.1:4444", "https://localhost:3000", "https://evil.example", "http://127.0.0.1@attacker.example"]
+            let up = t.pick(3u64) == 0u64
+            let methods: [str; 4] = ["GET", "POST", "PUT", "DELETE"]
+            let paths: [str; 10] = ["/status", "/json/version", "/json/list", "/json", "/json/protocol", "/session", "/mcp", "/session", "/devtools/browser", "/unknown"]
+            let up_paths: [str; 4] = ["/session", "/devtools/browser", "/mcp", "/unknown"]
+            let method = if up { "GET" } else { methods[t.pick(4u64)].clone() }
+            let path = if up { up_paths[t.pick(4u64)].clone() } else { paths[t.pick(10u64)].clone() }
+            PbtRouteInput {
+                method, path,
+                host: hosts[t.pick(6u64)].clone(),
+                origin: origins[t.pick(5u64)].clone(),
+                upgrade: up,
+            }
+        },
+        { input =>
+            let state = DriverState.new("127.0.0.1", 4444u16)
+            pbt_route_sig(route_http_request(mut state, pbt_route_make_req(input)))
+        },
+        { input => pbt_route_oracle(input) },
+    )
+}
+
+priv fn pbt_make_guard_req(host_val: str, origin_val: str) -> HttpRequest {
+    let headers: Vec<HttpHeader> = [HttpHeader { name: "Host", value: host_val.clone() }]
+    if !origin_val.is_empty() { headers.push(HttpHeader { name: "Origin", value: origin_val.clone() }) }
+    HttpRequest { method: "GET", target: "/status", path: "/status", query: "", version: "HTTP/1.1", headers }
+}
+
+priv fn pbt_guard_trial(mut t: std.Tape, mut reach: verify.ReachTracker) -> bool {
+    let valid_hosts: [str; 7] = ["127.0.0.1", "127.0.0.1:4444", "localhost", "LOCALHOST:9222", "[::1]", "[::1]:4444", " localhost:80 "]
+    let invalid_hosts: [str; 8] = ["", "0.0.0.0:4444", "evil.example.com", "evil.example.com:4444", "127.0.0.1.evil.com", "192.168.1.5:4444", "127.0.0.1:99999", "http://localhost"]
+    let host_is_valid = t.bool()
+    let host = if host_is_valid { valid_hosts[t.pick(7u64)].clone() } else { invalid_hosts[t.pick(8u64)].clone() }
+    let host_ok = is_loopback_host_header(host) == host_is_valid
+    let _ = reach.always("host_guard_matches", host_ok)
+    if !host_ok { return false }
+    let orig_is_valid = t.bool()
+    let scheme = match t.pick(4u64) { 0u64 => "http://", 1u64 => "https://", 2u64 => "ws://", _ => "wss://" }
+    let origin = if orig_is_valid {
+        let auths: [str; 4] = ["127.0.0.1:4444", "localhost:3000", "[::1]:4444", "localhost"]
+        "${scheme}${auths[t.pick(4u64)]}/path"
+    } else {
+        let bads: [str; 4] = ["evil.example", "127.0.0.1@attacker.example", "127.0.0.1.evil.com:4444", ""]
+        "${scheme}${bads[t.pick(4u64)]}/path"
+    }
+    let origin_ok = is_loopback_origin_header(origin) == orig_is_valid
+    let _ = reach.always("origin_guard_matches", origin_ok)
+    if !origin_ok { return false }
+    let req_ok = validate_loopback_request(pbt_make_guard_req(host, origin)).is_ok() == (host_is_valid && orig_is_valid)
+    let _ = reach.always("request_guard_matches", req_ok)
+    let missing_host = validate_loopback_request(HttpRequest { method: "GET", target: "/status", path: "/status", query: "", version: "HTTP/1.1", headers: [] }).is_err()
+    let _ = reach.always("missing_host_rejected", missing_host)
+    req_ok && missing_host
+}
+
+test "verify.property vixen_driver loopback Host and Origin guards" {
+    let reach = verify.ReachTracker.new()
+    for name in ["host_guard_matches", "origin_guard_matches", "request_guard_matches", "missing_host_rejected"] { reach.expect(.Always, name) }
+    verify.property(name: "vixen_driver_loopback_guards", seed: 6404u64, trials: 64u64) { mut t =>
+        pbt_guard_trial(mut t, mut reach)
+    }
+    reach.assert_all()
+}
+
+// --- CLI launch/serve/driver argument parser properties ---------------------
+
+priv fn pbt_cli_launch_trial(mut t: std.Tape, mut reach: verify.ReachTracker) -> bool {
+    let hosts: [str; 4] = ["127.0.0.1", "localhost", "::1", "[::1]"]
+    let host = hosts[t.pick(4u64)].clone()
+    let use_port = t.bool()
+    let port = t.uint_span(0u64, 65_535u64)
+    let use_dir = t.bool()
+    let dir = "/tmp/pbt-profile-${t.uint_span(0u64, 9u64)}"
+    let use_url = t.bool()
+    let url = "https://example.test/${t.uint_span(0u64, 9u64)}"
+    let headless_opt: Option<str> = match t.pick(3u64) { 0u64 => .None, 1u64 => .Some("new"), _ => .Some("old") }
+    let pipe = t.bool()
+    let no_win = t.bool()
+    let args: Vec<str> = []
+    if headless_opt is .Some(mode) { args.push(if mode == "new" { "--headless" } else { "--headless=old" }) }
+    args.push("--remote-debugging-address=${host}")
+    if use_port { args.push("--remote-debugging-port"); args.push("${port}") }
+    if use_dir { args.push("--user-data-dir"); args.push(dir.clone()) }
+    if pipe { args.push("--remote-debugging-pipe") }
+    if no_win { args.push("--no-startup-window") }
+    if t.bool() { args.push("--disable-gpu") }
+    if t.bool() { args.push("--no-sandbox") }
+    if use_url { args.push(url.clone()) }
+    let parsed = match parse_launch_args(args) { .Ok(c) => c, .Err(_) => { let _ = reach.always("launch_parse_matches", false); return false } }
+    let fields_ok = parsed.host.trim() == host.trim() && parsed.port == (if use_port { port.to_u16() } else { 0u16 })
+        && parsed.user_data_dir == (if use_dir { .Some(dir.clone()) } else { .None })
+        && parsed.initial_url == (if use_url { .Some(url.clone()) } else { .None })
+        && parsed.headless == headless_opt && parsed.pipe == pipe && parsed.no_startup_window == no_win
+    let _ = reach.always("launch_parse_matches", fields_ok)
+    let bad = args.clone()
+    match t.pick(5u64) {
+        0u64 => bad.push("--definitely-unknown"),
+        1u64 => bad.push("--remote-debugging-port=99999"),
+        2u64 => bad.push("--remote-debugging-address=0.0.0.0"),
+        3u64 => { bad.push("https://first.test/"); bad.push("https://second.test/") },
+        _ => bad.push("--user-data-dir="),
+    }
+    let rejected = parse_launch_args(bad).is_err()
+    let _ = reach.always("launch_rejection", rejected)
+    fields_ok && rejected
+}
+
+priv fn pbt_cli_serve_trial(mut t: std.Tape, mut reach: verify.ReachTracker) -> bool {
+    let cdp = t.bool()
+    let bidi = !cdp || t.bool()
+    let hosts: [str; 4] = ["127.0.0.1", "localhost", "::1", "[::1]"]
+    let host = hosts[t.pick(4u64)].clone()
+    let use_port = t.bool()
+    let port = t.uint_span(0u64, 65_535u64)
+    let use_dir = t.bool()
+    let dir = "/tmp/pbt-serve-${t.uint_span(0u64, 9u64)}"
+    let use_url = t.bool()
+    let url = "https://example.test/s${t.uint_span(0u64, 9u64)}"
+    let args: Vec<str> = ["serve"]
+    if cdp { args.push("--cdp") }
+    if bidi { args.push("--bidi") }
+    args.push("--host"); args.push(host.clone())
+    if use_port { args.push("--port"); args.push("${port}") }
+    if use_dir { args.push("--user-data-dir=${dir}") }
+    if use_url { args.push(url.clone()) }
+    let parsed = match parse_serve_args(args) { .Ok(c) => c, .Err(_) => { let _ = reach.always("serve_parse_matches", false); return false } }
+    let default_port = if cdp { SERVE_DEFAULT_PORT } else { LEGACY_DRIVER_DEFAULT_PORT }
+    let fields_ok = parsed.host.trim() == host.trim() && parsed.port == (if use_port { port.to_u16() } else { default_port })
+        && parsed.user_data_dir == (if use_dir { .Some(dir.clone()) } else { .None })
+        && parsed.initial_url == (if use_url { .Some(url.clone()) } else { .None })
+    let _ = reach.always("serve_parse_matches", fields_ok)
+    let rejected = match t.pick(5u64) {
+        0u64 => {
+            let no_mode: Vec<str> = ["serve", "--host", host.clone()]
+            parse_serve_args(no_mode).is_err()
+        }
+        1u64 => { let bad = args.clone(); bad.push("--port=not-a-number"); parse_serve_args(bad).is_err() }
+        2u64 => { let bad = args.clone(); bad.push("--host=0.0.0.0"); parse_serve_args(bad).is_err() }
+        3u64 => { let bad = args.clone(); bad.push("--unknown-flag"); parse_serve_args(bad).is_err() }
+        _ => { let bad = args.clone(); bad.push("first-url"); bad.push("second-url"); parse_serve_args(bad).is_err() }
+    }
+    let _ = reach.always("serve_rejection", rejected)
+    fields_ok && rejected
+}
+
+test "verify.property vixen_driver CLI launch and serve argument parsing" {
+    let reach = verify.ReachTracker.new()
+    for name in ["launch_parse_matches", "launch_rejection", "serve_parse_matches", "serve_rejection"] { reach.expect(.Always, name) }
+    verify.property(name: "vixen_driver_cli_args", seed: 6405u64, trials: 48u64) { mut t =>
+        let launch_ok = pbt_cli_launch_trial(mut t, mut reach)
+        if !launch_ok { return false }
+        pbt_cli_serve_trial(mut t, mut reach)
+    }
+    reach.assert_all()
+}
+
+@tag("pbt")
+test "pbt vixen_driver frame/http/guard/route/cli invariants" (seed: u64) {
+    let reach = verify.ReachTracker.new()
+    for name in [
+        "encoded_length_boundary", "frame_roundtrip", "truncation_incomplete", "trailing_bytes_consumed",
+        "rsv_invalid", "control_fragment_invalid", "control_payload_limit_invalid", "length_msb_invalid",
+        "oversize_invalid", "reserved_opcode_consistent",
+    ] { reach.expect(.Always, name) }
+    verify.property(name: "vixen_driver_ws_codec_pbt", seed: seed + 9401u64, trials: 8u64, shrink_replays: 16u64) { mut t =>
+        pbt_ws_frame_trial(mut t, mut reach, false)
+    }
+    reach.assert_all()
+    let http_reach = verify.ReachTracker.new()
+    for name in ["http_roundtrip", "http_truncation_incomplete", "http_errors_invalid"] { http_reach.expect(.Always, name) }
+    verify.property(name: "vixen_driver_http_parse_pbt", seed: seed + 9402u64, trials: 8u64, shrink_replays: 16u64) { mut t =>
+        pbt_http_trial(mut t, mut http_reach)
+    }
+    http_reach.assert_all()
+    let guard_reach = verify.ReachTracker.new()
+    for name in ["host_guard_matches", "origin_guard_matches", "request_guard_matches", "missing_host_rejected"] { guard_reach.expect(.Always, name) }
+    verify.property(name: "vixen_driver_loopback_guards_pbt", seed: seed + 9403u64, trials: 8u64, shrink_replays: 16u64) { mut t =>
+        pbt_guard_trial(mut t, mut guard_reach)
+    }
+    guard_reach.assert_all()
+    let cli_reach = verify.ReachTracker.new()
+    for name in ["launch_parse_matches", "launch_rejection", "serve_parse_matches", "serve_rejection"] { cli_reach.expect(.Always, name) }
+    verify.property(name: "vixen_driver_cli_args_pbt", seed: seed + 9404u64, trials: 6u64, shrink_replays: 16u64) { mut t =>
+        let launch_ok = pbt_cli_launch_trial(mut t, mut cli_reach)
+        if !launch_ok { return false }
+        pbt_cli_serve_trial(mut t, mut cli_reach)
+    }
+    cli_reach.assert_all()
+}

@@ -1,0 +1,355 @@
+namespace font_raster
+
+const PNG_MAX_DIM: u64 = 4096
+const COLOR_MAX_BITMAP_BYTES: u64 = 16_777_216
+
+@derive(Copy, Eq)
+priv struct ColorRgba { r: u8 = 0u8, g: u8 = 0u8, b: u8 = 0u8, a: u8 = 255u8 }
+
+@derive(Copy, Eq)
+priv struct ColrLayer { gid: u16 = 0u16, palette_index: u16 = 0u16 }
+
+@derive(Copy, Eq)
+priv struct ColrBase { gid: u16 = 0u16, first_layer: u32 = 0u32, num_layers: u32 = 0u32 }
+
+@derive(Copy, Eq)
+priv struct BitmapGlyph {
+    gid: u16 = 0u16, ppem_x: u8 = 0u8, ppem_y: u8 = 0u8, image_format: u16 = 0u16
+    width: u32 = 0u32, height: u32 = 0u32, bearing_x: i32 = 0, bearing_y: i32 = 0
+    advance: u32 = 0u32, data_off: u32 = 0u32, data_len: u32 = 0u32, is_png: bool = false
+}
+
+priv struct ColorData {
+    has_colr: bool = false
+    colr_base: Vec<ColrBase> = []
+    colr_layers: Vec<ColrLayer> = []
+    palette: Vec<ColorRgba> = []
+    bitmaps: Vec<BitmapGlyph> = []
+    bitmap_bytes: Vec<u8> = []
+    colr_v1_off: u32 = 0u32
+    colr_v1_len: u32 = 0u32
+    has_colr_v1: bool = false
+}
+
+priv fn color_u16(bytes: [u8], off: u64, limit: u64) -> u16 {
+    if off + 2 > limit || off + 2 > bytes.len() { return 0u16 }
+    (bytes[off].to_u16() << 8u16) | bytes[off + 1].to_u16()
+}
+
+priv fn color_u32(bytes: [u8], off: u64, limit: u64) -> u32 {
+    if off + 4 > limit || off + 4 > bytes.len() { return 0u32 }
+    (bytes[off].to_u32() << 24u32) | (bytes[off + 1].to_u32() << 16u32)
+        | (bytes[off + 2].to_u32() << 8u32) | bytes[off + 3].to_u32()
+}
+
+priv fn parse_cpal_into(bytes: [u8], cpal_off: u64, cpal_len: u64, mut data: ColorData) {
+    let limit = std.num.min(cpal_off + cpal_len, bytes.len())
+    if cpal_off + 14 > limit { return }
+    let num_entries = color_u16(bytes, cpal_off + 2, limit).to_u64()
+    let num_palettes = color_u16(bytes, cpal_off + 4, limit).to_u64()
+    let num_records = color_u16(bytes, cpal_off + 6, limit).to_u64()
+    let records_off = color_u32(bytes, cpal_off + 8, limit).to_u64()
+    let first_index = color_u16(bytes, cpal_off + 12, limit).to_u64()
+    if num_entries == 0 || num_palettes == 0 || num_records == 0 || first_index >= num_records { return }
+    let rec_start = cpal_off + records_off + first_index * 4u64
+    let count = std.num.min(num_entries, num_records - first_index)
+    if rec_start + count * 4u64 > limit { return }
+    data.palette.clear()
+    for i in 0..count {
+        let p = rec_start + i * 4u64
+        data.palette.push(ColorRgba { b: bytes[p], g: bytes[p + 1], r: bytes[p + 2], a: bytes[p + 3] })
+    }
+}
+
+priv fn parse_colr_into(bytes: [u8], colr_off: u64, colr_len: u64, mut data: ColorData) {
+    let limit = std.num.min(colr_off + colr_len, bytes.len())
+    if colr_off + 14 > limit { return }
+    let version = color_u16(bytes, colr_off, limit)
+    if version > 1u16 { return }
+    data.has_colr = true
+    if version == 1u16 {
+        data.has_colr_v1 = true
+        data.colr_v1_off = colr_off.to_u32()
+        data.colr_v1_len = colr_len.to_u32()
+    }
+    let num_base = color_u16(bytes, colr_off + 2, limit).to_u64()
+    let base_abs = colr_off + color_u32(bytes, colr_off + 4, limit).to_u64()
+    let layer_abs = colr_off + color_u32(bytes, colr_off + 8, limit).to_u64()
+    let num_layers = color_u16(bytes, colr_off + 12, limit).to_u64()
+    if num_base == 0 || num_layers == 0 || base_abs + num_base * 6u64 > limit || layer_abs + num_layers * 4u64 > limit { return }
+    data.colr_base.clear()
+    data.colr_layers.clear()
+    for i in 0..num_base {
+        let p = base_abs + i * 6u64
+        data.colr_base.push(ColrBase { gid: color_u16(bytes, p, limit), first_layer: color_u16(bytes, p + 2, limit).to_u32(), num_layers: color_u16(bytes, p + 4, limit).to_u32() })
+    }
+    for i in 0..num_layers {
+        let p = layer_abs + i * 4u64
+        data.colr_layers.push(ColrLayer { gid: color_u16(bytes, p, limit), palette_index: color_u16(bytes, p + 2, limit) })
+    }
+}
+
+priv fn color_find_png(bytes: [u8], start: u64, end: u64) -> u64 {
+    let lim = std.num.min(end, bytes.len())
+    if lim < start + 8 { return start }
+    let p = start
+    while p <= lim - 8 {
+        if bytes[p] == 0x89u8 && bytes[p + 1] == 0x50u8 && bytes[p + 2] == 0x4Eu8 && bytes[p + 3] == 0x47u8
+            && bytes[p + 4] == 0x0Du8 && bytes[p + 5] == 0x0Au8 && bytes[p + 6] == 0x1Au8 && bytes[p + 7] == 0x0Au8
+        { return p }
+        p += 1
+    }
+    start
+}
+
+priv fn read_small_metrics(bytes: [u8], off: u64) -> (u8, u8, i8, i8, u8) {
+    (bytes[off], bytes[off + 1], bytes[off + 2].to_i8(), bytes[off + 3].to_i8(), bytes[off + 4])
+}
+
+priv fn append_bitmap_bytes(mut out: Vec<u8>, src: [u8], start: u64, len: u64) {
+    for i in start..start + len { out.push(src[i]) }
+}
+
+priv fn cbdt_push_record(
+    bytes: [u8], cbdt_limit: u64, gid: u16, ppem_x: u8, ppem_y: u8,
+    image_format: u16, data_off: u64, data_len: u64,
+    sub_metrics: Option<(u8, u8, i8, i8, u8)>, mut data: ColorData,
+) {
+    if data_len == 0 || data_off > cbdt_limit || data_len > cbdt_limit - data_off { return }
+    let is_png = image_format >= 17u16 && image_format <= 19u16
+    let img_off = if is_png { color_find_png(bytes, data_off, data_off + data_len) } else { data_off }
+    let img_len = data_off + data_len - img_off
+    let m: (u8, u8, i8, i8, u8) = if sub_metrics is .Some(sm) {
+        sm
+    } else {
+        let hdr: u64 = if image_format >= 6u16 { 8 } else { 5 }
+        if data_off + hdr > cbdt_limit { return }
+        if !is_png {
+            if data_len <= hdr { return }
+            img_off = data_off + hdr
+            img_len = data_len - hdr
+        }
+        read_small_metrics(bytes, data_off)
+    }
+    if is_png {
+        let sig_at = color_find_png(bytes, img_off, img_off + img_len)
+        if sig_at > img_off { img_len = img_off + img_len - sig_at; img_off = sig_at }
+    }
+    let (h, w) = (m.0.to_u32(), m.1.to_u32())
+    if w > 1024u32 || h > 1024u32 { return }
+    if img_len == 0 || img_len > COLOR_MAX_BITMAP_BYTES - data.bitmap_bytes.len() { return }
+    let rel = data.bitmap_bytes.len().to_u32()
+    append_bitmap_bytes(mut data.bitmap_bytes, bytes, img_off, img_len)
+    data.bitmaps.push(BitmapGlyph {
+        gid, ppem_x, ppem_y, image_format, width: w, height: h,
+        bearing_x: m.2.to_i32(), bearing_y: m.3.to_i32(), advance: m.4.to_u32(),
+        data_off: rel, data_len: img_len.to_u32(), is_png,
+    })
+}
+
+priv fn parse_cblc_fixed_subtable(
+    bytes: [u8], sub: u64, limit: u64, cbdt_off: u64, cbdt_limit: u64,
+    first_g: u64, n_glyphs: u64, idx_fmt: u16, img_fmt: u16, img_data_off: u64,
+    ppem_x: u8, ppem_y: u8, mut data: ColorData,
+) {
+    let min_hdr: u64 = if idx_fmt == 5u16 { 24 } else { 20 }
+    if sub + min_hdr > limit { return }
+    let img_size = color_u32(bytes, sub + 8, limit).to_u64()
+    if img_size == 0 { return }
+    let sm: Option<(u8, u8, i8, i8, u8)> = .Some(read_small_metrics(bytes, sub + 12))
+    let count = if idx_fmt == 5u16 { color_u32(bytes, sub + 20, limit).to_u64() } else { n_glyphs }
+    if count > 65536 || (idx_fmt == 5u16 && sub + 24 + count * 2 > limit) { return }
+    for gi in 0..count {
+        let gid = if idx_fmt == 5u16 { color_u16(bytes, sub + 24 + gi * 2, limit) } else { (first_g + gi).to_u16() }
+        cbdt_push_record(bytes, cbdt_limit, gid, ppem_x, ppem_y, img_fmt, cbdt_off + img_data_off + gi * img_size, img_size, sm, mut data)
+    }
+}
+
+priv fn parse_cblc_into(bytes: [u8], cblc_off: u64, cblc_len: u64, cbdt_off: u64, cbdt_len: u64, mut data: ColorData) {
+    let limit = std.num.min(cblc_off + cblc_len, bytes.len())
+    let cbdt_limit = std.num.min(cbdt_off + cbdt_len, bytes.len())
+    if cblc_off + 8 > limit || cbdt_off + 4 > cbdt_limit { return }
+    let num_sizes = color_u32(bytes, cblc_off + 4, limit).to_u64()
+    if num_sizes > 64 { return }
+    data.bitmaps.clear()
+    data.bitmap_bytes.clear()
+    for si in 0..num_sizes {
+        let sz = cblc_off + 8 + si * 48
+        if sz + 48 > limit { break }
+        let arr_abs = cblc_off + color_u32(bytes, sz, limit).to_u64()
+        let num_sub = color_u32(bytes, sz + 8, limit).to_u64()
+        let (ppem_x, ppem_y) = (bytes[sz + 44], bytes[sz + 45])
+        if num_sub > 256 { continue }
+        for sti in 0..num_sub {
+            let rec = arr_abs + sti * 8
+            if rec + 8 > limit { break }
+            let first_g = color_u16(bytes, rec, limit).to_u64()
+            let last_g = color_u16(bytes, rec + 2, limit).to_u64()
+            let sub = arr_abs + color_u32(bytes, rec + 4, limit).to_u64()
+            if sub + 8 > limit || last_g < first_g { continue }
+            let n_glyphs = last_g - first_g + 1
+            if n_glyphs > 65536 { continue }
+            let idx_fmt = color_u16(bytes, sub, limit)
+            let img_fmt = color_u16(bytes, sub + 2, limit)
+            let img_data_off = color_u32(bytes, sub + 4, limit).to_u64()
+            if idx_fmt == 1u16 || idx_fmt == 3u16 {
+                let wide = idx_fmt == 1u16
+                let step: u64 = if wide { 4 } else { 2 }
+                let base = sub + 8
+                if base + (n_glyphs + 1) * step > limit { continue }
+                for gi in 0..n_glyphs {
+                    let o0 = if wide { color_u32(bytes, base + gi * 4, limit).to_u64() } else { color_u16(bytes, base + gi * 2, limit).to_u64() * 2 }
+                    let o1 = if wide { color_u32(bytes, base + (gi + 1) * 4, limit).to_u64() } else { color_u16(bytes, base + (gi + 1) * 2, limit).to_u64() * 2 }
+                    if o1 > o0 {
+                        cbdt_push_record(bytes, cbdt_limit, (first_g + gi).to_u16(), ppem_x, ppem_y, img_fmt, cbdt_off + img_data_off + o0, o1 - o0, .None, mut data)
+                    }
+                }
+            } else if idx_fmt == 2u16 || idx_fmt == 5u16 {
+                parse_cblc_fixed_subtable(bytes, sub, limit, cbdt_off, cbdt_limit, first_g, n_glyphs, idx_fmt, img_fmt, img_data_off, ppem_x, ppem_y, mut data)
+            }
+        }
+    }
+}
+
+priv fn decode_png_rgba(data: [u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let caps = image.Caps { max_pixels: PNG_MAX_DIM * PNG_MAX_DIM }
+    let img = (try image.decode(data, caps)).ok()?
+    if img.w == 0u32 || img.h == 0u32 || img.w.to_u64() > PNG_MAX_DIM || img.h.to_u64() > PNG_MAX_DIM { return .None }
+    .Some((img.w, img.h, img.pixels))
+}
+
+priv fn find_colr_base(data: ColorData, gid: u16) -> Option<ColrBase> {
+    for rec in data.colr_base { if rec.gid == gid { return .Some(rec) } }
+    .None
+}
+
+priv fn find_bitmap_glyph(data: ColorData, gid: u16, size_px: f32) -> Option<BitmapGlyph> {
+    let best: Option<BitmapGlyph> = .None
+    let best_diff: f32 = 1.0e9
+    for b in data.bitmaps {
+        if b.gid != gid { continue }
+        let ppem = if b.ppem_y > 0u8 { b.ppem_y.to_f32() } else if b.ppem_x > 0u8 { b.ppem_x.to_f32() } else { 16.0 }
+        let diff = std.f32.abs(ppem - size_px)
+        if best.is_none() || diff < best_diff { best = .Some(b); best_diff = diff }
+    }
+    best
+}
+
+/// True when this face carries a COLR or CBDT color glyph for gid.
+pub fn Font.has_color_glyph(f: Font, gid: u16) -> bool {
+    if find_colr_base(f.color, gid).is_some() || (f.color.has_colr_v1 && font_has_colr_v1_glyph(f, gid)) { return true }
+    for b in f.color.bitmaps { if b.gid == gid { return true } }
+    false
+}
+
+priv fn blend_color_over(mut dst: Vec<u8>, di: u64, r: u8, g: u8, b: u8, a: u8) {
+    if a == 0u8 { return }
+    let da = dst[di + 3].to_u32()
+    let sa = a.to_u32()
+    let out_a = sa + (da * (255u32 - sa) + 127u32) / 255u32
+    if out_a == 0u32 { return }
+    let inv = 255u32 - sa
+    let denom = out_a * 255u32
+    let half = denom / 2u32
+    dst[di] = std.num.min((r.to_u32() * sa * 255u32 + dst[di].to_u32() * da * inv + half) / denom, 255u32).to_u8()
+    dst[di + 1] = std.num.min((g.to_u32() * sa * 255u32 + dst[di + 1].to_u32() * da * inv + half) / denom, 255u32).to_u8()
+    dst[di + 2] = std.num.min((b.to_u32() * sa * 255u32 + dst[di + 2].to_u32() * da * inv + half) / denom, 255u32).to_u8()
+    dst[di + 3] = std.num.min(out_a, 255u32).to_u8()
+}
+
+priv fn rasterize_bitmap_glyph(face: Font, bm: BitmapGlyph, size_px: f32) -> Option<RasterGlyph> {
+    let ppem = if bm.ppem_y > 0u8 { bm.ppem_y.to_f32() } else if bm.ppem_x > 0u8 { bm.ppem_x.to_f32() } else { 16.0 }
+    let scale = if ppem > 0.0 { size_px / ppem } else { 1.0 }
+    let dst_w = std.num.clamp(std.f32.round(bm.width.to_f32() * scale).to_i64(), 1, 1024).to_u64()
+    let dst_h = std.num.clamp(std.f32.round(bm.height.to_f32() * scale).to_i64(), 1, 1024).to_u64()
+    let src_rgba: Vec<u8> = []
+    let (src_w, src_h) = (0u32, 0u32)
+    let p = bm.data_off.to_u64()
+    let img_bytes = face.color.bitmap_bytes.view_of()
+    if bm.is_png {
+        let e = p + bm.data_len.to_u64()
+        if p <= img_bytes.len() && bm.data_len.to_u64() <= img_bytes.len() - p && decode_png_rgba(img_bytes[p..e]) is .Some(img) {
+            src_w = img.0; src_h = img.1; src_rgba = move img.2
+        }
+    } else if bm.image_format == 1u16 || bm.image_format == 6u16 {
+        let n_px = bm.width.to_u64() * bm.height.to_u64()
+        if p <= img_bytes.len() && n_px * 4 <= img_bytes.len() - p {
+            src_w = bm.width; src_h = bm.height
+            src_rgba = Vec.with_capacity(n_px * 4)
+            for i in 0..n_px {
+                let q = p + i * 4
+                src_rgba.push(img_bytes[q + 2]); src_rgba.push(img_bytes[q + 1])
+                src_rgba.push(img_bytes[q]); src_rgba.push(img_bytes[q + 3])
+            }
+        }
+    }
+    if src_w == 0u32 || src_h == 0u32 || src_rgba.len() < src_w.to_u64() * src_h.to_u64() * 4 { return .None }
+    let out_rgba: Vec<u8> = Vec.filled(dst_w * dst_h * 4, 0u8)
+    let alpha: Vec<u8> = Vec.filled(dst_w * dst_h, 0u8)
+    for y in 0..dst_h {
+        let sy = std.num.min((y.to_f64() * src_h.to_f64() / dst_h.to_f64()).to_u64(), src_h.to_u64() - 1)
+        for x in 0..dst_w {
+            let sx = std.num.min((x.to_f64() * src_w.to_f64() / dst_w.to_f64()).to_u64(), src_w.to_u64() - 1)
+            let si = (sy * src_w.to_u64() + sx) * 4
+            let di = (y * dst_w + x) * 4
+            out_rgba[di] = src_rgba[si]; out_rgba[di + 1] = src_rgba[si + 1]
+            out_rgba[di + 2] = src_rgba[si + 2]; out_rgba[di + 3] = src_rgba[si + 3]
+            alpha[y * dst_w + x] = src_rgba[si + 3]
+        }
+    }
+    .Some(RasterGlyph {
+        width: dst_w.to_u32(), height: dst_h.to_u32(),
+        bearing_x: std.f32.round(bm.bearing_x.to_f32() * scale).to_i32(),
+        bearing_y: std.f32.round(bm.bearing_y.to_f32() * scale).to_i32(),
+        alpha, rgba: out_rgba,
+    })
+}
+
+priv fn rasterize_color_glyph(face: Font, gid: u16, size_px: f32, subpx_x: u8, mut scratch: RasterScratch) -> Option<RasterGlyph> {
+    if find_bitmap_glyph(face.color, gid, size_px) is .Some(bm) {
+        return rasterize_bitmap_glyph(face, bm, size_px)
+    }
+    let .Some(base) = find_colr_base(face.color, gid) else {
+        return if face.color.has_colr_v1 { rasterize_colr_v1_glyph(face, gid, size_px, subpx_x, mut scratch) } else { .None }
+    }
+    if base.num_layers == 0u32 { return .None }
+    let n_layers = std.num.min(base.num_layers.to_u64(), face.color.colr_layers.len())
+    let layers: Vec<RasterGlyph> = []
+    let layer_colors: Vec<ColorRgba> = []
+    let (min_x, max_x, top_y, bottom_y, first) = (0i32, 0i32, 0i32, 0i32, true)
+    for li in 0..n_layers {
+        let idx = base.first_layer.to_u64() + li
+        if idx >= face.color.colr_layers.len() { break }
+        let lyr = face.color.colr_layers[idx]
+        if lyr.gid == 0u16 { continue }
+        let rg = rasterize_outline_alpha(face, lyr.gid, size_px, subpx_x, mut scratch)
+        if rg.width == 0u32 || rg.height == 0u32 { continue }
+        let col = if lyr.palette_index.to_u64() < face.color.palette.len() {
+            face.color.palette[lyr.palette_index.to_u64()]
+        } else { ColorRgba {} }
+        let (lx0, lx1, ly1, ly0) = (rg.bearing_x, rg.bearing_x + rg.width.to_i32(), rg.bearing_y, rg.bearing_y - rg.height.to_i32())
+        if first { min_x = lx0; max_x = lx1; top_y = ly1; bottom_y = ly0; first = false }
+        else { min_x = std.num.min(min_x, lx0); max_x = std.num.max(max_x, lx1); top_y = std.num.max(top_y, ly1); bottom_y = std.num.min(bottom_y, ly0) }
+        layers.push(rg); layer_colors.push(col)
+    }
+    if first || max_x <= min_x || top_y <= bottom_y { return .None }
+    let (cw, ch) = ((max_x - min_x).to_u64(), (top_y - bottom_y).to_u64())
+    if cw == 0 || ch == 0 || cw * ch > COLOR_MAX_BITMAP_BYTES { return .None }
+    let rgba: Vec<u8> = Vec.filled(cw * ch * 4, 0u8)
+    let alpha: Vec<u8> = Vec.filled(cw * ch, 0u8)
+    for i in 0..layers.len() {
+        let rg = layers[i]
+        let col = layer_colors[i]
+        let (ox, oy) = ((rg.bearing_x - min_x).to_u64(), (top_y - rg.bearing_y).to_u64())
+        for y in 0..rg.height.to_u64() {
+            for x in 0..rg.width.to_u64() {
+                let cov = rg.alpha[y * rg.width.to_u64() + x]
+                if cov == 0u8 || ox + x >= cw || oy + y >= ch { continue }
+                let a_eff = ((cov.to_u32() * col.a.to_u32() + 127u32) / 255u32).to_u8()
+                blend_color_over(mut rgba, ((oy + y) * cw + ox + x) * 4, col.r, col.g, col.b, a_eff)
+            }
+        }
+    }
+    for i in 0..alpha.len() { alpha[i] = rgba[i * 4 + 3] }
+    .Some(RasterGlyph { width: cw.to_u32(), height: ch.to_u32(), bearing_x: min_x, bearing_y: top_y, alpha, rgba })
+}

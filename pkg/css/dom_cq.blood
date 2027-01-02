@@ -1,0 +1,618 @@
+namespace css
+
+// Pure-DOM @container sizing, scroll-state geometry, and CQ expression evaluation.
+
+@derive(Copy, Eq)
+pub struct ScrollMeasureOpts {
+    pub is_vert: bool = false
+    pub recurse_body: bool = false
+}
+
+@derive(Copy, Eq)
+priv struct CqEvalOpts {
+    simple_same_root: bool = false
+    has_inline: bool = false
+    has_block: bool = false
+    needs_size: bool = false
+    needs_scroll_state: bool = false
+    needs_vars: bool = false
+}
+
+@derive(Copy, Eq)
+priv struct CqMatchOpts {
+    is_name_only: bool = false
+    needs_size: bool = false
+    needs_style: bool = false
+    needs_scroll_state: bool = false
+    needs_vars: bool = false
+}
+
+@derive(Copy, Eq)
+priv struct CqAxesOpts {
+    simple_same_root: bool = false
+    has_inline: bool = false
+    has_block: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct MeasureBoxOpts {
+    pub is_size_ct: bool = false
+    pub skip_cq: bool = false
+    pub allow_memo: bool = false
+}
+
+// --- Shared CQ Helpers ---
+
+priv fn css_cq_has_random(lw: str) -> bool { lw.contains("random(") || lw.contains("random-item(") }
+
+priv fn css_cq_overflow_xy(m: CascadedProps) -> (str, str) {
+    let toks = css_split_ws_top_level(std.text.ascii_lower_str((m.lookup("overflow") ?? "visible").trim()))
+    let dx = if !toks.is_empty() { toks[0].clone() } else { "visible" }
+    let dy = if toks.len() >= 2 { toks[1].clone() } else { dx.clone() }
+    (std.text.ascii_lower_str((m.lookup("overflow-x") ?? dx).trim()), std.text.ascii_lower_str((m.lookup("overflow-y") ?? dy).trim()))
+}
+
+priv fn css_cq_anc_rules_for(dom: web_html.Arena, anc: web_html.NodeId, anc_root: web_html.NodeId, nid_root: web_html.NodeId, simple_same_root: bool, rules: Vec<CssRawRule>, mut base_rules_opt: Option<Vec<CssRawRule>>, mut root_cache: Map<u32, Vec<CssRawRule>>) -> Vec<CssRawRule> {
+    if simple_same_root { rules.clone() }
+    else { css_cq_get_shadow_anc_rules(dom, anc, anc_root, nid_root, rules, mut base_rules_opt, mut root_cache) }
+}
+
+priv fn css_cq_eval_feature_rhs(val_s: str, is_ratio: bool, avars: Map<str, str>, reg_props: Map<str, PropertyDefinition>, actx: CssMathCtx, dom: web_html.Arena, anc: web_html.NodeId) -> Option<f64> {
+    let sub = css_cq_subst_value_var(val_s, avars, reg_props, dom, anc, !is_ratio)?
+    css_core_cq_eval_num(sub, is_ratio, actx)
+}
+
+// --- Scroll-State Geometry ---
+
+pub fn css_measure_scroll_descendants(dom: web_html.Arena, parent: web_html.NodeId, anc_rules: Vec<CssRawRule>, opts: ScrollMeasureOpts, cw: f64, ch: f64, mut content_w: f64, mut content_h: f64) {
+    let is_vert = opts.is_vert; let recurse_body = opts.recurse_body
+    for cid in dom.children_ids(parent) {
+        if cid.index() >= dom.nodes.len() { continue }
+        let .Element(cel) = dom.nodes[cid.index()].kind else { continue }
+        let cmap_c = css_collect_element_cascaded_map(dom, cid, .None, anc_rules)
+        let cdisp = std.text.ascii_lower_str((cmap_c.lookup("display") ?? initial_value(dom, cid, "display")).trim())
+        if cdisp == "none" { continue }
+        if recurse_body && cel.tag == "body" {
+            content_w = std.f64.max(content_w, css_core_map_px_simple(cmap_c, "width"))
+            content_h = std.f64.max(content_h, css_core_map_px_simple(cmap_c, "height"))
+            css_measure_scroll_descendants(dom, cid, anc_rules, ScrollMeasureOpts { is_vert, recurse_body: false }, cw, ch, mut content_w, mut content_h)
+            continue
+        }
+        let exp_w = css_core_parse_simple_len_pct(cmap_c.lookup("width"), cw) ?? 0.0
+        let exp_h = match css_core_parse_simple_len_pct(cmap_c.lookup("height"), ch) {
+            .Some(h) => h
+            .None => if cdisp == "inline" && dom.children_ids(cid).is_empty() { 0.0 }
+                else { css_measure_el_content_box(dom, cid, cmap_c, false, cw, ch, 900.0, 600.0).1 }
+        }
+        let (sub_w, sub_h) = (0.0f64, 0.0f64)
+        if !dom.children_ids(cid).is_empty() {
+            css_measure_scroll_descendants(dom, cid, anc_rules, ScrollMeasureOpts { is_vert, recurse_body: false }, if exp_w > 0.0 { exp_w } else { cw }, if exp_h > 0.0 { exp_h } else { ch }, mut sub_w, mut sub_h)
+        }
+        let (eff_w, eff_h) = (std.f64.max(sub_w, exp_w), std.f64.max(sub_h, exp_h))
+        if is_vert { content_w += eff_w; content_h = std.f64.max(content_h, eff_h) } else { content_w = std.f64.max(content_w, eff_w); content_h += eff_h }
+    }
+}
+
+priv fn s20_compute_snap_pos(dom: web_html.Arena, pa: web_html.NodeId, anc_rules: Vec<CssRawRule>, target_n: web_html.NodeId, tmap: CascadedProps) -> (f64, f64) {
+    let is_rel = std.text.ascii_lower_str((tmap.lookup("position") ?? "").trim()) == "relative"
+    let (ox, oy) = if is_rel { (css_core_map_px_simple(tmap, "left"), css_core_map_px_simple(tmap, "top")) } else { (0.0f64, 0.0f64) }
+    let cn = target_n
+    let gg: u32 = 0
+    while cn != pa && gg < 16 {
+        gg += 1
+        let .Some(pg) = css_flat_tree_parent_dom(dom, cn) else { break }
+        for sib in dom.children_ids(pg) {
+            if sib == cn { break }
+            if sib.index() >= dom.nodes.len() || !(dom.nodes[sib.index()].kind is .Element(_)) { continue }
+            let sm = css_collect_element_cascaded_map(dom, sib, .None, anc_rules)
+            if std.text.ascii_lower_str((sm.lookup("display") ?? "").trim()) == "none" { continue }
+            oy += css_core_map_px_simple(sm, "height") + css_core_map_px_simple(sm, "margin-top") + css_core_map_px_simple(sm, "margin-bottom")
+            ox += css_core_map_px_simple(sm, "width") + css_core_map_px_simple(sm, "margin-left") + css_core_map_px_simple(sm, "margin-right")
+        }
+        cn = pg
+    }
+    (ox, oy)
+}
+
+priv fn css_core_find_sticky_scroller(dom: web_html.Arena, anc: web_html.NodeId, anc_rules: Vec<CssRawRule>) -> Option<(web_html.NodeId, f64, f64, bool, bool)> {
+    let pcur = css_flat_tree_parent_dom(dom, anc)
+    let sg: u32 = 0
+    while pcur is .Some(pa) && sg < 16 {
+        sg += 1
+        if pa.index() < dom.nodes.len() && dom.nodes[pa.index()].kind is .Element(pel) {
+            let pmap = css_collect_element_cascaded_map(dom, pa, .None, anc_rules)
+            let (povx, povy) = css_cq_overflow_xy(pmap)
+            if pel.tag == "html" || povx == "auto" || povx == "scroll" || povy == "auto" || povy == "scroll" {
+                let (sc_w, sc_h) = if pel.tag != "html" { let (pw, ph, _) = css_measure_el_content_box(dom, pa, pmap, false, 900.0, 600.0, 900.0, 600.0); (pw, ph) } else { (900.0f64, 600.0f64) }
+                let pwm = std.text.ascii_lower_str((pmap.lookup("writing-mode") ?? "horizontal-tb").trim())
+                return .Some((pa, sc_w, sc_h, css_is_vertical_wm(pwm), pwm == "vertical-rl" || pwm == "sideways-rl"))
+            }
+        }
+        pcur = css_flat_tree_parent_dom(dom, pa)
+    }
+    .None
+}
+
+priv fn css_core_sticky_preceding_offset(dom: web_html.Arena, anc: web_html.NodeId, sc_nid: web_html.NodeId, anc_rules: Vec<CssRawRule>, sc_vert: bool) -> (f64, f64, bool) {
+    let (nat_x, nat_y, has_geom, cur_g, gg) = (0.0f64, 0.0f64, false, anc, 0u32)
+    while cur_g != sc_nid && gg < 16 {
+        gg += 1
+        let .Some(par_g) = css_flat_tree_parent_dom(dom, cur_g) else { break }
+        for sib in dom.children_ids(par_g) {
+            if sib == cur_g { break }
+            if sib.index() >= dom.nodes.len() || !(dom.nodes[sib.index()].kind is .Element(_)) { continue }
+            let smap = css_collect_element_cascaded_map(dom, sib, .None, anc_rules)
+            if std.text.ascii_lower_str((smap.lookup("display") ?? initial_value(dom, sib, "display")).trim()) == "none" { continue }
+            let dim_k = if sc_vert { "width" } else { "height" }
+            if smap.lookup(dim_k) is .Some(ds) && css_parse_px_simple(ds) is .Some(v) { if sc_vert { nat_x += v } else { nat_y += v }; has_geom = true }
+        }
+        cur_g = par_g
+    }
+    (nat_x, nat_y, has_geom)
+}
+
+priv fn css_core_compute_sticky_stuck(dom: web_html.Arena, anc: web_html.NodeId, amap: CascadedProps, anc_rules: Vec<CssRawRule>, cw: f64, ch: f64, fl: CssStickyAxisFlags) -> (bool, bool, bool, bool) {
+    if std.text.ascii_lower_str((amap.lookup("position") ?? "static").trim()) != "sticky" { return (false, false, false, false) }
+    let (top_ins, bot_ins, left_ins, right_ins) = css_core_sticky_insets(amap, fl)
+    let .Some((sc_nid, sc_w, sc_h, sc_vert, sc_vrl)) = css_core_find_sticky_scroller(dom, anc, anc_rules) else { return (false, false, false, false) }
+    let (sc_sx, sc_sy, _, _) = dom.scroll_states.lookup(sc_nid.raw) ?? (0.0, 0.0, 0.0, 0.0)
+    let anc_w = match amap.lookup("width") { .Some(ws) => css_parse_px_simple(ws) ?? cw, .None => cw }
+    let anc_h = match amap.lookup("height") {
+        .Some(hs) => css_parse_px_simple(hs) ?? 0.0
+        .None => {
+            let (sw_c, sh_c) = (0.0f64, 0.0f64)
+            css_measure_scroll_descendants(dom, anc, anc_rules, ScrollMeasureOpts { is_vert: sc_vert, recurse_body: false }, sc_w, sc_h, mut sw_c, mut sh_c)
+            if sh_c > 0.0 { sh_c } else { ch }
+        }
+    }
+    let (nat_x, nat_y, has_geom) = css_core_sticky_preceding_offset(dom, anc, sc_nid, anc_rules, sc_vert)
+    if !has_geom && sc_sx == 0.0 && sc_sy == 0.0 {
+        return (false, bot_ins.is_some() && (anc_h > sc_h + 0.5 || !sc_vert), left_ins.is_some() && sc_vrl, right_ins.is_some() && (anc_w > sc_w + 0.5 || sc_vert))
+    }
+    let st = match top_ins { .Some(ti) => nat_y < sc_sy + ti - 0.5, .None => false }
+    let sb = match bot_ins { .Some(bi) => nat_y + anc_h > sc_sy + sc_h - bi + 0.5, .None => false }
+    let sl = match left_ins { .Some(li) => if sc_vrl { nat_x + anc_w > (-sc_sx) + sc_w - li + 0.5 } else { nat_x < sc_sx + li - 0.5 }, .None => false }
+    let sr = match right_ins { .Some(ri) => if sc_vrl { nat_x < (-sc_sx) + ri - 0.5 } else { nat_x + anc_w > sc_sx + sc_w - ri + 0.5 }, .None => false }
+    (st, sb, sl, sr)
+}
+
+priv fn css_core_snap_is_closest_sibling(dom: web_html.Arena, anc: web_html.NodeId, pa: web_html.NodeId, anc_rules: Vec<CssRawRule>, pa_sx: f64, pa_sy: f64, anc_dx: f64, anc_dy: f64) -> (bool, bool) {
+    let .Some(snap_par) = css_flat_tree_parent_dom(dom, anc) else { return (true, true) }
+    let (ix, iy) = (true, true)
+    for sib in dom.children_ids(snap_par) {
+        if sib == anc || sib.index() >= dom.nodes.len() || !(dom.nodes[sib.index()].kind is .Element(_)) { continue }
+        let sm = css_collect_element_cascaded_map(dom, sib, .None, anc_rules)
+        let ssa = std.text.ascii_lower_str((sm.lookup("scroll-snap-align") ?? "none").trim())
+        if ssa.is_empty() || ssa == "none" || ssa == "none none" { continue }
+        let (sox, soy) = s20_compute_snap_pos(dom, pa, anc_rules, sib, sm)
+        if std.f64.abs(soy - pa_sy) + 0.5 < anc_dy { iy = false }
+        if std.f64.abs(sox - pa_sx) + 0.5 < anc_dx { ix = false }
+    }
+    (ix, iy)
+}
+
+priv fn css_core_compute_snapped(dom: web_html.Arena, anc: web_html.NodeId, amap: CascadedProps, anc_rules: Vec<CssRawRule>) -> (bool, bool) {
+    match std.text.ascii_lower_str((amap.lookup("scroll-snap-align") ?? "none").trim()) { "" | "none" | "none none" | "initial" | "unset" | "revert" => return (false, false), _ => {} }
+    let pcur = css_flat_tree_parent_dom(dom, anc)
+    let sg: u32 = 0
+    while pcur is .Some(pa) && sg < 16 {
+        sg += 1; pcur = css_flat_tree_parent_dom(dom, pa)
+        if pa.index() >= dom.nodes.len() || !(dom.nodes[pa.index()].kind is .Element(_)) { continue }
+        let pmap = css_collect_element_cascaded_map(dom, pa, .None, anc_rules)
+        let sst = std.text.ascii_lower_str((pmap.lookup("scroll-snap-type") ?? "none").trim())
+        match sst { "" | "none" | "initial" | "unset" | "revert" => continue, _ => {} }
+        let (pa_sx, pa_sy, _, _) = dom.scroll_states.lookup(pa.raw) ?? (0.0, 0.0, 0.0, 0.0)
+        let (anc_ox, anc_oy) = s20_compute_snap_pos(dom, pa, anc_rules, anc, amap)
+        let (anc_dx, anc_dy) = (std.f64.abs(anc_ox - pa_sx), std.f64.abs(anc_oy - pa_sy))
+        let (in_x, in_y) = if sst.contains("proximity") { (anc_dx <= 300.0, anc_dy <= 300.0) } else { css_core_snap_is_closest_sibling(dom, anc, pa, anc_rules, pa_sx, pa_sy, anc_dx, anc_dy) }
+        let pa_vert = css_is_vertical_wm(std.text.ascii_lower_str((pmap.lookup("writing-mode") ?? "horizontal-tb").trim()))
+        return css_core_snap_axes_result(sst, SnapAxisFlags { pa_vert, in_x, in_y })
+    }
+    (false, false)
+}
+
+priv fn css_core_scroll_max_offsets(dom: web_html.Arena, anc: web_html.NodeId, amap: CascadedProps, anc_rules: Vec<CssRawRule>, is_vert: bool, cw: f64, ch: f64) -> (f64, f64) {
+    let (ovx, ovy) = css_cq_overflow_xy(amap)
+    let anc_tag = dom.tag_of(anc) ?? ""
+    let is_root = anc_tag == "html"
+    let body_prop = anc_tag == "body" && match css_prop_parent_elem(dom, anc) {
+        .Some(hn) if dom.tag_of(hn) == .Some("html") => { let (hx, hy) = css_cq_overflow_xy(css_collect_element_cascaded_map(dom, hn, .None, anc_rules)); hx == "visible" && hy == "visible" }
+        _ => false
+    }
+    let scroll_x_ok = if is_root { ovx != "hidden" && ovx != "clip" } else { !body_prop && (ovx == "auto" || ovx == "scroll") }
+    let scroll_y_ok = if is_root { ovy != "hidden" && ovy != "clip" } else { !body_prop && (ovy == "auto" || ovy == "scroll") }
+    let (eff_cw, eff_ch) = if is_root { (900.0f64, 600.0f64) } else { (cw, ch) }
+    let (content_w, content_h) = (0.0f64, 0.0f64)
+    if scroll_x_ok || scroll_y_ok {
+        for ps in ["::before", "::after"] {
+            let pmap = css_collect_element_cascaded_map(dom, anc, .Some(ps.clone()), anc_rules)
+            if pmap.lookup("content") is .Some(cnt) {
+                let clw = std.text.ascii_lower_str(cnt.trim())
+                if clw != "none" && clw != "normal" { content_w = std.f64.max(content_w, css_core_map_px_simple(pmap, "width")); content_h += css_core_map_px_simple(pmap, "height") }
+            }
+        }
+        css_measure_scroll_descendants(dom, anc, anc_rules, ScrollMeasureOpts { is_vert, recurse_body: is_root }, eff_cw, eff_ch, mut content_w, mut content_h)
+    }
+    (if scroll_x_ok && content_w > eff_cw + 0.5 { content_w - eff_cw } else { 0.0 }, if scroll_y_ok && content_h > eff_ch + 0.5 { content_h - eff_ch } else { 0.0 })
+}
+
+priv fn css_compute_scroll_state_info(dom: web_html.Arena, anc: web_html.NodeId, amap: CascadedProps, anc_rules: Vec<CssRawRule>, cw: f64, ch: f64) -> CssScrollStateInfo {
+    let wm = std.text.ascii_lower_str((amap.lookup("writing-mode") ?? "horizontal-tb").trim())
+    let is_vert_rl = wm == "vertical-rl" || wm == "sideways-rl"
+    let is_sideways_lr = wm == "sideways-lr"
+    let is_vert = css_is_vertical_wm(wm)
+    let is_rtl = std.text.ascii_lower_str((amap.lookup("direction") ?? "ltr").trim()) == "rtl"
+    let (max_sx, max_sy) = css_core_scroll_max_offsets(dom, anc, amap, anc_rules, is_vert, cw, ch)
+    let (cur_sx, cur_sy, last_dx, last_dy) = dom.scroll_states.lookup(anc.raw) ?? (0.0, 0.0, 0.0, 0.0)
+    let horiz_rev = (!is_vert && is_rtl) || is_vert_rl
+    let vert_rev = is_vert && (is_sideways_lr != is_rtl)
+    let (stuck_top, stuck_bottom, stuck_left, stuck_right) = css_core_compute_sticky_stuck(dom, anc, amap, anc_rules, cw, ch, CssStickyAxisFlags { is_vert, is_vert_rl, is_sideways_lr, is_rtl })
+    let (snapped_x, snapped_y) = css_core_compute_snapped(dom, anc, amap, anc_rules)
+    CssScrollStateInfo {
+        can_top: max_sy > 0.5 && (if vert_rev { cur_sy > -max_sy + 0.5 } else { cur_sy > 0.5 }),
+        can_bottom: max_sy > 0.5 && (if vert_rev { cur_sy < -0.5 } else { cur_sy < max_sy - 0.5 }),
+        can_left: max_sx > 0.5 && (if horiz_rev { cur_sx > -max_sx + 0.5 } else { cur_sx > 0.5 }),
+        can_right: max_sx > 0.5 && (if horiz_rev { cur_sx < -0.5 } else { cur_sx < max_sx - 0.5 }),
+        scrolled_top: last_dy < -0.5, scrolled_bottom: last_dy > 0.5, scrolled_left: last_dx < -0.5, scrolled_right: last_dx > 0.5,
+        stuck_top, stuck_bottom, stuck_left, stuck_right, snapped_x, snapped_y, is_vert, is_vert_rl, is_sideways_lr, is_rtl,
+    }
+}
+
+// --- CQ Expression Evaluation ---
+
+priv fn css_core_cq_eval_colon(inner: str, ilw: str, cw: f64, ch: f64, axes: CssCqAxes, avars: Map<str, str>, reg_props: Map<str, PropertyDefinition>, actx: CssMathCtx, dom: web_html.Arena, anc: web_html.NodeId, ss_info: CssScrollStateInfo) -> TriBool {
+    let cpos = (try ilw.find(":")).ok() ?? 0
+    let k = { let v: view str = ilw[0..cpos]; v.to_owned().trim() }
+    let vs_raw = { let v: view str = inner[(cpos + 1)..inner.len()]; v.to_owned().trim() }
+    if css_cq_is_known_scroll_state_feat(k) {
+        let .Some(vs_ss) = css_cq_subst_value_var(vs_raw, avars, reg_props, dom, anc, false) else { return .Unknown }
+        return css_eval_scroll_state_query("$k: $vs_ss", ss_info, 0)
+    }
+    if k == "orientation" {
+        if !(axes.has_inline && axes.has_block) { return .Unknown }
+        let .Some(vs) = css_cq_subst_value_var(vs_raw, avars, reg_props, dom, anc, false) else { return .Unknown }
+        return match std.text.ascii_lower_str(vs) { "portrait" => if ch >= cw { .True } else { .False }, "landscape" => if cw > ch { .True } else { .False }, _ => .Unknown }
+    }
+    let (is_min, is_max) = (k.starts_with("min-"), k.starts_with("max-"))
+    let base_k = if is_min || is_max { { let v: view str = k[4..k.len()]; v.to_owned() } } else { k.clone() }
+    let .Some((fval, is_ratio)) = css_cq_feature_val(base_k, cw, ch, axes) else { return .Unknown }
+    let .Some(rv) = css_cq_eval_feature_rhs(vs_raw, is_ratio, avars, reg_props, actx, dom, anc) else { return .Unknown }
+    if rv < 0.0 { return .False }
+    let ok = if is_min { fval >= rv - 1e-6 } else if is_max { fval <= rv + 1e-6 } else { std.f64.abs(fval - rv) < 0.5 }
+    if ok { .True } else { .False }
+}
+
+priv fn css_core_cq_eval_range(inner: str, ops: Vec<(u64, u64, str)>, cw: f64, ch: f64, axes: CssCqAxes, avars: Map<str, str>, reg_props: Map<str, PropertyDefinition>, actx: CssMathCtx, dom: web_html.Arena, anc: web_html.NodeId) -> TriBool {
+    if ops.len() == 1 {
+        let (os, oe, op) = (ops[0].0, ops[0].1, ops[0].2.clone())
+        let ls = { let v: view str = inner[0..os]; v.to_owned().trim() }
+        let rs = { let v: view str = inner[oe..inner.len()]; v.to_owned().trim() }
+        if css_cq_feature_val(std.text.ascii_lower_str(ls), cw, ch, axes) is .Some((fval, is_r)) {
+            let .Some(rv) = css_cq_eval_feature_rhs(rs, is_r, avars, reg_props, actx, dom, anc) else { return .Unknown }
+            return if css_cq_cmp_f64(fval, op, rv) { .True } else { .False }
+        }
+        if css_cq_feature_val(std.text.ascii_lower_str(rs), cw, ch, axes) is .Some((fval, is_r)) {
+            let .Some(lv) = css_cq_eval_feature_rhs(ls, is_r, avars, reg_props, actx, dom, anc) else { return .Unknown }
+            return if css_cq_cmp_f64(lv, op, fval) { .True } else { .False }
+        }
+        return .Unknown
+    }
+    if ops.len() == 2 {
+        let (o1s, o1e, op1) = (ops[0].0, ops[0].1, ops[0].2.clone())
+        let (o2s, o2e, op2) = (ops[1].0, ops[1].1, ops[1].2.clone())
+        if !(((op1 == "<" || op1 == "<=") && (op2 == "<" || op2 == "<=")) || ((op1 == ">" || op1 == ">=") && (op2 == ">" || op2 == ">="))) { return .Unknown }
+        let a_s = { let v: view str = inner[0..o1s]; v.to_owned().trim() }
+        let b_s = { let v: view str = inner[o1e..o2s]; v.to_owned().trim() }
+        let c_s = { let v: view str = inner[o2e..inner.len()]; v.to_owned().trim() }
+        let .Some((fval, is_r)) = css_cq_feature_val(std.text.ascii_lower_str(b_s), cw, ch, axes) else { return .Unknown }
+        let .Some(av) = css_cq_eval_feature_rhs(a_s, is_r, avars, reg_props, actx, dom, anc) else { return .Unknown }
+        let .Some(cv) = css_cq_eval_feature_rhs(c_s, is_r, avars, reg_props, actx, dom, anc) else { return .Unknown }
+        return if css_cq_cmp_f64(av, op1, fval) && css_cq_cmp_f64(fval, op2, cv) { .True } else { .False }
+    }
+    .Unknown
+}
+
+priv fn css_core_cq_eval_paren(inner: str, cw: f64, ch: f64, axes: CssCqAxes, avars: Map<str, str>, parent_vars: Map<str, str>, reg_props: Map<str, PropertyDefinition>, actx: CssMathCtx, dom: web_html.Arena, anc: web_html.NodeId, ss_info: CssScrollStateInfo, depth: u32, applied_fb: str = "") -> TriBool {
+    if inner.is_empty() { return .Unknown }
+    if css_core_cq_is_compound_inner(inner) {
+        return css_eval_cq_expr(inner, cw, ch, axes, avars, parent_vars, reg_props, actx, dom, anc, ss_info, depth + 1, applied_fb)
+    }
+    let ilw = std.text.ascii_lower_str(inner)
+    if ilw.contains(":") { return css_core_cq_eval_colon(inner, ilw, cw, ch, axes, avars, reg_props, actx, dom, anc, ss_info) }
+    if css_cq_is_known_scroll_state_feat(ilw) { return css_eval_scroll_state_query(ilw, ss_info, 0) }
+    let ops = css_cq_scan_range_ops(inner)
+    if !ops.is_empty() { return css_core_cq_eval_range(inner, ops, cw, ch, axes, avars, reg_props, actx, dom, anc) }
+    if ilw == "orientation" { return if axes.has_inline && axes.has_block { .True } else { .Unknown } }
+    match css_cq_feature_val(ilw, cw, ch, axes) { .Some((fv, _)) => if fv > 0.0 { .True } else { .False }, .None => .Unknown }
+}
+
+pub fn css_eval_cq_expr(raw: view str, cw: f64, ch: f64, axes: CssCqAxes, avars: Map<str, str>, parent_vars: Map<str, str>, reg_props: Map<str, PropertyDefinition>, actx: CssMathCtx, dom: web_html.Arena, anc: web_html.NodeId, ss_info: CssScrollStateInfo, depth: u32, applied_fb: view str = "") -> TriBool {
+    if depth > 16 { return .Unknown }
+    let t = raw.trim()
+    let tlw = std.text.ascii_lower_str(t)
+    if t.is_empty() || css_cq_has_random(tlw) { return .Unknown }
+    if css_cq_unwrap_call(t, tlw, "(") is .Some(inner) {
+        return css_core_cq_eval_paren(inner, cw, ch, axes, avars, parent_vars, reg_props, actx, dom, anc, ss_info, depth, applied_fb)
+    }
+    if css_cq_unwrap_call(t, tlw, "style(") is .Some(inner) {
+        if inner.is_empty() || css_cq_has_random(std.text.ascii_lower_str(inner)) { return .Unknown }
+        for k in avars.keys_view() {
+            if css_cq_has_ident_ref(inner, k) && avars.lookup(k) is .Some(vv) && css_cq_has_random(std.text.ascii_lower_str(vv)) { return .Unknown }
+        }
+        return match css_eval_style_query(inner, avars, parent_vars, reg_props, actx, dom, anc, "", 0) { .Some(true) => .True, .Some(false) => .False, .None => .Unknown }
+    }
+    if css_cq_unwrap_call(t, tlw, "scroll-state(") is .Some(inner) {
+        if inner.is_empty() { return .Unknown }
+        let eff = if std.text.ascii_lower_str(inner).contains("var(") {
+            let .Some(s) = css_cq_subst_value_var(inner, avars, reg_props, dom, anc, false) else { return .Unknown }; s
+        } else { inner }
+        return css_eval_scroll_state_query(eff, ss_info, 0)
+    }
+    if css_cq_unwrap_call(t, tlw, "anchored(") is .Some(inner) {
+        if inner.is_empty() || css_anchored_cq_has_unknown_feature(inner, 0) { return .Unknown }
+        return css_eval_anchored_fallback_query(inner, applied_fb, AnchoredQueryDir { is_vert: axes.is_vert, is_vert_rl: ss_info.is_vert_rl, is_rtl: ss_info.is_rtl }, 0)
+    }
+    css_core_cq_eval_bool_ops(t, cw, ch, axes, avars, parent_vars, reg_props, actx, dom, anc, ss_info, depth, applied_fb)
+}
+
+priv fn css_core_cq_eval_bool_ops(t: str, cw: f64, ch: f64, axes: CssCqAxes, avars: Map<str, str>, parent_vars: Map<str, str>, reg_props: Map<str, PropertyDefinition>, actx: CssMathCtx, dom: web_html.Arena, anc: web_html.NodeId, ss_info: CssScrollStateInfo, depth: u32, applied_fb: str = "") -> TriBool {
+    let toks = css_split_ws_top_level(t)
+    if toks.is_empty() { return .Unknown }
+    let (has_and, has_or) = (false, false)
+    for tk in toks { let klw = std.text.ascii_lower_str(tk); if klw == "and" { has_and = true } else if klw == "or" { has_or = true } }
+    if (has_and && has_or) || ((has_and || has_or) && std.text.ascii_lower_str(toks[0]) == "not") { return .Unknown }
+    if toks.len() == 2 && std.text.ascii_lower_str(toks[0]) == "not" {
+        return tri_not(css_eval_cq_expr(toks[1], cw, ch, axes, avars, parent_vars, reg_props, actx, dom, anc, ss_info, depth + 1, applied_fb))
+    }
+    if toks.len() < 3 || toks.len() % 2 != 1 { return .Unknown }
+    let op = std.text.ascii_lower_str(toks[1])
+    if op != "and" && op != "or" { return .Unknown }
+    let acc: TriBool = if op == "and" { .True } else { .False }
+    let k: u64 = 0
+    while k < toks.len() {
+        if k > 0 && std.text.ascii_lower_str(toks[k - 1]) != op { return .Unknown }
+        let sub = css_eval_cq_expr(toks[k], cw, ch, axes, avars, parent_vars, reg_props, actx, dom, anc, ss_info, depth + 1, applied_fb)
+        acc = if op == "and" { tri_and(acc, sub) } else { tri_or(acc, sub) }
+        k += 2
+    }
+    acc
+}
+
+// --- Recursive Container Box Sizing ---
+
+priv fn css_core_cq_flex_sib_text_w(dom: web_html.Arena, cid: web_html.NodeId, cmap_s: CascadedProps, base_rules: Vec<CssRawRule>, opts: CqLookupOpts, nid_root: web_html.NodeId, cq_depth: u32, mut cq_memo: CssCqMemo) -> f64 {
+    let stxt = dom.text_content(cid).trim()
+    if stxt.is_empty() { return 0.0 }
+    let s_fs = css_resolve_el_font_size_rec(dom, cid, base_rules, 16.0, 0, opts, nid_root, cq_depth, mut cq_memo)
+    if cmap_s.lookup("font-size").is_none() && cmap_s.lookup("font") is .Some(fsh) {
+        if css_font_shorthand_px(fsh) is .Some(fv) { s_fs = fv }
+    }
+    let s_ff = std.text.ascii_lower_str(cmap_s.lookup("font-family") ?? cmap_s.lookup("font") ?? "")
+    stxt.len().to_f64() * s_fs * (if s_ff.contains("ahem") { 1.0 } else { 0.55 })
+}
+
+priv fn css_core_cq_parent_flex_w(dom: web_html.Arena, par: web_html.NodeId, anc: web_html.NodeId, amap: CascadedProps, pmap: CascadedProps, base_rules: Vec<CssRawRule>, ppw: f64, vp_w: f64, vp_h: f64, opts: CqLookupOpts, nid_root: web_html.NodeId, cq_depth: u32, mut cq_memo: CssCqMemo) -> Option<f64> {
+    let fdir = std.text.ascii_lower_str((pmap.lookup("flex-direction") ?? "row").trim())
+    if fdir != "row" && fdir != "row-reverse" { return .None }
+    let own_flex_raw = std.text.ascii_lower_str((amap.lookup("flex") ?? amap.lookup("flex-grow") ?? "").trim())
+    if own_flex_raw.is_empty() || own_flex_raw == "none" || own_flex_raw == "0" { return .None }
+    let own_grow = css_core_cq_parse_flex_grow(amap)
+    let (total_grow, fixed_sib_w) = (if own_grow > 0.0 { own_grow } else { 0.0f64 }, 0.0f64)
+    let mctx = CssMathCtx { pct_base: .Some(ppw), vw: vp_w, vh: vp_h, ..CssMathCtx {} }
+    for cid in dom.children_ids(par) {
+        if cid == anc || cid.index() >= dom.nodes.len() || !(dom.nodes[cid.index()].kind is .Element(_)) { continue }
+        let cmap_s = css_cq_lookup_el_cmap_memo(dom, cid, nid_root, base_rules, opts, cq_depth, mut cq_memo)
+        if std.text.ascii_lower_str((cmap_s.lookup("display") ?? "").trim()) == "none" { continue }
+        let grow = css_core_cq_parse_flex_grow(cmap_s)
+        if grow > 0.0 { total_grow += grow }
+        else if cmap_s.lookup("width") is .Some(sws) { if css_eval_math_sum(sws, mctx, 0) is .Some(smv) && smv.unit == .Px { fixed_sib_w += smv.val } }
+        else { fixed_sib_w += css_core_cq_flex_sib_text_w(dom, cid, cmap_s, base_rules, opts, nid_root, cq_depth, mut cq_memo) }
+    }
+    if own_grow > 0.0 && total_grow > 0.0 { .Some(std.f64.max(0.0, ppw - fixed_sib_w) * own_grow / total_grow) } else { .None }
+}
+
+priv fn css_core_cq_parent_float_w(dom: web_html.Arena, par: web_html.NodeId, anc: web_html.NodeId, amap: CascadedProps, base_rules: Vec<CssRawRule>, pw: f64, ppw: f64, pph: f64, vp_w: f64, vp_h: f64, opts: MeasureBoxOpts, nid_root: web_html.NodeId, cq_depth: u32, mut cq_memo: CssCqMemo) -> f64 {
+    let is_size_ct = opts.is_size_ct
+    let (_, act) = css_el_container_names_and_type(amap)
+    if !is_size_ct && act.is_empty() { return pw }
+    let (float_w, float_h, flow_y) = (0.0f64, 0.0f64, 0.0f64)
+    let wctx = CssMathCtx { pct_base: .Some(ppw), vw: vp_w, vh: vp_h, ..CssMathCtx {} }
+    let hctx = CssMathCtx { pct_base: .Some(pph), vw: vp_w, vh: vp_h, ..CssMathCtx {} }
+    for cid in dom.children_ids(par) {
+        if cid == anc { break }
+        if cid.index() >= dom.nodes.len() || !(dom.nodes[cid.index()].kind is .Element(_)) { continue }
+        let smap = css_cq_lookup_el_cmap_memo(dom, cid, nid_root, base_rules, CqLookupOpts { skip_cq: opts.skip_cq, allow_memo: opts.allow_memo }, cq_depth, mut cq_memo)
+        let fl = std.text.ascii_lower_str((smap.lookup("float") ?? "none").trim())
+        let (sw_v, sh_v) = (css_core_map_px_eval(smap, "width", wctx), css_core_map_px_eval(smap, "height", hctx))
+        if fl == "left" || fl == "right" { float_w += sw_v; float_h = std.f64.max(float_h, sh_v) } else { flow_y += sh_v }
+    }
+    if float_w > 0.0 && flow_y < float_h { std.f64.max(0.0, pw - float_w) } else { pw }
+}
+
+pub fn css_measure_el_content_box_rec_ctx(dom: web_html.Arena, anc: web_html.NodeId, amap: CascadedProps, base_rules: Vec<CssRawRule>, opts: MeasureBoxOpts, vp_w: f64, vp_h: f64, outer_cqw: f64, outer_cqh: f64, base_ctx: CssMathCtx, depth: u32, nid_root: web_html.NodeId, cq_depth: u32, mut cq_memo: CssCqMemo) -> (f64, f64, bool) {
+    let is_size_ct = opts.is_size_ct; let skip_cq = opts.skip_cq; let allow_memo = opts.allow_memo
+    let is_vert = css_is_vertical_wm(css_inherited_writing_mode_dom(dom, anc, amap, base_rules, CqLookupOpts { skip_cq, allow_memo }, nid_root, cq_depth, mut cq_memo))
+    let w_raw = css_core_lookup_axis_prop(amap, "width", "inline-size", "block-size", is_vert)
+    let h_raw = css_core_lookup_axis_prop(amap, "height", "block-size", "inline-size", is_vert)
+    let needs_parent_w = match w_raw { .Some(ws) => ws.contains("%") || std.text.ascii_lower_str(ws.trim()) == "auto", .None => true }
+    let needs_parent_h = match h_raw { .Some(hs) => hs.contains("%"), .None => is_vert }
+    let is_modal = dom.modal_dialogs.contains(anc.raw)
+    let (pw, ph) = (if is_modal && w_raw.is_none() { 0.0 } else { vp_w }, vp_h)
+    if (needs_parent_w || needs_parent_h) && depth < 64 && !is_modal && css_flat_tree_parent_dom(dom, anc) is .Some(par)
+        && par.index() < dom.nodes.len() && dom.nodes[par.index()].kind is .Element(pel) && pel.tag != "html" && pel.tag != "body"
+    {
+        let pmap = css_cq_lookup_el_cmap_memo(dom, par, nid_root, base_rules, CqLookupOpts { skip_cq, allow_memo }, cq_depth, mut cq_memo)
+        let (ppw, pph, _) = css_measure_el_content_box_rec_ctx(dom, par, pmap, base_rules, MeasureBoxOpts { is_size_ct: false, skip_cq: opts.skip_cq, allow_memo: opts.allow_memo }, vp_w, vp_h, outer_cqw, outer_cqh, CssMathCtx {}, depth + 1, nid_root, cq_depth, mut cq_memo)
+        pw = ppw; ph = pph
+        if needs_parent_w {
+            if css_core_cq_parent_multicol_w(pmap, ppw, vp_w, vp_h) is .Some(mw) { pw = mw }
+            let pdisp = std.text.ascii_lower_str((pmap.lookup("display") ?? "").trim())
+            if pdisp == "grid" || pdisp == "inline-grid" { if css_core_cq_parent_grid_w(dom, par, anc, pmap, ppw, vp_w, vp_h) is .Some(gw) { pw = gw } }
+            else if pdisp == "flex" || pdisp == "inline-flex" { if css_core_cq_parent_flex_w(dom, par, anc, amap, pmap, base_rules, ppw, vp_w, vp_h, CqLookupOpts { skip_cq: opts.skip_cq, allow_memo: opts.allow_memo }, nid_root, cq_depth, mut cq_memo) is .Some(fw) { pw = fw } }
+            else { pw = css_core_cq_parent_float_w(dom, par, anc, amap, base_rules, pw, ppw, pph, vp_w, vp_h, opts, nid_root, cq_depth, mut cq_memo) }
+        }
+    }
+    css_measure_el_content_box_ctx(dom, anc, amap, is_size_ct, pw, ph, outer_cqw, outer_cqh, CssMathCtx { is_vertical_wm: is_vert, ..base_ctx.clone() })
+}
+
+// --- @container Ancestor Matching & Evaluation ---
+
+priv fn css_core_cq_decode_reg_props(dom: web_html.Arena, rules: Vec<CssRawRule>) -> Map<str, PropertyDefinition> {
+    let m: Map<str, PropertyDefinition> = Map.new()
+    for r in rules {
+        if !r.reg_props_rule { continue }
+        for def in r.reg_props_defs {
+            let dn = def.name.clone()
+            m.insert(dn.clone(), PropertyDefinition { name: dn, syntax: def.syntax.clone(), inherits: def.inherits, initial_value: def.initial_value.clone() })
+        }
+        return m
+    }
+    css_collect_at_properties_from_sheets(dom_collect_style_texts(dom))
+}
+
+priv fn css_core_cq_collect_anc_vars(dom: web_html.Arena, anc: web_html.NodeId, nid_root: web_html.NodeId, rules: Vec<CssRawRule>, cq_depth: u32, mut base_rules_opt: Option<Vec<CssRawRule>>, mut root_cache: Map<u32, Vec<CssRawRule>>, mut cq_memo: CssCqMemo) -> (Map<str, str>, Map<str, str>) {
+    let (avars, pvars): (Map<str, str>, Map<str, str>) = (Map.new(), Map.new())
+    let chain: Vec<web_html.NodeId> = []
+    let wc: Option<web_html.NodeId> = .Some(anc); let g: u32 = 0
+    while wc is .Some(wn) && g < 64 {
+        if wn.index() < dom.nodes.len() && dom.nodes[wn.index()].kind is .Element(_) { chain.push(wn) }
+        wc = css_flat_tree_parent_dom(dom, wn); g += 1
+    }
+    let ci = chain.len()
+    while ci > 0 {
+        ci -= 1; let cn = chain[ci]; let cr = css_dom_root_of(dom, cn)
+        let cm = if cr.raw == nid_root.raw && !css_el_has_shadow_merge_dom(dom, cn, cr) {
+            css_cq_lookup_el_cmap_memo(dom, cn, nid_root, rules, CqLookupOpts { skip_cq: true, allow_memo: true }, cq_depth + 1, mut cq_memo)
+        } else {
+            css_collect_element_cascaded_map(dom, cn, .None, css_cq_get_shadow_anc_rules(dom, cn, cr, nid_root, rules, mut base_rules_opt, mut root_cache))
+        }
+        if cm.lookup("animation").is_some() || cm.lookup("animation-name").is_some() { css_apply_dom_animations_to_map(dom, cr, cn, mut cm) }
+        if cn == anc { for k in avars.keys_view() { if avars.lookup(k) is .Some(vv) { pvars.insert(k.clone(), vv) } } }
+        for k in cm.keys_view() { if k.starts_with("--") && cm.lookup(k) is .Some(vv) { avars.insert(k.clone(), vv) } }
+    }
+    (avars, pvars)
+}
+
+priv fn css_core_cq_resolve_outer_cqs(dom: web_html.Arena, anc: web_html.NodeId, nid_root: web_html.NodeId, rules: Vec<CssRawRule>, vp_w: f64, vp_h: f64, cq_depth: u32, mut root_cache: Map<u32, Vec<CssRawRule>>, mut cq_memo: CssCqMemo) -> (f64, f64) {
+    let (outer_cqw, outer_cqh, got_ow, got_oh) = (vp_w, vp_h, false, false)
+    let oc = css_flat_tree_parent_dom(dom, anc); let og: u32 = 0
+    while oc is .Some(oa) && og < 32 && !(got_ow && got_oh) {
+        og += 1
+        if oa.index() < dom.nodes.len() && dom.nodes[oa.index()].kind is .Element(_) {
+            let (om, oar) = css_cq_lookup_any_root_cmap(dom, oa, nid_root, rules, cq_depth + 1, mut root_cache, mut cq_memo)
+            let (_, oct) = css_el_container_names_and_type(om)
+            let (o_inl, o_blk, _) = css_core_cq_ctype_flags(oct)
+            if o_inl || o_blk {
+                let oa_simple = oar.raw == nid_root.raw
+                let (ow, oh, overt) = if oa_simple { css_measure_el_content_box_rec_ctx(dom, oa, om, rules, MeasureBoxOpts { is_size_ct: o_blk, skip_cq: true, allow_memo: true }, vp_w, vp_h, vp_w, vp_h, CssMathCtx {}, 0, nid_root, cq_depth + 1, mut cq_memo) } else {
+                    let m_rules = root_cache.lookup(oar.raw) ?? css_collect_base_rules_for_root_dom(dom, oar)
+                    css_measure_el_content_box_rec_ctx(dom, oa, om, m_rules, MeasureBoxOpts { is_size_ct: o_blk, skip_cq: false, allow_memo: false }, vp_w, vp_h, vp_w, vp_h, CssMathCtx {}, 0, nid_root, cq_depth + 1, mut cq_memo)
+                }
+                if !got_ow && (o_blk || !overt) { outer_cqw = ow; got_ow = true }
+                if !got_oh && (o_blk || overt) { outer_cqh = oh; got_oh = true }
+            }
+        }
+        oc = css_flat_tree_parent_dom(dom, oa)
+    }
+    (outer_cqw, outer_cqh)
+}
+
+priv fn css_core_cq_eval_on_container(dom: web_html.Arena, nid: web_html.NodeId, anc: web_html.NodeId, anc_root: web_html.NodeId, nid_root: web_html.NodeId, amap: CascadedProps, norm_q: str, qlw: str, opts: CqEvalOpts, dom_reg_props: Map<str, PropertyDefinition>, rules: Vec<CssRawRule>, cq_depth: u32, mut base_rules_opt: Option<Vec<CssRawRule>>, mut root_cache: Map<u32, Vec<CssRawRule>>, mut cq_memo: CssCqMemo) -> bool {
+    let simple_same_root = opts.simple_same_root; let has_inline = opts.has_inline; let has_block = opts.has_block; let needs_size = opts.needs_size; let needs_scroll_state = opts.needs_scroll_state; let needs_vars = opts.needs_vars
+    let (avars, pvars): (Map<str, str>, Map<str, str>) = if needs_vars { css_core_cq_collect_anc_vars(dom, anc, nid_root, rules, cq_depth, mut base_rules_opt, mut root_cache, mut cq_memo) } else { (Map.new(), Map.new()) }
+    let (vp_w, vp_h) = if !rules.is_empty() { (rules[0].vp_w, rules[0].vp_h) } else { (900.0f64, 600.0f64) }
+    let (outer_cqw, outer_cqh) = if qlw.contains("cq") { css_core_cq_resolve_outer_cqs(dom, anc, nid_root, rules, vp_w, vp_h, cq_depth, mut root_cache, mut cq_memo) } else { (vp_w, vp_h) }
+    let need_font = needs_size || needs_vars || (for u in ["em", "ex", "ch", "lh", "cap", "ic"] { if qlw.contains(u) { break true } } else { false })
+    let base_font_ctx = if need_font {
+        let (rfs, rlh, rah) = css_cq_resolve_root_font_memo(dom, nid_root, rules, vp_w, vp_h, mut cq_memo)
+        let f_rules = css_cq_anc_rules_for(dom, anc, anc_root, nid_root, simple_same_root, rules, mut base_rules_opt, mut root_cache)
+        let fs = css_resolve_el_font_size_rec(dom, anc, f_rules, rfs, 0, CqLookupOpts { skip_cq: simple_same_root, allow_memo: simple_same_root }, nid_root, cq_depth + 1, mut cq_memo)
+        let (lh, is_ahem) = css_cq_resolve_anc_line_height(dom, anc, amap, nid_root, f_rules, CqLookupOpts { skip_cq: simple_same_root, allow_memo: simple_same_root }, rfs, rlh, fs, rah, vp_w, vp_h, cq_depth + 1, mut cq_memo)
+        CssMathCtx { font_size: fs, root_font_size: rfs, line_height: lh, root_line_height: rlh, vw: vp_w, vh: vp_h, is_ahem, root_is_ahem: rah }
+    } else { CssMathCtx { vw: vp_w, vh: vp_h, ..CssMathCtx {} } }
+    let (cw, ch, is_vert) = if needs_size || needs_scroll_state {
+        let use_eval_m = anc_root.raw == nid_root.raw && cq_depth < 2 && anc != nid
+        let m_rules = css_cq_anc_rules_for(dom, anc, anc_root, nid_root, simple_same_root || use_eval_m, rules, mut base_rules_opt, mut root_cache)
+        css_measure_el_content_box_rec_ctx(dom, anc, amap, m_rules, MeasureBoxOpts { is_size_ct: has_block, skip_cq: simple_same_root && !use_eval_m, allow_memo: simple_same_root }, vp_w, vp_h, outer_cqw, outer_cqh, base_font_ctx, 0, nid_root, cq_depth + 1, mut cq_memo)
+    } else {
+        let wm_rules = css_cq_anc_rules_for(dom, anc, anc_root, nid_root, simple_same_root, rules, mut base_rules_opt, mut root_cache)
+        (vp_w, vp_h, css_is_vertical_wm(css_inherited_writing_mode_dom(dom, anc, amap, wm_rules, CqLookupOpts { skip_cq: simple_same_root, allow_memo: simple_same_root }, nid_root, cq_depth + 1, mut cq_memo)))
+    }
+    let ss_info = if needs_scroll_state {
+        css_compute_scroll_state_info(dom, anc, amap, css_cq_get_shadow_anc_rules(dom, anc, anc_root, nid_root, rules, mut base_rules_opt, mut root_cache), cw, ch)
+    } else { CssScrollStateInfo {} }
+    let (s_idx, s_cnt) = if qlw.contains("sibling-") { css_element_sibling_pos(dom, anc) } else { (1u64, 1u64) }
+    let cs_raw = std.text.ascii_lower_str((amap.lookup("color-scheme") ?? "").trim())
+    let actx = CssMathCtx {
+        font_size: base_font_ctx.font_size, root_font_size: base_font_ctx.root_font_size,
+        line_height: base_font_ctx.line_height, root_line_height: base_font_ctx.root_line_height,
+        vw: vp_w, vh: vp_h, cqw: outer_cqw, cqh: outer_cqh,
+        cqi: if is_vert { outer_cqh } else { outer_cqw }, cqb: if is_vert { outer_cqw } else { outer_cqh },
+        is_vertical_wm: is_vert, color_scheme_dark: cs_raw == "dark" || cs_raw.starts_with("dark ") || cs_raw == "only dark",
+        is_ahem: base_font_ctx.is_ahem, root_is_ahem: base_font_ctx.root_is_ahem, sibling_index: s_idx, sibling_count: s_cnt,
+    }
+    let applied_fb = if qlw.contains("anchored(") && cq_memo.anchored_fbs.lookup(anc.raw) is .Some(fbi) && fbi >= 0 && amap.lookup("position-try-fallbacks") is .Some(ptf_raw) {
+        let parts = css_split_top_level(ptf_raw.trim(), ','); let fi = fbi.to_u64()
+        if fi < parts.len() { parts[fi].trim() } else { "" }
+    } else { "" }
+    let q_sub = norm_q.replace("sibling-index()", "$s_idx").replace("sibling-count()", "$s_cnt")
+    css_eval_cq_expr(q_sub, cw, ch, CssCqAxes { is_vert, has_inline, has_block }, avars, pvars, dom_reg_props, actx, dom, anc, ss_info, 0, applied_fb) == .True
+}
+
+priv fn css_core_cq_axes_ok(dom: web_html.Arena, anc: web_html.NodeId, anc_root: web_html.NodeId, nid_root: web_html.NodeId, amap: CascadedProps, qlw: str, opts: CqAxesOpts, rules: Vec<CssRawRule>, cq_depth: u32, mut base_rules_opt: Option<Vec<CssRawRule>>, mut root_cache: Map<u32, Vec<CssRawRule>>, mut cq_memo: CssCqMemo) -> bool {
+    let simple_same_root = opts.simple_same_root; let has_inline = opts.has_inline; let has_block = opts.has_block
+    if !has_inline && !has_block { return false }
+    let wm_rules = css_cq_anc_rules_for(dom, anc, anc_root, nid_root, simple_same_root, rules, mut base_rules_opt, mut root_cache)
+    let avert = css_is_vertical_wm(css_inherited_writing_mode_dom(dom, anc, amap, wm_rules, CqLookupOpts { skip_cq: simple_same_root, allow_memo: simple_same_root }, nid_root, cq_depth + 1, mut cq_memo))
+    let (anc_has_w, anc_has_h) = (has_block || !avert, has_block || avert)
+    (!qlw.contains("width") || anc_has_w) && (!qlw.contains("height") || anc_has_h) && (!qlw.contains("inline-size") || has_inline) && (!qlw.contains("block-size") || has_block)
+        && (!(qlw.contains("aspect-ratio") || qlw.contains("orientation")) || (anc_has_w && anc_has_h))
+}
+
+priv fn css_core_cq_try_ancestor(dom: web_html.Arena, nid: web_html.NodeId, anc: web_html.NodeId, nid_root: web_html.NodeId, want_name: str, norm_q: str, qlw: str, opts: CqMatchOpts, dom_reg_props: Map<str, PropertyDefinition>, rules: Vec<CssRawRule>, cq_depth: u32, mut base_rules_opt: Option<Vec<CssRawRule>>, mut root_cache: Map<u32, Vec<CssRawRule>>, mut cq_memo: CssCqMemo) -> Option<bool> {
+    let is_name_only = opts.is_name_only; let needs_size = opts.needs_size; let needs_style = opts.needs_style; let needs_scroll_state = opts.needs_scroll_state; let needs_vars = opts.needs_vars
+    let anc_root = css_dom_root_of(dom, anc)
+    let (amap, simple_same_root) = css_cq_resolve_anc_amap_fast(dom, anc, anc_root, nid, nid_root, rules, cq_depth, mut base_rules_opt, mut root_cache, mut cq_memo)
+    if amap.lookup("animation").is_some() || amap.lookup("animation-name").is_some() { css_apply_dom_animations_to_map(dom, anc_root, anc, mut amap) }
+    let (cnames, ctype) = css_el_container_names_and_type(amap)
+    if !want_name.is_empty() && !cnames.contains(want_name) { return .None }
+    if is_name_only { return .Some(true) }
+    let (has_inline, has_block, has_ss) = css_core_cq_ctype_flags(ctype)
+    if (needs_scroll_state && !has_ss) || (qlw.contains("anchored(") && !ctype.contains("anchored")) { return .None }
+    if needs_size {
+        if !css_core_cq_axes_ok(dom, anc, anc_root, nid_root, amap, qlw, CqAxesOpts { simple_same_root, has_inline, has_block }, rules, cq_depth, mut base_rules_opt, mut root_cache, mut cq_memo) { return .None }
+        let disp = amap.lookup("display") ?? initial_value(dom, anc, "display")
+        if css_is_ineligible_size_container_display(disp) || css_has_display_none_ancestor(dom, anc, nid_root, rules, mut root_cache, mut cq_memo) {
+            if !needs_style { return .Some(false) }
+            has_inline = false; has_block = false
+        }
+    }
+    .Some(css_core_cq_eval_on_container(dom, nid, anc, anc_root, nid_root, amap, norm_q, qlw, CqEvalOpts { simple_same_root, has_inline, has_block, needs_size, needs_scroll_state, needs_vars }, dom_reg_props, rules, cq_depth, mut base_rules_opt, mut root_cache, mut cq_memo))
+}
+
+priv fn css_eval_single_at_container_cond(dom: web_html.Arena, nid: web_html.NodeId, want_name: str, norm_q: str, rules: Vec<CssRawRule>, include_self: bool, cq_depth: u32, mut cq_memo: CssCqMemo) -> bool {
+    if cq_depth > 64 { return false }
+    let qlw = std.text.ascii_lower_str(norm_q)
+    if css_cq_has_random(qlw) || (!norm_q.is_empty() && css_cq_has_unknown_feature(norm_q, 0)) { return false }
+    let base_rules_opt: Option<Vec<CssRawRule>> = .None; let nid_root = css_dom_root_of(dom, nid); let root_cache: Map<u32, Vec<CssRawRule>> = Map.new()
+    let is_name_only = norm_q.is_empty()
+    let needs_ss = !is_name_only && (qlw.contains("scroll-state(") || qlw.contains("(scrollable") || qlw.contains("(scrolled") || qlw.contains("(stuck") || qlw.contains("(snapped"))
+    let needs_size = !is_name_only && (css_cq_uses_size_features(norm_q) || (!qlw.contains("style(") && !needs_ss && !qlw.contains("anchored(")))
+    let needs_style = !is_name_only && qlw.contains("style(")
+    let needs_vars = needs_style || qlw.contains("var(")
+    let dom_reg_props = if needs_vars { css_core_cq_decode_reg_props(dom, rules) } else { Map.new() }
+    let match_opts = CqMatchOpts { is_name_only, needs_size, needs_style, needs_scroll_state: needs_ss, needs_vars }
+    let cur: Option<web_html.NodeId> = if include_self { .Some(nid) } else { css_flat_tree_parent_dom(dom, nid) }
+    let guard: u32 = 0
+    while cur is .Some(anc) && guard < 64 {
+        guard += 1
+        let next_cur = css_flat_tree_parent_dom(dom, anc)
+        if anc.index() < dom.nodes.len() && dom.nodes[anc.index()].kind is .Element(_) {
+            if css_core_cq_try_ancestor(dom, nid, anc, nid_root, want_name, norm_q, qlw, match_opts, dom_reg_props, rules, cq_depth, mut base_rules_opt, mut root_cache, mut cq_memo) is .Some(res) {
+                return res
+            }
+        }
+        cur = next_cur
+    }
+    false
+}

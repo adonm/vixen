@@ -1,0 +1,672 @@
+namespace wasm
+
+// WebAssembly 1.0 + SIMD128 + Ref Types + Tail Calls + Multi-Memory Executor.
+// Pure safe Blood (`caps: []`, zero `unsafe`). Single monomorphized dispatch
+// loop parameterized over `FuelPolicy` (`Unfueled` vs `Fueled`).
+
+@derive(Copy, Eq, Show)
+pub enum FuncTarget { Local(u32), Host(u32) }
+
+pub struct Instance {
+    pub module: CompiledModule, pub func_targets: Vec<FuncTarget>, pub table_addrs: Vec<u32>,
+    pub mem_addrs: Vec<u32>, pub global_addrs: Vec<u32>, pub dropped_elems: Vec<bool>,
+    pub dropped_datas: Vec<bool>, pub export_map: Map<str, (ExportKind, u32)>,
+}
+
+@derive(Copy)
+priv struct CallFrame { pub local_func_idx: u32, pub pc: u32, pub s_locals: u64, pub v_locals: u64, pub sp_base: u64, pub vsp_base: u64 }
+
+priv struct FrameCursor {
+    pub func_idx: u32, pub pc: u32, pub s_locals: u64, pub v_locals: u64,
+    pub sp_base: u64, pub vsp_base: u64, pub sp: u64, pub vsp: u64, pub rs: u64, pub rv: u64,
+}
+
+priv trait FuelPolicy {
+    fn step(mut f: Self) fails { Error }
+    fn sync_to(f: Self, mut store: Store)
+    fn sync_from(mut f: Self, store: Store)
+}
+
+@derive(Copy) priv struct Unfueled {}
+impl FuelPolicy for Unfueled {
+    @inline(always) fn step(mut f: Unfueled) fails { Error } { let _ = f }
+    @inline(always) fn sync_to(f: Unfueled, mut store: Store) { let _ = f; let _ = store }
+    @inline(always) fn sync_from(mut f: Unfueled, store: Store) { let _ = f; let _ = store }
+}
+
+@derive(Copy) priv struct Fueled { pub remaining: u64 }
+impl FuelPolicy for Fueled {
+    @inline(always) fn step(mut f: Fueled) fails { Error } {
+        if f.remaining == 0u64 { fail .Trap("out of fuel") }
+        f.remaining -= 1u64
+    }
+    @inline(always) fn sync_to(f: Fueled, mut store: Store) { store.fuel = f.remaining }
+    @inline(always) fn sync_from(mut f: Fueled, store: Store) { f.remaining = store.fuel }
+}
+
+// Constant expression evaluation & module instantiation
+
+priv fn pop_init_i32(mut stack: Vec<Val>) -> i32 {
+    let .Ok(v) = try stack.pop() else { return 0 }
+    if v is .I32(x) { x } else { 0 }
+}
+
+priv fn pop_init_i64(mut stack: Vec<Val>) -> i64 {
+    let .Ok(v) = try stack.pop() else { return 0 }
+    if v is .I64(x) { x } else { 0 }
+}
+
+@overflow(wrap)
+priv fn eval_init_const_op(op: ConstInstr, store: Store, global_addrs: [u32], mut stack: Vec<Val>) {
+    match op {
+        .I32Const(v) => stack.push(.I32(v)),
+        .I64Const(v) => stack.push(.I64(v)),
+        .F32Const(b) => stack.push(.F32(std.f32.from_bits(b))),
+        .F64Const(b) => stack.push(.F64(std.f64.from_bits(b))),
+        .V128Const(v) => stack.push(.V128(v)),
+        .RefNull(rt) => stack.push(if rt is .FuncRef { .FuncRef(.None) } else { .ExternRef(.None) }),
+        .RefFunc(fidx) => stack.push(.FuncRef(.Some(fidx))),
+        .GlobalGet(gidx) => stack.push(store.globals[global_addrs[gidx.to_u64()].to_u64()].get()),
+        .I32Add => { let b = pop_init_i32(mut stack); stack.push(.I32(pop_init_i32(mut stack) + b)) },
+        .I32Sub => { let b = pop_init_i32(mut stack); stack.push(.I32(pop_init_i32(mut stack) - b)) },
+        .I32Mul => { let b = pop_init_i32(mut stack); stack.push(.I32(pop_init_i32(mut stack) * b)) },
+        .I64Add => { let b = pop_init_i64(mut stack); stack.push(.I64(pop_init_i64(mut stack) + b)) },
+        .I64Sub => { let b = pop_init_i64(mut stack); stack.push(.I64(pop_init_i64(mut stack) - b)) },
+        .I64Mul => { let b = pop_init_i64(mut stack); stack.push(.I64(pop_init_i64(mut stack) * b)) },
+    }
+}
+
+priv fn eval_init_expr(expr: InitExpr, store: Store, global_addrs: [u32]) -> Val {
+    match expr {
+        .I32Const(v) => .I32(v), .I64Const(v) => .I64(v),
+        .F32Const(b) => .F32(std.f32.from_bits(b)), .F64Const(b) => .F64(std.f64.from_bits(b)),
+        .V128Const(v) => .V128(v),
+        .RefNull(rt) => if rt is .FuncRef { .FuncRef(.None) } else { .ExternRef(.None) },
+        .RefFunc(fidx) => .FuncRef(.Some(fidx)),
+        .GlobalGet(gidx) => store.globals[global_addrs[gidx.to_u64()].to_u64()].get(),
+        .Extended(ops) => {
+            let stack: Vec<Val> = []
+            for op in ops { eval_init_const_op(op, store, global_addrs, mut stack) }
+            if stack.is_empty() { .I32(0) } else { stack[stack.len() - 1] }
+        },
+    }
+}
+
+priv fn check_limits_compatible(actual_min: u32, actual_max: Option<u32>, req: Limits) fails { Error } {
+    if actual_min < req.min { fail .Link("imported entity size smaller than required minimum") }
+    if req.max is .Some(rmax) {
+        match actual_max {
+            .Some(amax) => if amax > rmax { fail .Link("imported entity maximum exceeds required maximum") },
+            .None => fail .Link("imported entity lacks required maximum"),
+        }
+    }
+}
+
+priv fn link_single_import(
+    mut store: Store, module: CompiledModule, req: Import, imp: HostImport,
+    mut func_targets: Vec<FuncTarget>, mut table_addrs: Vec<u32>,
+    mut mem_addrs: Vec<u32>, mut global_addrs: Vec<u32>,
+) fails { Error } {
+    match (req.desc, imp.val) {
+        (.Func(tidx), .Func(hf)) => {
+            if hf.ty != module.types[tidx.to_u64()] { fail .Link("imported function signature mismatch: ${req.module}.${req.name}") }
+            let hidx = store.host_funcs.len().to_u32()
+            store.host_funcs.push(HostFunc { ty: hf.ty.clone(), kind: hf.kind })
+            func_targets.push(.Host(hidx))
+        },
+        (.Table(tt), .Table(taddr)) => {
+            if taddr.to_u64() >= store.tables.len() { fail .Link("invalid imported table address") }
+            let tbl = store.tables[taddr.to_u64()]
+            if tbl.elem_type != tt.elem_type { fail .Link("imported table element type mismatch") }
+            check_limits_compatible(tbl.size(), tbl.max, tt.limits)?; table_addrs.push(taddr)
+        },
+        (.Mem(mt), .Memory(maddr)) => {
+            if maddr.to_u64() >= store.memories.len() { fail .Link("invalid imported memory address") }
+            let mem = store.memories[maddr.to_u64()]
+            check_limits_compatible(mem.page_count(), mem.max_pages, mt.limits)?; mem_addrs.push(maddr)
+        },
+        (.Global(gt), .Global(gaddr)) => {
+            if gaddr.to_u64() >= store.globals.len() { fail .Link("invalid imported global address") }
+            if store.globals[gaddr.to_u64()].ty != gt { fail .Link("imported global type mismatch") }
+            global_addrs.push(gaddr)
+        },
+        _ => fail .Link("import kind mismatch: ${req.module}.${req.name}"),
+    }
+}
+
+priv fn init_active_segments(
+    mut store: Store, module: CompiledModule, table_addrs: [u32], mem_addrs: [u32], global_addrs: [u32],
+) -> (Vec<bool>, Vec<bool>) fails { Error } {
+    let dropped_elems = Vec.filled(module.elems.len(), false)
+    for i in 0..module.elems.len() {
+        let seg = module.elems[i]
+        match seg.mode {
+            .Active { table_idx, offset } => {
+                let .I32(off_i32) = eval_init_expr(offset, store, global_addrs) else { fail .Trap("element offset must be i32") }
+                let off = off_i32.cast_unsigned().to_u64()
+                let taddr = table_addrs[table_idx.to_u64()].to_u64()
+                if off + seg.items.len() > store.tables[taddr].elements.len() { fail .Trap("out of bounds table access during instantiation") }
+                for j in 0..seg.items.len() { store.tables[taddr].elements[off + j] = eval_init_expr(seg.items[j], store, global_addrs).to_raw_scalar() }
+                dropped_elems[i] = true
+            },
+            .Declarative => dropped_elems[i] = true,
+            .Passive => (),
+        }
+    }
+    let dropped_datas = Vec.filled(module.datas.len(), false)
+    for i in 0..module.datas.len() {
+        let seg = module.datas[i]
+        if seg.mode is .Active { mem_idx, offset } {
+            let .I32(off_i32) = eval_init_expr(offset, store, global_addrs) else { fail .Trap("data offset must be i32") }
+            let off = off_i32.cast_unsigned().to_u64()
+            let maddr = mem_addrs[mem_idx.to_u64()].to_u64()
+            if off + seg.bytes.len() > store.memories[maddr].data.len() { fail .Trap("out of bounds memory access during instantiation") }
+            if !seg.bytes.is_empty() { store.memories[maddr].data.copy_from_slice(off, seg.bytes, 0, seg.bytes.len()) }
+            dropped_datas[i] = true
+        }
+    }
+    (move dropped_elems, move dropped_datas)
+}
+
+pub fn instantiate_with_host(
+    mut store: Store, move module: CompiledModule, move imports: Vec<HostImport>,
+    host: (mut Store, u32, [Val]) -> Result<Vec<Val>, Error> from {},
+) -> Instance fails { Error } {
+    let func_targets: Vec<FuncTarget> = []; let table_addrs: Vec<u32> = []
+    let mem_addrs: Vec<u32> = []; let global_addrs: Vec<u32> = []
+    let used = Vec.filled(imports.len(), false)
+    for req in module.imports {
+        let found: Option<u64> = .None
+        for i in 0..imports.len() {
+            if !used[i] && imports[i].module == req.module && imports[i].name == req.name { found = .Some(i); break }
+        }
+        let .Some(idx) = found else { fail .Link("missing import: ${req.module}.${req.name}") }
+        used[idx] = true
+        link_single_import(mut store, module, req, imports[idx], mut func_targets, mut table_addrs, mut mem_addrs, mut global_addrs)?
+    }
+    for i in 0..module.compiled_funcs.len() { func_targets.push(.Local(i.to_u32())) }
+    for tt in module.tables { table_addrs.push(store.add_table(move Table.new(tt))) }
+    for mt in module.memories { mem_addrs.push(store.add_memory(move Memory.new(mt.limits.min, mt.limits.max)?)) }
+    for gd in module.globals { global_addrs.push(store.add_global(Global.new(gd.ty, eval_init_expr(gd.init, store, global_addrs)))) }
+    let (dropped_elems, dropped_datas) = init_active_segments(mut store, module, table_addrs, mem_addrs, global_addrs)?
+    let export_map: Map<str, (ExportKind, u32)> = Map.new()
+    for exp in module.exports { export_map.insert(exp.name.clone(), (exp.kind, exp.idx)) }
+    let start_fn = module.start
+    let inst = Instance {
+        module: move module, func_targets: move func_targets, table_addrs: move table_addrs,
+        mem_addrs: move mem_addrs, global_addrs: move global_addrs,
+        dropped_elems: move dropped_elems, dropped_datas: move dropped_datas, export_map: move export_map,
+    }
+    if start_fn is .Some(sidx) { let _ = inst.call_func_idx_with_host(mut store, sidx, [], host)? }
+    inst
+}
+
+pub fn instantiate(mut store: Store, move module: CompiledModule, move imports: Vec<HostImport>) -> Instance fails { Error } {
+    instantiate_with_host(mut store, move module, move imports) { _, hid, _ => .Err(.Host("no stateful host dispatcher for host_id ${hid}")) }?
+}
+
+pub fn Instance.memory_addr(inst: Instance, name: str) -> Option<u32> {
+    if inst.export_map.get_view(name) is .Some(e) && e.0 == .Mem { .Some(inst.mem_addrs[e.1.to_u64()]) } else { .None }
+}
+pub fn Instance.table_addr(inst: Instance, name: str) -> Option<u32> {
+    if inst.export_map.get_view(name) is .Some(e) && e.0 == .Table { .Some(inst.table_addrs[e.1.to_u64()]) } else { .None }
+}
+pub fn Instance.global_addr(inst: Instance, name: str) -> Option<u32> {
+    if inst.export_map.get_view(name) is .Some(e) && e.0 == .Global { .Some(inst.global_addrs[e.1.to_u64()]) } else { .None }
+}
+pub fn Instance.func_idx(inst: Instance, name: str) -> Option<u32> {
+    if inst.export_map.get_view(name) is .Some(e) && e.0 == .Func { .Some(e.1) } else { .None }
+}
+
+pub fn Instance.call(mut inst: Instance, mut store: Store, name: str, args: [Val]) -> Vec<Val> fails { Error } {
+    inst.call_with_host(mut store, name, args) { _, hid, _ => .Err(.Host("no stateful host dispatcher for host_id ${hid}")) }?
+}
+
+pub fn Instance.call_with_host(
+    mut inst: Instance, mut store: Store, name: str, args: [Val],
+    host: (mut Store, u32, [Val]) -> Result<Vec<Val>, Error> from {},
+) -> Vec<Val> fails { Error } {
+    let .Some(fidx) = inst.func_idx(name) else { fail .Link("exported function not found: ${name}") }
+    inst.call_func_idx_with_host(mut store, fidx, args, host)?
+}
+
+// Stack, frame, memory-view, call, and fused-instruction helpers
+
+@cold priv fn ensure_scalar_cap(mut stack: Vec<u64>, need: u64) {
+    if need > stack.len() {
+        let cap = stack.len() * 2; let target = if cap > need { cap } else { need }
+        stack.reserve(target - stack.len())
+        while stack.len() < target { stack.push(0) }
+    }
+}
+
+@cold priv fn ensure_v128_cap(mut vstack: Vec<V128>, need: u64) {
+    if need > vstack.len() {
+        let cap = vstack.len() * 2; let target = if cap > need { cap } else { need }
+        vstack.reserve(target - vstack.len())
+        while vstack.len() < target { vstack.push(V128.zero()) }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn init_extra_scalar_locals(mut stack: Vec<u64>, start: u64, count: u64, defaults: [u64]) {
+    if defaults.is_empty() { for k in 0u64..count { stack[start + k] = 0 } }
+    else { for k in 0u64..count { stack[start + k] = defaults[k] } }
+}
+
+priv fn collect_results(store: Store, ft: FuncType) -> Vec<Val> {
+    let out: Vec<Val> = Vec.with_capacity(ft.results.len()); let si: u64 = 0; let vi: u64 = 0
+    for rt in ft.results {
+        if rt.is_v128() { out.push(.V128(store.vstack[vi])); vi += 1 }
+        else { out.push(Val.from_raw_scalar(rt, store.stack[si])); si += 1 }
+    }
+    out
+}
+
+@inline(always)
+priv fn resolve_mem_view(mem_idx: u64, mem_view: [u8], inst: Instance, memories: [Memory]) -> [u8] from { mem_view, memories } {
+    if mem_idx == 0u64 { mem_view } else { memories[inst.mem_addrs[mem_idx].to_u64()].data }
+}
+
+@inline(always)
+priv fn refresh_mem0_view(inst: Instance, mem_addr0: u64, empty_mem: [u8], memories: [Memory]) -> [u8] from { empty_mem, memories } {
+    if inst.mem_addrs.is_empty() { empty_mem } else { memories[mem_addr0].data }
+}
+
+@inline(always) @overflow(wrap)
+priv fn unwind_scalar_stack(mut stack: Vec<u64>, dst: u64, arity: u64, sp: u64) -> u64 {
+    if arity == 0 { return dst }
+    if arity == 1 { stack[dst] = stack[sp - 1]; return dst + 1 }
+    let src = sp - arity
+    if dst != src { for k in 0..arity { stack[dst + k] = stack[src + k] } }
+    dst + arity
+}
+
+@inline(always) @overflow(wrap)
+priv fn unwind_v128_stack(mut vstack: Vec<V128>, dst: u64, arity: u64, vsp: u64) -> u64 {
+    if arity == 0 { return dst }
+    if arity == 1 { vstack[dst] = vstack[vsp - 1]; return dst + 1 }
+    let src = vsp - arity
+    if dst != src { for k in 0..arity { vstack[dst + k] = vstack[src + k] } }
+    dst + arity
+}
+
+@inline(always) @overflow(wrap)
+priv fn apply_branch_target(mut stack: Vec<u64>, mut vstack: Vec<V128>, bt: BrTarget, sp_base: u64, vsp_base: u64, sp: u64, vsp: u64) -> (u64, u64, u32) {
+    (
+        unwind_scalar_stack(mut stack, sp_base + bt.scalar_depth.to_u64(), bt.scalar_arity.to_u64(), sp),
+        unwind_v128_stack(mut vstack, vsp_base + bt.v128_depth.to_u64(), bt.v128_arity.to_u64(), vsp),
+        bt.pc,
+    )
+}
+
+@inline(always) @overflow(wrap)
+priv fn pop_return_frame(
+    mut stack: Vec<u64>, mut vstack: Vec<V128>, mut frames: Vec<CallFrame>,
+    inst: Instance, rs: u64, rv: u64, s_locals: u64, v_locals: u64, sp: u64, vsp: u64,
+) -> (bool, FrameCursor) {
+    let nsp = unwind_scalar_stack(mut stack, s_locals, rs, sp)
+    let nvsp = unwind_v128_stack(mut vstack, v_locals, rv, vsp)
+    let prev = frames.pop() catch {
+        NotFound => return (false, FrameCursor { func_idx: 0, pc: 0, s_locals: 0, v_locals: 0, sp_base: 0, vsp_base: 0, sp: nsp, vsp: nvsp, rs: 0, rv: 0 }),
+    }
+    let cf = inst.module.compiled_funcs[prev.local_func_idx.to_u64()]
+    (true, FrameCursor {
+        func_idx: prev.local_func_idx, pc: prev.pc, s_locals: prev.s_locals, v_locals: prev.v_locals,
+        sp_base: prev.sp_base, vsp_base: prev.vsp_base, sp: nsp, vsp: nvsp,
+        rs: cf.result_scalar_count.to_u64(), rv: cf.result_v128_count.to_u64(),
+    })
+}
+
+@inline(always) @overflow(wrap)
+priv fn finish_local_frame(mut stack: Vec<u64>, mut vstack: Vec<V128>, cf: CompiledFunc, callee_local: u32, new_sl: u64, new_vl: u64) -> FrameCursor {
+    let ps = cf.param_scalar_count.to_u64(); let pv = cf.param_v128_count.to_u64()
+    let es = cf.extra_scalar_locals.to_u64(); let ev = cf.extra_v128_locals.to_u64()
+    let new_sp_base = new_sl + ps + es; let new_vsp_base = new_vl + pv + ev
+    if new_sp_base + cf.max_scalar_stack.to_u64() > stack.len() { ensure_scalar_cap(mut stack, new_sp_base + cf.max_scalar_stack.to_u64() + 64) }
+    if new_vsp_base + cf.max_v128_stack.to_u64() > vstack.len() { ensure_v128_cap(mut vstack, new_vsp_base + cf.max_v128_stack.to_u64() + 16) }
+    if es > 0 { init_extra_scalar_locals(mut stack, new_sl + ps, es, cf.extra_scalar_defaults) }
+    if ev > 0 { for k in (new_vl + pv)..new_vsp_base { vstack[k] = V128.zero() } }
+    FrameCursor {
+        func_idx: callee_local, pc: 0, s_locals: new_sl, v_locals: new_vl,
+        sp_base: new_sp_base, vsp_base: new_vsp_base, sp: new_sp_base, vsp: new_vsp_base,
+        rs: cf.result_scalar_count.to_u64(), rv: cf.result_v128_count.to_u64(),
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn enter_local_call(
+    mut stack: Vec<u64>, mut vstack: Vec<V128>, mut frames: Vec<CallFrame>,
+    inst: Instance, callee_local: u32, max_depth: u64, cur: FrameCursor, is_tail: bool,
+) -> FrameCursor fails { Error } {
+    let cf = inst.module.compiled_funcs[callee_local.to_u64()]
+    let ps = cf.param_scalar_count.to_u64(); let pv = cf.param_v128_count.to_u64()
+    if is_tail {
+        let _ = unwind_scalar_stack(mut stack, cur.s_locals, ps, cur.sp)
+        let _ = unwind_v128_stack(mut vstack, cur.v_locals, pv, cur.vsp)
+        return finish_local_frame(mut stack, mut vstack, cf, callee_local, cur.s_locals, cur.v_locals)
+    }
+    if frames.len() + 1 >= max_depth { fail .Trap("call stack exhausted") }
+    frames.push(CallFrame { local_func_idx: cur.func_idx, pc: cur.pc, s_locals: cur.s_locals, v_locals: cur.v_locals, sp_base: cur.sp_base, vsp_base: cur.vsp_base })
+    finish_local_frame(mut stack, mut vstack, cf, callee_local, cur.sp - ps, cur.vsp - pv)
+}
+
+@cold
+priv fn resolve_indirect_callee(inst: Instance, store: Store, table_idx: u16, want_tidx: u32, elem_idx: u64) -> u32 fails { Error } {
+    let tbl = store.tables[inst.table_addrs[table_idx.to_u64()].to_u64()]
+    if elem_idx >= tbl.elements.len() { fail .Trap("undefined element") }
+    let raw_ref = tbl.elements[elem_idx]
+    if raw_ref == REF_NULL { fail .Trap("uninitialized element") }
+    let callee_fidx = raw_ref.to_u32()
+    if callee_fidx.to_u64() >= inst.module.func_types.len() { fail .Trap("indirect call function index out of bounds") }
+    let actual_tidx = inst.module.func_types[callee_fidx.to_u64()]
+    if actual_tidx != want_tidx && inst.module.types[actual_tidx.to_u64()] != inst.module.types[want_tidx.to_u64()] {
+        fail .Trap("indirect call type mismatch")
+    }
+    callee_fidx
+}
+
+@inline(always) @overflow(wrap)
+priv fn resolve_call_fidx(is_direct: bool, ins: Instr, inst: Instance, store: Store, stack: [u64], sp: u64) -> (u32, u64) fails { Error } {
+    if is_direct { (ins.b, sp) }
+    else { let nsp = sp - 1; (resolve_indirect_callee(inst, store, ins.a, ins.b, stack[nsp].to_u32().to_u64())?, nsp) }
+}
+
+priv fn invoke_host_func(
+    mut store: Store, hidx: u32, ft: FuncType, sp_in: u64, vsp_in: u64,
+    host: (mut Store, u32, [Val]) -> Result<Vec<Val>, Error> from {},
+) -> (u64, u64) fails { Error } {
+    let s_start = sp_in - ft.scalar_param_count().to_u64(); let v_start = vsp_in - ft.v128_param_count().to_u64()
+    let s_cur = s_start; let v_cur = v_start
+    let args: Vec<Val> = Vec.with_capacity(ft.params.len())
+    for pt in ft.params {
+        if pt.is_v128() { args.push(.V128(store.vstack[v_cur])); v_cur += 1 }
+        else { args.push(Val.from_raw_scalar(pt, store.stack[s_cur])); s_cur += 1 }
+    }
+    let sp = s_start; let vsp = v_start
+    let res: Vec<Val> = match store.host_funcs[hidx.to_u64()].kind {
+        .Callback(cb) => match cb(mut store, args) { .Ok(vs) => vs.clone(), .Err(e) => fail e.clone() },
+        .Dispatch(hid) => host(mut store, hid, args)?,
+    }
+    if res.len() != ft.results.len() { fail .Host("host function returned wrong number of results") }
+    ensure_scalar_cap(mut store.stack, sp + ft.scalar_result_count().to_u64() + 4)
+    ensure_v128_cap(mut store.vstack, vsp + ft.v128_result_count().to_u64() + 4)
+    for i in 0..res.len() {
+        let rv = res[i]
+        if rv.val_type() != ft.results[i] { fail .Host("host function returned mismatched result type") }
+        match rv { .V128(v) => { store.vstack[vsp] = v; vsp += 1 }, _ => { store.stack[sp] = rv.to_raw_scalar(); sp += 1 } }
+    }
+    (sp, vsp)
+}
+
+@cold
+priv fn invoke_host_in_loop(
+    mut store: Store, mut memories: Vec<Memory>, mut stack: Vec<u64>, mut vstack: Vec<V128>,
+    hidx: u32, c_ft: FuncType, sp: u64, vsp: u64,
+    host: (mut Store, u32, [Val]) -> Result<Vec<Val>, Error> from {},
+) -> Result<(u64, u64), Error> {
+    std.mem.swap(mut memories, mut store.memories); std.mem.swap(mut stack, mut store.stack); std.mem.swap(mut vstack, mut store.vstack)
+    let host_res = try invoke_host_func(mut store, hidx, c_ft, sp, vsp, host)
+    std.mem.swap(mut vstack, mut store.vstack); std.mem.swap(mut stack, mut store.stack); std.mem.swap(mut memories, mut store.memories)
+    host_res
+}
+
+@inline(always) @overflow(wrap)
+priv fn fused_bin_eval(kind: u16, a: u64, b: u64) -> u64 {
+    match kind {
+        FUSED_I32_ADD => (a.to_u32() + b.to_u32()).to_u64(),
+        FUSED_I32_SUB => (a.to_u32() - b.to_u32()).to_u64(),
+        FUSED_I32_MUL => (a.to_u32() * b.to_u32()).to_u64(),
+        FUSED_I32_LT_S => bool_u64(a.to_u32().cast_signed() < b.to_u32().cast_signed()),
+        FUSED_I32_GT_S => bool_u64(a.to_u32().cast_signed() > b.to_u32().cast_signed()),
+        FUSED_I32_LE_S => bool_u64(a.to_u32().cast_signed() <= b.to_u32().cast_signed()),
+        FUSED_I32_GE_S => bool_u64(a.to_u32().cast_signed() >= b.to_u32().cast_signed()),
+        FUSED_I32_EQ => bool_u64(a.to_u32() == b.to_u32()),
+        FUSED_I32_NE => bool_u64(a.to_u32() != b.to_u32()),
+        FUSED_I64_ADD => a + b,
+        FUSED_I64_SUB => a - b,
+        FUSED_I64_MUL => a * b,
+        FUSED_I64_LT_S => bool_u64(a.cast_signed() < b.cast_signed()),
+        FUSED_I64_GT_S => bool_u64(a.cast_signed() > b.cast_signed()),
+        FUSED_I64_LE_S => bool_u64(a.cast_signed() <= b.cast_signed()),
+        FUSED_I64_GE_S => bool_u64(a.cast_signed() >= b.cast_signed()),
+        _ => 0u64,
+    }
+}
+
+// Core @overflow(wrap) flat-bytecode interpreter loop (FuelPolicy-specialized)
+
+@overflow(wrap)
+priv fn exec_dispatch<F: FuelPolicy>(
+    inst: Instance, mut store: Store, mut dropped_elems: Vec<bool>, mut dropped_datas: Vec<bool>,
+    local_idx: u32, init_sp_base: u64, init_vsp_base: u64, move initial_fuel: F,
+    host: (mut Store, u32, [Val]) -> Result<Vec<Val>, Error> from {},
+) fails { Error } {
+    let fuel = initial_fuel
+    defer { fuel.sync_to(mut store) }
+    let stack = std.mem.take(mut store.stack); defer { store.stack = stack }
+    let vstack = std.mem.take(mut store.vstack); defer { store.vstack = vstack }
+    let memories = std.mem.take(mut store.memories); defer { store.memories = memories }
+
+    let frames: Vec<CallFrame> = Vec.with_capacity(64)
+    let max_depth = store.max_call_depth.to_u64()
+    let cur_func_idx: u32 = local_idx; let pc: u32 = 0
+    let s_locals: u64 = 0; let v_locals: u64 = 0
+    let sp_base: u64 = init_sp_base; let vsp_base: u64 = init_vsp_base
+    let sp: u64 = init_sp_base; let vsp: u64 = init_vsp_base
+    let cur_cf_code: view [Instr] = inst.module.compiled_funcs[cur_func_idx.to_u64()].code.view_of()
+    let cur_cf_rs: u64 = inst.module.compiled_funcs[cur_func_idx.to_u64()].result_scalar_count.to_u64()
+    let cur_cf_rv: u64 = inst.module.compiled_funcs[cur_func_idx.to_u64()].result_v128_count.to_u64()
+    let mem_addr0: u64 = if inst.mem_addrs.is_empty() { 0u64 } else { inst.mem_addrs[0].to_u64() }
+    let empty_mem: Vec<u8> = []
+    let mem_view: view [u8] = refresh_mem0_view(inst, mem_addr0, empty_mem, memories)
+
+    while true {
+        fuel.step()?
+        let ins = cur_cf_code[pc.to_u64()]
+        pc += 1
+        match ins.op {
+            OP_LOCAL_GET_S => { stack[sp] = stack[s_locals + ins.b.to_u64()]; sp += 1 },
+            OP_LOCAL_SET_S => { sp -= 1; stack[s_locals + ins.b.to_u64()] = stack[sp] },
+            OP_LOCAL_TEE_S => stack[s_locals + ins.b.to_u64()] = stack[sp - 1],
+            OP_CONST_S => { stack[sp] = ins.imm; sp += 1 },
+            OP_I32_ADD => { sp -= 1; stack[sp - 1] = (stack[sp - 1].to_u32() + stack[sp].to_u32()).to_u64() },
+            OP_I32_SUB => { sp -= 1; stack[sp - 1] = (stack[sp - 1].to_u32() - stack[sp].to_u32()).to_u64() },
+            OP_I32_MUL => { sp -= 1; stack[sp - 1] = (stack[sp - 1].to_u32() * stack[sp].to_u32()).to_u64() },
+            OP_I32_LT_S => { sp -= 1; stack[sp - 1] = bool_u64(stack[sp - 1].to_u32().cast_signed() < stack[sp].to_u32().cast_signed()) },
+            OP_I32_LE_S => { sp -= 1; stack[sp - 1] = bool_u64(stack[sp - 1].to_u32().cast_signed() <= stack[sp].to_u32().cast_signed()) },
+            OP_I32_GT_S => { sp -= 1; stack[sp - 1] = bool_u64(stack[sp - 1].to_u32().cast_signed() > stack[sp].to_u32().cast_signed()) },
+            OP_I32_GE_S => { sp -= 1; stack[sp - 1] = bool_u64(stack[sp - 1].to_u32().cast_signed() >= stack[sp].to_u32().cast_signed()) },
+            OP_I32_EQ => { sp -= 1; stack[sp - 1] = bool_u64(stack[sp - 1].to_u32() == stack[sp].to_u32()) },
+            OP_I32_NE => { sp -= 1; stack[sp - 1] = bool_u64(stack[sp - 1].to_u32() != stack[sp].to_u32()) },
+            OP_I32_EQZ => stack[sp - 1] = bool_u64(stack[sp - 1].to_u32() == 0),
+            OP_JUMP => pc = ins.b,
+            OP_BR_IF_Z => { sp -= 1; if stack[sp].to_u32() == 0 { pc = ins.b } },
+            OP_BR => {
+                let (nsp, nvsp, npc) = apply_branch_target(mut stack, mut vstack, BrTarget.unpack(ins.b, ins.imm), sp_base, vsp_base, sp, vsp)
+                sp = nsp; vsp = nvsp; pc = npc
+            },
+            OP_BR_IF => {
+                sp -= 1
+                if stack[sp].to_u32() != 0 {
+                    let (nsp, nvsp, npc) = apply_branch_target(mut stack, mut vstack, BrTarget.unpack(ins.b, ins.imm), sp_base, vsp_base, sp, vsp)
+                    sp = nsp; vsp = nvsp; pc = npc
+                }
+            },
+            OP_BR_TABLE => {
+                sp -= 1
+                let br = inst.module.compiled_funcs[cur_func_idx.to_u64()].br_tables[ins.b.to_u64()]
+                let idx = stack[sp].to_u32().to_u64()
+                let bt = if idx < br.targets.len() { br.targets[idx] } else { br.default }
+                let (nsp, nvsp, npc) = apply_branch_target(mut stack, mut vstack, bt, sp_base, vsp_base, sp, vsp)
+                sp = nsp; vsp = nvsp; pc = npc
+            },
+            OP_RETURN => {
+                let (cont, next) = pop_return_frame(mut stack, mut vstack, mut frames, inst, cur_cf_rs, cur_cf_rv, s_locals, v_locals, sp, vsp)
+                if !cont { break }
+                cur_func_idx = next.func_idx; pc = next.pc; s_locals = next.s_locals; v_locals = next.v_locals
+                sp_base = next.sp_base; vsp_base = next.vsp_base; sp = next.sp; vsp = next.vsp
+                cur_cf_rs = next.rs; cur_cf_rv = next.rv
+                cur_cf_code = inst.module.compiled_funcs[cur_func_idx.to_u64()].code.view_of()
+            },
+            OP_CALL | OP_CALL_INDIRECT | OP_RETURN_CALL | OP_RETURN_CALL_INDIRECT => {
+                let is_tail = ins.op == OP_RETURN_CALL || ins.op == OP_RETURN_CALL_INDIRECT
+                let is_dir = ins.op == OP_CALL || ins.op == OP_RETURN_CALL
+                let (callee_fidx, sp_after) = resolve_call_fidx(is_dir, ins, inst, store, stack, sp)?
+                sp = sp_after
+                match inst.func_targets[callee_fidx.to_u64()] {
+                    .Host(hidx) => {
+                        let c_ft = inst.module.types[inst.module.func_types[callee_fidx.to_u64()].to_u64()]
+                        fuel.sync_to(mut store)
+                        let hres = invoke_host_in_loop(mut store, mut memories, mut stack, mut vstack, hidx, c_ft, sp, vsp, host)
+                        fuel.sync_from(store)
+                        mem_view = refresh_mem0_view(inst, mem_addr0, empty_mem, memories)
+                        let (nsp, nvsp) = match move hres { .Ok(x) => x, .Err(e) => fail e }
+                        if is_tail {
+                            let (cont, next) = pop_return_frame(mut stack, mut vstack, mut frames, inst, cur_cf_rs, cur_cf_rv, s_locals, v_locals, nsp, nvsp)
+                            if !cont { break }
+                            cur_func_idx = next.func_idx; pc = next.pc; s_locals = next.s_locals; v_locals = next.v_locals
+                            sp_base = next.sp_base; vsp_base = next.vsp_base; sp = next.sp; vsp = next.vsp
+                            cur_cf_rs = next.rs; cur_cf_rv = next.rv
+                            cur_cf_code = inst.module.compiled_funcs[cur_func_idx.to_u64()].code.view_of()
+                        } else { sp = nsp; vsp = nvsp }
+                    },
+                    .Local(callee_local) => {
+                        let snap = FrameCursor { func_idx: cur_func_idx, pc, s_locals, v_locals, sp_base, vsp_base, sp, vsp, rs: cur_cf_rs, rv: cur_cf_rv }
+                        let next = enter_local_call(mut stack, mut vstack, mut frames, inst, callee_local, max_depth, snap, is_tail)?
+                        cur_func_idx = next.func_idx; pc = next.pc; s_locals = next.s_locals; v_locals = next.v_locals
+                        sp_base = next.sp_base; vsp_base = next.vsp_base; sp = next.sp; vsp = next.vsp
+                        cur_cf_rs = next.rs; cur_cf_rv = next.rv
+                        cur_cf_code = inst.module.compiled_funcs[cur_func_idx.to_u64()].code.view_of()
+                    },
+                }
+            },
+            OP_UNREACHABLE => fail .Trap("unreachable executed"),
+            OP_NOP => (),
+            OP_DROP_S => sp -= 1,
+            OP_DROP_V => vsp -= 1,
+            OP_SELECT_S => { sp -= 2; stack[sp - 1] = select_u64(stack[sp + 1].to_u32(), stack[sp - 1], stack[sp]) },
+            OP_SELECT_V => { sp -= 1; vsp -= 1; vstack[vsp - 1] = select_v128(stack[sp].to_u32(), vstack[vsp - 1], vstack[vsp]) },
+            OP_REF_IS_NULL => stack[sp - 1] = bool_u64(stack[sp - 1] == REF_NULL),
+            OP_LOCAL_GET_V => { vstack[vsp] = vstack[v_locals + ins.b.to_u64()]; vsp += 1 },
+            OP_LOCAL_SET_V => { vsp -= 1; vstack[v_locals + ins.b.to_u64()] = vstack[vsp] },
+            OP_LOCAL_TEE_V => vstack[v_locals + ins.b.to_u64()] = vstack[vsp - 1],
+            OP_GLOBAL_GET_S => { stack[sp] = store.globals[inst.global_addrs[ins.b.to_u64()].to_u64()].scalar; sp += 1 },
+            OP_GLOBAL_SET_S => { sp -= 1; store.globals[inst.global_addrs[ins.b.to_u64()].to_u64()].scalar = stack[sp] },
+            OP_GLOBAL_GET_V => { vstack[vsp] = store.globals[inst.global_addrs[ins.b.to_u64()].to_u64()].v128; vsp += 1 },
+            OP_GLOBAL_SET_V => { vsp -= 1; store.globals[inst.global_addrs[ins.b.to_u64()].to_u64()].v128 = vstack[vsp] },
+            OP_CONST_V => { vstack[vsp] = inst.module.compiled_funcs[cur_func_idx.to_u64()].v128_consts[ins.b.to_u64()]; vsp += 1 },
+            OP_TABLE_GET | OP_TABLE_SET | OP_TABLE_SIZE | OP_TABLE_GROW | OP_TABLE_FILL | OP_TABLE_COPY | OP_TABLE_INIT | OP_ELEM_DROP =>
+                sp = exec_table_op(ins, inst, mut stack, mut store, mut dropped_elems, sp)?,
+            OP_I32_LOAD | OP_F32_LOAD => {
+                let mv = resolve_mem_view(ins.a.to_u64(), mem_view, inst, memories)
+                let ea = check_mem_bounds(mv, stack[sp - 1].to_u32(), ins.b, 4)?
+                stack[sp - 1] = std.bytes.load_u32_le(mv, ea).to_u64()
+            },
+            OP_I64_LOAD | OP_F64_LOAD => {
+                let mv = resolve_mem_view(ins.a.to_u64(), mem_view, inst, memories)
+                let ea = check_mem_bounds(mv, stack[sp - 1].to_u32(), ins.b, 8)?
+                stack[sp - 1] = std.bytes.load_u64_le(mv, ea)
+            },
+            OP_I32_LOAD8_S | OP_I32_LOAD8_U | OP_I32_LOAD16_S | OP_I32_LOAD16_U | OP_I64_LOAD8_S | OP_I64_LOAD8_U | OP_I64_LOAD16_S | OP_I64_LOAD16_U | OP_I64_LOAD32_S | OP_I64_LOAD32_U => {
+                let mv = resolve_mem_view(ins.a.to_u64(), mem_view, inst, memories)
+                stack[sp - 1] = exec_scalar_load(ins.op, mv, stack[sp - 1].to_u32(), ins.b)?
+            },
+            OP_I32_STORE | OP_I64_STORE | OP_F32_STORE | OP_F64_STORE | OP_I32_STORE8 | OP_I32_STORE16 | OP_I64_STORE8 | OP_I64_STORE16 | OP_I64_STORE32 => {
+                sp -= 2
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                exec_scalar_store(ins.op, mut memories[maddr].data, stack[sp].to_u32(), ins.b, stack[sp + 1])?
+                mem_view = refresh_mem0_view(inst, mem_addr0, empty_mem, memories)
+            },
+            OP_MEMORY_SIZE | OP_MEMORY_GROW | OP_MEMORY_INIT | OP_DATA_DROP | OP_MEMORY_COPY | OP_MEMORY_FILL => {
+                sp = exec_bulk_mem_op(ins, inst, mut stack, mut memories, mut dropped_datas, sp)?
+                mem_view = refresh_mem0_view(inst, mem_addr0, empty_mem, memories)
+            },
+            OP_I64_ADD => { sp -= 1; stack[sp - 1] = stack[sp - 1] + stack[sp] },
+            OP_I64_SUB => { sp -= 1; stack[sp - 1] = stack[sp - 1] - stack[sp] },
+            OP_I64_MUL => { sp -= 1; stack[sp - 1] = stack[sp - 1] * stack[sp] },
+            OP_I32_DIV_S | OP_I32_DIV_U | OP_I32_REM_S | OP_I32_REM_U | OP_I64_DIV_S | OP_I64_DIV_U | OP_I64_REM_S | OP_I64_REM_U => {
+                sp -= 1; stack[sp - 1] = exec_div_rem(ins.op, stack[sp - 1], stack[sp])?
+            },
+            OP_V128_LOAD => {
+                sp -= 1
+                let mv = resolve_mem_view(ins.a.to_u64(), mem_view, inst, memories)
+                let ea = check_mem_bounds(mv, stack[sp].to_u32(), ins.b, 16)?
+                vstack[vsp] = V128 { lo: std.bytes.load_u64_le(mv, ea), hi: std.bytes.load_u64_le(mv, ea + 8) }
+                vsp += 1
+            },
+            OP_V128_STORE => {
+                sp -= 1; vsp -= 1
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(memories[maddr].data, stack[sp].to_u32(), ins.b, 16)?
+                memories[maddr].data.put_u64_le(ea, vstack[vsp].lo); memories[maddr].data.put_u64_le(ea + 8, vstack[vsp].hi)
+                mem_view = refresh_mem0_view(inst, mem_addr0, empty_mem, memories)
+            },
+            OP_F64X2_ADD => { vsp -= 1; vstack[vsp - 1] = v128_f64x2_add(vstack[vsp - 1], vstack[vsp]) },
+            OP_F64X2_MUL => { vsp -= 1; vstack[vsp - 1] = v128_f64x2_mul(vstack[vsp - 1], vstack[vsp]) },
+            OP_F32X4_ADD => { vsp -= 1; vstack[vsp - 1] = v128_f32x4_add(vstack[vsp - 1], vstack[vsp]) },
+            OP_F32X4_MUL => { vsp -= 1; vstack[vsp - 1] = v128_f32x4_mul(vstack[vsp - 1], vstack[vsp]) },
+            OP_I32X4_ADD => { vsp -= 1; vstack[vsp - 1] = v128_i32x4_add(vstack[vsp - 1], vstack[vsp]) },
+            OP_FUSED_BIN_RR => { stack[sp] = fused_bin_eval(ins.a, stack[s_locals + ins.b.to_u64()], stack[s_locals + ins.imm]); sp += 1 },
+            OP_FUSED_BIN_RC => { stack[sp] = fused_bin_eval(ins.a, stack[s_locals + ins.b.to_u64()], ins.imm); sp += 1 },
+            OP_FUSED_BIN_RR_SET => {
+                let s2 = ins.imm & 0xFFFF_FFFFu64; let dst = (ins.imm >> 32u64).to_u32()
+                stack[s_locals + dst.to_u64()] = fused_bin_eval(ins.a, stack[s_locals + ins.b.to_u64()], stack[s_locals + s2])
+            },
+            OP_FUSED_ADD_CONST_LOCAL => { let slot = s_locals + ins.b.to_u64(); stack[slot] = fused_bin_eval(ins.a, stack[slot], ins.imm) },
+            OP_FUSED_LOAD_LOCAL => {
+                let mv = resolve_mem_view((ins.a & 0xFFu16).to_u64(), mem_view, inst, memories)
+                stack[sp] = exec_scalar_load(OP_I32_LOAD + (ins.a >> 8u16), mv, stack[s_locals + ins.b.to_u64()].to_u32(), ins.imm.to_u32())?
+                sp += 1
+            },
+            OP_FUSED_V128_LOAD_LOCAL => {
+                let mv = resolve_mem_view(ins.a.to_u64(), mem_view, inst, memories)
+                let ea = check_mem_bounds(mv, stack[s_locals + ins.b.to_u64()].to_u32(), ins.imm.to_u32(), 16)?
+                vstack[vsp] = V128 { lo: std.bytes.load_u64_le(mv, ea), hi: std.bytes.load_u64_le(mv, ea + 8u64) }
+                vsp += 1
+            },
+            _ => {
+                let (nsp, nvsp) = exec_cold_op(ins, inst, cur_func_idx, mut stack, mut vstack, mut memories, sp, vsp)?
+                sp = nsp; vsp = nvsp
+                mem_view = refresh_mem0_view(inst, mem_addr0, empty_mem, memories)
+            },
+        }
+    }
+}
+
+pub fn Instance.call_func_idx_with_host(
+    mut inst: Instance, mut store: Store, fidx: u32, args: [Val],
+    host: (mut Store, u32, [Val]) -> Result<Vec<Val>, Error> from {},
+) -> Vec<Val> fails { Error } {
+    if fidx.to_u64() >= inst.func_targets.len() { fail .Trap("function index out of bounds") }
+    let entry_ft = inst.module.types[inst.module.func_types[fidx.to_u64()].to_u64()]
+    if args.len() != entry_ft.params.len() { fail .Trap("argument count mismatch") }
+
+    let sp: u64 = 0; let vsp: u64 = 0
+    ensure_scalar_cap(mut store.stack, args.len() + 16); ensure_v128_cap(mut store.vstack, args.len() + 16)
+    for i in 0..args.len() {
+        let av = args[i]
+        if av.val_type() != entry_ft.params[i] { fail .Trap("argument type mismatch") }
+        match av { .V128(v) => { store.vstack[vsp] = v; vsp += 1 }, _ => { store.stack[sp] = av.to_raw_scalar(); sp += 1 } }
+    }
+    let local_idx = match inst.func_targets[fidx.to_u64()] {
+        .Host(hidx) => { let _ = invoke_host_func(mut store, hidx, entry_ft, sp, vsp, host)?; return collect_results(store, entry_ft) },
+        .Local(li) => li,
+    }
+    let cf0 = inst.module.compiled_funcs[local_idx.to_u64()]
+    let sp_base = cf0.param_scalar_count.to_u64() + cf0.extra_scalar_locals.to_u64()
+    let vsp_base = cf0.param_v128_count.to_u64() + cf0.extra_v128_locals.to_u64()
+    ensure_scalar_cap(mut store.stack, sp_base + cf0.max_scalar_stack.to_u64() + 4)
+    ensure_v128_cap(mut store.vstack, vsp_base + cf0.max_v128_stack.to_u64() + 4)
+    init_extra_scalar_locals(mut store.stack, cf0.param_scalar_count.to_u64(), cf0.extra_scalar_locals.to_u64(), cf0.extra_scalar_defaults)
+    for k in cf0.param_v128_count.to_u64()..vsp_base { store.vstack[k] = V128.zero() }
+
+    let dropped_elems = std.mem.take(mut inst.dropped_elems); defer { inst.dropped_elems = dropped_elems }
+    let dropped_datas = std.mem.take(mut inst.dropped_datas); defer { inst.dropped_datas = dropped_datas }
+    if store.fuel_enabled {
+        exec_dispatch(inst, mut store, mut dropped_elems, mut dropped_datas, local_idx, sp_base, vsp_base, move Fueled { remaining: store.fuel }, host)?
+    } else {
+        exec_dispatch(inst, mut store, mut dropped_elems, mut dropped_datas, local_idx, sp_base, vsp_base, move Unfueled {}, host)?
+    }
+    collect_results(store, entry_ft)
+}

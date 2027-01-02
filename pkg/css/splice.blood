@@ -1,0 +1,494 @@
+namespace css
+
+/// Exact set of DOM nodes impacted by an in-place `RuleIndex` stylesheet mutation.
+/// When `is_empty()` is true, zero DOM elements matched the mutated rule(s), so
+/// `restyle_after_splice` performs zero restyle work and returns `0`.
+pub struct SpliceImpact {
+    pub affected_nodes: Vec<web_html.NodeId> = [], pub affects_whole_doc: bool = false, pub affects_inherited: bool = false,
+    pub affects_custom_props: bool = false, pub affects_color_scheme: bool = false, pub affects_containers: bool = false,
+}
+pub fn SpliceImpact.empty() -> SpliceImpact { SpliceImpact {} }
+pub fn SpliceImpact.is_empty(impact: SpliceImpact) -> bool { !impact.affects_whole_doc && impact.affected_nodes.is_empty() }
+pub fn SpliceImpact.len(impact: SpliceImpact) -> u64 { impact.affected_nodes.len() }
+
+/// Parse a single CSS style rule (e.g. for `CSSStyleSheet.insertRule(ruleText, index)`).
+pub fn parse_rule(css: str) -> Option<Rule> { parse_rule_with_context(css, MediaContext {}) }
+
+/// Parse a single CSS style rule using an explicit `MediaContext`.
+pub fn parse_rule_with_context(css: str, media: MediaContext) -> Option<Rule> {
+    let sheet = parse_stylesheet_with_context(css, media); if sheet.rules.is_empty() { return .None }; .Some(sheet.rules[0].clone())
+}
+
+/// Recompute cached cascade flags and invalidate `fast_decls` on `rule` so
+/// callers that construct or edit `rule.declarations` directly remain 100% exact.
+priv fn refresh_rule_metadata(mut rule: Rule) {
+    let has_normal = false; let has_important = false; let has_custom_props = false; let has_font_or_scheme = false
+    let has_revert_ambiguous = false; let has_simple_var = false
+    for d in rule.declarations {
+        let p = d.property
+        if p.starts_with("--") { has_custom_props = true }
+        else {
+            if d.important { has_important = true } else { has_normal = true }
+            if p == "font-size" || p == "font" || p == "line-height" || p == "zoom" || p == "color-scheme" || p == "all" {
+                has_font_or_scheme = true
+            }
+            let rk = decl_revert_kind(d.value); if rk == 2 { has_revert_ambiguous = true } else if rk == 1 { has_simple_var = true }
+        }
+    }
+    rule.has_normal = has_normal; rule.has_important = has_important; rule.has_custom_props = has_custom_props
+    rule.has_font_or_scheme = has_font_or_scheme; rule.has_revert_ambiguous = has_revert_ambiguous
+    rule.has_simple_var = has_simple_var; rule.has_container_query = !rule.container_queries.is_empty(); rule.fast_decls = []
+}
+priv fn classify_rule_impact(rule: Rule, mut impact: SpliceImpact) {
+    for d in rule.declarations {
+        let p = d.property
+        if p.starts_with("--") { impact.affects_custom_props = true; impact.affects_inherited = true }
+        else {
+            if p == "color-scheme" || p == "all" { impact.affects_color_scheme = true; impact.affects_inherited = true }
+            if p == "container" || p == "container-type" || p == "container-name" || p == "all" { impact.affects_containers = true }
+            if is_inherited_css_property(p) || p == "all" || p == "text-decoration" || p == "text-decoration-line" || p == "zoom" {
+                impact.affects_inherited = true
+            }
+        }
+    }
+}
+priv fn remove_u32_all(mut bucket: Vec<u32>, target: u32) {
+    let i: u64 = 0
+    while i < bucket.len() {
+        if bucket[i] == target { let last = bucket.len() - 1; if i != last { bucket[i] = bucket[last] }; bucket.truncate(last) } else { i += 1 }
+    }
+}
+priv fn remove_from_bucket_map(mut map: std.SecureMap<str, Vec<u32>>, key: str, target: u32) {
+    if map.remove(key) is .Some(v) { remove_u32_all(mut v, target); if !v.is_empty() { map.insert(key.clone(), move v) } }
+}
+priv fn remove_entry_from_buckets(mut idx: RuleIndex, eidx: u32) {
+    let ei = eidx.to_u64(); if ei >= idx.entry_buckets.len() { return }; let refs = idx.entry_buckets[ei].clone(); idx.entry_buckets[ei] = []
+    for bref in refs {
+        match bref.kind {
+            .Id => remove_from_bucket_map(mut idx.id_buckets, bref.key, eidx),
+            .Class => remove_from_bucket_map(mut idx.class_buckets, bref.key, eidx),
+            .Tag => remove_from_bucket_map(mut idx.tag_buckets, bref.key, eidx),
+            .Attr => remove_from_bucket_map(mut idx.attr_buckets, bref.key, eidx),
+            .Root => remove_u32_all(mut idx.root_bucket, eidx), .Universal => remove_u32_all(mut idx.universal_bucket, eidx),
+            .Host => remove_u32_all(mut idx.host_bucket, eidx)
+        }
+    }
+    idx.free_slots.push(eidx)
+}
+priv fn ensure_splice_tables(mut idx: RuleIndex, sheets: Vec<Stylesheet>) {
+    if idx.has_splice_tables && idx.sheet_rule_entries.len() == sheets.len() { return }
+    // Lazily upgrade an index that was built without splice tables.
+    let rebuilt = RuleIndex.build(sheets); idx = move rebuilt
+}
+priv fn resolve_rule_layer_rank(idx: RuleIndex, sheet_id: u64, rule: Rule) -> u32 {
+    if rule.layer_decl_idx >= 0 && sheet_id < idx.sheet_layer_decl_ranks.len() {
+        let di = rule.layer_decl_idx.to_u64()
+        if di < idx.sheet_layer_decl_ranks[sheet_id].len() { return idx.sheet_layer_decl_ranks[sheet_id][di] }
+    }
+    idx.unlayered_rank
+}
+
+/// Renumber `rule_idx` and source-order `order` for all entries in `sheet_id`
+/// at rule positions `>= start_ri`. When inserting at the end of a sheet,
+/// `start_ri == len`, so this loop executes 0 iterations (O(1)).
+priv fn renumber_sheet_from(mut idx: RuleIndex, sheet_id: u64, start_ri: u64) {
+    let si_u32 = sheet_id.to_u32(); let n_rules = idx.sheet_rule_entries[sheet_id].len()
+    for ri in start_ri..n_rules {
+        let ri_u32 = ri.to_u32()
+        for eidx in idx.sheet_rule_entries[sheet_id][ri] {
+            let ei = eidx.to_u64(); let sel_idx = idx.entries[ei].sel_idx; idx.entries[ei].rule_idx = ri_u32
+            idx.entries[ei].order = pack_rule_order(si_u32, ri_u32, sel_idx)
+        }
+    }
+}
+priv fn rebuild_invalidations_from_sheets(mut idx: RuleIndex, sheets: Vec<Stylesheet>) {
+    let class_inv: std.SecureMap<str, InvalidationSet> = new_css_secure_map()
+    let id_inv: std.SecureMap<str, InvalidationSet> = new_css_secure_map(); let attr_inv: std.SecureMap<str, InvalidationSet> = new_css_secure_map()
+    let pseudo_inv: std.SecureMap<str, InvalidationSet> = new_css_secure_map()
+    for si in 0..sheets.len() {
+        if si < idx.disabled_sheets.len() && idx.disabled_sheets[si] { continue }; if sheets[si].disabled { continue }
+        for ri in 0..sheets[si].rules.len() {
+            for sel in sheets[si].rules[ri].selectors {
+                record_selector_invalidations_with_base(sel, true, false, false, false, InvalidationTarget {}, mut class_inv,
+                    mut id_inv, mut attr_inv, mut pseudo_inv)
+            }
+        }
+    }
+    idx.class_invalidations = move class_inv; idx.id_invalidations = move id_inv; idx.attr_invalidations = move attr_inv
+    idx.pseudo_invalidations = move pseudo_inv
+}
+
+/// Update `RuleIndex` invalidation sets after removing `deleted` from an active sheet.
+/// Uses an O(1) exact fast path for simple single-class/id/tag rules and falls back to
+/// an exact rebuild only for rules containing complex combinators/attributes/pseudos.
+priv fn splice_clear_simple_invalidation_entry(mut inv_map: std.SecureMap<str, InvalidationSet>, key: str) {
+    if inv_map.get_cloned_str(key) is .Some(inv) {
+        if !inv.affects_descendants && !inv.affects_siblings && !inv.affects_whole_doc { let _ = inv_map.remove(key) }
+        else { inv.affects_self = false; inv_map.insert(key.clone(), move inv) }
+    }
+}
+priv fn update_invalidations_after_delete(mut idx: RuleIndex, sheets: Vec<Stylesheet>, deleted: Rule) {
+    let all_fast_simple = for sel in deleted.selectors {
+        if sel.fast_single is .Complex { break false }
+    } else {
+        true
+    }
+    if !all_fast_simple { rebuild_invalidations_from_sheets(mut idx, sheets); return }
+    for sel in deleted.selectors {
+        match sel.fast_single {
+            .SingleClass(cls) => {
+                if idx.class_buckets.get_view_str(cls).is_none() { splice_clear_simple_invalidation_entry(mut idx.class_invalidations, cls) }
+            }
+            .SingleId(wid) => {
+                if idx.id_buckets.get_view_str(wid).is_none() { splice_clear_simple_invalidation_entry(mut idx.id_invalidations, wid) }
+            }
+            .SingleTag(_) => {}, .Complex => {}
+        }
+    }
+}
+priv enum SelectorPrefilter { Id(str), Class(str), Tag(str), Attr(str), Root, Universal }
+priv struct CompiledSelectorFilter {
+    prefilter: SelectorPrefilter, anc_bloom: AncestorBloomMask, anc_has_attr: bool = false, is_fast_only: bool,
+}
+priv fn compile_selector_filter(sel: ComplexSelector) -> CompiledSelectorFilter {
+    match sel.fast_single {
+        .SingleId(wid) => return CompiledSelectorFilter { prefilter: .Id(wid.clone()), anc_bloom: AncestorBloomMask.empty(), is_fast_only: true }
+        .SingleClass(cls) => return CompiledSelectorFilter {
+            prefilter: .Class(cls.clone()), anc_bloom: AncestorBloomMask.empty(), is_fast_only: true,
+        }
+        .SingleTag(t) => return CompiledSelectorFilter {
+            prefilter: .Tag(ascii_lower_fast(t)), anc_bloom: AncestorBloomMask.empty(), is_fast_only: true,
+        }
+        .Complex => {}
+    }
+    if sel.parts.is_empty() { return CompiledSelectorFilter { prefilter: .Universal, anc_bloom: AncestorBloomMask.empty(), is_fast_only: false } }
+    let last = sel.parts[sel.parts.len() - 1].simple; let bloom_res = compute_selector_ancestor_bloom(sel)
+    let pf = if !last.ids.is_empty() {
+        SelectorPrefilter.Id(last.ids[0].clone())
+    } else if !last.classes.is_empty() {
+        SelectorPrefilter.Class(last.classes[last.classes.len() - 1].clone())
+    } else if last.tag is .Some(t) {
+        SelectorPrefilter.Tag(ascii_lower_fast(t))
+    } else if !last.attrs.is_empty() {
+        SelectorPrefilter.Attr(ascii_lower_fast(last.attrs[0].name))
+    } else if rightmost_has_root_pseudo(last) {
+        SelectorPrefilter.Root
+    } else {
+        SelectorPrefilter.Universal
+    }
+    CompiledSelectorFilter { prefilter: move pf, anc_bloom: bloom_res.0, anc_has_attr: bloom_res.1, is_fast_only: false }
+}
+@inline
+priv fn prefilter_passes(dom: web_html.Arena, nid: web_html.NodeId, el: web_html.ElementData, pf: SelectorPrefilter) -> bool {
+    match pf {
+        .Id(wid) => el_id_matches_fast(el, wid), .Class(cls) => el_has_class_fast(el, cls), .Tag(t) => tag_matches_element(el, t),
+        .Attr(a) => el_attr_index(el, a).is_some(), .Root => is_root_element(dom, nid), .Universal => true
+    }
+}
+priv fn find_matching_single_fast(dom: web_html.Arena, fast: FastSingleSelector) -> Vec<web_html.NodeId> {
+    let out: Vec<web_html.NodeId> = []; if dom.nodes.is_empty() { return out }
+    if fast is .SingleClass(cls) && cls.is_empty() { return out }; let stack: Vec<web_html.NodeId> = Vec.with_capacity(64)
+    stack.push(web_html.ROOT_NODE)
+    while !stack.is_empty() {
+        let last = stack.len() - 1; let nid = stack[last]; stack.truncate(last); let nidx = nid.index()
+        if dom.nodes[nidx].kind is .Element(el) {
+            let hit = match fast {
+                .SingleId(wid) => !el.attrs.is_empty() && el_id_matches_fast(el, wid),
+                .SingleClass(cls) => !el.attrs.is_empty() && el_has_class_fast(el, cls),
+                .SingleTag(tag) => tag_matches_element(el, tag), .Complex => false
+            }
+            if hit { out.push(nid) }
+        }
+        let ccur = dom.nodes[nidx].last_child
+        while ccur is .Some(cid) {
+            let cidx = cid.index(); if dom.nodes[cidx].kind is .Element(_) || dom.nodes[cidx].last_child.is_some() { stack.push(cid) }
+            ccur = dom.nodes[cidx].prev_sibling
+        }
+    }
+    out
+}
+priv struct SpliceSelectorListPlan {
+    filters: Vec<CompiledSelectorFilter>, all_root: bool, any_bloom: bool, any_attr_bloom: bool, any_sib: bool,
+}
+priv fn splice_compile_selector_list_plan(sels: Vec<ComplexSelector>) -> SpliceSelectorListPlan {
+    let filters: Vec<CompiledSelectorFilter> = Vec.with_capacity(sels.len()); let all_root = true; let any_bloom = false
+    let any_attr_bloom = false; let any_sib = false
+    for sel in sels {
+        let cf = compile_selector_filter(sel); if !(cf.prefilter is .Root) { all_root = false }
+        if !cf.anc_bloom.is_empty() { any_bloom = true }; if cf.anc_has_attr { any_attr_bloom = true }
+        if !cf.is_fast_only && (selector_has_ancestor_pseudo_or_sibling(sel) || selector_rightmost_blocks_sibling_share(sel)) { any_sib = true }
+        filters.push(move cf)
+    }
+    SpliceSelectorListPlan { filters: move filters, all_root, any_bloom, any_attr_bloom, any_sib }
+}
+priv fn splice_find_matching_root_elements(dom: web_html.Arena, sels: Vec<ComplexSelector>) -> Vec<web_html.NodeId> {
+    let out: Vec<web_html.NodeId> = []; let ccur = dom.nodes[web_html.ROOT_NODE.index()].first_child
+    while ccur is .Some(cid) {
+        if dom.nodes[cid.index()].kind is .Element(_) {
+            let ctx = MatchCtx {}; for si in 0..sels.len() { if selector_matches_ctx(dom, cid, sels[si], ctx) { out.push(cid); break } }
+        }
+        ccur = dom.nodes[cid.index()].next_sibling
+    }
+    out
+}
+priv fn splice_element_matches_any_selector(dom: web_html.Arena, nid: web_html.NodeId, el: web_html.ElementData, item: ScopeStackItem,
+    sels: Vec<ComplexSelector>, filters: Vec<CompiledSelectorFilter>) -> bool {
+    for si in 0..sels.len() {
+        let cf = filters[si]; if cf.anc_bloom.w0 != 0u64 && item.ancestor_bloom.rejects(cf.anc_bloom) { continue }
+        if !prefilter_passes(dom, nid, el, cf.prefilter) { continue }; if cf.is_fast_only { return true }
+        let ctx = MatchCtx { cached_sib_node: .Some(nid), cached_from_start: item.from_start, cached_from_end: item.from_end }
+        if selector_matches_ctx(dom, nid, sels[si], ctx) { return true }
+    }
+    false
+}
+priv fn splice_push_scan_children(dom: web_html.Arena, nidx: u64, next_bloom: AncestorBloomMask, any_sib: bool,
+    mut stack: Vec<ScopeStackItem>) {
+    if any_sib { push_children_with_sib_indices(dom, nidx, next_bloom, 0, true, mut stack); return }; let kcur = dom.nodes[nidx].last_child
+    while kcur is .Some(kid) {
+        let kidx = kid.index()
+        if dom.nodes[kidx].kind is .Element(_) || dom.nodes[kidx].last_child.is_some() {
+            stack.push(ScopeStackItem { id: kid, ancestor_bloom: next_bloom, from_start: 0, from_end: 0, container_depth: 0 })
+        }
+        kcur = dom.nodes[kidx].prev_sibling
+    }
+}
+priv fn find_matching_selector_list(dom: web_html.Arena, sels: Vec<ComplexSelector>) -> Vec<web_html.NodeId> {
+    let out: Vec<web_html.NodeId> = []; if dom.nodes.is_empty() || sels.is_empty() { return out }
+    // Ultra-fast single-selector paths (zero ScopeStackItem / MatchCtx overhead)
+    if sels.len() == 1 && !(sels[0].fast_single is .Complex) { return find_matching_single_fast(dom, sels[0].fast_single) }
+    let plan = splice_compile_selector_list_plan(sels)
+    // O(1) fast path for `:root`-only selectors
+    if plan.all_root { return splice_find_matching_root_elements(dom, sels) }; let stack: Vec<ScopeStackItem> = Vec.with_capacity(64)
+    push_children_with_sib_indices(dom, web_html.ROOT_NODE.index(), AncestorBloomMask.empty(), 0, plan.any_sib, mut stack)
+    while !stack.is_empty() {
+        let last = stack.len() - 1; let item = stack[last]; stack.truncate(last); let nid = item.id; let nidx = nid.index()
+        let next_bloom = item.ancestor_bloom
+        if dom.nodes[nidx].kind is .Element(el) {
+            if splice_element_matches_any_selector(dom, nid, el, item, sels, plan.filters) { out.push(nid) }
+            if plan.any_bloom && dom.nodes[nidx].last_child.is_some() {
+                next_bloom = item.ancestor_bloom.union(compute_element_bloom_full(el, plan.any_attr_bloom))
+            }
+        }
+        if dom.nodes[nidx].last_child.is_some() { splice_push_scan_children(dom, nidx, next_bloom, plan.any_sib, mut stack) }
+    }
+    out
+}
+priv fn find_matching_nodes_for_rule(dom: web_html.Arena, rule: Rule) -> Vec<web_html.NodeId> {
+    if rule.selectors.is_empty() || rule.declarations.is_empty() { return [] }; find_matching_selector_list(dom, rule.selectors)
+}
+priv fn fast_single_selectors_equal(a: Vec<ComplexSelector>, b: Vec<ComplexSelector>) -> bool {
+    a.len() == 1 && b.len() == 1 && a[0].pseudo_element == b[0].pseudo_element
+        && !(a[0].fast_single is .Complex) && a[0].fast_single == b[0].fast_single
+}
+priv fn find_matching_nodes_for_two_rules(dom: web_html.Arena, rule_a: Rule, rule_b: Rule) -> Vec<web_html.NodeId> {
+    let a_active = !rule_a.selectors.is_empty() && !rule_a.declarations.is_empty()
+    let b_active = !rule_b.selectors.is_empty() && !rule_b.declarations.is_empty(); if !a_active && !b_active { return [] }
+    if !a_active { return find_matching_selector_list(dom, rule_b.selectors) }
+    if !b_active { return find_matching_selector_list(dom, rule_a.selectors) }
+    if fast_single_selectors_equal(rule_a.selectors, rule_b.selectors) { return find_matching_selector_list(dom, rule_a.selectors) }
+    let combined: Vec<ComplexSelector> = Vec.with_capacity(rule_a.selectors.len() + rule_b.selectors.len())
+    for s in rule_a.selectors { combined.push(s.clone()) }; for s in rule_b.selectors { combined.push(s.clone()) }
+    find_matching_selector_list(dom, combined)
+}
+
+/// Find every connected element in `dom` matched by at least one rule in `sheet`
+/// in a single indexed pre-order DOM traversal.
+priv fn splice_collect_small_sheet_selectors(sheet: Stylesheet) -> Vec<ComplexSelector> {
+    let combined: Vec<ComplexSelector> = []
+    for r in sheet.rules { if r.declarations.is_empty() { continue }; for s in r.selectors { combined.push(s.clone()) } }; combined
+}
+priv fn splice_build_temp_sheet_index(sheet: Stylesheet) -> Option<(Vec<Stylesheet>, RuleIndex)> {
+    // Build a temporary single-sheet RuleIndex (with disabled=false and container queries
+    // stripped so `@container` rules are conservatively matched) for O(1) bucketed matching.
+    let tmp_rules: Vec<Rule> = Vec.with_capacity(sheet.rules.len())
+    for r in sheet.rules {
+        if r.declarations.is_empty() || r.selectors.is_empty() { continue }; let rc = r.clone(); rc.container_queries = []
+        rc.has_container_query = false; tmp_rules.push(move rc)
+    }
+    if tmp_rules.is_empty() { return .None }; let tmp_sheet = Stylesheet { rules: move tmp_rules, font_faces: [], disabled: false, layer_decls: [] }
+    let rule_ranks_inner: Vec<u32> = Vec.with_capacity(tmp_sheet.rules.len())
+    for _ in 0..tmp_sheet.rules.len() { rule_ranks_inner.push(0u32) }; let tmp_sheets: Vec<Stylesheet> = [move tmp_sheet]
+    let lt = LayerRankTable { rule_ranks: [move rule_ranks_inner], unlayered_rank: 0 }
+    let tmp_index = build_rule_index_ex(tmp_sheets, lt, false); if tmp_index.entries.is_empty() { return .None }
+    .Some((move tmp_sheets, move tmp_index))
+}
+priv fn find_matching_nodes_for_sheet(dom: web_html.Arena, sheet: Stylesheet) -> Vec<web_html.NodeId> {
+    let out: Vec<web_html.NodeId> = []; if dom.nodes.is_empty() || sheet.rules.is_empty() { return out }
+    if sheet.rules.len() == 1 { return find_matching_nodes_for_rule(dom, sheet.rules[0]) }
+    if sheet.rules.len() <= 4 { return find_matching_selector_list(dom, splice_collect_small_sheet_selectors(sheet)) }
+    let .Some((tmp_sheets, tmp_index)) = splice_build_temp_sheet_index(sheet) else { return out }
+    let stack: Vec<ScopeStackItem> = Vec.with_capacity(64)
+    push_children_with_sib_indices(dom, web_html.ROOT_NODE.index(), AncestorBloomMask.empty(), 0,
+        tmp_index.has_ancestor_pseudo_or_sibling, mut stack)
+    let seen_spans: Vec<(u64, u64)> = []; let matched: Vec<MatchedRule> = []; let matched_b: Vec<MatchedRule> = []
+    let matched_a: Vec<MatchedRule> = []; let matched_f: Vec<MatchedRule> = []; let empty_containers: Vec<ContainerAncestor> = []
+    let default_media = MediaContext {}
+    while !stack.is_empty() {
+        let last = stack.len() - 1; let item = stack[last]; stack.truncate(last); let cid = item.id; let cidx = cid.index()
+        let next_bloom = item.ancestor_bloom
+        if dom.nodes[cidx].kind is .Element(el) {
+            let (id_idx, cls_idx, _) = cascade_scan_id_class_style_attrs(el)
+            let ctx = MatchCtx { cached_sib_node: .Some(cid), cached_from_start: item.from_start, cached_from_end: item.from_end }
+            matched.clear()
+            matched_b.clear()
+            matched_a.clear()
+            matched_f.clear()
+            let self_bloom = match_index_for_element(dom, cid, el, id_idx, cls_idx, item.ancestor_bloom, tmp_sheets, tmp_index, 1, ctx,
+                empty_containers, default_media, mut seen_spans, mut matched, mut matched_b, mut matched_a, mut matched_f)
+            next_bloom = item.ancestor_bloom.union(self_bloom)
+            if !matched.is_empty() || !matched_b.is_empty() || !matched_a.is_empty() || !matched_f.is_empty() { out.push(cid) }
+        }
+        if dom.nodes[cidx].last_child.is_some() {
+            push_children_with_sib_indices(dom, cidx, next_bloom, 0, tmp_index.has_ancestor_pseudo_or_sibling, mut stack)
+        }
+    }
+    out
+}
+
+/// Insert `rule` into `sheets[sheet_id]` at `at_pos` (clamped to `rules.len()`) and splice it
+/// directly into `idx` in place — updating only the affected buckets, renumbering trailing rules
+/// in `sheet_id`, and updating invalidation sets without rebuilding `idx`.
+/// Returns the exact `SpliceImpact` of DOM elements matching `rule` (empty if 0 match or sheet is disabled).
+priv fn splice_sheet_disabled(idx: RuleIndex, sheets: Vec<Stylesheet>, sid: u64) -> bool {
+    sheets[sid].disabled || (sid < idx.disabled_sheets.len() && idx.disabled_sheets[sid])
+}
+priv fn splice_remove_rule_entries(mut idx: RuleIndex, sid: u64, pos: u64) {
+    for eidx in idx.sheet_rule_entries[sid][pos].clone() { remove_entry_from_buckets(mut idx, eidx) }
+}
+pub fn RuleIndex.insert_rule_in_place(mut idx: RuleIndex, mut sheets: Vec<Stylesheet>, dom: web_html.Arena, sheet_id: u64, at_pos: u64,
+    move rule_in: Rule) -> SpliceImpact {
+    if sheet_id >= sheets.len() { return SpliceImpact.empty() }; ensure_splice_tables(mut idx, sheets); let rule = move rule_in
+    refresh_rule_metadata(mut rule); let n_before = sheets[sheet_id].rules.len()
+    let pos = if at_pos > n_before { n_before } else { at_pos }; let lr = resolve_rule_layer_rank(idx, sheet_id, rule)
+    let is_disabled = splice_sheet_disabled(idx, sheets, sheet_id); let impact = SpliceImpact.empty()
+    if !is_disabled { classify_rule_impact(rule, mut impact); impact.affected_nodes = find_matching_nodes_for_rule(dom, rule) }
+    let created = index_rule_into_index_mut(mut idx, sheet_id.to_u32(), pos.to_u32(), lr, rule, !is_disabled)
+    if pos == n_before {
+        sheets[sheet_id].rules.push(move rule)
+        idx.sheet_rule_entries[sheet_id].push(move created)
+    } else {
+        sheets[sheet_id].rules.insert(pos, move rule) catch {
+            NotFound {} => return SpliceImpact.empty()
+        }
+        idx.sheet_rule_entries[sheet_id].insert(pos, move created) catch {
+            NotFound {} => return SpliceImpact.empty()
+        }
+        renumber_sheet_from(mut idx, sheet_id, pos + 1)
+    }
+    impact
+}
+
+/// Delete the rule at `at_pos` from `sheets[sheet_id]` and splice its entries out of `idx`
+/// in place — removing only its bucket entries, recycling entry slots, renumbering trailing
+/// rules in `sheet_id`, and updating invalidation sets without rebuilding `idx`.
+/// Returns the exact `SpliceImpact` of DOM elements that matched the deleted rule.
+pub fn RuleIndex.delete_rule_in_place(mut idx: RuleIndex, mut sheets: Vec<Stylesheet>, dom: web_html.Arena, sheet_id: u64, at_pos: u64,
+) -> SpliceImpact {
+    if sheet_id >= sheets.len() || at_pos >= sheets[sheet_id].rules.len() { return SpliceImpact.empty() }
+    ensure_splice_tables(mut idx, sheets); let is_disabled = splice_sheet_disabled(idx, sheets, sheet_id)
+    splice_remove_rule_entries(mut idx, sheet_id, at_pos); let _ = idx.sheet_rule_entries[sheet_id].try_remove(at_pos)
+    renumber_sheet_from(mut idx, sheet_id, at_pos); let deleted_opt = sheets[sheet_id].rules.try_remove(at_pos)
+    let .Some(deleted) = deleted_opt else { return SpliceImpact.empty() }; let impact = SpliceImpact.empty()
+    if !is_disabled {
+        update_invalidations_after_delete(mut idx, sheets, deleted); classify_rule_impact(deleted, mut impact)
+        impact.affected_nodes = find_matching_nodes_for_rule(dom, deleted)
+    }
+    impact
+}
+
+/// Replace the rule at `at_pos` in `sheets[sheet_id]` with `new_rule` in place
+/// (e.g. `rule.style.setProperty(...)` or selector edit) — zero renumbering of other rules,
+/// recycling entry slots directly, and returning the union `SpliceImpact` of old + new matches.
+pub fn RuleIndex.replace_rule_in_place(mut idx: RuleIndex, mut sheets: Vec<Stylesheet>, dom: web_html.Arena, sheet_id: u64,
+    at_pos: u64, move new_rule_in: Rule) -> SpliceImpact {
+    if sheet_id >= sheets.len() || at_pos >= sheets[sheet_id].rules.len() { return SpliceImpact.empty() }
+    ensure_splice_tables(mut idx, sheets); let new_rule = move new_rule_in; refresh_rule_metadata(mut new_rule)
+    let is_disabled = splice_sheet_disabled(idx, sheets, sheet_id); let old_rule = sheets[sheet_id].rules[at_pos].clone()
+    splice_remove_rule_entries(mut idx, sheet_id, at_pos); let lr = resolve_rule_layer_rank(idx, sheet_id, new_rule)
+    let created = index_rule_into_index_mut(mut idx, sheet_id.to_u32(), at_pos.to_u32(), lr, new_rule, !is_disabled)
+    idx.sheet_rule_entries[sheet_id][at_pos] = move created; sheets[sheet_id].rules[at_pos] = move new_rule; let impact = SpliceImpact.empty()
+    if !is_disabled {
+        if !fast_single_selectors_equal(old_rule.selectors, sheets[sheet_id].rules[at_pos].selectors) {
+            update_invalidations_after_delete(mut idx, sheets, old_rule)
+        }
+        classify_rule_impact(old_rule, mut impact); classify_rule_impact(sheets[sheet_id].rules[at_pos], mut impact)
+        impact.affected_nodes = find_matching_nodes_for_two_rules(dom, old_rule, sheets[sheet_id].rules[at_pos])
+    }
+    impact
+}
+priv fn sheet_has_layer_decls(sheet: Stylesheet) -> bool { for decl in sheet.layer_decls { if !decl.is_empty() { return true } }; false }
+priv fn sync_all_layer_ranks(mut idx: RuleIndex, sheets: Vec<Stylesheet>) {
+    let lt = build_layer_rank_table(sheets); idx.unlayered_rank = lt.unlayered_rank; idx.sheet_layer_decl_ranks = lt.sheet_decl_ranks
+    for si in 0..sheets.len() {
+        if si >= idx.sheet_rule_entries.len() { break }
+        for ri in 0..idx.sheet_rule_entries[si].len() {
+            let lr = if si < lt.rule_ranks.len() && ri < lt.rule_ranks[si].len() { lt.rule_ranks[si][ri] } else { lt.unlayered_rank }
+            for eidx in idx.sheet_rule_entries[si][ri] { idx.entries[eidx.to_u64()].layer_rank = lr }
+        }
+    }
+}
+
+/// Toggle `sheets[sheet_id].disabled` in O(1) on `idx` without rebuilding buckets,
+/// updating invalidation sets (and `@layer` ranks if the sheet declares layers), and
+/// returning the exact `SpliceImpact` of DOM nodes affected by the sheet toggle.
+pub fn RuleIndex.set_sheet_disabled(mut idx: RuleIndex, mut sheets: Vec<Stylesheet>, dom: web_html.Arena, sheet_id: u64,
+    disabled: bool) -> SpliceImpact {
+    if sheet_id >= sheets.len() { return SpliceImpact.empty() }; ensure_splice_tables(mut idx, sheets)
+    let was_disabled = sheets[sheet_id].disabled || (sheet_id < idx.disabled_sheets.len() && idx.disabled_sheets[sheet_id])
+    if was_disabled == disabled { return SpliceImpact.empty() }; sheets[sheet_id].disabled = disabled; idx.disabled_sheets[sheet_id] = disabled
+    let any_dis = for d in idx.disabled_sheets {
+        if d { break true }
+    } else {
+        false
+    }
+    idx.has_disabled_sheets = any_dis; let impact = SpliceImpact.empty()
+    if sheet_has_layer_decls(sheets[sheet_id]) { sync_all_layer_ranks(mut idx, sheets); impact.affects_whole_doc = true }
+    else if !disabled {
+        // Ensure unlayered rules in a newly enabled sheet carry current `unlayered_rank`.
+        for ri in 0..idx.sheet_rule_entries[sheet_id].len() {
+            let lr = resolve_rule_layer_rank(idx, sheet_id, sheets[sheet_id].rules[ri])
+            for eidx in idx.sheet_rule_entries[sheet_id][ri] { idx.entries[eidx.to_u64()].layer_rank = lr }
+        }
+    }
+    rebuild_invalidations_from_sheets(mut idx, sheets); for r in sheets[sheet_id].rules { classify_rule_impact(r, mut impact) }
+    if !impact.affects_whole_doc { impact.affected_nodes = find_matching_nodes_for_sheet(dom, sheets[sheet_id]) }; impact
+}
+
+/// Check whether `sheet_id` is currently marked disabled in `idx`.
+pub fn RuleIndex.is_sheet_disabled(idx: RuleIndex, sheet_id: u64) -> bool { sheet_id < idx.disabled_sheets.len() && idx.disabled_sheets[sheet_id] }
+
+/// Number of indexed rules currently tracked for `sheet_id`.
+pub fn RuleIndex.rule_count_in_sheet(idx: RuleIndex, sheet_id: u64) -> u64 {
+    if sheet_id < idx.sheet_rule_entries.len() { idx.sheet_rule_entries[sheet_id].len() } else { 0u64 }
+}
+
+/// Apply a `DeclBlock` directly to `sheets[sheet_id].rules[at_pos]` and splice the
+/// updated rule into `idx` via `replace_rule_in_place` (preserving selectors, `@layer`,
+/// and `@container` metadata with zero rule renumbering).
+pub fn RuleIndex.apply_decl_block_in_place(mut idx: RuleIndex, mut sheets: Vec<Stylesheet>, dom: web_html.Arena, sheet_id: u64,
+    at_pos: u64, block: DeclBlock) -> SpliceImpact {
+    if sheet_id >= sheets.len() || at_pos >= sheets[sheet_id].rules.len() { return SpliceImpact.empty() }
+    let updated = sheets[sheet_id].rules[at_pos].with_decl_block(block); idx.replace_rule_in_place(mut sheets, dom, sheet_id, at_pos, move updated)
+}
+
+/// Mutate a single CSS property on `sheets[sheet_id].rules[at_pos]` using canonical CSSOM
+/// `DeclBlock.set_property` semantics (shorthand expansion, `var(...)` pending-substitution,
+/// custom property validation) and immediately splice the updated rule into `idx` in place.
+/// Returns `(accepted, impact)`.
+pub fn RuleIndex.set_rule_property_in_place(mut idx: RuleIndex, mut sheets: Vec<Stylesheet>, dom: web_html.Arena, sheet_id: u64,
+    at_pos: u64, name: str, value: str, priority: str) -> (bool, SpliceImpact) {
+    if sheet_id >= sheets.len() || at_pos >= sheets[sheet_id].rules.len() { return (false, SpliceImpact.empty()) }
+    let block = DeclBlock.from_rule(sheets[sheet_id].rules[at_pos])
+    if !block.set_property(name, value, priority) { return (false, SpliceImpact.empty()) }
+    let impact = idx.apply_decl_block_in_place(mut sheets, dom, sheet_id, at_pos, block); (true, impact)
+}
+
+/// Remove a CSS property (or shorthand) from `sheets[sheet_id].rules[at_pos]` using canonical
+/// CSSOM `DeclBlock.remove_property` semantics and immediately splice into `idx` in place.
+/// Returns `(previous_value, impact)`.
+pub fn RuleIndex.remove_rule_property_in_place(mut idx: RuleIndex, mut sheets: Vec<Stylesheet>, dom: web_html.Arena, sheet_id: u64,
+    at_pos: u64, name: str) -> (str, SpliceImpact) {
+    if sheet_id >= sheets.len() || at_pos >= sheets[sheet_id].rules.len() { return ("", SpliceImpact.empty()) }
+    let block = DeclBlock.from_rule(sheets[sheet_id].rules[at_pos]); let prev = block.remove_property(name)
+    let impact = idx.apply_decl_block_in_place(mut sheets, dom, sheet_id, at_pos, block); (prev, impact)
+}

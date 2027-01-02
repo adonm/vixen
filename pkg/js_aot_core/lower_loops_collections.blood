@@ -1,0 +1,358 @@
+namespace js_aot_core
+
+// Try 6: Native Flat Open-Addressed Map / Set Loop Lowerer (`map-set-heavy`)
+
+priv enum MapSetSlot {
+    MapRef { id: u32 }
+    SetRef { id: u32 }
+    ConstStr { s: str }
+    KeyTag { tag: u32 }
+    // method_code: 1=set/add, 2=get, 3=has, 4=delete
+    Method { is_set: bool, code: u8 }
+}
+
+priv fn is_map_set_non_i32(slots: Map<u32, MapSetSlot>, r: u32, forbid_key_tag: bool) -> bool {
+    match slots.get_cloned(r) {
+        .Some(.MapRef { .. }) | .Some(.SetRef { .. }) | .Some(.ConstStr { .. }) => true
+        .Some(.KeyTag { .. }) => forbid_key_tag
+        _ => false
+    }
+}
+
+priv struct MapSetScan {
+    cold_deopt_end: Map<u64, u64>
+    map_var_id: Map<str, u32>, set_var_id: Map<str, u32>
+    map_refs_raw: Vec<(u32, str, Option<u32>)>, set_refs_raw: Vec<(u32, str, Option<u32>)>
+    slots: Map<u32, MapSetSlot>, key_prefixes: Vec<str>, prefix_to_tag: Map<str, u32>
+    env_i32_map: Map<str, u32>, env_i32_vars: Vec<(str, u32)>
+    next_reg: u32, reads: Set<u32>, writes: Set<u32>, saw_collection_op: bool
+}
+
+priv fn is_plain_alive_collection(vm: web_js.Vm, raw: u64, is_set: bool) -> bool {
+    let idx = raw.to_u32().to_u64()
+    if !is_set { idx < vm.heap.maps.len() && vm.heap.maps[idx].alive && vm.heap.maps[idx].custom_proto.is_none() }
+    else { idx < vm.heap.sets.len() && vm.heap.sets[idx].alive && vm.heap.sets[idx].custom_proto.is_none() }
+}
+
+priv fn collection_method_code(pname: str, is_set: bool) -> u8 {
+    if !is_set && pname == "set" { 1u8 }
+    else if is_set && pname == "add" { 1u8 }
+    else if !is_set && pname == "get" { 2u8 }
+    else if pname == "has" { 3u8 }
+    else if pname == "delete" { 4u8 }
+    else { 0u8 }
+}
+
+priv fn intern_collection_var(vname: str, mut var_id: Map<str, u32>, mut refs: Vec<(u32, str, Option<u32>)>) -> Option<u32> {
+    if var_id.get_cloned(vname) is .Some(existing) { return .Some(existing) }
+    if refs.len() >= 4u64 { return .None }
+    let nid = refs.len().to_u32()
+    var_id.insert(vname.clone(), nid)
+    refs.push((nid, vname.clone(), .None))
+    .Some(nid)
+}
+
+priv fn prescan_map_set_live_regs(vm: web_js.Vm, sess: web_js.RegSession, rc: web_js.RegChunk, header_pc: u64, backedge_pc: u64, mut st: MapSetScan) -> bool {
+    let (loop_reads, loop_writes) = collect_loop_io_sets(rc, header_pc, backedge_pc + 1u64)
+    for r in 0u32..rc.num_regs.to_u32() {
+        if !loop_reads.contains(r) || loop_writes.contains(r) { continue }
+        let .Some(v) = sess.reg_opt(r.to_u64()) else { continue }
+        if v.is_map() {
+            if !is_plain_alive_collection(vm, v.raw, false) || st.map_refs_raw.len() >= 4u64 { return false }
+            let id = st.map_refs_raw.len().to_u32()
+            st.map_refs_raw.push((id, "", .Some(r))); st.slots.insert(r, .MapRef { id })
+        } else if v.is_set() {
+            if !is_plain_alive_collection(vm, v.raw, true) || st.set_refs_raw.len() >= 4u64 { return false }
+            let id = st.set_refs_raw.len().to_u32()
+            st.set_refs_raw.push((id, "", .Some(r))); st.slots.insert(r, .SetRef { id })
+        }
+    }
+    true
+}
+
+priv fn scan_map_set_get_var(vm: web_js.Vm, sess: web_js.RegSession, vname: str, du: u32, mut st: MapSetScan) -> bool {
+    let _ = st.slots.remove(du)
+    let .Some(nv) = vm.read_env_var_nan(sess.cur_env(), vname) else { return false }
+    if nv.is_map() {
+        if !is_plain_alive_collection(vm, nv.raw, false) { return false }
+        let .Some(id) = intern_collection_var(vname, mut st.map_var_id, mut st.map_refs_raw) else { return false }
+        st.slots.insert(du, .MapRef { id }); true
+    } else if nv.is_set() {
+        if !is_plain_alive_collection(vm, nv.raw, true) { return false }
+        let .Some(id) = intern_collection_var(vname, mut st.set_var_id, mut st.set_refs_raw) else { return false }
+        st.slots.insert(du, .SetRef { id }); true
+    } else {
+        intern_env_i32_var(vm, sess, vname, mut st.env_i32_map, mut st.env_i32_vars, mut st.next_reg)
+    }
+}
+
+priv fn scan_map_set_get_prop(vm: web_js.Vm, rc: web_js.RegChunk, du: u32, ou: u32, pname: str, ic_i: u16, mut st: MapSetScan) -> bool {
+    let recv_is_set: Option<bool> = match st.slots.get_cloned(ou) { .Some(.MapRef { .. }) => .Some(false), .Some(.SetRef { .. }) => .Some(true), _ => .None }
+    let _ = st.slots.remove(du)
+    let .Some(is_set) = recv_is_set else { return false }
+    if pname == "size" { st.saw_collection_op = true; return true }
+    let mc = collection_method_code(pname, is_set)
+    if mc == 0u8 || verify_ic_builtin_method(vm, rc, ic_i, if is_set { "Set" } else { "Map" }, pname) is .None { return false }
+    st.slots.insert(du, .Method { is_set, code: mc }); true
+}
+
+priv fn scan_map_set_call_args(du: u32, recv: Option<MapSetSlot>, is_set: bool, mc: u8, argc: u8, k_bad: bool, v_bad: bool, mut st: MapSetScan) -> bool {
+    if k_bad || mc == 0u8 { return false }
+    match (is_set, recv) {
+        (false, .Some(.MapRef { id })) => {
+            if mc == 1u8 { if argc != 2u8 || v_bad { return false }; st.slots.insert(du, .MapRef { id }) }
+            else if argc != 1u8 { return false }
+            st.saw_collection_op = true; true
+        }
+        (true, .Some(.SetRef { id })) => {
+            if argc != 1u8 { return false }
+            if mc == 1u8 { st.slots.insert(du, .SetRef { id }) }
+            st.saw_collection_op = true; true
+        }
+        _ => false
+    }
+}
+
+priv fn scan_map_set_call_op(vm: web_js.Vm, rc: web_js.RegChunk, ch: web_js.Chunk, op: web_js.RegOp, mut st: MapSetScan) -> bool {
+    match op {
+        .CallBoundR(dst, recv_r, callee_r, arg_base, argc) => {
+            let du = dst.to_u32(); let kreg = arg_base.to_u32()
+            let m_opt = st.slots.get_cloned(callee_r.to_u32()); let recv = st.slots.get_cloned(recv_r.to_u32())
+            let k_bad = is_map_set_non_i32(st.slots, kreg, false); let v_bad = is_map_set_non_i32(st.slots, kreg + 1u32, true)
+            let _ = st.slots.remove(du)
+            let .Some(.Method { is_set, code }) = m_opt else { return false }
+            scan_map_set_call_args(du, recv, is_set, code, argc, k_bad, v_bad, mut st)
+        }
+        .CallMethodR(dst, recv_r, ni, arg_base, argc, ic_i) => {
+            let du = dst.to_u32(); let pname = ch.names[ni.to_u64()]; let kreg = arg_base.to_u32()
+            let recv = st.slots.get_cloned(recv_r.to_u32())
+            let k_bad = is_map_set_non_i32(st.slots, kreg, false); let v_bad = is_map_set_non_i32(st.slots, kreg + 1u32, true)
+            let _ = st.slots.remove(du)
+            let is_set = match recv { .Some(.MapRef { .. }) => false, .Some(.SetRef { .. }) => true, _ => return false }
+            let mc = collection_method_code(pname, is_set)
+            if mc == 0u8 || verify_ic_builtin_method(vm, rc, ic_i, if is_set { "Set" } else { "Map" }, pname) is .None { return false }
+            scan_map_set_call_args(du, recv, is_set, mc, argc, k_bad, v_bad, mut st)
+        }
+        _ => false
+    }
+}
+
+priv fn scan_map_set_op(vm: web_js.Vm, sess: web_js.RegSession, rc: web_js.RegChunk, ch: web_js.Chunk, header_pc: u64, exit_pc: u64, op: web_js.RegOp, mut st: MapSetScan) -> bool {
+    reg_op_io_regs(op, mut st.reads, mut st.writes)
+    if reg_op_is_noop_meta(op) || reg_op_is_inc_dec(op) { return true }
+    if reg_op_i32_clear_dst(op, false) is .Some(du) { let _ = st.slots.remove(du); return true }
+    if reg_op_branch_target(op, true, true) is .Some(tu) { return tu >= header_pc && tu <= exit_pc }
+    match op {
+        .GetVarR(dst, ni, _) => scan_map_set_get_var(vm, sess, ch.names[ni.to_u64()], dst.to_u32(), mut st)
+        .SetVarR(ni, _, _, _) => intern_env_i32_var(vm, sess, ch.names[ni.to_u64()], mut st.env_i32_map, mut st.env_i32_vars, mut st.next_reg)
+        .LoadConst(d, ci) => {
+            let du = d.to_u32(); let _ = st.slots.remove(du)
+            let cidx = ci.to_u64()
+            if cidx >= rc.consts.len() { return false }
+            let c = rc.consts[cidx]
+            if c.is_str() {
+                let s = vm.heap.get_str(c.as_str())
+                if !is_ascii_str(s) { return false }
+                st.slots.insert(du, .ConstStr { s }); true
+            } else { c.is_smi() }
+        }
+        .Move(d, s) => {
+            let du = d.to_u32(); let sv = st.slots.get_cloned(s.to_u32()); let _ = st.slots.remove(du)
+            if sv is .Some(v) { st.slots.insert(du, v) }
+            true
+        }
+        .AddRR(d, a, b) => {
+            let du = d.to_u32(); let a_sl = st.slots.get_cloned(a.to_u32())
+            let b_bad = is_map_set_non_i32(st.slots, b.to_u32(), true)
+            let _ = st.slots.remove(du)
+            if a_sl is .Some(.ConstStr { s: pfx }) {
+                if b_bad { return false }
+                let tag = match st.prefix_to_tag.get_cloned(pfx) {
+                    .Some(t) => t
+                    .None => { st.key_prefixes.push(pfx.clone()); let t = st.key_prefixes.len().to_u32(); st.prefix_to_tag.insert(pfx.clone(), t); t }
+                }
+                st.slots.insert(du, .KeyTag { tag }); true
+            } else { !b_bad && !(a_sl is .Some(.KeyTag { .. })) }
+        }
+        .GetPropR(dst, obj_r, ni, ic_i) => scan_map_set_get_prop(vm, rc, dst.to_u32(), obj_r.to_u32(), ch.names[ni.to_u64()], ic_i, mut st)
+        .CallBoundR(_, _, _, _, _) | .CallMethodR(_, _, _, _, _, _) => scan_map_set_call_op(vm, rc, ch, op, mut st)
+        _ => false
+    }
+}
+
+priv fn emit_map_set_call_op(
+    du: u32, recv: Option<MapSetSlot>, is_set: bool, mc: u8, kreg: u32, ktag: u32, pc32: u32,
+    mut cur: Map<u32, MapSetSlot>, mut instrs: Vec<RegInstr>,
+) -> bool {
+    match (is_set, recv) {
+        (false, .Some(.MapRef { id: mid })) => {
+            if mc == 1u8 { push_op(mut instrs, .MapSetI32 { map_id: mid, key_reg: kreg, key_tag: ktag, val_reg: kreg + 1u32 }); cur.insert(du, .MapRef { id: mid }) }
+            else if mc == 2u8 { push_op(mut instrs, .MapGetI32 { dst: du, map_id: mid, key_reg: kreg, key_tag: ktag, deopt_pc: pc32 }) }
+            else if mc == 3u8 { push_op(mut instrs, .MapHasI32 { dst: du, map_id: mid, key_reg: kreg, key_tag: ktag }) }
+            else { push_op(mut instrs, .MapDeleteI32 { dst: du, map_id: mid, key_reg: kreg, key_tag: ktag }) }
+            true
+        }
+        (true, .Some(.SetRef { id: sid })) => {
+            if mc == 1u8 { push_op(mut instrs, .SetAddI32 { set_id: sid, key_reg: kreg, key_tag: ktag }); cur.insert(du, .SetRef { id: sid }) }
+            else if mc == 3u8 { push_op(mut instrs, .SetHasI32 { dst: du, set_id: sid, key_reg: kreg, key_tag: ktag }) }
+            else { push_op(mut instrs, .SetDeleteI32 { dst: du, set_id: sid, key_reg: kreg, key_tag: ktag }) }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn emit_map_set_prop_or_call(ch: web_js.Chunk, op: web_js.RegOp, pc32: u32, mut cur: Map<u32, MapSetSlot>, mut instrs: Vec<RegInstr>) -> bool {
+    match op {
+        .GetPropR(dst, obj_r, ni, _) => {
+            let du = dst.to_u32(); let pname = ch.names[ni.to_u64()]; let recv = cur.get_cloned(obj_r.to_u32())
+            let _ = cur.remove(du)
+            match recv {
+                .Some(.MapRef { id }) => if pname == "size" { push_op(mut instrs, .MapSizeI32 { dst: du, map_id: id }) } else { cur.insert(du, .Method { is_set: false, code: collection_method_code(pname, false) }) }
+                .Some(.SetRef { id }) => if pname == "size" { push_op(mut instrs, .SetSizeI32 { dst: du, set_id: id }) } else { cur.insert(du, .Method { is_set: true, code: collection_method_code(pname, true) }) }
+                _ => {}
+            }
+            true
+        }
+        .CallBoundR(dst, recv_r, callee_r, arg_base, _) => {
+            let du = dst.to_u32(); let kreg = arg_base.to_u32()
+            let ktag = match cur.get_cloned(kreg) { .Some(.KeyTag { tag }) => tag, _ => 0u32 }
+            let m_opt = cur.get_cloned(callee_r.to_u32()); let recv = cur.get_cloned(recv_r.to_u32())
+            let _ = cur.remove(du)
+            let .Some(.Method { is_set, code }) = m_opt else { return false }
+            emit_map_set_call_op(du, recv, is_set, code, kreg, ktag, pc32, mut cur, mut instrs)
+        }
+        .CallMethodR(dst, recv_r, ni, arg_base, _, _) => {
+            let du = dst.to_u32(); let pname = ch.names[ni.to_u64()]; let kreg = arg_base.to_u32()
+            let ktag = match cur.get_cloned(kreg) { .Some(.KeyTag { tag }) => tag, _ => 0u32 }
+            let recv = cur.get_cloned(recv_r.to_u32()); let _ = cur.remove(du)
+            match recv {
+                .Some(.MapRef { .. }) => emit_map_set_call_op(du, recv, false, collection_method_code(pname, false), kreg, ktag, pc32, mut cur, mut instrs)
+                .Some(.SetRef { .. }) => emit_map_set_call_op(du, recv, true, collection_method_code(pname, true), kreg, ktag, pc32, mut cur, mut instrs)
+                _ => true
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn emit_map_set_op(
+    vm: web_js.Vm, rc: web_js.RegChunk, ch: web_js.Chunk, op: web_js.RegOp,
+    header_pc: u64, pc_rel: u64, pc32: u32, temps: LoopEmitTemps, st: MapSetScan,
+    mut cur: Map<u32, MapSetSlot>, mut instrs: Vec<RegInstr>,
+) -> bool {
+    if reg_op_is_noop_meta(op) || emit_i32_inc_dec_op(mut instrs, op, temps.tmp_imm0, pc32) { return true }
+    if op is .AddRR(d, a, b) {
+        let du = d.to_u32(); let au = a.to_u32(); let bu = b.to_u32(); let a_sl = cur.get_cloned(au)
+        let _ = cur.remove(du)
+        if a_sl is .Some(.ConstStr { s: pfx }) {
+            cur.insert(du, .KeyTag { tag: st.prefix_to_tag.get_cloned(pfx) ?? 0u32 })
+            push_op(mut instrs, .MoveI32 { dst: du, src: bu })
+        } else { push_op(mut instrs, .AddI32Ovf { dst: du, lhs: au, rhs: bu, deopt_pc: pc32 }) }
+        return true
+    }
+    if emit_i32_alu_op(mut instrs, op, temps, pc32) is .Some(du) { let _ = cur.remove(du); return true }
+    if emit_loop_branch_op(mut instrs, op, temps, header_pc, pc_rel, pc32) { return true }
+    match op {
+        .GetVarR(dst, ni, _) => {
+            let vname = ch.names[ni.to_u64()]; let du = dst.to_u32(); let _ = cur.remove(du)
+            if st.map_var_id.get_cloned(vname) is .Some(id) { cur.insert(du, .MapRef { id }) }
+            else if st.set_var_id.get_cloned(vname) is .Some(id) { cur.insert(du, .SetRef { id }) }
+            else if st.env_i32_map.get_cloned(vname) is .Some(sreg) { push_op(mut instrs, .MoveI32 { dst: du, src: sreg }) }
+            true
+        }
+        .SetVarR(ni, src, _, _) => {
+            if st.env_i32_map.get_cloned(ch.names[ni.to_u64()]) is .Some(sreg) { push_op(mut instrs, .MoveI32 { dst: sreg, src: src.to_u32() }) }
+            true
+        }
+        .LoadSmi(dst, iv) => { let du = dst.to_u32(); let _ = cur.remove(du); push_op(mut instrs, .ConstI32 { dst: du, val: iv }); true }
+        .LoadConst(d, ci) => {
+            let du = d.to_u32(); let _ = cur.remove(du); let c = rc.consts[ci.to_u64()]
+            if c.is_str() { cur.insert(du, .ConstStr { s: vm.heap.get_str(c.as_str()) }) }
+            else { push_op(mut instrs, .ConstI32 { dst: du, val: c.as_smi() }) }
+            true
+        }
+        .Move(d, s) => {
+            let du = d.to_u32(); let su = s.to_u32(); let sv = cur.get_cloned(su); let _ = cur.remove(du)
+            match sv {
+                .Some(.KeyTag { tag }) => { cur.insert(du, .KeyTag { tag }); push_op(mut instrs, .MoveI32 { dst: du, src: su }) }
+                .Some(v) => cur.insert(du, v)
+                .None => push_op(mut instrs, .MoveI32 { dst: du, src: su })
+            }
+            true
+        }
+        .GetPropR(_, _, _, _) | .CallBoundR(_, _, _, _, _) | .CallMethodR(_, _, _, _, _, _) => emit_map_set_prop_or_call(ch, op, pc32, mut cur, mut instrs)
+        _ => false
+    }
+}
+
+priv fn assign_map_set_slot_layout(st: MapSetScan, cap_entries: u32) -> (Vec<(u32, str, Option<u32>, u32, u32)>, Vec<(u32, str, Option<u32>, u32, u32)>, Set<u32>, u32) {
+    let next_slot = 1u32; let skip_regs: Set<u32> = Set.new()
+    let map_refs: Vec<(u32, str, Option<u32>, u32, u32)> = []
+    for (id, vn, lreg) in st.map_refs_raw {
+        map_refs.push((id, vn.clone(), lreg, next_slot, cap_entries))
+        if lreg is .Some(r) { skip_regs.insert(r) }
+        next_slot += 1u32 + cap_entries * 2u32
+    }
+    let set_refs: Vec<(u32, str, Option<u32>, u32, u32)> = []
+    for (id, vn, lreg) in st.set_refs_raw {
+        set_refs.push((id, vn.clone(), lreg, next_slot, cap_entries))
+        if lreg is .Some(r) { skip_regs.insert(r) }
+        next_slot += 1u32 + cap_entries
+    }
+    (map_refs, set_refs, skip_regs, next_slot)
+}
+
+priv fn try_lower_map_set_loop(vm: web_js.Vm, sess: web_js.RegSession, cid: u64, header_pc: u64, backedge_pc: u64, exit_pc: u64) -> Option<LiveLoopPlan> {
+    let rc = vm.reg_chunks[cid]; let ch = vm.chunks[cid]; let orig_regs = rc.num_regs.to_u32()
+    let jump_targets = collect_loop_jump_targets(rc, header_pc, backedge_pc)
+    let st = MapSetScan {
+        cold_deopt_end: Map.new(), map_var_id: Map.new(), set_var_id: Map.new(), map_refs_raw: [], set_refs_raw: []
+        slots: Map.new(), key_prefixes: [], prefix_to_tag: Map.new(), env_i32_map: Map.new(), env_i32_vars: []
+        next_reg: orig_regs + 6u32, reads: Set.new(), writes: Set.new(), saw_collection_op: false
+    }
+    if !prescan_map_set_live_regs(vm, sess, rc, header_pc, backedge_pc, mut st) { return .None }
+    let pc = header_pc
+    while pc <= backedge_pc {
+        if detect_cold_side_exit(vm, rc, ch, pc, backedge_pc, jump_targets, true, false) is .Some(merge_pc) {
+            reg_op_io_regs(rc.ops[pc], mut st.reads, mut st.writes); st.cold_deopt_end.insert(pc + 1u64, merge_pc); pc = merge_pc; continue
+        }
+        if !scan_map_set_op(vm, sess, rc, ch, header_pc, exit_pc, rc.ops[pc], mut st) { return .None }
+        pc += 1u64
+    }
+    if !st.saw_collection_op || (st.map_refs_raw.is_empty() && st.set_refs_raw.is_empty()) { return .None }
+    let (map_refs, set_refs, skip_regs, total_slots) = assign_map_set_slot_layout(st, 2048u32)
+    let total_regs = st.next_reg
+    if total_regs > MAX_REGS { return .None }
+    let temps = mk_temps(orig_regs)
+    let skip_write_regs: Set<u32> = Set.new()
+    for r in st.slots.keys_view() { skip_write_regs.insert(r) }
+    let (live_in_regs, live_out_regs, ic_guards, instrs) = init_i32_loop_guards(sess, rc, header_pc, st.reads, st.writes, skip_regs, skip_write_regs, st.env_i32_vars)
+    for (id, _, _, base_offset, cap_entries) in map_refs { push_op(mut instrs, .MapLoadFromSlots { map_id: id, base_offset, cap_entries, deopt_pc: header_pc.to_u32() }) }
+    for (id, _, _, base_offset, cap_entries) in set_refs { push_op(mut instrs, .SetLoadFromSlots { set_id: id, base_offset, cap_entries, deopt_pc: header_pc.to_u32() }) }
+    let cur: Map<u32, MapSetSlot> = Map.new()
+    for (id, _, lreg, _, _) in map_refs { if lreg is .Some(r) { cur.insert(r, .MapRef { id }) } }
+    for (id, _, lreg, _, _) in set_refs { if lreg is .Some(r) { cur.insert(r, .SetRef { id }) } }
+    let span = (backedge_pc - header_pc) + 1u64
+    let orig_to_snap: Vec<u32> = Vec.with_capacity(span + 1u64)
+    let pc_rel = 0u64
+    while pc_rel < span {
+        let cur_pc = header_pc + pc_rel
+        if st.cold_deopt_end.get_cloned(cur_pc) is .Some(merge_pc) {
+            push_cold_deopt_site(cur_pc, merge_pc, mut orig_to_snap, mut instrs); pc_rel = merge_pc - header_pc; continue
+        }
+        orig_to_snap.push(instrs.len().to_u32())
+        if !emit_map_set_op(vm, rc, ch, rc.ops[cur_pc], header_pc, pc_rel, cur_pc.to_u32(), temps, st, mut cur, mut instrs) { return .None }
+        pc_rel += 1u64
+    }
+    orig_to_snap.push(instrs.len().to_u32())
+    for (id, _, _, base_offset, cap_entries) in map_refs { push_op(mut instrs, .MapWriteToSlots { map_id: id, base_offset, cap_entries, deopt_pc: backedge_pc.to_u32() }) }
+    for (id, _, _, base_offset, cap_entries) in set_refs { push_op(mut instrs, .SetWriteToSlots { set_id: id, base_offset, cap_entries, deopt_pc: backedge_pc.to_u32() }) }
+    emit_loop_i32_writeback_and_return(live_out_regs, st.env_i32_vars, mut instrs)
+    let meta = LoopModuleMeta { fn_prefix: "maploop_", mod_prefix: "osr_map_", total_regs, ic_hash_salt: 0x4A95_E701u64 }
+    let .Some(mspec) = finalize_single_fn_loop_module(rc, ch, cid, header_pc, backedge_pc, meta, orig_to_snap, move instrs, move ic_guards) else { return .None }
+    .Some(LiveLoopPlan {
+        mspec, cid, header_pc, backedge_pc, exit_pc, num_regs: orig_regs
+        kind: .MapSetLoop { map_refs, set_refs, key_prefixes: st.key_prefixes, total_slots, expected_proto_epoch: vm.heap.proto_epoch, env_i32_vars: st.env_i32_vars, live_in_regs, live_out_regs }
+    })
+}

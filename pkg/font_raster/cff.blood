@@ -1,0 +1,427 @@
+namespace font_raster
+
+const CFF_MAX_INDEX_COUNT: u64 = 131_072
+const CFF_MAX_STACK: u64 = 96
+const CFF_MAX_SUBR_DEPTH: u32 = 16u32
+
+@derive(Copy, Eq)
+priv enum CffMajor { Cff1, Cff2 }
+
+@derive(Copy, Eq)
+priv enum CffNumContext { Dict, CharString }
+
+@derive(Copy, Eq)
+priv struct CffSpan { offset: u32 = 0u32, len: u32 = 0u32 }
+
+priv struct CffData {
+    charstrings: Vec<CffSpan> = []
+    gsubrs: Vec<CffSpan> = []
+    lsubrs: Vec<Vec<CffSpan>> = []
+    fd_select: Vec<u16> = []
+    is_cff2: bool = false
+}
+
+priv struct CffDictInfo {
+    charstrings_off: Option<u64> = .None
+    private_size: u64 = 0, private_off: u64 = 0, has_private: bool = false
+    fdarray_off: Option<u64> = .None, fdselect_off: Option<u64> = .None, subrs_abs: Option<u64> = .None
+}
+
+priv struct CffExec {
+    stack: Vec<f32> = []
+    x: f32 = 0.0, y: f32 = 0.0, start_x: f32 = 0.0, start_y: f32 = 0.0
+    stem_count: u32 = 0u32, has_contour: bool = false, ended: bool = false
+}
+
+priv fn cff_read_offset(bytes: [u8], off: u64, size: u8, limit: u64) -> u64 {
+    let sz = size.to_u64()
+    if sz == 0 || off + sz > limit || off + sz > bytes.len() { return 0 }
+    let v: u64 = 0
+    for i in 0..sz { v = (v << 8u64) | bytes[off + i].to_u64() }
+    v
+}
+
+priv fn cff_read_index(bytes: [u8], limit: u64, major: CffMajor, mut pos: u64, mut out: Vec<CffSpan>) -> bool {
+    if pos >= limit || pos >= bytes.len() { return false }
+    let count: u64 = if major is .Cff2 { let c = color_u32(bytes, pos, limit).to_u64(); pos += 4; c }
+        else { let c = color_u16(bytes, pos, limit).to_u64(); pos += 2; c }
+    if count == 0 { return true }
+    if count > CFF_MAX_INDEX_COUNT || pos >= limit { return false }
+    let off_size = bytes[pos]
+    if off_size < 1u8 || off_size > 4u8 { return false }
+    pos += 1
+    let offs_len = (count + 1) * off_size.to_u64()
+    if pos + offs_len > limit || pos + offs_len > bytes.len() { return false }
+    let offsets_base = pos
+    let data_base = offsets_base + offs_len
+    let first_off = cff_read_offset(bytes, offsets_base, off_size, limit)
+    let last_off = cff_read_offset(bytes, offsets_base + count * off_size.to_u64(), off_size, limit)
+    if first_off == 0 || last_off < first_off { return false }
+    let data_end = data_base + last_off - 1
+    if data_end > limit || data_end > bytes.len() { return false }
+    out.reserve(count)
+    let prev = first_off
+    for i in 0..count {
+        let cur = cff_read_offset(bytes, offsets_base + (i + 1) * off_size.to_u64(), off_size, limit)
+        if cur < prev || cur == 0 { return false }
+        let abs_start = data_base + prev - 1
+        let abs_len = cur - prev
+        if abs_start + abs_len > bytes.len() { return false }
+        out.push(CffSpan { offset: abs_start.to_u32(), len: abs_len.to_u32() })
+        prev = cur
+    }
+    pos = data_end
+    true
+}
+
+// Decode a CFF DICT or Type2 CharString numeric operand. Returns .None when b0 is an operator or truncated.
+priv fn cff_decode_num(bytes: [u8], b0: u8, mut pos: u64, limit: u64, ctx: CffNumContext, major: CffMajor) -> Option<f32> {
+    if b0 >= 32u8 && b0 <= 246u8 { return .Some((b0.to_i32() - 139).to_f32()) }
+    if b0 >= 247u8 && b0 <= 254u8 {
+        if pos >= limit { return .None }
+        let b1 = bytes[pos].to_i32(); pos += 1
+        let v = if b0 <= 250u8 { (b0.to_i32() - 247) * 256 + b1 + 108 } else { -((b0.to_i32() - 251) * 256) - b1 - 108 }
+        return .Some(v.to_f32())
+    }
+    if b0 == 28u8 {
+        if pos + 2 > limit { return .None }
+        let sv = ((bytes[pos].to_u16() << 8u16) | bytes[pos + 1].to_u16()).to_i16()
+        pos += 2
+        return .Some(sv.to_f32())
+    }
+    if ctx is .Dict && b0 == 29u8 {
+        if pos + 4 > limit { return .None }
+        let w = color_u32(bytes, pos, limit).to_i32(); pos += 4
+        return .Some(w.to_f32())
+    }
+    if ctx is .Dict && b0 == 30u8 {
+        while pos < limit {
+            let vb = bytes[pos]; pos += 1
+            if (vb >> 4u8) == 0x0Fu8 || (vb & 0x0Fu8) == 0x0Fu8 { break }
+        }
+        return .Some(0.0)
+    }
+    if b0 == 255u8 && (ctx is .CharString || major is .Cff2) {
+        if pos + 4 > limit { return .None }
+        let fixed = color_u32(bytes, pos, limit).to_i32(); pos += 4
+        return .Some(fixed.to_f32() / 65536.0)
+    }
+    .None
+}
+
+priv fn cff_parse_dict(bytes: [u8], start: u64, end: u64, subrs_base_abs: u64, major: CffMajor) -> CffDictInfo {
+    let info = CffDictInfo {}
+    let stack: Vec<f32> = []
+    let pos = start
+    let limit = std.num.min(end, bytes.len())
+    while pos < limit {
+        let b0 = bytes[pos]; pos += 1
+        if b0 >= 28u8 {
+            if cff_decode_num(bytes, b0, mut pos, limit, .Dict, major) is .Some(v) { stack.push(v); continue }
+            break
+        }
+        let op: u16 = if b0 == 12u8 {
+            if pos >= limit { break }
+            let b1 = bytes[pos]; pos += 1
+            0x0C00u16 | b1.to_u16()
+        } else { b0.to_u16() }
+        let n = stack.len()
+        if op == 17u16 && n > 0 && stack[n - 1] >= 0.0 { info.charstrings_off = .Some(stack[n - 1].to_u64()) }
+        else if op == 18u16 && n >= 2 && stack[n - 2] > 0.0 && stack[n - 1] >= 0.0 {
+            info.private_size = stack[n - 2].to_u64(); info.private_off = stack[n - 1].to_u64(); info.has_private = true
+        } else if op == 19u16 && n > 0 && stack[n - 1] >= 0.0 { info.subrs_abs = .Some(subrs_base_abs + stack[n - 1].to_u64()) }
+        else if op == 0x0C24u16 && n > 0 && stack[n - 1] >= 0.0 { info.fdarray_off = .Some(stack[n - 1].to_u64()) }
+        else if op == 0x0C25u16 && n > 0 && stack[n - 1] >= 0.0 { info.fdselect_off = .Some(stack[n - 1].to_u64()) }
+        stack.clear()
+    }
+    info
+}
+
+priv fn cff_parse_fdselect_index(bytes: [u8], cff_off: u64, off: u64, limit: u64, num_glyphs: u64, major: CffMajor, mut out: Vec<u16>) {
+    if off == 0 || off >= limit || off >= bytes.len() { return }
+    let abs = cff_off + off
+    if abs + 1 > limit { return }
+    let fmt = bytes[abs]
+    if fmt == 0u8 {
+        if abs + 1 + num_glyphs > limit { return }
+        out.reserve(num_glyphs)
+        for i in 0..num_glyphs { out.push(bytes[abs + 1 + i].to_u16()) }
+        return
+    }
+    if fmt != 3u8 && !(fmt == 4u8 && major is .Cff2) { return }
+    let is_f4 = fmt == 4u8
+    let hdr: u64 = if is_f4 { 5 } else { 3 }
+    let rec_sz: u64 = if is_f4 { 6 } else { 3 }
+    if abs + hdr > limit { return }
+    let n_ranges = if is_f4 { color_u32(bytes, abs + 1, limit).to_u64() } else { color_u16(bytes, abs + 1, limit).to_u64() }
+    let ranges_start = abs + hdr
+    let sentinel_pos = ranges_start + n_ranges * rec_sz
+    let sentinel_len: u64 = if is_f4 || major is .Cff2 { 4 } else { 2 }
+    if sentinel_pos + sentinel_len > limit { return }
+    let sentinel = if sentinel_len == 4 { color_u32(bytes, sentinel_pos, limit).to_u64() } else { color_u16(bytes, sentinel_pos, limit).to_u64() }
+    if sentinel > num_glyphs { return }
+    out.reserve(num_glyphs)
+    for _ in 0..num_glyphs { out.push(0u16) }
+    for r in 0..n_ranges {
+        let rp = ranges_start + r * rec_sz
+        let first = if is_f4 { color_u32(bytes, rp, limit).to_u64() } else { color_u16(bytes, rp, limit).to_u64() }
+        let fd = if is_f4 { color_u16(bytes, rp + 4, limit) } else { bytes[rp + 2].to_u16() }
+        let next_first = if r + 1 < n_ranges {
+            if is_f4 { color_u32(bytes, rp + 6, limit).to_u64() } else { color_u16(bytes, rp + 3, limit).to_u64() }
+        } else { sentinel }
+        for g in std.num.min(first, num_glyphs)..std.num.min(next_first, num_glyphs) { out[g] = fd }
+    }
+}
+
+priv fn cff_load_private_subrs(bytes: [u8], cff_off: u64, limit: u64, priv_off: u64, priv_size: u64, major: CffMajor, mut local_out: Vec<Vec<CffSpan>>) {
+    if priv_size == 0 || cff_off + priv_off + priv_size > limit { return }
+    let p_abs = cff_off + priv_off
+    let pinfo = cff_parse_dict(bytes, p_abs, p_abs + priv_size, p_abs, major)
+    let subrs: Vec<CffSpan> = []
+    if pinfo.subrs_abs is .Some(s_abs) && s_abs >= cff_off && s_abs < limit {
+        let p_idx = s_abs
+        let _ = cff_read_index(bytes, limit, major, mut p_idx, mut subrs)
+    }
+    local_out.push(move subrs)
+}
+
+priv fn cff_parse_bytes(bytes: [u8], off: u64, len: u64) -> CffData {
+    let data = CffData {}
+    if off + 4 > bytes.len() || len < 4 { return data }
+    let limit = std.num.min(off + len, bytes.len())
+    let major = bytes[off]
+    if major != 1u8 && major != 2u8 { return data }
+    let is_cff2 = major == 2u8
+    let major_kind: CffMajor = if is_cff2 { .Cff2 } else { .Cff1 }
+    data.is_cff2 = is_cff2
+    let top = CffDictInfo {}
+    if !is_cff2 {
+        let p = off + bytes[off + 2].to_u64()
+        let name_idx: Vec<CffSpan> = []
+        let top_idx: Vec<CffSpan> = []
+        let str_idx: Vec<CffSpan> = []
+        if !cff_read_index(bytes, limit, .Cff1, mut p, mut name_idx) { return data }
+        if !cff_read_index(bytes, limit, .Cff1, mut p, mut top_idx) || top_idx.is_empty() { return data }
+        if !cff_read_index(bytes, limit, .Cff1, mut p, mut str_idx) { return data }
+        if !cff_read_index(bytes, limit, .Cff1, mut p, mut data.gsubrs) { return data }
+        let td = top_idx[0]
+        top = cff_parse_dict(bytes, td.offset.to_u64(), td.offset.to_u64() + td.len.to_u64(), 0, .Cff1)
+    } else {
+        if off + 5 > limit { return data }
+        let top_abs = off + bytes[off + 2].to_u64()
+        let top_len = color_u16(bytes, off + 3, limit).to_u64()
+        if top_abs + top_len > limit { return data }
+        top = cff_parse_dict(bytes, top_abs, top_abs + top_len, 0, .Cff2)
+        let p = top_abs + top_len
+        if !cff_read_index(bytes, limit, .Cff2, mut p, mut data.gsubrs) { return data }
+    }
+    if top.charstrings_off is .Some(cs_off) && off + cs_off < limit {
+        let p2 = off + cs_off
+        let _ = cff_read_index(bytes, limit, major_kind, mut p2, mut data.charstrings)
+    }
+    if !is_cff2 && top.has_private {
+        cff_load_private_subrs(bytes, off, limit, top.private_off, top.private_size, .Cff1, mut data.lsubrs)
+    }
+    if top.fdarray_off is .Some(fda_off) && off + fda_off < limit {
+        let fd_spans: Vec<CffSpan> = []
+        let p3 = off + fda_off
+        if cff_read_index(bytes, limit, major_kind, mut p3, mut fd_spans) {
+            for fds in fd_spans {
+                let finfo = cff_parse_dict(bytes, fds.offset.to_u64(), fds.offset.to_u64() + fds.len.to_u64(), 0, major_kind)
+                if finfo.has_private { cff_load_private_subrs(bytes, off, limit, finfo.private_off, finfo.private_size, major_kind, mut data.lsubrs) }
+                else { data.lsubrs.push([]) }
+            }
+        }
+    }
+    if is_cff2 && top.has_private {
+        cff_load_private_subrs(bytes, off, limit, top.private_off, top.private_size, .Cff2, mut data.lsubrs)
+    }
+    if data.lsubrs.is_empty() { data.lsubrs.push([]) }
+    if top.fdselect_off is .Some(fds_off) {
+        cff_parse_fdselect_index(bytes, off, fds_off, limit, data.charstrings.len(), major_kind, mut data.fd_select)
+    }
+    data
+}
+
+priv fn cff_subr_bias(count: u64) -> i32 {
+    if count < 1240 { 107 } else if count < 33900 { 1131 } else { 32768 }
+}
+
+priv fn cff_emit_line(mut cubics: Vec<PathSeg>, x0: f32, y0: f32, x1: f32, y1: f32) {
+    if x0 != x1 || y0 != y1 { cubics.push(PathSeg { x0, y0, c1x: x0, c1y: y0, c2x: x1, c2y: y1, x1, y1 }) }
+}
+
+priv fn cff_close_contour(mut exec: CffExec, mut cubics: Vec<PathSeg>) {
+    if !exec.has_contour { return }
+    cff_emit_line(mut cubics, exec.x, exec.y, exec.start_x, exec.start_y)
+    exec.has_contour = false
+}
+
+priv fn cff_move_rel(mut exec: CffExec, mut cubics: Vec<PathSeg>, dx: f32, dy: f32) {
+    cff_close_contour(mut exec, mut cubics)
+    exec.x += dx; exec.y += dy
+    exec.start_x = exec.x; exec.start_y = exec.y
+    exec.has_contour = true
+}
+
+priv fn cff_line_rel(mut exec: CffExec, mut cubics: Vec<PathSeg>, dx: f32, dy: f32) {
+    let (nx, ny) = (exec.x + dx, exec.y + dy)
+    cff_emit_line(mut cubics, exec.x, exec.y, nx, ny)
+    exec.x = nx; exec.y = ny
+}
+
+priv fn cff_cubic_rel(mut exec: CffExec, mut cubics: Vec<PathSeg>, dx1: f32, dy1: f32, dx2: f32, dy2: f32, dx3: f32, dy3: f32) {
+    let (x0, y0) = (exec.x, exec.y)
+    let (c1x, c1y) = (x0 + dx1, y0 + dy1)
+    let (c2x, c2y) = (c1x + dx2, c1y + dy2)
+    let (nx, ny) = (c2x + dx3, c2y + dy3)
+    cubics.push(PathSeg { x0, y0, c1x, c1y, c2x, c2y, x1: nx, y1: ny })
+    exec.x = nx; exec.y = ny
+}
+
+priv fn cff_exec_flex(b1: u8, mut exec: CffExec, mut cubics: Vec<PathSeg>) {
+    let n = exec.stack.len()
+    let s = exec.stack.view_of()
+    if b1 == 34u8 && n >= 7 {
+        cff_cubic_rel(mut exec, mut cubics, s[n - 7], 0.0, s[n - 6], s[n - 5], s[n - 4], 0.0)
+        cff_cubic_rel(mut exec, mut cubics, s[n - 3], 0.0, s[n - 2], -s[n - 5], s[n - 1], 0.0)
+    } else if b1 == 35u8 && n >= 13 {
+        cff_cubic_rel(mut exec, mut cubics, s[n - 13], s[n - 12], s[n - 11], s[n - 10], s[n - 9], s[n - 8])
+        cff_cubic_rel(mut exec, mut cubics, s[n - 7], s[n - 6], s[n - 5], s[n - 4], s[n - 3], s[n - 2])
+    } else if b1 == 36u8 && n >= 9 {
+        let (dy1, dy2, dy5) = (s[n - 8], s[n - 6], s[n - 2])
+        cff_cubic_rel(mut exec, mut cubics, s[n - 9], dy1, s[n - 7], dy2, s[n - 5], 0.0)
+        cff_cubic_rel(mut exec, mut cubics, s[n - 4], 0.0, s[n - 3], dy5, s[n - 1], -(dy1 + dy2 + dy5))
+    } else if b1 == 37u8 && n >= 11 {
+        let sum_dx = s[n - 11] + s[n - 9] + s[n - 7] + s[n - 5] + s[n - 3]
+        let sum_dy = s[n - 10] + s[n - 8] + s[n - 6] + s[n - 4] + s[n - 2]
+        let d6 = s[n - 1]
+        let (dx6, dy6) = if std.f32.abs(sum_dx) > std.f32.abs(sum_dy) { (d6, -sum_dy) } else { (-sum_dx, d6) }
+        cff_cubic_rel(mut exec, mut cubics, s[n - 11], s[n - 10], s[n - 9], s[n - 8], s[n - 7], s[n - 6])
+        cff_cubic_rel(mut exec, mut cubics, s[n - 5], s[n - 4], s[n - 3], s[n - 2], dx6, dy6)
+    }
+    exec.stack.clear()
+}
+
+priv fn cff_exec_charstring(
+    bytes: [u8], start: u64, end: u64, gsubrs: [CffSpan], lsubrs: [CffSpan],
+    depth: u32, mut exec: CffExec, mut cubics: Vec<PathSeg>,
+) {
+    if depth > CFF_MAX_SUBR_DEPTH { return }
+    let limit = std.num.min(end, bytes.len())
+    let pos = start
+    while pos < limit && !exec.ended {
+        let b0 = bytes[pos]; pos += 1
+        if b0 >= 32u8 || b0 == 28u8 {
+            if cff_decode_num(bytes, b0, mut pos, limit, .CharString, .Cff2) is .Some(v) {
+                if exec.stack.len() < CFF_MAX_STACK { exec.stack.push(v) }
+                continue
+            }
+            break
+        }
+        if b0 == 12u8 {
+            if pos >= limit { break }
+            let b1 = bytes[pos]; pos += 1
+            cff_exec_flex(b1, mut exec, mut cubics)
+            continue
+        }
+        let n = exec.stack.len()
+        if b0 == 1u8 || b0 == 3u8 || b0 == 18u8 || b0 == 23u8 || b0 == 19u8 || b0 == 20u8 {
+            exec.stem_count += (n / 2).to_u32()
+            exec.stack.clear()
+            if b0 == 19u8 || b0 == 20u8 { pos += std.num.max(((exec.stem_count + 7u32) / 8u32).to_u64(), 1u64) }
+        } else if b0 == 21u8 && n >= 2 {
+            cff_move_rel(mut exec, mut cubics, exec.stack[n - 2], exec.stack[n - 1]); exec.stack.clear()
+        } else if (b0 == 22u8 || b0 == 4u8) && n >= 1 {
+            let v = exec.stack[n - 1]
+            if b0 == 22u8 { cff_move_rel(mut exec, mut cubics, v, 0.0) } else { cff_move_rel(mut exec, mut cubics, 0.0, v) }
+            exec.stack.clear()
+        } else if b0 == 5u8 && n >= 2 {
+            let i = 0u64
+            while i + 1 < n { cff_line_rel(mut exec, mut cubics, exec.stack[i], exec.stack[i + 1]); i += 2 }
+            exec.stack.clear()
+        } else if (b0 == 6u8 || b0 == 7u8) && n >= 1 {
+            let horiz = b0 == 6u8
+            for i in 0..n {
+                if horiz { cff_line_rel(mut exec, mut cubics, exec.stack[i], 0.0) }
+                else { cff_line_rel(mut exec, mut cubics, 0.0, exec.stack[i]) }
+                horiz = !horiz
+            }
+            exec.stack.clear()
+        } else if (b0 == 8u8 && n >= 6) || (b0 == 24u8 && n >= 8) {
+            let lim = if b0 == 24u8 { n - 2 } else { n }
+            let i = 0u64
+            while i + 5 < lim {
+                cff_cubic_rel(mut exec, mut cubics, exec.stack[i], exec.stack[i + 1], exec.stack[i + 2], exec.stack[i + 3], exec.stack[i + 4], exec.stack[i + 5])
+                i += 6
+            }
+            if b0 == 24u8 { cff_line_rel(mut exec, mut cubics, exec.stack[n - 2], exec.stack[n - 1]) }
+            exec.stack.clear()
+        } else if b0 == 25u8 && n >= 8 {
+            let i = 0u64
+            while i + 1 < n - 6 { cff_line_rel(mut exec, mut cubics, exec.stack[i], exec.stack[i + 1]); i += 2 }
+            cff_cubic_rel(mut exec, mut cubics, exec.stack[n - 6], exec.stack[n - 5], exec.stack[n - 4], exec.stack[n - 3], exec.stack[n - 2], exec.stack[n - 1])
+            exec.stack.clear()
+        } else if (b0 == 26u8 || b0 == 27u8) && n >= 4 {
+            let is_vv = b0 == 26u8
+            let has_lead = (n & 1u64) != 0u64
+            let lead = if has_lead { exec.stack[0] } else { 0.0 }
+            let i: u64 = if has_lead { 1 } else { 0 }
+            let first = true
+            while i + 3 < n {
+                let d0 = if first { lead } else { 0.0 }
+                if is_vv { cff_cubic_rel(mut exec, mut cubics, d0, exec.stack[i], exec.stack[i + 1], exec.stack[i + 2], 0.0, exec.stack[i + 3]) }
+                else { cff_cubic_rel(mut exec, mut cubics, exec.stack[i], d0, exec.stack[i + 1], exec.stack[i + 2], exec.stack[i + 3], 0.0) }
+                first = false; i += 4
+            }
+            exec.stack.clear()
+        } else if (b0 == 30u8 || b0 == 31u8) && n >= 4 {
+            let horiz = b0 == 30u8
+            let i = 0u64
+            while i + 3 < n {
+                let has_extra = i + 5 == n
+                let extra = if has_extra { exec.stack[i + 4] } else { 0.0 }
+                if horiz { cff_cubic_rel(mut exec, mut cubics, exec.stack[i], 0.0, exec.stack[i + 1], exec.stack[i + 2], extra, exec.stack[i + 3]) }
+                else { cff_cubic_rel(mut exec, mut cubics, 0.0, exec.stack[i], exec.stack[i + 1], exec.stack[i + 2], exec.stack[i + 3], extra) }
+                i += if has_extra { 5 } else { 4 }
+                horiz = !horiz
+            }
+            exec.stack.clear()
+        } else if (b0 == 10u8 || b0 == 29u8) && n >= 1 {
+            let idx_raw = exec.stack[n - 1].to_i32()
+            exec.stack.truncate(n - 1)
+            let subrs = if b0 == 10u8 { lsubrs } else { gsubrs }
+            let idx = idx_raw + cff_subr_bias(subrs.len())
+            if idx >= 0 && idx.to_u64() < subrs.len() {
+                let sp = subrs[idx.to_u64()]
+                cff_exec_charstring(bytes, sp.offset.to_u64(), sp.offset.to_u64() + sp.len.to_u64(), gsubrs, lsubrs, depth + 1u32, mut exec, mut cubics)
+            }
+        } else if b0 == 11u8 {
+            return
+        } else if b0 == 14u8 {
+            cff_close_contour(mut exec, mut cubics); exec.ended = true; exec.stack.clear(); return
+        } else if b0 == 15u8 || b0 == 16u8 {
+            if b0 == 16u8 && n >= 2 && (n & 1u64) == 0u64 { exec.stack.truncate(n / 2) }
+        } else {
+            exec.stack.clear()
+        }
+    }
+}
+
+priv fn decode_cff_glyph_into(face: Font, gid: u16, mut cubics: Vec<PathSeg>) {
+    cubics.clear()
+    let gi = gid.to_u64()
+    if gi >= face.cff.charstrings.len() { return }
+    let sp = face.cff.charstrings[gi]
+    if sp.len == 0u32 { return }
+    let fd: u64 = if gi < face.cff.fd_select.len() { face.cff.fd_select[gi].to_u64() } else { 0 }
+    let fd_idx = if fd < face.cff.lsubrs.len() { fd } else { 0 }
+    let lsubrs: Vec<CffSpan> = if fd_idx < face.cff.lsubrs.len() { face.cff.lsubrs[fd_idx].clone() } else { [] }
+    let exec = CffExec {}
+    cff_exec_charstring(face.sfnt_bytes.view_of(), sp.offset.to_u64(), sp.offset.to_u64() + sp.len.to_u64(), face.cff.gsubrs.view_of(), lsubrs.view_of(), 0u32, mut exec, mut cubics)
+}
+
+/// Return true when this face carries CFF/CFF2 cubic outlines for gid.
+pub fn Font.has_cff_outline(f: Font, gid: u16) -> bool {
+    gid.to_u64() < f.cff.charstrings.len() && f.cff.charstrings[gid.to_u64()].len > 0u32
+}

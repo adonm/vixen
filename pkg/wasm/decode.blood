@@ -1,0 +1,505 @@
+namespace wasm
+
+// Bounded binary reader with strict LEB128 decoders.
+
+@derive(Copy)
+priv struct Reader { priv pos: u64, priv end: u64 }
+
+priv fn Reader.new(start: u64, end: u64) -> Reader { Reader { pos: start, end } }
+priv fn Reader.remaining(r: Reader) -> u64 { r.end - r.pos }
+priv fn Reader.is_eof(r: Reader) -> bool { r.pos >= r.end }
+
+priv fn Reader.read_u8(mut r: Reader, data: [u8]) -> u8 fails { Error } {
+    if r.pos >= r.end { fail .Decode("unexpected EOF") }
+    let b = data[r.pos]; r.pos += 1; b
+}
+
+priv fn Reader.peek_u8(r: Reader, data: [u8]) -> u8 fails { Error } {
+    if r.pos >= r.end { fail .Decode("unexpected EOF") }
+    data[r.pos]
+}
+
+priv fn Reader.read_bytes_slice(mut r: Reader, data: [u8], n: u64) -> (u64, u64) fails { Error } {
+    if n > r.end - r.pos { fail .Decode("unexpected EOF reading bytes") }
+    let start = r.pos; r.pos += n; (start, r.pos)
+}
+
+priv fn Reader.read_u32_le(mut r: Reader, data: [u8]) -> u32 fails { Error } {
+    let (s, _) = r.read_bytes_slice(data, 4)?; std.bytes.load_u32_le(data, s)
+}
+
+priv fn Reader.read_u64_le(mut r: Reader, data: [u8]) -> u64 fails { Error } {
+    let (s, _) = r.read_bytes_slice(data, 8)?; std.bytes.load_u64_le(data, s)
+}
+
+priv fn Reader.read_v128(mut r: Reader, data: [u8]) -> V128 fails { Error } {
+    let (s, _) = r.read_bytes_slice(data, 16)?
+    V128 { lo: std.bytes.load_u64_le(data, s), hi: std.bytes.load_u64_le(data, s + 8) }
+}
+
+priv fn Reader.read_varuint32(mut r: Reader, data: [u8]) -> u32 fails { Error } {
+    let result: u32 = 0; let shift: u32 = 0
+    for _ in 0..5 {
+        let b = r.read_u8(data)?
+        if shift == 28 {
+            if (b & 0x80) != 0 { fail .Decode("integer representation too long (u32)") }
+            if (b & 0xF0) != 0 { fail .Decode("integer too large (u32)") }
+        }
+        result |= (b & 0x7F).to_u32() << shift
+        if (b & 0x80) == 0 { return result }
+        shift += 7
+    }
+    fail .Decode("integer representation too long (u32)")
+}
+
+priv fn Reader.read_sleb(mut r: Reader, data: [u8], max_bytes: u64, last_shift: u64, sign_mask: u8, upper_mask: u8, label: str) -> i64 fails { Error } {
+    let result: u64 = 0; let shift: u64 = 0
+    for _ in 0..max_bytes {
+        let b = r.read_u8(data)?
+        if shift == last_shift {
+            if (b & 0x80) != 0 { fail .Decode("integer representation too long ($label)") }
+            let neg = (b & sign_mask) != 0
+            let upper = b & upper_mask
+            if (!neg && upper != 0) || (neg && upper != upper_mask) { fail .Decode("integer too large ($label)") }
+        }
+        result |= (b & 0x7F).to_u64() << shift
+        shift += 7
+        if (b & 0x80) == 0 {
+            if shift < 64 && (b & 0x40) != 0 { result |= 0xFFFF_FFFF_FFFF_FFFFu64 << shift }
+            return result.cast_signed()
+        }
+    }
+    fail .Decode("integer representation too long ($label)")
+}
+
+priv fn Reader.read_varint32(mut r: Reader, data: [u8]) -> i32 fails { Error } { r.read_sleb(data, 5, 28, 0x08, 0x70, "i32")?.to_i32() }
+priv fn Reader.read_varint64(mut r: Reader, data: [u8]) -> i64 fails { Error } { r.read_sleb(data, 10, 63, 0x01, 0x7E, "i64")? }
+priv fn Reader.read_varint33(mut r: Reader, data: [u8]) -> i64 fails { Error } { r.read_sleb(data, 5, 28, 0x10, 0x60, "s33")? }
+
+priv fn Reader.read_name(mut r: Reader, data: [u8]) -> str fails { Error } {
+    let len = r.read_varuint32(data)?.to_u64()
+    let (s, e) = r.read_bytes_slice(data, len)?
+    try { std.text.from_utf8_slice(data[s..e])? } catch { std.Malformed { .. } => fail .Decode("invalid UTF-8 in wasm name") }
+}
+
+priv fn decode_valtype(b: u8) -> ValType fails { Error } {
+    match b {
+        0x7F => .I32, 0x7E => .I64, 0x7D => .F32, 0x7C => .F64,
+        0x7B => .V128, 0x70 => .FuncRef, 0x6F => .ExternRef,
+        _ => fail .Decode("invalid value type byte: $b"),
+    }
+}
+
+priv fn decode_reftype(b: u8) -> ValType fails { Error } {
+    match b { 0x70 => .FuncRef, 0x6F => .ExternRef, _ => fail .Decode("invalid reference type byte: $b") }
+}
+
+priv fn Reader.read_valtype(mut r: Reader, data: [u8]) -> ValType fails { Error } { decode_valtype(r.read_u8(data)?)? }
+priv fn Reader.read_reftype(mut r: Reader, data: [u8]) -> ValType fails { Error } { decode_reftype(r.read_u8(data)?)? }
+
+priv fn Reader.read_limits(mut r: Reader, data: [u8]) -> Limits fails { Error } {
+    let flags = r.read_u8(data)?
+    match flags {
+        0x00 => Limits { min: r.read_varuint32(data)?, max: .None },
+        0x01 => Limits { min: r.read_varuint32(data)?, max: .Some(r.read_varuint32(data)?) },
+        _ => fail .Decode("invalid limits flag: $flags"),
+    }
+}
+
+priv fn Reader.read_table_type(mut r: Reader, data: [u8]) -> TableType fails { Error } {
+    TableType { elem_type: r.read_reftype(data)?, limits: r.read_limits(data)? }
+}
+
+priv fn Reader.read_mem_type(mut r: Reader, data: [u8]) -> MemType fails { Error } {
+    MemType { limits: r.read_limits(data)? }
+}
+
+priv fn Reader.read_global_type(mut r: Reader, data: [u8]) -> GlobalType fails { Error } {
+    let val_type = r.read_valtype(data)?
+    let mut_byte = r.read_u8(data)?
+    let mutable = match mut_byte { 0x00 => false, 0x01 => true, _ => fail .Decode("invalid global mutability byte: $mut_byte") }
+    GlobalType { val_type, mutable }
+}
+
+priv fn Reader.read_block_type(mut r: Reader, data: [u8]) -> BlockType fails { Error } {
+    let first = r.peek_u8(data)?
+    if first == 0x40 { let _ = r.read_u8(data)?; return .Empty }
+    if (try decode_valtype(first)) is .Ok(vt) { let _ = r.read_u8(data)?; return .Val(vt) }
+    let idx = r.read_varint33(data)?
+    if idx < 0 { fail .Decode("invalid block type") }
+    .TypeIdx(idx.to_u32())
+}
+
+priv fn Reader.read_memarg(mut r: Reader, data: [u8]) -> MemArg fails { Error } {
+    let raw_align = r.read_varuint32(data)?
+    if raw_align >= 128 { fail .Decode("invalid memarg alignment flags: $raw_align") }
+    let align = if (raw_align & 0x40) != 0 { raw_align & 0x3F } else { raw_align }
+    let mem_idx = if (raw_align & 0x40) != 0 { r.read_varuint32(data)? } else { 0u32 }
+    MemArg { align, offset: r.read_varuint32(data)?, mem_idx }
+}
+
+priv fn Reader.read_const_instr(mut r: Reader, data: [u8], op: u8) -> ConstInstr fails { Error } {
+    match op {
+        0x41 => .I32Const(r.read_varint32(data)?),
+        0x42 => .I64Const(r.read_varint64(data)?),
+        0x43 => .F32Const(r.read_u32_le(data)?),
+        0x44 => .F64Const(r.read_u64_le(data)?),
+        0x23 => .GlobalGet(r.read_varuint32(data)?),
+        0x6A => .I32Add, 0x6B => .I32Sub, 0x6C => .I32Mul,
+        0x7C => .I64Add, 0x7D => .I64Sub, 0x7E => .I64Mul,
+        0xD0 => .RefNull(r.read_reftype(data)?),
+        0xD2 => .RefFunc(r.read_varuint32(data)?),
+        0xFD => {
+            let sub = r.read_varuint32(data)?
+            if sub != 12 { fail .Decode("unsupported SIMD opcode in constant expression: $sub") }
+            .V128Const(r.read_v128(data)?)
+        },
+        _ => fail .Decode("unsupported opcode in constant expression: $op"),
+    }
+}
+
+priv fn Reader.read_init_expr(mut r: Reader, data: [u8]) -> InitExpr fails { Error } {
+    let ops: Vec<ConstInstr> = []
+    while true {
+        let op = r.read_u8(data)?
+        if op == 0x0B { break }
+        ops.push(r.read_const_instr(data, op)?)
+    }
+    if ops.len() == 1 {
+        match ops[0] {
+            .I32Const(v) => return .I32Const(v),
+            .I64Const(v) => return .I64Const(v),
+            .F32Const(b) => return .F32Const(b),
+            .F64Const(b) => return .F64Const(b),
+            .V128Const(v) => return .V128Const(v),
+            .RefNull(rt) => return .RefNull(rt),
+            .RefFunc(f) => return .RefFunc(f),
+            .GlobalGet(g) => return .GlobalGet(g),
+            _ => (),
+        }
+    }
+    .Extended(move ops)
+}
+
+// Instruction decoding
+
+priv fn Reader.read_fc_instr(mut r: Reader, data: [u8]) -> RawInstr fails { Error } {
+    let sub = r.read_varuint32(data)?
+    if sub <= 7 { return .Numeric(OP_I32_TRUNC_SAT_F32_S + sub.to_u16()) }
+    match sub {
+        8 => .MemoryInit { data_idx: r.read_varuint32(data)?, mem_idx: r.read_varuint32(data)? },
+        9 => .DataDrop(r.read_varuint32(data)?),
+        10 => .MemoryCopy { dst: r.read_varuint32(data)?, src: r.read_varuint32(data)? },
+        11 => .MemoryFill(r.read_varuint32(data)?),
+        12 => .TableInit { elem_idx: r.read_varuint32(data)?, table_idx: r.read_varuint32(data)? },
+        13 => .ElemDrop(r.read_varuint32(data)?),
+        14 => .TableCopy { dst: r.read_varuint32(data)?, src: r.read_varuint32(data)? },
+        15 => .TableGrow(r.read_varuint32(data)?),
+        16 => .TableSize(r.read_varuint32(data)?),
+        17 => .TableFill(r.read_varuint32(data)?),
+        _ => fail .Decode("unknown 0xFC sub-opcode: $sub"),
+    }
+}
+
+priv fn decode_fd_simd_op_lo(sub: u32) -> Option<u16> {
+    if sub >= 15 && sub <= 20 { return .Some(OP_I8X16_SPLAT + (sub - 15).to_u16()) }
+    if sub >= 65 && sub <= 70 { return .Some(OP_F32X4_EQ + (sub - 65).to_u16()) }
+    if sub >= 71 && sub <= 76 { return .Some(OP_F64X2_EQ + (sub - 71).to_u16()) }
+    if sub >= 77 && sub <= 83 { return .Some(OP_V128_NOT + (sub - 77).to_u16()) }
+    if sub >= 111 && sub <= 112 { return .Some(OP_I8X16_ADD_SAT_S + (sub - 111).to_u16()) }
+    if sub >= 114 && sub <= 115 { return .Some(OP_I8X16_SUB_SAT_S + (sub - 114).to_u16()) }
+    if sub >= 118 && sub <= 121 { return .Some(OP_I8X16_MIN_S + (sub - 118).to_u16()) }
+    match sub {
+        14 => .Some(OP_I8X16_SWIZZLE), 35 => .Some(OP_I8X16_EQ), 36 => .Some(OP_I8X16_NE),
+        55 => .Some(OP_I32X4_EQ), 56 => .Some(OP_I32X4_NE), 57 => .Some(OP_I32X4_LT_S), 59 => .Some(OP_I32X4_GT_S),
+        97 => .Some(OP_I8X16_NEG), 99 => .Some(OP_I8X16_ALL_TRUE), 100 => .Some(OP_I8X16_BITMASK),
+        110 => .Some(OP_I8X16_ADD), 113 => .Some(OP_I8X16_SUB),
+        _ => .None,
+    }
+}
+
+priv fn decode_fd_simd_op_hi(sub: u32) -> Option<u16> {
+    if sub >= 171 && sub <= 173 { return .Some(OP_I32X4_SHL + (sub - 171).to_u16()) }
+    if sub >= 181 && sub <= 185 { return .Some(OP_I32X4_MUL + (sub - 181).to_u16()) }
+    if sub >= 228 && sub <= 233 { return .Some(OP_F32X4_ADD + (sub - 228).to_u16()) }
+    if sub >= 240 && sub <= 245 { return .Some(OP_F64X2_ADD + (sub - 240).to_u16()) }
+    match sub {
+        142 => .Some(OP_I16X8_ADD), 145 => .Some(OP_I16X8_SUB), 149 => .Some(OP_I16X8_MUL),
+        150 => .Some(OP_I16X8_MIN_S), 152 => .Some(OP_I16X8_MAX_S),
+        160 => .Some(OP_I32X4_ABS), 161 => .Some(OP_I32X4_NEG), 163 => .Some(OP_I32X4_ALL_TRUE), 164 => .Some(OP_I32X4_BITMASK),
+        174 => .Some(OP_I32X4_ADD), 177 => .Some(OP_I32X4_SUB), 186 => .Some(OP_I32X4_DOT_I16X8_S),
+        193 => .Some(OP_I64X2_NEG), 206 => .Some(OP_I64X2_ADD), 209 => .Some(OP_I64X2_SUB), 213 => .Some(OP_I64X2_MUL),
+        224 => .Some(OP_F32X4_ABS), 225 => .Some(OP_F32X4_NEG), 227 => .Some(OP_F32X4_SQRT),
+        236 => .Some(OP_F64X2_ABS), 237 => .Some(OP_F64X2_NEG), 239 => .Some(OP_F64X2_SQRT),
+        248 => .Some(OP_I32X4_TRUNC_SAT_F32X4_S), 249 => .Some(OP_I32X4_TRUNC_SAT_F32X4_U),
+        250 => .Some(OP_F32X4_CONVERT_I32X4_S), 251 => .Some(OP_F32X4_CONVERT_I32X4_U),
+        _ => .None,
+    }
+}
+
+priv fn Reader.read_fd_instr(mut r: Reader, data: [u8]) -> RawInstr fails { Error } {
+    let sub = r.read_varuint32(data)?
+    if sub == 0 { return .SimdMemLoad { op: OP_V128_LOAD, arg: r.read_memarg(data)? } }
+    if sub >= 1 && sub <= 10 { return .SimdMemLoad { op: OP_V128_LOAD8X8_S + (sub - 1).to_u16(), arg: r.read_memarg(data)? } }
+    if sub == 11 { return .SimdMemStore { arg: r.read_memarg(data)? } }
+    if sub == 12 { return .V128Const(r.read_v128(data)?) }
+    if sub == 13 { return .SimdShuffle(r.read_v128(data)?) }
+    if sub >= 21 && sub <= 34 { return .SimdLane { op: OP_I8X16_EXTRACT_LANE_S + (sub - 21).to_u16(), lane: r.read_u8(data)? } }
+    if sub >= 84 && sub <= 91 { return .SimdMemLane { op: OP_V128_LOAD8_LANE + (sub - 84).to_u16(), arg: r.read_memarg(data)?, lane: r.read_u8(data)? } }
+    if sub == 92 || sub == 93 { return .SimdMemLoad { op: OP_V128_LOAD32_ZERO + (sub - 92).to_u16(), arg: r.read_memarg(data)? } }
+    if decode_fd_simd_op_lo(sub) is .Some(op) { return .SimdOp(op) }
+    if decode_fd_simd_op_hi(sub) is .Some(op) { return .SimdOp(op) }
+    fail .Decode("unsupported SIMD128 opcode: 0xFD $sub")
+}
+
+priv fn decode_numeric_byte(op: u8) -> Option<u16> {
+    let o = op.to_u16()
+    if op >= 0x45 && op <= 0x4F { return .Some(OP_I32_EQZ + (o - 0x45)) }
+    if op >= 0x50 && op <= 0x5A { return .Some(OP_I64_EQZ + (o - 0x50)) }
+    if op >= 0x5B && op <= 0x60 { return .Some(OP_F32_EQ + (o - 0x5B)) }
+    if op >= 0x61 && op <= 0x66 { return .Some(OP_F64_EQ + (o - 0x61)) }
+    if op >= 0x67 && op <= 0x78 { return .Some(OP_I32_CLZ + (o - 0x67)) }
+    if op >= 0x79 && op <= 0x8A { return .Some(OP_I64_CLZ + (o - 0x79)) }
+    if op >= 0x8B && op <= 0x98 { return .Some(OP_F32_ABS + (o - 0x8B)) }
+    if op >= 0x99 && op <= 0xA6 { return .Some(OP_F64_ABS + (o - 0x99)) }
+    if op >= 0xA7 && op <= 0xBD { return .Some(OP_I32_WRAP_I64 + (o - 0xA7)) }
+    if op == 0xBE { return .Some(OP_F32_REINTERPRET_I32) }
+    if op == 0xBF { return .Some(OP_F64_REINTERPRET_I64) }
+    if op >= 0xC0 && op <= 0xC4 { return .Some(OP_I32_EXTEND8_S + (o - 0xC0)) }
+    .None
+}
+
+priv fn Reader.read_instr_ctrl_var(mut r: Reader, data: [u8], op: u8) -> Option<RawInstr> fails { Error } {
+    let ins: RawInstr = match op {
+        0x00 => RawInstr.Unreachable,
+        0x01 => .Nop,
+        0x02 => .Block(r.read_block_type(data)?),
+        0x03 => .Loop(r.read_block_type(data)?),
+        0x04 => .If(r.read_block_type(data)?),
+        0x05 => .Else,
+        0x0B => .End,
+        0x0C => .Br(r.read_varuint32(data)?),
+        0x0D => .BrIf(r.read_varuint32(data)?),
+        0x0E => {
+            let count = r.read_checked_count(data, "br_table")?
+            let targets: Vec<u32> = Vec.with_capacity(count)
+            for _ in 0..count { targets.push(r.read_varuint32(data)?) }
+            .BrTable { targets, default: r.read_varuint32(data)? }
+        },
+        0x0F => .Return,
+        0x10 => .Call(r.read_varuint32(data)?),
+        0x11 => .CallIndirect { type_idx: r.read_varuint32(data)?, table_idx: r.read_varuint32(data)? },
+        0x12 => .ReturnCall(r.read_varuint32(data)?),
+        0x13 => .ReturnCallIndirect { type_idx: r.read_varuint32(data)?, table_idx: r.read_varuint32(data)? },
+        0x1A => .Drop,
+        0x1B => .Select,
+        0x1C => {
+            let count = r.read_checked_count(data, "typed select")?
+            let types: Vec<ValType> = Vec.with_capacity(count)
+            for _ in 0..count { types.push(r.read_valtype(data)?) }
+            .TypedSelect(move types)
+        },
+        _ => return .None,
+    }
+    .Some(move ins)
+}
+
+priv fn Reader.read_instr(mut r: Reader, data: [u8]) -> RawInstr fails { Error } {
+    let op = r.read_u8(data)?
+    if r.read_instr_ctrl_var(data, op)? is .Some(ins) { return move ins }
+    if op >= 0x28 && op <= 0x35 { return .MemLoad { op: OP_I32_LOAD + (op - 0x28).to_u16(), arg: r.read_memarg(data)? } }
+    if op >= 0x36 && op <= 0x3E { return .MemStore { op: OP_I32_STORE + (op - 0x36).to_u16(), arg: r.read_memarg(data)? } }
+    if decode_numeric_byte(op) is .Some(num_op) { return .Numeric(num_op) }
+    match op {
+        0x20 => .LocalGet(r.read_varuint32(data)?),
+        0x21 => .LocalSet(r.read_varuint32(data)?),
+        0x22 => .LocalTee(r.read_varuint32(data)?),
+        0x23 => .GlobalGet(r.read_varuint32(data)?),
+        0x24 => .GlobalSet(r.read_varuint32(data)?),
+        0x25 => .TableGet(r.read_varuint32(data)?),
+        0x26 => .TableSet(r.read_varuint32(data)?),
+        0x3F => .MemorySize(r.read_varuint32(data)?),
+        0x40 => .MemoryGrow(r.read_varuint32(data)?),
+        0x41 => .I32Const(r.read_varint32(data)?),
+        0x42 => .I64Const(r.read_varint64(data)?),
+        0x43 => .F32Const(r.read_u32_le(data)?),
+        0x44 => .F64Const(r.read_u64_le(data)?),
+        0xD0 => .RefNull(r.read_reftype(data)?),
+        0xD1 => .RefIsNull,
+        0xD2 => .RefFunc(r.read_varuint32(data)?),
+        0xFC => r.read_fc_instr(data)?,
+        0xFD => r.read_fd_instr(data)?,
+        _ => fail .Decode("unknown wasm opcode: $op"),
+    }
+}
+
+priv fn section_order(id: u8) -> u8 fails { Error } {
+    if id >= 1 && id <= 9 { return id }
+    match id { 12 => 10, 10 => 11, 11 => 12, _ => fail .Decode("unknown section id: $id") }
+}
+
+priv fn validate_wasm_header(bytes: [u8]) fails { Error } {
+    if bytes.len() < 8 { fail .Decode("wasm binary shorter than 8-byte header") }
+    if bytes[0] != 0x00 || bytes[1] != 0x61 || bytes[2] != 0x73 || bytes[3] != 0x6D { fail .Decode("invalid wasm magic header") }
+    if bytes[4] != 0x01 || bytes[5] != 0x00 || bytes[6] != 0x00 || bytes[7] != 0x00 { fail .Decode("unsupported wasm binary version") }
+}
+
+priv fn Reader.read_checked_count(mut r: Reader, bytes: [u8], label: str) -> u64 fails { Error } {
+    let count = r.read_varuint32(bytes)?.to_u64()
+    if count > r.remaining() { fail .Decode("$label count exceeds section size") }
+    count
+}
+
+priv fn copy_slice_bytes(bytes: [u8], s: u64, e: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(e - s)
+    for i in s..e { out.push(bytes[i]) }
+    out
+}
+
+priv fn decode_type_section(mut sr: Reader, bytes: [u8], mut types: Vec<FuncType>) fails { Error } {
+    for _ in 0..sr.read_checked_count(bytes, "type section")? {
+        let form = sr.read_u8(bytes)?
+        if form != 0x60 { fail .Decode("expected functype tag 0x60, got $form") }
+        let pc = sr.read_checked_count(bytes, "param")?
+        let params: Vec<ValType> = Vec.with_capacity(pc)
+        for _ in 0..pc { params.push(sr.read_valtype(bytes)?) }
+        let rc = sr.read_checked_count(bytes, "result")?
+        let results: Vec<ValType> = Vec.with_capacity(rc)
+        for _ in 0..rc { results.push(sr.read_valtype(bytes)?) }
+        types.push(FuncType { params: move params, results: move results })
+    }
+}
+
+priv fn decode_import_section(mut sr: Reader, bytes: [u8], mut imports: Vec<Import>) fails { Error } {
+    for _ in 0..sr.read_checked_count(bytes, "import")? {
+        let module = sr.read_name(bytes)?; let name = sr.read_name(bytes)?
+        let kind = sr.read_u8(bytes)?
+        let desc: ImportDesc = match kind {
+            0x00 => ImportDesc.Func(sr.read_varuint32(bytes)?),
+            0x01 => .Table(sr.read_table_type(bytes)?),
+            0x02 => .Mem(sr.read_mem_type(bytes)?),
+            0x03 => .Global(sr.read_global_type(bytes)?),
+            _ => fail .Decode("invalid import kind: $kind"),
+        }
+        imports.push(Import { module, name, desc })
+    }
+}
+
+priv fn decode_export_section(mut sr: Reader, bytes: [u8], mut exports: Vec<Export>) fails { Error } {
+    for _ in 0..sr.read_checked_count(bytes, "export")? {
+        let name = sr.read_name(bytes)?
+        let kind_b = sr.read_u8(bytes)?
+        let kind: ExportKind = match kind_b {
+            0x00 => ExportKind.Func, 0x01 => .Table, 0x02 => .Mem, 0x03 => .Global,
+            _ => fail .Decode("invalid export kind: $kind_b"),
+        }
+        exports.push(Export { name, kind, idx: sr.read_varuint32(bytes)? })
+    }
+}
+
+priv fn decode_elem_segment(mut sr: Reader, bytes: [u8]) -> ElemSegment fails { Error } {
+    let flags = sr.read_varuint32(bytes)?
+    if flags > 7 { fail .Decode("invalid element segment flags: $flags") }
+    let has_exprs = (flags & 4) != 0
+    let mode = if (flags & 1) == 0 {
+        let table_idx = if (flags & 2) != 0 { sr.read_varuint32(bytes)? } else { 0u32 }
+        ElemMode.Active { table_idx, offset: sr.read_init_expr(bytes)? }
+    } else if (flags & 2) != 0 { ElemMode.Declarative } else { ElemMode.Passive }
+    let elem_type = if (flags & 3) != 0 {
+        if has_exprs { sr.read_reftype(bytes)? }
+        else { if sr.read_u8(bytes)? != 0x00 { fail .Decode("expected elemkind 0x00") }; ValType.FuncRef }
+    } else { ValType.FuncRef }
+    let n = sr.read_checked_count(bytes, "element")?
+    let items: Vec<InitExpr> = Vec.with_capacity(n)
+    for _ in 0..n { items.push(if has_exprs { sr.read_init_expr(bytes)? } else { .RefFunc(sr.read_varuint32(bytes)?) }) }
+    ElemSegment { elem_type, mode, items: move items }
+}
+
+priv fn decode_code_body(bytes: [u8], bs: u64, be: u64) -> RawFuncBody fails { Error } {
+    let br = Reader.new(bs, be)
+    let local_decl_count = br.read_checked_count(bytes, "local decl")?
+    let locals: Vec<(u32, ValType)> = Vec.with_capacity(local_decl_count)
+    let total_locals: u64 = 0
+    for _ in 0..local_decl_count {
+        let lc = br.read_varuint32(bytes)?; let lt = br.read_valtype(bytes)?
+        total_locals += lc.to_u64()
+        if total_locals > std.u32.MAX.to_u64() { fail .Decode("too many locals") }
+        locals.push((lc, lt))
+    }
+    let instrs: Vec<RawInstr> = []
+    let depth: u32 = 1
+    while depth > 0 {
+        let ins = br.read_instr(bytes)?
+        match ins { .Block(_) | .Loop(_) | .If(_) => depth += 1, .End => depth -= 1, _ => () }
+        instrs.push(move ins)
+    }
+    if !br.is_eof() { fail .Decode("trailing bytes in function body") }
+    RawFuncBody { locals: move locals, instrs: move instrs }
+}
+
+priv fn decode_data_section(mut sr: Reader, bytes: [u8], mut datas: Vec<DataSegment>) fails { Error } {
+    for _ in 0..sr.read_checked_count(bytes, "data")? {
+        let flags = sr.read_varuint32(bytes)?
+        let mode = match flags {
+            0 => DataMode.Active { mem_idx: 0, offset: sr.read_init_expr(bytes)? },
+            1 => DataMode.Passive,
+            2 => DataMode.Active { mem_idx: sr.read_varuint32(bytes)?, offset: sr.read_init_expr(bytes)? },
+            _ => fail .Decode("invalid data segment flags: $flags"),
+        }
+        let dlen = sr.read_varuint32(bytes)?.to_u64()
+        let (ds, de) = sr.read_bytes_slice(bytes, dlen)?
+        datas.push(DataSegment { mode, bytes: copy_slice_bytes(bytes, ds, de) })
+    }
+}
+
+pub fn decode(bytes: [u8]) -> Module fails { Error } {
+    validate_wasm_header(bytes)?
+    let r = Reader.new(8, bytes.len())
+    let types: Vec<FuncType> = []; let imports: Vec<Import> = []; let funcs: Vec<u32> = []
+    let tables: Vec<TableType> = []; let memories: Vec<MemType> = []; let globals: Vec<GlobalDef> = []
+    let exports: Vec<Export> = []; let start: Option<u32> = .None; let elems: Vec<ElemSegment> = []
+    let codes: Vec<RawFuncBody> = []; let datas: Vec<DataSegment> = []
+    let data_count: Option<u32> = .None; let customs: Vec<CustomSection> = []
+    let last_order: u8 = 0
+
+    while !r.is_eof() {
+        let sec_id = r.read_u8(bytes)?
+        let sec_len = r.read_varuint32(bytes)?.to_u64()
+        let (sec_start, sec_end) = r.read_bytes_slice(bytes, sec_len)?
+        let sr = Reader.new(sec_start, sec_end)
+        if sec_id == 0 {
+            let name = sr.read_name(bytes)?
+            let (ps, pe) = sr.read_bytes_slice(bytes, sr.remaining())?
+            customs.push(CustomSection { name, data: copy_slice_bytes(bytes, ps, pe) })
+            continue
+        }
+        let ord = section_order(sec_id)?
+        if ord <= last_order { fail .Decode("section $sec_id is out of order or duplicated") }
+        last_order = ord
+        match sec_id {
+            1 => decode_type_section(mut sr, bytes, mut types)?,
+            2 => decode_import_section(mut sr, bytes, mut imports)?,
+            3 => for _ in 0..sr.read_checked_count(bytes, "function")? { funcs.push(sr.read_varuint32(bytes)?) },
+            4 => for _ in 0..sr.read_checked_count(bytes, "table")? { tables.push(sr.read_table_type(bytes)?) },
+            5 => for _ in 0..sr.read_checked_count(bytes, "memory")? { memories.push(sr.read_mem_type(bytes)?) },
+            6 => for _ in 0..sr.read_checked_count(bytes, "global")? { globals.push(GlobalDef { ty: sr.read_global_type(bytes)?, init: sr.read_init_expr(bytes)? }) },
+            7 => decode_export_section(mut sr, bytes, mut exports)?,
+            8 => start = .Some(sr.read_varuint32(bytes)?),
+            9 => for _ in 0..sr.read_checked_count(bytes, "element")? { elems.push(decode_elem_segment(mut sr, bytes)?) },
+            12 => data_count = .Some(sr.read_varuint32(bytes)?),
+            10 => for _ in 0..sr.read_checked_count(bytes, "code")? {
+                let sz = sr.read_varuint32(bytes)?.to_u64()
+                let (bs, be) = sr.read_bytes_slice(bytes, sz)?
+                codes.push(decode_code_body(bytes, bs, be)?)
+            },
+            11 => decode_data_section(mut sr, bytes, mut datas)?,
+            _ => fail .Decode("unknown section id: $sec_id"),
+        }
+        if !sr.is_eof() { fail .Decode("trailing bytes in section $sec_id") }
+    }
+    Module {
+        types: move types, imports: move imports, funcs: move funcs, tables: move tables,
+        memories: move memories, globals: move globals, exports: move exports, start,
+        elems: move elems, codes: move codes, datas: move datas, data_count, customs: move customs,
+    }
+}
