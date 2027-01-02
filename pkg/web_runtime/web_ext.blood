@@ -143,49 +143,125 @@ priv fn pop_queued_fetch_reply(mut web: WebState, url: str) -> Option<FetchReply
     .None
 }
 
+priv struct FetchReqOpts {
+    url: str = ""
+    method: str = "GET"
+    body: str = ""
+    signal_val: web_js.Value = .Undefined
+    mode: str = "cors"
+    credentials: str = "same-origin"
+    req_headers: Vec<(str, str)> = []
+}
+
+priv fn apply_fetch_init_opts(vm: web_js.Vm, init_oid: web_js.ObjId, mut opts: FetchReqOpts) {
+    if vm.heap.has_prop(init_oid, "method") {
+        let mv = vm.heap.get_prop(init_oid, "method")
+        if !(mv is .Undefined) { opts.method = std.text.ascii_upper_str(mv.to_display(vm.heap)) }
+    }
+    if vm.heap.has_prop(init_oid, "body") { opts.body = value_to_body_str(vm, vm.heap.get_prop(init_oid, "body")) }
+    if vm.heap.has_prop(init_oid, "signal") { opts.signal_val = vm.heap.get_prop(init_oid, "signal") }
+    if vm.heap.has_prop(init_oid, "mode") {
+        let md = vm.heap.get_prop(init_oid, "mode")
+        if !(md is .Undefined) { opts.mode = web_cap.to_ascii_lower(md.to_display(vm.heap).trim()) }
+    }
+    if vm.heap.has_prop(init_oid, "credentials") {
+        let cr = vm.heap.get_prop(init_oid, "credentials")
+        if !(cr is .Undefined) { opts.credentials = web_cap.to_ascii_lower(cr.to_display(vm.heap).trim()) }
+    }
+    if vm.heap.has_prop(init_oid, "headers") {
+        let hv = vm.heap.get_prop(init_oid, "headers")
+        if !(hv is .Undefined) && !(hv is .Null) { opts.req_headers = extract_fetch_req_headers(vm.heap, hv) }
+    }
+}
+
+priv fn parse_fetch_req_opts(vm: web_js.Vm, args: Vec<web_js.Value>) -> FetchReqOpts {
+    let opts = FetchReqOpts {}
+    if args[0] is .Object(req_oid) && vm.heap.has_prop(req_oid, "url") {
+        opts.url = vm.heap.get_prop(req_oid, "url").to_display(vm.heap)
+        if vm.heap.has_prop(req_oid, "method") { opts.method = std.text.ascii_upper_str(vm.heap.get_prop(req_oid, "method").to_display(vm.heap)) }
+        if vm.heap.has_prop(req_oid, "\0body") { opts.body = vm.heap.get_prop(req_oid, "\0body").to_display(vm.heap) }
+        if vm.heap.has_prop(req_oid, "signal") { opts.signal_val = vm.heap.get_prop(req_oid, "signal") }
+        let rm = heap_own_str(vm.heap, req_oid, "\0req_mode"); if !rm.is_empty() { opts.mode = web_cap.to_ascii_lower(rm) }
+        let rc = heap_own_str(vm.heap, req_oid, "\0req_creds"); if !rc.is_empty() { opts.credentials = web_cap.to_ascii_lower(rc) }
+        if vm.heap.get_own_prop(req_oid, "\0req_headers") is .Some(hv) { opts.req_headers = extract_fetch_req_headers(vm.heap, hv) }
+    } else { opts.url = args[0].to_display(vm.heap) }
+    if args.len() >= 2 && args[1] is .Object(init_oid) { apply_fetch_init_opts(vm, init_oid, mut opts) }
+    opts
+}
+
+priv fn check_fetch_pre_send_error(
+    mut vm: web_js.Vm, mut web: WebState, opts: FetchReqOpts, target_url_opt: Option<web_cap.Url>, is_cross_http: bool, with_creds: bool,
+) -> Option<web_js.Value> needs { Fetch } {
+    if opts.signal_val is .Object(sig_oid) && vm.heap.get_prop(sig_oid, "aborted").is_truthy(vm.heap) {
+        let reason = vm.heap.get_prop(sig_oid, "reason")
+        return .Some(if reason is .Undefined { web_js.new_js_error(mut vm.heap, "AbortError", "The operation was aborted.") } else { reason })
+    }
+    let resolved_url_str = match target_url_opt { .Some(tu) => tu.to_string(), .None => opts.url.clone() }
+    if !web.origin_policy.csp_policies.is_empty() && !web.origin_policy.allows_csp("connect-src", resolved_url_str, .None) {
+        let msg = "Refused to connect to '$resolved_url_str' because it violates Content-Security-Policy"
+        web.csp_violations.push(msg.clone())
+        return .Some(web_js.new_js_error(mut vm.heap, "TypeError", msg))
+    }
+    if is_cross_http && opts.mode == "same-origin" {
+        return .Some(web_js.new_js_error(mut vm.heap, "TypeError", "CORS error: cross-origin request blocked by mode 'same-origin'"))
+    }
+    if is_cross_http && opts.mode != "no-cors" && target_url_opt is .Some(tu) {
+        if run_fetch_cors_preflight(mut web, opts.url, opts.method, opts.req_headers, with_creds, tu) is .Denied(reason) {
+            return .Some(web_js.new_js_error(mut vm.heap, "TypeError", "CORS preflight failed: $reason"))
+        }
+    }
+    .None
+}
+
+priv fn settle_fetch_reply(
+    mut vm: web_js.Vm, mut web: WebState, out_pid: web_js.PromiseId, opts: FetchReqOpts,
+    target_url_opt: Option<web_cap.Url>, is_cross_http: bool, with_creds: bool, move reply: FetchReply,
+) {
+    if is_cross_http && opts.mode == "no-cors" {
+        let empty_hdrs = make_headers_from_pairs(mut vm, mut web, [])
+        webapi_idl_set_str(mut vm, empty_hdrs, "\0guard", "immutable")
+        let res_oid = make_response_object_v2(mut vm, mut web, "opaque", 0u16, "", "", false, empty_hdrs)
+        web_js.fulfill_promise(mut vm, out_pid, .Object(res_oid))
+        return
+    }
+    if is_cross_http && target_url_opt is .Some(tu) {
+        if web.origin_policy.check_fetch_cors(tu, opts.mode, with_creds, reply.headers) is .Denied(reason) {
+            web_js.reject_promise(mut vm, out_pid, web_js.new_js_error(mut vm.heap, "TypeError", "CORS error: $reason"))
+            return
+        }
+    }
+    let eff_url = if reply.url.is_empty() { opts.url.clone() } else { reply.url.clone() }
+    let eff_headers = if is_cross_http { filter_cors_exposed_headers(reply.headers, with_creds) } else { reply.headers }
+    let headers_oid = make_headers_from_pairs(mut vm, mut web, eff_headers)
+    webapi_idl_set_str(mut vm, headers_oid, "\0guard", "response")
+    filter_forbidden_response_headers(mut vm.heap, headers_oid)
+    let res_oid = make_response_object_v2(mut vm, mut web, "default", reply.status, reply.status_text, eff_url, false, headers_oid)
+    if !reply.body.is_empty() { fetch_set_body_bytes(mut vm, mut web, res_oid, std.bytes.of_str(reply.body)) }
+    webapi_idl_set_str(mut vm, res_oid, "\0res_type", if is_cross_http { "cors" } else { "basic" })
+    if reply.status == 204u16 || reply.status == 205u16 || reply.status == 304u16 || opts.method == "HEAD" { fetch_set_body_null(mut vm, mut web, res_oid) }
+    web_js.fulfill_promise(mut vm, out_pid, .Object(res_oid))
+}
+
 priv fn do_js_fetch(mut vm: web_js.Vm, mut web: WebState, args: Vec<web_js.Value>) -> web_js.Value needs { Fetch } {
     let out_pid = vm.heap.alloc_promise()
     if args.is_empty() {
         web_js.reject_promise(mut vm, out_pid, web_js.new_js_error(mut vm.heap, "TypeError", "fetch requires at least 1 argument"))
         return .Promise(out_pid)
     }
-    let url = ""; let method = "GET"; let body = ""; let signal_val: web_js.Value = .Undefined
-    if args[0] is .Object(req_oid) && vm.heap.has_prop(req_oid, "url") {
-        url = vm.heap.get_prop(req_oid, "url").to_display(vm.heap)
-        if vm.heap.has_prop(req_oid, "method") { method = std.text.ascii_upper_str(vm.heap.get_prop(req_oid, "method").to_display(vm.heap)) }
-        if vm.heap.has_prop(req_oid, "\0body") { body = vm.heap.get_prop(req_oid, "\0body").to_display(vm.heap) }
-        if vm.heap.has_prop(req_oid, "signal") { signal_val = vm.heap.get_prop(req_oid, "signal") }
-    } else { url = args[0].to_display(vm.heap) }
-    if args.len() >= 2 && args[1] is .Object(init_oid) {
-        if vm.heap.has_prop(init_oid, "method") {
-            let mv = vm.heap.get_prop(init_oid, "method")
-            if !(mv is .Undefined) { method = std.text.ascii_upper_str(mv.to_display(vm.heap)) }
-        }
-        if vm.heap.has_prop(init_oid, "body") { body = value_to_body_str(vm, vm.heap.get_prop(init_oid, "body")) }
-        if vm.heap.has_prop(init_oid, "signal") { signal_val = vm.heap.get_prop(init_oid, "signal") }
-    }
-    if signal_val is .Object(sig_oid) && vm.heap.get_prop(sig_oid, "aborted").is_truthy(vm.heap) {
-        let reason = vm.heap.get_prop(sig_oid, "reason")
-        let err = if reason is .Undefined { web_js.new_js_error(mut vm.heap, "AbortError", "The operation was aborted.") } else { reason }
+    let opts = parse_fetch_req_opts(vm, args)
+    let target_url_opt = resolve_url_against_location(vm, web, opts.url)
+    let with_creds = opts.credentials == "include"
+    let is_cross_http = match target_url_opt { .Some(tu) => web.origin_policy.is_cross_origin_http(tu), .None => false }
+    if check_fetch_pre_send_error(mut vm, mut web, opts, target_url_opt, is_cross_http, with_creds) is .Some(err) {
         web_js.reject_promise(mut vm, out_pid, err)
         return .Promise(out_pid)
     }
-    let fetched: Result<FetchReply, web_js.Error> = match pop_queued_fetch_reply(mut web, url) {
+    let fetched: Result<FetchReply, web_js.Error> = match pop_queued_fetch_reply(mut web, opts.url) {
         .Some(r) => .Ok(move r)
-        .None => try Fetch.fetch(url, method, body)
+        .None => try Fetch.fetch(opts.url, opts.method, opts.body)
     }
     match move fetched {
-        .Ok(reply) => {
-            let eff_url = if reply.url.is_empty() { url.clone() } else { reply.url.clone() }
-            let headers_oid = make_headers_from_pairs(mut vm, mut web, reply.headers)
-            webapi_idl_set_str(mut vm, headers_oid, "\0guard", "response")
-            filter_forbidden_response_headers(mut vm.heap, headers_oid)
-            let res_oid = make_response_object_v2(mut vm, mut web, "default", reply.status, reply.status_text, eff_url, false, headers_oid)
-            if !reply.body.is_empty() { fetch_set_body_bytes(mut vm, mut web, res_oid, std.bytes.of_str(reply.body)) }
-            webapi_idl_set_str(mut vm, res_oid, "\0res_type", "basic")
-            if reply.status == 204u16 || reply.status == 205u16 || reply.status == 304u16 || method == "HEAD" { fetch_set_body_null(mut vm, mut web, res_oid) }
-            web_js.fulfill_promise(mut vm, out_pid, .Object(res_oid))
-        }
+        .Ok(reply) => settle_fetch_reply(mut vm, mut web, out_pid, opts, target_url_opt, is_cross_http, with_creds, move reply)
         .Err(e) => web_js.reject_promise(mut vm, out_pid, web_js.new_js_error(mut vm.heap, "TypeError", e.message()))
     }
     .Promise(out_pid)

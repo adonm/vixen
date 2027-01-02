@@ -9,6 +9,7 @@ pub struct HttpResponse {
     pub content_encoding: str = ""
     pub cache_control: str = ""
     pub etag: str = ""
+    pub headers: Vec<(str, str)> = []
 }
 
 @derive(Eq, Show)
@@ -131,3 +132,109 @@ pub fn PermissionPolicy.check(mut p: PermissionPolicy, origin: str, cap: SiteCap
 
 pub fn PermissionPolicy.audit_len(p: PermissionPolicy) -> u64 { p.audit.len() }
 pub fn PermissionPolicy.audit_at(p: PermissionPolicy, idx: u64) -> Option<CapabilityEvent> { p.audit.get_cloned(idx) }
+
+/// Unified per-origin security principal uniting origin identity, secure-context
+/// status, cross-origin isolation, capability `PermissionPolicy`, and active
+/// `CspPolicy` rules.
+pub struct OriginPolicy {
+    pub origin: str = "null"
+    pub is_secure_context: bool = true
+    pub cross_origin_isolated: bool = false
+    pub permissions: PermissionPolicy = PermissionPolicy {}
+    pub csp_policies: Vec<CspPolicy> = []
+}
+
+priv fn is_http_origin_str(origin: str) -> bool {
+    origin.starts_with("http://") || origin.starts_with("https://")
+}
+
+pub fn url_is_secure_context(u: Url) -> bool {
+    u.scheme == "https" || u.scheme == "wss"
+        || (u.scheme == "http" && (u.host == "localhost" || u.host == "127.0.0.1" || u.host == "::1" || u.host.ends_with(".localhost")))
+        || (u.scheme == "file" && !(u.path.contains("/WebCryptoAPI/") && !u.path.contains(".https.")))
+}
+
+pub fn OriginPolicy.for_url(u: Url, move permissions: PermissionPolicy) -> OriginPolicy {
+    let orig = if u.scheme == "about" { "null" } else { u.origin() }
+    OriginPolicy {
+        origin: move orig,
+        is_secure_context: url_is_secure_context(u),
+        cross_origin_isolated: false,
+        permissions: move permissions,
+        csp_policies: [],
+    }
+}
+
+pub fn OriginPolicy.update_url(mut op: OriginPolicy, u: Url) {
+    op.origin = if u.scheme == "about" { "null" } else { u.origin() }
+    op.is_secure_context = url_is_secure_context(u)
+}
+
+pub fn OriginPolicy.add_csp_header(mut op: OriginPolicy, header: str) {
+    if !header.trim().is_empty() {
+        op.csp_policies.push(CspPolicy.parse(header))
+    }
+}
+
+pub fn OriginPolicy.apply_response_headers(mut op: OriginPolicy, headers: Vec<(str, str)>) {
+    let coop_same_origin = false
+    let coep_isolated = false
+    for (k, v) in headers {
+        if eq_ignore_ascii_case(k.trim(), "content-security-policy") {
+            op.add_csp_header(v)
+        } else if eq_ignore_ascii_case(k.trim(), "cross-origin-opener-policy") {
+            if eq_ignore_ascii_case(v.trim(), "same-origin") { coop_same_origin = true }
+        } else if eq_ignore_ascii_case(k.trim(), "cross-origin-embedder-policy") {
+            let lv = to_ascii_lower(v.trim())
+            if lv == "require-corp" || lv == "credentialless" { coep_isolated = true }
+        }
+    }
+    if coop_same_origin && coep_isolated { op.cross_origin_isolated = true }
+}
+
+pub fn OriginPolicy.check_capability(mut op: OriginPolicy, cap: SiteCapability, now_ms: u64) -> Decision {
+    op.permissions.check(op.origin, cap, now_ms)
+}
+
+pub fn OriginPolicy.allows_clipboard(mut op: OriginPolicy, now_ms: u64) -> bool {
+    op.is_secure_context && op.check_capability(.Clipboard, now_ms) == .Allow
+}
+
+pub fn OriginPolicy.allows_csp(op: OriginPolicy, directive: str, resource_url: str, nonce: Option<str>) -> bool {
+    if op.csp_policies.is_empty() { return true }
+    CspPolicy.allows_all(op.csp_policies, directive, resource_url, op.origin, nonce)
+}
+
+pub fn OriginPolicy.allows_inline_script(op: OriginPolicy, nonce: Option<str>, hash: Option<str>) -> bool {
+    for p in op.csp_policies {
+        if !p.allows_inline("script-src-elem", nonce, hash) { return false }
+    }
+    true
+}
+
+pub fn OriginPolicy.allows_eval(op: OriginPolicy) -> bool {
+    for p in op.csp_policies {
+        if !p.allows_eval() { return false }
+    }
+    true
+}
+
+pub fn OriginPolicy.is_cross_origin_http(op: OriginPolicy, target_url: Url) -> bool {
+    if !is_http_origin_str(op.origin) { return false }
+    if target_url.scheme != "http" && target_url.scheme != "https" { return false }
+    let target_orig = match (try Origin.from_url(target_url)).ok() {
+        .Some(o) => o.as_str()
+        .None => target_url.origin()
+    }
+    !origins_equal(op.origin, target_orig)
+}
+
+pub fn OriginPolicy.check_fetch_cors(
+    op: OriginPolicy, target_url: Url, mode: str, with_credentials: bool, response_headers: Vec<(str, str)>,
+) -> CorsResult {
+    if !op.is_cross_origin_http(target_url) { return .Allowed }
+    let m = to_ascii_lower(mode.trim())
+    if m == "same-origin" { return .Denied("cross-origin request blocked by mode 'same-origin'") }
+    if m == "no-cors" { return .Allowed }
+    check_cors_response(op.origin, with_credentials, response_headers)
+}

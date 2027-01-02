@@ -1,0 +1,275 @@
+namespace web_runtime
+
+priv fn sync_policy_to_vm(mut vm: web_js.Vm, web: WebState) {
+    vm.allow_eval = web.origin_policy.allows_eval()
+    vm.heap.set_prop(vm.global_obj, "isSecureContext", .Bool(web.origin_policy.is_secure_context))
+    vm.heap.env_define(vm.global_env, "isSecureContext", .Bool(web.origin_policy.is_secure_context))
+    vm.heap.set_prop(vm.global_obj, "crossOriginIsolated", .Bool(web.origin_policy.cross_origin_isolated))
+    vm.heap.env_define(vm.global_env, "crossOriginIsolated", .Bool(web.origin_policy.cross_origin_isolated))
+}
+
+pub fn WebRuntime.set_origin_policy(mut rt: WebRuntime, move policy: web_cap.OriginPolicy) {
+    rt.web.is_secure_context = policy.is_secure_context
+    rt.web.cross_origin_isolated = policy.cross_origin_isolated
+    rt.web.origin_policy = move policy
+    sync_policy_to_vm(mut rt.vm, rt.web)
+}
+
+pub fn WebRuntime.add_csp_header(mut rt: WebRuntime, header: str) {
+    rt.web.origin_policy.add_csp_header(header)
+    sync_policy_to_vm(mut rt.vm, rt.web)
+}
+
+pub fn WebRuntime.apply_response_headers(mut rt: WebRuntime, headers: Vec<(str, str)>) {
+    rt.web.origin_policy.apply_response_headers(headers)
+    rt.web.cross_origin_isolated = rt.web.origin_policy.cross_origin_isolated
+    sync_policy_to_vm(mut rt.vm, rt.web)
+}
+
+pub fn WebRuntime.set_permission(mut rt: WebRuntime, cap: web_cap.SiteCapability, decision: web_cap.Decision) {
+    let orig = rt.web.origin_policy.origin.clone()
+    rt.web.origin_policy.permissions.set(orig, cap, decision)
+}
+
+pub fn WebRuntime.sync_clipboard_in(mut rt: WebRuntime, text: str) {
+    rt.web.clipboard_text = text.clone()
+    rt.web.clipboard_dirty = false
+}
+
+pub fn WebRuntime.take_clipboard_write(mut rt: WebRuntime) -> Option<str> {
+    if !rt.web.clipboard_dirty { return .None }
+    rt.web.clipboard_dirty = false
+    .Some(rt.web.clipboard_text.clone())
+}
+
+priv fn scan_new_meta_csp(mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena) {
+    let n = dom.nodes.len()
+    if web.meta_csp_scanned_nodes >= n { return }
+    let start = web.meta_csp_scanned_nodes
+    let added = false
+    for i in start..n {
+        let .Element(el) = dom.nodes[i].kind else { continue }
+        if !web_cap.eq_ignore_ascii_case(el.tag, "meta") { continue }
+        let .Some(he) = el.attr("http-equiv") else { continue }
+        if !web_cap.eq_ignore_ascii_case(he.trim(), "content-security-policy") { continue }
+        if el.attr("content") is .Some(content) && !content.trim().is_empty() {
+            web.origin_policy.add_csp_header(content)
+            added = true
+        }
+    }
+    web.meta_csp_scanned_nodes = n
+    if added { sync_policy_to_vm(mut vm, web) }
+}
+
+pub fn WebRuntime.sync_meta_csp(mut rt: WebRuntime, dom: web_html.Arena) {
+    scan_new_meta_csp(mut rt.vm, mut rt.web, dom)
+}
+
+priv fn script_node_nonce(vm: web_js.Vm, dom: web_html.Arena, script_nid: web_html.NodeId) -> Option<str> {
+    if script_nid.index() < dom.nodes.len() {
+        if dom.get_element_attr(script_nid, "nonce") is .Some(nv) && !nv.trim().is_empty() {
+            return .Some(nv.trim())
+        }
+    }
+    if dom_extra_props_opt(vm, script_nid) is .Some(ep) {
+        let hidden = heap_own_str(vm.heap, ep, "\0nonce_val").trim()
+        if !hidden.is_empty() { return .Some(move hidden) }
+    }
+    .None
+}
+
+priv fn resolve_url_against_location(vm: web_js.Vm, web: WebState, raw_url: str) -> Option<web_cap.Url> {
+    let trimmed = raw_url.trim()
+    if trimmed.is_empty() { return .None }
+    if (try web_cap.Url.parse(trimmed)).ok() is .Some(u) { return .Some(move u) }
+    let base_raw = vm.heap.get_prop(web.location_obj, "href").to_display(vm.heap)
+    if (try web_cap.Url.parse(base_raw)).ok() is .Some(base) {
+        return (try base.resolve(trimmed)).ok()
+    }
+    .None
+}
+
+priv fn web_csp_allows_script_node(
+    mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, script_nid: web_html.NodeId, raw_src_opt: Option<str>,
+) -> bool {
+    scan_new_meta_csp(mut vm, mut web, dom)
+    if web.origin_policy.csp_policies.is_empty() { return true }
+    let nonce = script_node_nonce(vm, dom, script_nid)
+    match raw_src_opt {
+        .Some(raw_src) => {
+            let resolved = match resolve_url_against_location(vm, web, raw_src) {
+                .Some(u) => u.to_string()
+                .None => raw_src.clone()
+            }
+            if web.origin_policy.allows_csp("script-src-elem", resolved, nonce) { return true }
+            web.csp_violations.push("Refused to load script '$resolved' because it violates Content-Security-Policy")
+            false
+        }
+        .None => {
+            if web.origin_policy.allows_inline_script(nonce, .None) { return true }
+            web.csp_violations.push("Refused to execute inline script because it violates Content-Security-Policy")
+            false
+        }
+    }
+}
+
+pub fn WebRuntime.csp_allows_script(
+    mut rt: WebRuntime, script_nid: web_html.NodeId, dom: web_html.Arena, raw_src: Option<str>, base_url: web_cap.Url,
+) -> bool {
+    scan_new_meta_csp(mut rt.vm, mut rt.web, dom)
+    if rt.web.origin_policy.csp_policies.is_empty() { return true }
+    let nonce = script_node_nonce(rt.vm, dom, script_nid)
+    match raw_src {
+        .Some(src) => {
+            let resolved = match (try base_url.resolve(src.trim())).ok() {
+                .Some(u) => u.to_string()
+                .None => src.trim()
+            }
+            if rt.web.origin_policy.allows_csp("script-src-elem", resolved, nonce) { return true }
+            rt.web.csp_violations.push("Refused to load script '$resolved' because it violates Content-Security-Policy")
+            false
+        }
+        .None => {
+            if rt.web.origin_policy.allows_inline_script(nonce, .None) { return true }
+            rt.web.csp_violations.push("Refused to execute inline script because it violates Content-Security-Policy")
+            false
+        }
+    }
+}
+
+priv fn web_csp_allows_parser_script(
+    mut vm: web_js.Vm, mut web: WebState, dom: web_html.Arena, script_nid: web_html.NodeId, ep: web_js.ObjId, raw_src_attr: Option<str>,
+) -> bool {
+    let raw_src_opt: Option<str> = match raw_src_attr {
+        .Some(raw_src) if !raw_src.trim().is_empty() => .Some(raw_src.trim())
+        _ => .None
+    }
+    if web_csp_allows_script_node(mut vm, mut web, dom, script_nid, raw_src_opt) { return true }
+    vm.heap.set_prop(ep, "\0script_already_started", .Bool(true))
+    false
+}
+
+// Fetch Request Header Extraction & CORS / CSP Helpers
+
+priv fn extract_fetch_req_headers_obj(heap: web_js.Heap, oid: web_js.ObjId) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if heap.obj_headers_id(oid) is .Some(hid) {
+        let hidx = hid.raw.to_u64()
+        if hidx < heap.headers_list.len() && heap.headers_list[hidx].alive {
+            for e in heap.headers_list[hidx].entries { out.push((e.name.clone(), e.value.clone())) }
+        }
+        return out
+    }
+    for k in heap.object_keys(oid) {
+        if !k.starts_with("\0") {
+            if heap.get_own_prop(oid, k) is .Some(v) { out.push((k.clone(), v.to_display(heap))) }
+        }
+    }
+    out
+}
+
+priv fn extract_fetch_req_headers_arr(heap: web_js.Heap, aidx: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if aidx >= heap.arrays.len() || !heap.arrays[aidx].alive { return out }
+    for item in heap.arrays[aidx].items {
+        let .Array(pid) = item.to_value() else { continue }
+        let pidx = pid.raw.to_u64()
+        if pidx >= heap.arrays.len() || !heap.arrays[pidx].alive || heap.arrays[pidx].items.len() < 2u64 { continue }
+        let k = heap.arrays[pidx].items[0u64].to_value().to_display(heap)
+        let v = heap.arrays[pidx].items[1u64].to_value().to_display(heap)
+        out.push((move k, move v))
+    }
+    out
+}
+
+priv fn extract_fetch_req_headers(heap: web_js.Heap, val: web_js.Value) -> Vec<(str, str)> {
+    match val {
+        .Object(oid) => extract_fetch_req_headers_obj(heap, oid)
+        .Array(aid) => extract_fetch_req_headers_arr(heap, aid.raw.to_u64())
+        _ => []
+    }
+}
+
+priv fn filter_cors_exposed_headers(headers: Vec<(str, str)>, with_credentials: bool) -> Vec<(str, str)> {
+    let extra: Vec<str> = []
+    let wild = false
+    for (k, v) in headers {
+        if web_cap.eq_ignore_ascii_case(k.trim(), "access-control-expose-headers") {
+            for part in v.split(",") {
+                let t = web_cap.to_ascii_lower(part.trim())
+                if t == "*" && !with_credentials { wild = true }
+                else if !t.is_empty() { extra.push(move t) }
+            }
+        }
+    }
+    let out: Vec<(str, str)> = []
+    for (k, v) in headers {
+        let lo = web_cap.to_ascii_lower(k.trim())
+        let safelisted = lo == "cache-control" || lo == "content-language" || lo == "content-length"
+            || lo == "content-type" || lo == "expires" || lo == "last-modified" || lo == "pragma"
+        if wild || safelisted || extra.contains(lo) {
+            out.push((k.clone(), v.clone()))
+        }
+    }
+    out
+}
+
+priv fn run_fetch_cors_preflight(
+    mut web: WebState, raw_url: str, method: str, req_headers: Vec<(str, str)>, with_credentials: bool, target_url: web_cap.Url,
+) -> web_cap.CorsResult needs { Fetch } {
+    if !web_cap.needs_cors_preflight(method, req_headers, web.origin_policy.origin, target_url) {
+        return .Allowed
+    }
+    let pre_key = "OPTIONS $raw_url"
+    let pre_res: Result<FetchReply, web_js.Error> = match pop_queued_fetch_reply(mut web, pre_key) {
+        .Some(r) => .Ok(move r)
+        .None => try Fetch.fetch(raw_url, "OPTIONS", "")
+    }
+    let .Ok(pre_reply) = move pre_res else {
+        return .Denied("CORS preflight request failed for '$raw_url'")
+    }
+    let req_names: Vec<str> = []
+    for (hn, hv) in req_headers {
+        if !web_cap.is_cors_safelisted_request_header(hn, hv) { req_names.push(hn.clone()) }
+    }
+    web_cap.check_cors_preflight_response(
+        web.origin_policy.origin, method, req_names, with_credentials, pre_reply.status, pre_reply.headers,
+    )
+}
+
+// Clipboard API (navigator.clipboard.readText / writeText) gated by OriginPolicy
+
+priv fn clipboard_check_permission_error(mut vm: web_js.Vm, mut web: WebState) -> Option<web_js.Value> {
+    if !web.origin_policy.is_secure_context {
+        return .Some(make_dom_exception(mut vm, mut web, "SecurityError", "Clipboard API requires a secure context"))
+    }
+    if web.origin_policy.check_capability(.Clipboard, vm.now_ms) != .Allow {
+        let orig = web.origin_policy.origin.clone()
+        return .Some(make_dom_exception(mut vm, mut web, "NotAllowedError", "Clipboard permission denied for origin '$orig'"))
+    }
+    .None
+}
+
+priv fn do_clipboard_read_text(mut vm: web_js.Vm, mut web: WebState) -> web_js.Value {
+    let pid = vm.heap.alloc_promise()
+    if clipboard_check_permission_error(mut vm, mut web) is .Some(err) {
+        web_js.reject_promise(mut vm, pid, err)
+        return .Promise(pid)
+    }
+    let sid = vm.heap.alloc_str(web.clipboard_text)
+    web_js.fulfill_promise(mut vm, pid, .Str(sid))
+    .Promise(pid)
+}
+
+priv fn do_clipboard_write_text(mut vm: web_js.Vm, mut web: WebState, args: Vec<web_js.Value>) -> web_js.Value {
+    let pid = vm.heap.alloc_promise()
+    if clipboard_check_permission_error(mut vm, mut web) is .Some(err) {
+        web_js.reject_promise(mut vm, pid, err)
+        return .Promise(pid)
+    }
+    let text = if args.is_empty() { "" } else { args[0].to_display(vm.heap) }
+    web.clipboard_text = move text
+    web.clipboard_dirty = true
+    web_js.fulfill_promise(mut vm, pid, .Undefined)
+    .Promise(pid)
+}

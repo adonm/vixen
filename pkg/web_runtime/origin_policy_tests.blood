@@ -1,0 +1,191 @@
+namespace web_runtime
+
+priv fn eval_dom_str(mut rt: WebRuntime, mut dom: web_html.Arena, code: str) -> str {
+    let val = provide { Fetch.Offline } {
+        try { rt.eval_with_fetch(code, mut dom)? } catch { e => { let _ = e; web_js.Value.Undefined } }
+    }
+    let _ = provide { Fetch.Offline } { (try rt.drain_microtasks_with_fetch(mut dom, true)).ok() }
+    val.to_display(rt.vm.heap)
+}
+
+test "OriginPolicy: COOP+COEP response headers enable crossOriginIsolated and sync VM" {
+    let rt = WebRuntime.new()
+    let dom = web_html.parse_html("<!doctype html><html><body></body></html>")
+    rt.set_location("https://app.example/index.html")
+    assert rt.web.origin_policy.origin == "https://app.example"
+    assert rt.web.origin_policy.is_secure_context
+    assert !rt.web.cross_origin_isolated
+    rt.apply_response_headers([
+        ("Cross-Origin-Opener-Policy", "same-origin"),
+        ("Cross-Origin-Embedder-Policy", "require-corp"),
+    ])
+    assert rt.web.cross_origin_isolated
+    assert eval_dom_str(mut rt, mut dom, "String(isSecureContext) + '|' + String(crossOriginIsolated)") == "true|true"
+}
+
+test "live CORS: blocks missing/mismatched ACAO, allows matching ACAO, enforces credentials, preflight, same-origin, and opaque no-cors" {
+    let rt = WebRuntime.new()
+    let dom = web_html.parse_html("<!doctype html><html><body></body></html>")
+    rt.set_location("https://app.example/page")
+
+    // 1. Cross-origin missing ACAO -> rejected
+    rt.web.fetch_responses.insert("https://api.other.example/no-acao", FetchReply {
+        status: 200u16, status_text: "OK", url: "https://api.other.example/no-acao",
+        headers: [("content-type", "text/plain")], body: "secret",
+    })
+    // 2. Cross-origin matching ACAO + exposed header -> allowed, only exposed + safelisted headers visible
+    rt.web.fetch_responses.insert("https://api.other.example/ok", FetchReply {
+        status: 200u16, status_text: "OK", url: "https://api.other.example/ok",
+        headers: [
+            ("access-control-allow-origin", "https://app.example"),
+            ("access-control-expose-headers", "X-Allowed"),
+            ("x-allowed", "yes"),
+            ("x-hidden", "nope"),
+            ("content-type", "text/plain"),
+        ],
+        body: "public-data",
+    })
+    // 3. Cross-origin wildcard with credentials: include -> rejected
+    rt.web.fetch_responses.insert("https://api.other.example/wild", FetchReply {
+        status: 200u16, status_text: "OK", url: "https://api.other.example/wild",
+        headers: [("access-control-allow-origin", "*")], body: "wild",
+    })
+    // 4. Preflighted PUT with custom header: OPTIONS allows PUT + X-Token
+    rt.web.fetch_responses.insert("OPTIONS https://api.other.example/put", FetchReply {
+        status: 204u16, status_text: "No Content", url: "https://api.other.example/put",
+        headers: [
+            ("access-control-allow-origin", "https://app.example"),
+            ("access-control-allow-methods", "PUT"),
+            ("access-control-allow-headers", "X-Token"),
+        ],
+        body: "",
+    })
+    rt.web.fetch_responses.insert("https://api.other.example/put", FetchReply {
+        status: 200u16, status_text: "OK", url: "https://api.other.example/put",
+        headers: [("access-control-allow-origin", "https://app.example")],
+        body: "updated",
+    })
+    // 5. Preflighted DELETE where OPTIONS rejects method
+    rt.web.fetch_responses.insert("OPTIONS https://api.other.example/del", FetchReply {
+        status: 204u16, status_text: "No Content", url: "https://api.other.example/del",
+        headers: [
+            ("access-control-allow-origin", "https://app.example"),
+            ("access-control-allow-methods", "GET"),
+        ],
+        body: "",
+    })
+    rt.web.fetch_responses.insert("https://api.other.example/del", FetchReply {
+        status: 200u16, status_text: "OK", url: "https://api.other.example/del",
+        headers: [("access-control-allow-origin", "https://app.example")],
+        body: "deleted",
+    })
+
+    let script = """
+        const out = {};
+        fetch("https://api.other.example/no-acao")
+          .then(() => { out.noAcao = "allowed"; }, (e) => { out.noAcao = "denied:" + e.name; });
+        fetch("https://api.other.example/ok")
+          .then((r) => r.text().then((t) => {
+            out.ok = r.type + "|" + r.status + "|" + t + "|" + r.headers.get("x-allowed") + "|" + String(r.headers.get("x-hidden"));
+          }));
+        fetch("https://api.other.example/wild", { credentials: "include" })
+          .then(() => { out.wildCred = "allowed"; }, (e) => { out.wildCred = "denied:" + e.name; });
+        fetch("https://api.other.example/ok", { mode: "same-origin" })
+          .then(() => { out.sameOrigin = "allowed"; }, (e) => { out.sameOrigin = "denied:" + e.name; });
+        fetch("https://api.other.example/no-acao", { mode: "no-cors" })
+          .then((r) => { out.noCors = r.type + "|" + r.status; });
+        fetch("https://api.other.example/put", { method: "PUT", headers: { "X-Token": "abc" } })
+          .then((r) => r.text().then((t) => { out.putOk = t; }));
+        fetch("https://api.other.example/del", { method: "DELETE" })
+          .then(() => { out.delDenied = "allowed"; }, (e) => { out.delDenied = "denied:" + e.name; });
+    """
+    let _ = eval_dom_str(mut rt, mut dom, script)
+    assert eval_dom_str(mut rt, mut dom, "out.noAcao") == "denied:TypeError"
+    assert eval_dom_str(mut rt, mut dom, "out.ok") == "cors|200|public-data|yes|null"
+    assert eval_dom_str(mut rt, mut dom, "out.wildCred") == "denied:TypeError"
+    assert eval_dom_str(mut rt, mut dom, "out.sameOrigin") == "denied:TypeError"
+    assert eval_dom_str(mut rt, mut dom, "out.noCors") == "opaque|0"
+    assert eval_dom_str(mut rt, mut dom, "out.putOk") == "updated"
+    assert eval_dom_str(mut rt, mut dom, "out.delDenied") == "denied:TypeError"
+}
+
+test "live CSP: enforces meta/header script nonces, unsafe-eval, and connect-src" {
+    let rt = WebRuntime.new()
+    rt.set_location("https://app.example/index.html")
+    let html = """
+        <!doctype html>
+        <html>
+        <head>
+          <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'nonce-good123'; connect-src https://allowed.example">
+          <script>window.blockedInline = true;</script>
+          <script nonce="wrong">window.wrongNonce = true;</script>
+          <script nonce="good123">
+            window.allowedInline = true;
+            try { eval("1+1"); window.evalOk = true; } catch (e) { window.evalErr = e.name; }
+            try { new Function("return 2")(); window.fnOk = true; } catch (e) { window.fnErr = e.name; }
+          </script>
+        </head>
+        <body></body>
+        </html>
+    """
+    let dom = web_html.Arena.new()
+    let _ = provide { Fetch.Offline } { rt.parse_document_with_fetch(html, mut dom) }
+    assert eval_dom_str(mut rt, mut dom, "String(window.blockedInline)") == "undefined"
+    assert eval_dom_str(mut rt, mut dom, "String(window.wrongNonce)") == "undefined"
+    assert eval_dom_str(mut rt, mut dom, "String(window.allowedInline)") == "true"
+    assert eval_dom_str(mut rt, mut dom, "window.evalErr + '|' + window.fnErr") == "EvalError|EvalError"
+    assert rt.web.csp_violations.len() >= 2u64
+
+    // connect-src allows https://allowed.example and blocks https://evil.example
+    rt.web.fetch_responses.insert("https://allowed.example/ok", FetchReply {
+        status: 200u16, status_text: "OK", url: "https://allowed.example/ok",
+        headers: [("access-control-allow-origin", "https://app.example")], body: "ok",
+    })
+    rt.web.fetch_responses.insert("https://evil.example/steal", FetchReply {
+        status: 200u16, status_text: "OK", url: "https://evil.example/steal",
+        headers: [("access-control-allow-origin", "*")], body: "nope",
+    })
+    let _ = eval_dom_str(mut rt, mut dom, """
+        window.cspFetch = {};
+        fetch("https://allowed.example/ok").then((r) => r.text().then((t) => { window.cspFetch.ok = t; }));
+        fetch("https://evil.example/steal").then(() => { window.cspFetch.evil = "allowed"; }, (e) => { window.cspFetch.evil = "blocked:" + e.name; });
+    """)
+    assert eval_dom_str(mut rt, mut dom, "window.cspFetch.ok + '|' + window.cspFetch.evil") == "ok|blocked:TypeError"
+}
+
+test "navigator.clipboard: enforces secure context and OriginPolicy Clipboard permission" {
+    // 1. Default deny on secure origin -> NotAllowedError
+    let rt = WebRuntime.new()
+    let dom = web_html.parse_html("<!doctype html><html><body></body></html>")
+    rt.set_location("https://app.example/")
+    let _ = eval_dom_str(mut rt, mut dom, """
+        window.clip = {};
+        navigator.clipboard.writeText("hi").then(() => { window.clip.w1 = "ok"; }, (e) => { window.clip.w1 = e.name; });
+        navigator.clipboard.readText().then((t) => { window.clip.r1 = t; }, (e) => { window.clip.r1 = e.name; });
+    """)
+    assert eval_dom_str(mut rt, mut dom, "window.clip.w1 + '|' + window.clip.r1") == "NotAllowedError|NotAllowedError"
+
+    // 2. Grant Clipboard permission -> writeText & readText succeed and expose host bridge dirty buffer
+    rt.set_permission(.Clipboard, .Allow)
+    rt.sync_clipboard_in("initial")
+    let _ = eval_dom_str(mut rt, mut dom, """
+        navigator.clipboard.readText().then((t) => { window.clip.r2 = t; });
+        navigator.clipboard.writeText("copied-from-js").then(() => {
+            navigator.clipboard.readText().then((t) => { window.clip.r3 = t; });
+        });
+    """)
+    assert eval_dom_str(mut rt, mut dom, "window.clip.r2 + '|' + window.clip.r3") == "initial|copied-from-js"
+    assert rt.take_clipboard_write() == .Some("copied-from-js")
+    assert rt.take_clipboard_write().is_none()
+
+    // 3. Insecure http:// remote origin -> SecurityError even if permission were granted
+    let rt_insec = WebRuntime.new()
+    let dom2 = web_html.parse_html("<!doctype html><html><body></body></html>")
+    rt_insec.set_location("http://insecure.example/")
+    rt_insec.set_permission(.Clipboard, .Allow)
+    let _ = eval_dom_str(mut rt_insec, mut dom2, """
+        window.clipErr = "";
+        navigator.clipboard.readText().then(() => { window.clipErr = "ok"; }, (e) => { window.clipErr = e.name; });
+    """)
+    assert eval_dom_str(mut rt_insec, mut dom2, "window.clipErr") == "SecurityError"
+}
