@@ -25,18 +25,34 @@ $TmpDir = Join-Path $RootDir ".tmp"
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
+$LtoMode = "off"
+if (Get-Command "lld-link.exe" -ErrorAction SilentlyContinue) {
+    $LtoMode = "thin"
+} elseif (Get-Command "lld-link" -ErrorAction SilentlyContinue) {
+    $LtoMode = "thin"
+}
+
 if (-not $SkipBuild) {
-    Write-Host "==> Building Vixen Windows x86_64 binaries natively with Blood..."
+    Write-Host "==> Building Vixen Windows x86_64 binaries natively with Blood (--lto $LtoMode)..."
     Push-Location $RootDir
     try {
         & blood --version
         if ($LASTEXITCODE -ne 0) { throw "blood --version failed ($LASTEXITCODE)" }
-        & blood build --opt 2 --lto off vixen_net.main -o ".tmp\vixen-net.exe"
-        if ($LASTEXITCODE -ne 0) { throw "blood build vixen_net.main failed ($LASTEXITCODE)" }
-        & blood build --opt 2 --lto off vixen_tab.main -o ".tmp\vixen-tab.exe"
-        if ($LASTEXITCODE -ne 0) { throw "blood build vixen_tab.main failed ($LASTEXITCODE)" }
-        & blood build --opt 2 --lto off vixen.main -o ".tmp\vixen.exe"
-        if ($LASTEXITCODE -ne 0) { throw "blood build vixen.main failed ($LASTEXITCODE)" }
+        $targets = @(
+            @{ Entry = "vixen_net.main"; Out = ".tmp\vixen-net.exe"; Label = "vixen_net.main" },
+            @{ Entry = "vixen_tab.main"; Out = ".tmp\vixen-tab.exe"; Label = "vixen_tab.main" },
+            @{ Entry = "vixen.main"; Out = ".tmp\vixen.exe"; Label = "vixen.main" }
+        )
+        foreach ($target in $targets) {
+            & blood build --opt 2 --lto $LtoMode $target.Entry -o $target.Out
+            if ($LASTEXITCODE -ne 0 -and $LtoMode -ne "off") {
+                Write-Warning "ThinLTO build of $($target.Label) failed ($LASTEXITCODE); retrying with --lto off"
+                & blood build --opt 2 --lto off $target.Entry -o $target.Out
+            }
+            if ($LASTEXITCODE -ne 0) {
+                throw "blood build $($target.Label) failed ($LASTEXITCODE)"
+            }
+        }
     } finally {
         Pop-Location
     }

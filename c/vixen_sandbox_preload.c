@@ -8,6 +8,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -201,8 +204,23 @@ static int vixen_apply_landlock(uint64_t req_fs, uint64_t req_net, uint64_t req_
     return restrict_rc == 0 ? 0 : -1;
 }
 
+#ifdef __GLIBC__
+static void vixen_tune_glibc_malloc(void) {
+    const char *skip = getenv("VIXEN_NO_MALLOC_TUNE");
+    if (skip != NULL && strcmp(skip, "1") == 0) {
+        return;
+    }
+    (void)mallopt(M_ARENA_MAX, 1);
+    (void)mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024);
+    (void)mallopt(M_TRIM_THRESHOLD, 64 * 1024 * 1024);
+}
+#endif
+
 __attribute__((constructor))
 static void vixen_sandbox_preload_init(void) {
+#ifdef __GLIBC__
+    vixen_tune_glibc_malloc();
+#endif
     const char *bpf_hex = getenv("VIXEN_SANDBOX_BPF");
     if (bpf_hex == NULL || bpf_hex[0] == '\0') {
         return;
