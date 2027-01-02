@@ -241,8 +241,8 @@ pub fn Vm.take_console(mut vm: Vm) -> Vec<str> { std.mem.take(mut vm.console_log
 pub fn Vm.display(vm: Vm, val: Value) -> str { val.to_display(vm.heap) }
 pub fn Vm.collect_garbage(mut vm: Vm) -> GcStats { vm.collect_garbage_with_extra([], []) }
 
-pub fn Vm.collect_garbage_with_extra(mut vm: Vm, extra_roots: Vec<Value>, extra_envs: Vec<EnvId>) -> GcStats {
-    let roots: Vec<Value> = [
+priv fn collect_vm_full_roots(vm: Vm, extra_roots: Vec<Value>, extra_envs: Vec<EnvId>, mut roots: Vec<Value>, mut env_roots: Vec<EnvId>) {
+    let fixed: Vec<Value> = [
         .Object(vm.global_obj), .Object(vm.console_obj), .Object(vm.math_obj), .Object(vm.reflect_obj),
         .Object(vm.object_obj), .Object(vm.object_proto), .Object(vm.function_proto), .Function(vm.function_proto_fn),
         .Object(vm.async_function_proto), .Function(vm.generator_fn_ctor), .Object(vm.generator_function_proto),
@@ -267,13 +267,54 @@ pub fn Vm.collect_garbage_with_extra(mut vm: Vm, extra_roots: Vec<Value>, extra_
         .Object(vm.async_disposable_stack_proto), .Object(vm.weak_ref_proto), .Object(vm.finalization_registry_proto),
         .Function(vm.throw_type_error_fn), .Object(vm.date_proto), .Object(vm.intl_obj), .Object(vm.intl_dtf_proto),
     ]
-    let env_roots: Vec<EnvId> = [vm.global_env, vm.global_lex_env]
+    for v in fixed { roots.push(v) }
+    env_roots.push(vm.global_env); env_roots.push(vm.global_lex_env)
     collect_vm_module_and_realm_roots(vm, mut roots, mut env_roots)
     collect_vm_queue_and_host_roots(vm, mut roots, mut env_roots)
     for ch in vm.chunks { for cv in ch.consts { roots.push(cv) } }
     for rch in vm.reg_chunks { for rcv in rch.consts { if rcv.is_gc_ref() { roots.push(rcv.to_value()) } } }
     for er in extra_roots { roots.push(er) }
     for ee in extra_envs { env_roots.push(ee) }
+}
+
+pub fn Vm.gc_inc_active(vm: Vm) -> bool { vm.heap.inc_gc_phase() != .Idle }
+
+pub fn Vm.gc_start_incremental(mut vm: Vm, extra_roots: Vec<Value>, extra_envs: Vec<EnvId>) needs { HostBridge } {
+    let roots: Vec<Value> = Vec.with_capacity(extra_roots.len() + 256u64)
+    let env_roots: Vec<EnvId> = Vec.with_capacity(extra_envs.len() + 16u64)
+    collect_vm_full_roots(vm, extra_roots, extra_envs, mut roots, mut env_roots)
+    HostBridge.host_collect_gc_roots(vm, mut roots)
+    vm.heap.gc_start_incremental(roots, env_roots)
+}
+
+pub fn Vm.gc_step_budgeted(mut vm: Vm, work_budget: u64) -> IncGcStepResult {
+    let r = vm.heap.gc_step(work_budget)
+    if r.completed { sweep_dead_error_traces(mut vm) }
+    r
+}
+
+pub fn Vm.gc_finish_incremental(mut vm: Vm) -> GcStats {
+    if !vm.gc_inc_active() { return GcStats {} }
+    let s = vm.heap.gc_finish_incremental()
+    sweep_dead_error_traces(mut vm)
+    s
+}
+
+pub fn Vm.gc_finish_incremental_with_host(mut vm: Vm) -> GcStats needs { HostBridge } {
+    if !vm.gc_inc_active() { return GcStats {} }
+    let roots: Vec<Value> = Vec.with_capacity(256u64)
+    let env_roots: Vec<EnvId> = Vec.with_capacity(16u64)
+    collect_vm_full_roots(vm, [], [], mut roots, mut env_roots)
+    HostBridge.host_collect_gc_roots(vm, mut roots)
+    for v in roots { vm.heap.write_barrier_root(v) }
+    for e in env_roots { vm.heap.write_barrier_env_root(e) }
+    vm.gc_finish_incremental()
+}
+
+pub fn Vm.collect_garbage_with_extra(mut vm: Vm, extra_roots: Vec<Value>, extra_envs: Vec<EnvId>) -> GcStats {
+    let roots: Vec<Value> = Vec.with_capacity(extra_roots.len() + 256u64)
+    let env_roots: Vec<EnvId> = Vec.with_capacity(extra_envs.len() + 16u64)
+    collect_vm_full_roots(vm, extra_roots, extra_envs, mut roots, mut env_roots)
     let stats = vm.heap.collect_garbage_with_envs(roots, env_roots)
     sweep_dead_error_traces(mut vm)
     stats
@@ -362,16 +403,38 @@ priv fn run_safepoint_gc(mut vm: Vm, stack: Vec<Value>, frames: Vec<CallFrame>, 
     finish_safepoint_gc(mut vm, mut roots, mut env_roots)
 }
 
+priv const SAFEPOINT_INC_WORK_BUDGET: u64 = 1024u64
+priv const SAFEPOINT_INC_ALLOC_STRIDE: u32 = 512u32
+
+@cold
+priv fn advance_safepoint_inc_gc(mut vm: Vm) {
+    let r = vm.gc_step_budgeted(SAFEPOINT_INC_WORK_BUDGET)
+    if r.completed {
+        vm.heap.safepoint_gc_count += 1u64
+    } else if vm.heap.inc_gc_phase() == .Sweeping {
+        let _ = vm.gc_finish_incremental()
+        vm.heap.safepoint_gc_count += 1u64
+    } else {
+        vm.heap.inc_gc_schedule_next_step(SAFEPOINT_INC_ALLOC_STRIDE)
+    }
+}
+
 @cold
 priv fn finish_safepoint_gc(mut vm: Vm, mut roots: Vec<Value>, mut env_roots: Vec<EnvId>) needs { HostBridge } {
+    if vm.gc_inc_active() {
+        collect_safepoint_shared_roots(vm, mut roots, mut env_roots)
+        for v in roots { vm.heap.write_barrier_root(v) }
+        for e in env_roots { vm.heap.write_barrier_env_root(e) }
+        advance_safepoint_inc_gc(mut vm)
+        return
+    }
     if vm.heap.allocs_since_gc < vm.heap.next_full_gc_allocs {
         collect_safepoint_shared_roots(vm, mut roots, mut env_roots)
         let _ = vm.heap.collect_minor_nursery(roots, env_roots)
-    } else {
-        HostBridge.host_collect_gc_roots(vm, mut roots)
-        let _ = vm.collect_garbage_with_extra(roots, env_roots)
-        vm.heap.safepoint_gc_count += 1u64
+        return
     }
+    vm.gc_start_incremental(roots, env_roots)
+    advance_safepoint_inc_gc(mut vm)
 }
 
 pub fn format_uncaught(heap: Heap, thrown: Value) -> str {

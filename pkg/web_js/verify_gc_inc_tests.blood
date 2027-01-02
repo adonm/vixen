@@ -756,3 +756,63 @@ test "verify inc GC differential: bt1 replay and regress tokens reproduce omitte
     }
     assert regress is verify.Proof.Violated { .. }
 }
+test "vm incremental GC API: start, budgeted step, snapshot guard, and finish" {
+    let vm = Vm.new()
+    assert !vm.gc_inc_active()
+    let kept = vm.heap.alloc_object()
+    vm.heap.set_prop(kept, "tag", .Str(vm.heap.alloc_str("alive")))
+    let garbage = vm.heap.alloc_object()
+    vm.heap.set_prop(garbage, "tag", .Str(vm.heap.alloc_str("dead")))
+    let kept_val = Value.Object(kept)
+    let _ = vm.pin_host_root(kept_val)
+
+    provide { HostBridge.None } { vm.gc_start_incremental([], []) }
+    assert vm.gc_inc_active()
+    assert (try vm.to_snapshot()) is .Err(.NonQuiescentVm(_))
+
+    // Interleave JS mutation and budgeted marking steps
+    let step1 = vm.gc_step_budgeted(64u64)
+    assert step1.work_done > 0u64
+    assert (try vm.eval_standalone("var _inc_v = { a: 17, b: 25 }; _inc_v.a + _inc_v.b;")).is_ok()
+    let _ = vm.gc_step_budgeted(128u64)
+
+    let stats = provide { HostBridge.None } { vm.gc_finish_incremental_with_host() }
+    assert !vm.gc_inc_active()
+    assert stats.live_objects > 0u64
+    assert vm.heap.objects[kept.raw.to_u64()].alive
+    assert !vm.heap.objects[garbage.raw.to_u64()].alive
+    let .Ok(res) = try vm.eval_standalone("_inc_v.a + _inc_v.b") else { assert false; return }
+    assert res.to_display(vm.heap) == "42"
+    assert (try vm.to_snapshot()).is_ok()
+}
+
+test "vm safepoint incremental GC: allocating loop drives multi-slice mark and sweep safely" {
+    let vm = Vm.new()
+    vm.heap.next_full_gc_allocs = 256u32
+    let base_steps = vm.heap.inc_gc_steps_total
+    let base_full = vm.heap.safepoint_gc_count
+    let script = """
+        const keep = [];
+        for (let i = 0; i < 6000; i++) {
+            const tmp = { k: i, arr: [i, i + 1], nested: { v: i * 2 } };
+            if ((i % 200) === 0) {
+                keep.push({ idx: i, sum: tmp.arr[0] + tmp.nested.v });
+            }
+        }
+        let total = 0;
+        for (let j = 0; j < keep.length; j++) {
+            total += keep[j].idx + keep[j].sum;
+        }
+        keep.length + "|" + total;
+    """
+    let .Ok(v) = try vm.eval_standalone(script) else { assert false; return }
+    if vm.gc_inc_active() {
+        let _ = provide { HostBridge.None } { vm.gc_finish_incremental_with_host() }
+    }
+    // keep has 30 entries: i = 0, 200, ..., 5800. idx + (i + 2*i) = 4*i.
+    // sum_{k=0}^{29} 4 * (200 * k) = 800 * (29 * 30 / 2) = 800 * 435 = 348000
+    assert v.to_display(vm.heap) == "30|348000"
+    assert vm.heap.inc_gc_steps_total > base_steps
+    assert vm.heap.safepoint_gc_count > base_full
+    assert !vm.gc_inc_active()
+}
