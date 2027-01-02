@@ -99,8 +99,22 @@ build_sandbox_preload() {
   if [[ -x "$out" && "$out" -nt c/vixen_sandbox_preload.c ]]; then
     return 0
   fi
+  local compiler="${CC:-}"
+  if [[ -z "$compiler" ]]; then
+    if command -v clang >/dev/null 2>&1; then
+      compiler=clang
+    else
+      compiler=cc
+    fi
+  fi
+  local std_flag="-std=c11"
+  if "$compiler" -std=c23 -x c -fsyntax-only - </dev/null >/dev/null 2>&1; then
+    std_flag="-std=c23"
+  elif "$compiler" -std=c2x -x c -fsyntax-only - </dev/null >/dev/null 2>&1; then
+    std_flag="-std=c2x"
+  fi
   local tmp_out="${out}.tmp.$$"
-  if ! cc -std=c23 -shared -fPIC -O2 -Wall -Wextra -Werror c/vixen_sandbox_preload.c -o "$tmp_out"; then
+  if ! "$compiler" "$std_flag" -shared -fPIC -O2 -Wall -Wextra -Werror c/vixen_sandbox_preload.c -o "$tmp_out"; then
     rm -f "$tmp_out"
     return 1
   fi
