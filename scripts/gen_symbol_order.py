@@ -30,18 +30,39 @@ _WINDOW_ONLY_TOKENS = frozenset(
 )
 
 _FUNCTION_COUNT_RE = re.compile(r"^(\s*)Function count:\s*(\d+)\s*$")
+_BLOCK_COUNTS_RE = re.compile(r"^(\s*)Block counts:\s*\[([^\]]*)\]\s*$")
 _HEADER_RE = re.compile(r"^(\s*)(\S.*?):\s*$")
 _SECTION_LABELS = frozenset({"Counters", "Functions", "Function counts"})
+_NON_GUI_PREFIXES = (
+    "blood$std.",
+    "blood$web_js_",
+    "blood$web_runtime_",
+    "blood$web_html_",
+    "blood$css_",
+    "blood$layout_",
+)
+
+
+def _normalize_symbol(label: str) -> str:
+    """Strip LLVM IR PGO internal-linkage module prefixes like `blood;sym`."""
+    return label.rsplit(";", 1)[-1].strip()
+
+
+def _record_count(counts: Dict[str, int], symbol: str, count: int) -> None:
+    prev = counts.get(symbol)
+    if prev is None or count > prev:
+        counts[symbol] = count
 
 
 def parse_show_output(text: str) -> Dict[str, int]:
     """Parse `llvm-profdata show --all-functions --counts` text output.
 
-    Returns a mapping of symbol name to maximum function count.  Both the
-    modern nested `Counters:` layout and older flattened layouts are handled.
+    Returns a mapping of symbol name to hotness count.  Handles both front-end
+    profiles (`Function count: N`) and LLVM IR PGO profiles (`entry_first = 0`,
+    which emit only `Block counts: [...]`), as well as older flattened layouts.
     """
     counts: Dict[str, int] = {}
-    stack: List[Tuple[int, str]] = []
+    stack: List[Tuple[int, str, bool]] = []
 
     for raw_line in text.splitlines():
         line = raw_line.rstrip()
@@ -52,27 +73,42 @@ def parse_show_output(text: str) -> Dict[str, int]:
         if count_match:
             indent = len(count_match.group(1))
             count = int(count_match.group(2))
-            header: Optional[str] = None
-            for header_indent, label in reversed(stack):
+            for idx in range(len(stack) - 1, -1, -1):
+                header_indent, label, _ = stack[idx]
                 if header_indent < indent:
-                    header = label
+                    stack[idx] = (header_indent, label, True)
+                    _record_count(counts, label, count)
                     break
-            if header is not None:
-                prev = counts.get(header)
-                if prev is None or count > prev:
-                    counts[header] = count
+            continue
+
+        block_match = _BLOCK_COUNTS_RE.match(line)
+        if block_match:
+            indent = len(block_match.group(1))
+            inner = block_match.group(2).strip()
+            for idx in range(len(stack) - 1, -1, -1):
+                header_indent, label, has_fn_count = stack[idx]
+                if header_indent < indent:
+                    if not has_fn_count:
+                        block_max = max(
+                            (int(tok) for tok in inner.split(",") if tok.strip()),
+                            default=0,
+                        )
+                        _record_count(counts, label, block_max)
+                    break
             continue
 
         header_match = _HEADER_RE.match(line)
         if header_match:
             indent = len(header_match.group(1))
-            label = header_match.group(2).strip()
+            raw_label = header_match.group(2).strip()
             while stack and stack[-1][0] >= indent:
                 stack.pop()
-            if label in _SECTION_LABELS:
+            if raw_label in _SECTION_LABELS:
                 stack.clear()
                 continue
-            stack.append((indent, label))
+            label = _normalize_symbol(raw_label)
+            if label:
+                stack.append((indent, label, False))
 
     return counts
 
@@ -83,6 +119,8 @@ def _tokens(symbol: str) -> set[str]:
 
 def is_window_only(symbol: str) -> bool:
     """True for symbols that belong to GUI/window-shell-only paths."""
+    if symbol.startswith(_NON_GUI_PREFIXES):
+        return False
     return bool(_tokens(symbol) & _WINDOW_ONLY_TOKENS)
 
 

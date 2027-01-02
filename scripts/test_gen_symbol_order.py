@@ -88,6 +88,45 @@ class GenSymbolOrderTests(unittest.TestCase):
         text = "Counters:\n  dead:\n    Function count: 0\n"
         self.assertEqual(gen_symbol_order.generate_ordering(text), [])
 
+    def test_parse_ir_pgo_block_counts_and_strip_module_prefix(self):
+        ir_output = """Counters:
+  blood;blood$css_css.hot_internal$1111:
+    Hash: 0x1111111111111111
+    Counters: 3
+    Block counts: [0, 500000, 1200]
+  blood$std.sm_window$2222:
+    Hash: 0x2222222222222222
+    Counters: 2
+    Block counts: [900000, 10]
+  blood$web_js_web_js.ensure_reg_window$3333:
+    Hash: 0x3333333333333333
+    Counters: 2
+    Block counts: [300000, 0]
+  blood$wayland_shm_wayland_shm.blend_bgra$4444:
+    Hash: 0x4444444444444444
+    Counters: 2
+    Block counts: [700000, 0]
+  blood$css_css.cold$5555:
+    Hash: 0x5555555555555555
+    Counters: 2
+    Block counts: [0, 0]
+Instrumentation level: IR  entry_first = 0  instrument_loop_entries = 0
+"""
+        counts = gen_symbol_order.parse_show_output(ir_output)
+        self.assertEqual(counts["blood$css_css.hot_internal$1111"], 500000)
+        self.assertEqual(counts["blood$std.sm_window$2222"], 900000)
+        self.assertEqual(counts["blood$css_css.cold$5555"], 0)
+        ordered = gen_symbol_order.generate_ordering(ir_output)
+        self.assertEqual(
+            ordered,
+            [
+                "blood$std.sm_window$2222",
+                "blood$css_css.hot_internal$1111",
+                "blood$web_js_web_js.ensure_reg_window$3333",
+                "blood$wayland_shm_wayland_shm.blend_bgra$4444",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
