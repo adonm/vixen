@@ -559,39 +559,27 @@ priv fn checkin_instance_in(mut rt: WasmRuntime, idx: u64, move inst: wasm.Insta
 
 priv service CrossWasmDispatch {
     fn call_wasm(
-        mut vm: web_js.Vm, runtime: view std.sync.Mutex<WasmRuntime>, mut store: wasm.Store,
+        runtime: view std.sync.Mutex<WasmRuntime>, mut store: wasm.Store,
         src_inst_id: u32, src_fidx: u32, args: [wasm.Val],
-    ) -> Result<Vec<wasm.Val>, HostCallStop> from {}
+    ) -> Result<Vec<wasm.Val>, wasm.Error> from {}
 }
 
-priv layer LiveCrossWasmDispatch: CrossWasmDispatch {
+priv layer LiveCrossWasmDispatch: CrossWasmDispatch needs { wasm.HostDispatcher } {
     fn call_wasm(
-        mut vm: web_js.Vm, runtime: view std.sync.Mutex<WasmRuntime>, mut store: wasm.Store,
+        runtime: view std.sync.Mutex<WasmRuntime>, mut store: wasm.Store,
         src_inst_id: u32, src_fidx: u32, args: [wasm.Val],
-    ) -> Result<Vec<wasm.Val>, HostCallStop> {
+    ) -> Result<Vec<wasm.Val>, wasm.Error> {
         let si_idx = src_inst_id.to_u64()
         let (target_inst, is_reentrant) = match (runtime.with { mut rt => checkout_instance_in(mut rt, si_idx, "invalid cross-instance wasm function target") }) {
-            .Ok(pair) => pair, .Err(e) => return .Err(.Wasm(e)),
+            .Ok(pair) => pair, .Err(e) => return .Err(e),
         }
         let saved_stack = std.mem.replace(mut store.stack, []); let saved_vstack = std.mem.replace(mut store.vstack, [])
         runtime.with { mut rt => rt.paused_stacks.push(saved_stack.clone()) }
-        let stop_out: Option<HostCallStop> = .None
-        let res = try target_inst.call_func_idx_with_host(mut store, src_fidx, args) { mut s2, hid2, a2 =>
-            match dispatch_host_js_callback(mut vm, runtime, mut s2, hid2, a2) {
-                .Ok(v) => .Ok(v),
-                .Err(s) => { stop_out = .Some(s); .Err(.HostCall) }
-            }
-        }
+        let res = try target_inst.call_func_idx_with_service(mut store, src_fidx, args)
         runtime.with { mut rt => { let n = rt.paused_stacks.len(); if n > 0u64 { rt.paused_stacks.truncate(n - 1u64) } } }
         store.stack = move saved_stack; store.vstack = move saved_vstack
         runtime.with { mut rt => checkin_instance_in(mut rt, si_idx, move target_inst, is_reentrant) }
-        match move res {
-            .Ok(v) => .Ok(v),
-            .Err(e) => match move stop_out {
-                .Some(s) => .Err(s),
-                .None => .Err(.Wasm(e)),
-            },
-        }
+        res
     }
 }
 
@@ -624,47 +612,71 @@ priv fn convert_js_callback_result(
     .Ok(move out)
 }
 
-priv fn dispatch_host_js_callback(
+priv struct HostCallbackSlot {
+    vm: Option<std.Box<web_js.Vm>> = .None
+    stop_out: Option<HostCallStop> = .None
+}
+
+priv fn dispatch_host_js_fn(
     mut vm: web_js.Vm, runtime: view std.sync.Mutex<WasmRuntime>, mut store: wasm.Store,
-    host_id: u32, args: [wasm.Val],
-) -> Result<Vec<wasm.Val>, HostCallStop> {
-    let cb_opt: Option<HostCallbackEntry> = runtime.with { mut rt =>
-        let h = host_id.to_u64()
-        if h < rt.host_callbacks.len() {
-            match rt.host_callbacks[h] {
-                .Some(e) => .Some(HostCallbackEntry { target: e.target, params: e.params.clone(), results: e.results.clone(), owner_inst: e.owner_inst }),
-                .None => .None,
-            }
-        } else { .None }
+    js_fn: web_js.Value, result_types: [wasm.ValType], args: [wasm.Val],
+) -> Result<Vec<wasm.Val>, HostCallStop> needs { web_js.HostBridge, web_js.WasmBridge } {
+    let pause_guard = WasmHostPauseGuard.enter(mut vm, mut store, runtime)
+    defer { WasmHostPauseGuard.resume(move pause_guard, mut vm, mut store, runtime) }
+    sync_gc_state(mut vm, runtime)
+    let js_args: Vec<web_js.Value> = []
+    for av in args {
+        let vres = try web_js.wasm_val_to_js(mut vm, from_wasm_val(av))
+        match move vres {
+            .Ok(v) => js_args.push(v),
+            .Err(e) => return .Err(exec_error_to_stop(e)),
+        }
     }
-    let .Some(cb) = move cb_opt else { return .Err(.Wasm(.Host("invalid host callback id"))) }
-    match cb.target {
-        .Wasm(src_inst_id, src_fidx) => provide { LiveCrossWasmDispatch } {
-            CrossWasmDispatch.call_wasm(mut vm, runtime, mut store, src_inst_id, src_fidx, args)
-        },
-        .Js(js_fn) => {
-            let pause_guard = WasmHostPauseGuard.enter(mut vm, mut store, runtime)
-            defer { WasmHostPauseGuard.resume(move pause_guard, mut vm, mut store, runtime) }
-            sync_gc_state(mut vm, runtime)
-            provide { LiveWasmBridge(runtime), web_js.HostBridge.None } {
-                provide { web_js.WasmHostBridge } {
-                    let js_args: Vec<web_js.Value> = []
-                    for av in args {
-                        let vres = try web_js.wasm_val_to_js(mut vm, from_wasm_val(av))
-                        match move vres {
-                            .Ok(v) => js_args.push(v),
-                            .Err(e) => return .Err(exec_error_to_stop(e)),
-                        }
-                    }
-                    let inv = try web_js.invoke_value(mut vm, js_fn, .Undefined, js_args)
-                    sync_gc_state(mut vm, runtime)
-                    match move inv {
-                        .Ok(js_ret) => convert_js_callback_result(mut vm, js_ret, cb.results),
-                        .Err(e) => .Err(exec_error_to_stop(e)),
-                    }
+    let inv = try web_js.invoke_value(mut vm, js_fn, .Undefined, js_args)
+    sync_gc_state(mut vm, runtime)
+    match move inv {
+        .Ok(js_ret) => convert_js_callback_result(mut vm, js_ret, result_types),
+        .Err(e) => .Err(exec_error_to_stop(e)),
+    }
+}
+
+priv layer JsWasmHostDispatcher(
+    ctx: view std.sync.Mutex<HostCallbackSlot>,
+    runtime: view std.sync.Mutex<WasmRuntime>,
+): wasm.HostDispatcher needs { web_js.HostBridge, web_js.WasmBridge } {
+    fn dispatch(mut store: wasm.Store, host_id: u32, args: [wasm.Val]) -> Result<Vec<wasm.Val>, wasm.Error> {
+        let cb_opt: Option<HostCallbackEntry> = runtime.with { mut rt =>
+            let h = host_id.to_u64()
+            if h < rt.host_callbacks.len() {
+                match rt.host_callbacks[h] {
+                    .Some(e) => .Some(HostCallbackEntry { target: e.target, params: e.params.clone(), results: e.results.clone(), owner_inst: e.owner_inst }),
+                    .None => .None,
                 }
-            }
-        },
+            } else { .None }
+        }
+        let .Some(cb) = move cb_opt else { return .Err(.Host("invalid host callback id")) }
+        match cb.target {
+            .Wasm(src_inst_id, src_fidx) => provide { JsWasmHostDispatcher(ctx, runtime) } {
+                provide { LiveCrossWasmDispatch } {
+                    CrossWasmDispatch.call_wasm(runtime, mut store, src_inst_id, src_fidx, args)
+                }
+            },
+            .Js(js_fn) => {
+                let vm_box = match (ctx.with { mut c => std.mem.replace(mut c.vm, .None) }) {
+                    .Some(b) => move b,
+                    .None => std.Box.new(web_js.Vm.empty_sentinel()),
+                }
+                defer { ctx.with { mut c => c.vm = .Some(move vm_box) } }
+                let res = {
+                    let vb = std.Box.view_of_mut(mut vm_box)
+                    dispatch_host_js_fn(mut vb[0], runtime, mut store, js_fn, cb.results, args)
+                }
+                match move res {
+                    .Ok(v) => .Ok(v),
+                    .Err(stop) => { ctx.with { mut c => c.stop_out = .Some(move stop) }; .Err(.HostCall) },
+                }
+            },
+        }
     }
 }
 
@@ -749,38 +761,28 @@ priv fn build_export_bindings(inst: wasm.Instance, store: wasm.Store) -> Vec<web
     out
 }
 
-priv fn hosted_instantiate(
-    mut vm: web_js.Vm, runtime: view std.sync.Mutex<WasmRuntime>, mut store: wasm.Store,
-    move cm: wasm.CompiledModule, move entries: Vec<wasm.HostImport>, mut stop_out: Option<HostCallStop>,
-) -> Result<wasm.Instance, wasm.Error> {
-    let r = try wasm.instantiate_with_host(mut store, move cm, move entries) { mut s, hid, hargs =>
-        match dispatch_host_js_callback(mut vm, runtime, mut s, hid, hargs) {
-            .Ok(v) => .Ok(v),
-            .Err(stop) => { stop_out = .Some(stop); .Err(.HostCall) }
+priv fn restore_vm_from_cb_slot(mut vm: web_js.Vm, move ctx_mtx: std.sync.Mutex<HostCallbackSlot>) -> Option<HostCallStop> {
+    let slot = std.sync.Mutex.into_inner(move ctx_mtx)
+    match move slot.vm {
+        .Some(vb) => {
+            let vslice = std.Box.view_of_mut(mut vb)
+            vm = std.mem.replace(mut vslice[0], web_js.Vm.empty_sentinel())
         }
+        .None => {}
     }
-    r
-}
-
-priv fn hosted_call_export(
-    mut vm: web_js.Vm, runtime: view std.sync.Mutex<WasmRuntime>, mut inst: wasm.Instance, mut store: wasm.Store,
-    export_idx: u32, w_args: [wasm.Val], mut stop_out: Option<HostCallStop>,
-) -> Result<Vec<wasm.Val>, wasm.Error> {
-    let r = try inst.call_func_idx_with_host(mut store, export_idx, w_args) { mut s, hid, hargs =>
-        match dispatch_host_js_callback(mut vm, runtime, mut s, hid, hargs) {
-            .Ok(v) => .Ok(v),
-            .Err(stop) => { stop_out = .Some(stop); .Err(.HostCall) }
-        }
-    }
-    r
+    slot.stop_out
 }
 
 priv fn do_instantiate_hosted(
     mut vm: web_js.Vm, runtime: view std.sync.Mutex<WasmRuntime>, mut store: wasm.Store,
     move cm: wasm.CompiledModule, move entries: Vec<wasm.HostImport>,
-) -> Result<wasm.Instance, HostCallStop> {
-    let stop_out: Option<HostCallStop> = .None
-    let r = hosted_instantiate(mut vm, runtime, mut store, move cm, move entries, mut stop_out)
+) -> Result<wasm.Instance, HostCallStop> needs { web_js.HostBridge, web_js.WasmBridge } {
+    let saved_vm = std.mem.replace(mut vm, web_js.Vm.empty_sentinel())
+    let ctx_mtx = std.sync.Mutex.new(HostCallbackSlot { vm: .Some(std.Box.new(move saved_vm)), stop_out: .None })
+    let r = provide { JsWasmHostDispatcher(ctx_mtx, runtime) } {
+        try wasm.instantiate_with_service(mut store, move cm, move entries)
+    }
+    let stop_out = restore_vm_from_cb_slot(mut vm, move ctx_mtx)
     match move r {
         .Ok(inst) => .Ok(inst),
         .Err(e) => .Err(match move stop_out { .Some(s) => s, .None => .Wasm(e) }),
@@ -790,9 +792,13 @@ priv fn do_instantiate_hosted(
 priv fn do_call_export_hosted(
     mut vm: web_js.Vm, runtime: view std.sync.Mutex<WasmRuntime>, mut inst: wasm.Instance, mut store: wasm.Store,
     export_idx: u32, w_args: [wasm.Val],
-) -> Result<Vec<wasm.Val>, HostCallStop> {
-    let stop_out: Option<HostCallStop> = .None
-    let r = hosted_call_export(mut vm, runtime, mut inst, mut store, export_idx, w_args, mut stop_out)
+) -> Result<Vec<wasm.Val>, HostCallStop> needs { web_js.HostBridge, web_js.WasmBridge } {
+    let saved_vm = std.mem.replace(mut vm, web_js.Vm.empty_sentinel())
+    let ctx_mtx = std.sync.Mutex.new(HostCallbackSlot { vm: .Some(std.Box.new(move saved_vm)), stop_out: .None })
+    let r = provide { JsWasmHostDispatcher(ctx_mtx, runtime) } {
+        try inst.call_func_idx_with_service(mut store, export_idx, w_args)
+    }
+    let stop_out = restore_vm_from_cb_slot(mut vm, move ctx_mtx)
     match move r {
         .Ok(rvs) => .Ok(rvs),
         .Err(e) => .Err(match move stop_out { .Some(s) => s, .None => .Wasm(e) }),
@@ -854,7 +860,7 @@ priv fn mark_instance_resources_used(mut rt: WasmRuntime, recipe: InstanceRecipe
 priv fn do_instantiate(
     mut vm: web_js.Vm, runtime: view std.sync.Mutex<WasmRuntime>,
     mod_handle: web_js.WasmModuleHandle, imports: Vec<web_js.WasmImportBinding>,
-) -> Result<web_js.WasmInstantiated, web_js.WasmBridgeError> {
+) -> Result<web_js.WasmInstantiated, web_js.WasmBridgeError> needs { web_js.HostBridge, web_js.WasmBridge } {
     sync_gc_state(mut vm, runtime)
     let prep: Result<(u32, wasm.CompiledModule, Vec<wasm.HostImport>, wasm.Store), web_js.WasmBridgeError> = runtime.with { mut rt =>
         let midx = mod_handle.raw.to_u64()
@@ -915,7 +921,7 @@ priv fn do_instantiate(
 priv fn do_call_export(
     mut vm: web_js.Vm, runtime: view std.sync.Mutex<WasmRuntime>,
     inst_handle: web_js.WasmInstanceHandle, export_idx: u32, w_args: [wasm.Val],
-) -> Result<Vec<web_js.WasmVal>, web_js.WasmBridgeError> {
+) -> Result<Vec<web_js.WasmVal>, web_js.WasmBridgeError> needs { web_js.HostBridge, web_js.WasmBridge } {
     let iidx = inst_handle.raw.to_u64()
     let prep: Result<(wasm.Instance, wasm.Store, bool), web_js.WasmBridgeError> = runtime.with { mut rt =>
         match checkout_instance_in(mut rt, iidx, "invalid WebAssembly.Instance handle") {
@@ -1050,13 +1056,21 @@ pub layer LiveWasmBridge(runtime: view std.sync.Mutex<WasmRuntime>): web_js.Wasm
 
     fn wasm_instantiate(mut vm: web_js.Vm, mod_handle: web_js.WasmModuleHandle, imports: Vec<web_js.WasmImportBinding>) -> web_js.WasmInstantiated fails { web_js.WasmBridgeError } {
         sync_gc_state(mut vm, runtime)
-        unwrap_bridge(do_instantiate(mut vm, runtime, mod_handle, imports))?
+        provide { LiveWasmBridge(runtime), web_js.HostBridge.None } {
+            provide { web_js.WasmHostBridge } {
+                unwrap_bridge(do_instantiate(mut vm, runtime, mod_handle, imports))?
+            }
+        }
     }
 
     fn wasm_call_export(mut vm: web_js.Vm, inst_handle: web_js.WasmInstanceHandle, export_idx: u32, args: Vec<web_js.WasmVal>) -> Vec<web_js.WasmVal> fails { web_js.WasmBridgeError } {
         let w_args: Vec<wasm.Val> = Vec.with_capacity(args.len())
         for a in args { w_args.push(to_wasm_val(a)) }
-        unwrap_bridge(do_call_export(mut vm, runtime, inst_handle, export_idx, w_args))?
+        provide { LiveWasmBridge(runtime), web_js.HostBridge.None } {
+            provide { web_js.WasmHostBridge } {
+                unwrap_bridge(do_call_export(mut vm, runtime, inst_handle, export_idx, w_args))?
+            }
+        }
     }
 
     fn wasm_memory_new(initial: u32, maximum: Option<u32>) -> web_js.WasmMemoryHandle fails { web_js.WasmBridgeError } {
@@ -1242,6 +1256,23 @@ pub layer LiveWasmBridge(runtime: view std.sync.Mutex<WasmRuntime>): web_js.Wasm
         }
     }
     fn wasm_sync_gc(mut vm: web_js.Vm) { sync_gc_state(mut vm, runtime) }
+}
+
+/// Forwarding `web_js.WasmBridge` wrapper that preserves the caller's live `web_js.HostBridge`
+/// across Wasm start functions and Wasm->JS import callbacks (enabling DOM, Canvas, Event, and
+/// Fetch access inside JS functions imported by WebAssembly modules).
+pub layer LiveWasmHostCallbacks(runtime: view std.sync.Mutex<WasmRuntime>): web_js.WasmBridge needs { web_js.WasmBridge, web_js.HostBridge } {
+    fn wasm_instantiate(mut vm: web_js.Vm, mod_handle: web_js.WasmModuleHandle, imports: Vec<web_js.WasmImportBinding>) -> web_js.WasmInstantiated fails { web_js.WasmBridgeError } {
+        sync_gc_state(mut vm, runtime)
+        unwrap_bridge(do_instantiate(mut vm, runtime, mod_handle, imports))?
+    }
+
+    fn wasm_call_export(mut vm: web_js.Vm, inst_handle: web_js.WasmInstanceHandle, export_idx: u32, args: Vec<web_js.WasmVal>) -> Vec<web_js.WasmVal> fails { web_js.WasmBridgeError } {
+        let w_args: Vec<wasm.Val> = Vec.with_capacity(args.len())
+        for a in args { w_args.push(to_wasm_val(a)) }
+        unwrap_bridge(do_call_export(mut vm, runtime, inst_handle, export_idx, w_args))?
+    }
+    ..
 }
 
 /// Evaluate JS source on `vm` with a live `pkg/wasm` runtime attached.

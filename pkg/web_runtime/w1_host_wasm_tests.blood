@@ -231,3 +231,91 @@ test "W1 parse_document and drain_event_loop wire live wasm_js and named stacks"
     let out = rt.eval("document.getElementById('out').textContent", mut dom)?
     assert out.to_display(rt.vm.heap) == "42:123"
 }
+
+@budget(max_heap_allocs: 0)
+priv fn w1_boxed_slot_checkout_cycle(slot: view std.sync.Mutex<HostSlotCell>, iters: u64) -> u64 {
+    let acc: u64 = 0
+    for _ in 0u64..iters {
+        let boxes = take_boxed_host_slot(slot)
+        {
+            let wb = std.Box.view_of(boxes.web)
+            let db = std.Box.view_of(boxes.dom)
+            acc += wb[0].dom_mutation_epoch + db[0].nodes.len()
+        }
+        put_boxed_host_slot(slot, move boxes)
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn w1_boxed_slot_park_unpark_cycle(slot: view std.sync.Mutex<HostSlotCell>, mut web: WebState, mut dom: web_html.Arena, iters: u64) -> u64 {
+    let acc: u64 = 0
+    for _ in 0u64..iters {
+        let sw = std.mem.replace(mut web, WebState.empty())
+        let sd = std.mem.replace(mut dom, empty_sentinel_arena())
+        put_back_slot_values(slot, move sw, move sd)
+        let (w2, d2) = take_out_slot_values(slot)
+        web = move w2
+        dom = move d2
+        acc += web.dom_mutation_epoch + dom.nodes.len()
+    }
+    acc
+}
+
+test "W1 boxed HostSlotBoxes shrinks transition payload and runs take/put + park/unpark with zero heap allocs" {
+    let box_sz = std.mem.size_of<HostSlotBoxes>()
+    let web_sz = std.mem.size_of<WebState>()
+    assert box_sz <= 64u64
+    assert web_sz >= 1024u64
+    let active_boxes = HostSlotBoxes { web: std.Box.new(WebState.empty()), dom: std.Box.new(empty_sentinel_arena()) }
+    let slot = std.sync.Mutex.new(HostSlotCell { active: .Some(move active_boxes), spare: .None })
+    assert w1_boxed_slot_checkout_cycle(slot, 256u64) == 0u64
+    let _ = std.sync.Mutex.into_inner(move slot)
+
+    let spare_boxes = HostSlotBoxes { web: std.Box.new(WebState.empty()), dom: std.Box.new(empty_sentinel_arena()) }
+    let park_slot = std.sync.Mutex.new(HostSlotCell { active: .None, spare: .Some(move spare_boxes) })
+    let w = WebState.empty()
+    let d = empty_sentinel_arena()
+    assert w1_boxed_slot_park_unpark_cycle(park_slot, mut w, mut d, 64u64) == 0u64
+    let _ = std.sync.Mutex.into_inner(move park_slot)
+}
+
+test "W1 unified single-layer WebWasmHostLayer handles JS->Wasm->JS->DOM re-entrancy and spare box reuse" {
+    let dom = web_html.parse_html("<!doctype html><html><body><div id=\"box\">0</div><button id=\"btn\">Go</button></body></html>")
+    let rt = WebRuntime.new()
+    let cb_js = w1_bytes_to_js_array(w1_wasm_import_cb_module().view_of())
+    let setup = """
+        const bytes = $cb_js;
+        const box = document.getElementById("box");
+        const btn = document.getElementById("btn");
+        let events = 0;
+        btn.addEventListener("ping", () => {
+            events += 1;
+            box.setAttribute("data-events", String(events));
+        });
+        const mod = new WebAssembly.Module(bytes);
+        const inst = new WebAssembly.Instance(mod, {
+            env: {
+                cb(x) {
+                    btn.dispatchEvent(new CustomEvent("ping"));
+                    const next = Number(box.textContent) + x;
+                    box.textContent = String(next);
+                    return next;
+                }
+            }
+        });
+        globalThis.__runWasm = inst.exports.run;
+        globalThis.__runWasm(10);
+    """
+    let r1 = rt.eval(setup, mut dom)?
+    assert r1.to_display(rt.vm.heap) == "11"
+    assert rt.host_slot_spare.is_some()
+
+    // Trigger full GC and confirm both Wasm JS import and DOM listener roots survive without WasmHostBridge
+    let _ = rt.collect_garbage()
+    let r2 = rt.eval("__runWasm(5)", mut dom)?
+    assert r2.to_display(rt.vm.heap) == "16"
+    let summary = rt.eval("document.getElementById('box').textContent + '|' + document.getElementById('box').getAttribute('data-events') + '|' + Object.prototype.toString.call(document.getElementById('box').classList) + '|' + Object.prototype.toString.call(document.getElementById('box'))", mut dom)?
+    assert summary.to_display(rt.vm.heap) == "15|2|[object DOMTokenList]|[object HTMLDivElement]"
+    assert rt.host_slot_spare.is_some()
+}

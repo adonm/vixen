@@ -5,9 +5,18 @@ namespace web_runtime
 // ES `web_js` core via `web_js.HostBridge`, `web_js.WasmHostBridge`,
 // `wasm_js.LiveWasmBridge`, and `WebHostSlot` (zero `unsafe`, caps: []).
 
-priv struct HostSlotData {
-    web: WebState
-    dom: web_html.Arena
+/// Heap-boxed handles for `WebState` and `web_html.Arena` (48 bytes total instead of ~3.5 KB inline),
+/// eliminating multi-kilobyte struct copies across every JS <-> host transition.
+priv struct HostSlotBoxes {
+    web: std.Box<WebState>
+    dom: std.Box<web_html.Arena>
+}
+
+/// Slot mutex state pairing the currently parked boxes with a reusable spare box pair
+/// so repeated `park_web_dom_slot` / `unpark_web_dom_slot` cycles incur zero heap allocations.
+priv struct HostSlotCell {
+    active: Option<HostSlotBoxes> = .None
+    spare: Option<HostSlotBoxes> = .None
 }
 
 priv service WebHostSlot {
@@ -19,28 +28,81 @@ priv service WebHostSlot {
 /// in `WebHostSlot` (unlike `web_html.Arena.new()`, this allocates no root node `Vec`).
 priv fn empty_sentinel_arena() -> web_html.Arena { web_html.Arena { nodes: [] } }
 
-/// Inline zero-heap-allocation mutex helpers for `WebHostLayer`.
-priv fn take_inline_host_slot(slot: view std.sync.Mutex<Option<HostSlotData>>) -> (WebState, web_html.Arena) {
-    let opt = slot.with { mut s => std.mem.replace(mut s, .None) }
-    match opt { .Some(d) => (move d.web, move d.dom), .None => (WebState.empty(), empty_sentinel_arena()) }
+/// Extract `(WebState, web_html.Arena)` out of `boxes` leaving empty zero-alloc sentinels in place.
+priv fn drain_host_slot_boxes(mut boxes: HostSlotBoxes) -> (WebState, web_html.Arena) {
+    let wb = std.Box.view_of_mut(mut boxes.web)
+    let db = std.Box.view_of_mut(mut boxes.dom)
+    (std.mem.replace(mut wb[0], WebState.empty()), std.mem.replace(mut db[0], empty_sentinel_arena()))
 }
 
-priv fn put_inline_host_slot(slot: view std.sync.Mutex<Option<HostSlotData>>, move web: WebState, move dom: web_html.Arena) {
-    slot.with { mut s =>
-        s = .Some(HostSlotData { web: move web, dom: move dom })
+/// Populate reusable `spare` boxes in place (zero heap alloc) or allocate once when absent.
+priv fn fill_or_alloc_host_slot_boxes(move spare: Option<HostSlotBoxes>, move web: WebState, move dom: web_html.Arena) -> HostSlotBoxes {
+    match move spare {
+        .Some(b) => {
+            std.Box.set(mut b.web, move web)
+            std.Box.set(mut b.dom, move dom)
+            move b
+        }
+        .None => HostSlotBoxes { web: std.Box.new(move web), dom: std.Box.new(move dom) }
     }
 }
 
-/// Live Web/DOM `web_js.HostBridge` + `WebHostSlot` layer backed by inline `Mutex<Option<HostSlotData>>`.
-/// Re-layers `web_js.WasmHostBridge` on every inner re-`provide` so Wasm remains live inside
-/// DOM event listeners, timers, microtasks, observers, getters, and Proxy traps.
+/// Check out the 48-byte boxed handles from `slot` (zero heap alloc, zero multi-KB copy on hot path).
+priv fn take_boxed_host_slot(slot: view std.sync.Mutex<HostSlotCell>) -> HostSlotBoxes {
+    let opt = slot.with { mut cell => std.mem.replace(mut cell.active, .None) }
+    match move opt {
+        .Some(boxes) => move boxes
+        .None => HostSlotBoxes { web: std.Box.new(WebState.empty()), dom: std.Box.new(empty_sentinel_arena()) }
+    }
+}
+
+/// Return the 48-byte boxed handles to `slot` (zero heap alloc, zero multi-KB copy).
+priv fn put_boxed_host_slot(slot: view std.sync.Mutex<HostSlotCell>, move boxes: HostSlotBoxes) {
+    slot.with { mut cell => cell.active = .Some(move boxes) }
+}
+
+/// Park `WebState` + `Arena` values into `slot`, reusing `cell.spare` boxes when available.
+priv fn put_back_slot_values(slot: view std.sync.Mutex<HostSlotCell>, move web: WebState, move dom: web_html.Arena) {
+    slot.with { mut cell =>
+        let spare = std.mem.replace(mut cell.spare, .None)
+        cell.active = .Some(fill_or_alloc_host_slot_boxes(move spare, move web, move dom))
+    }
+}
+
+/// Unpark `WebState` + `Arena` values out of `slot`, stashing the vacated boxes into `cell.spare`.
+priv fn take_out_slot_values(slot: view std.sync.Mutex<HostSlotCell>) -> (WebState, web_html.Arena) {
+    slot.with { mut cell =>
+        if std.mem.replace(mut cell.active, .None) is .Some(boxes) {
+            let (w, d) = drain_host_slot_boxes(mut boxes)
+            cell.spare = .Some(move boxes)
+            (move w, move d)
+        } else {
+            (WebState.empty(), empty_sentinel_arena())
+        }
+    }
+}
+
+/// Unified single-layer Web/DOM + WebAssembly `web_js.HostBridge` & `WebHostSlot` backed by
+/// boxed `Mutex<HostSlotCell>`. Handles Wasm probes, Wasm native dispatch, and Wasm GC root
+/// tracing directly — eliminating the outer `web_js.WasmHostBridge` forwarding layer on every
+/// JS <-> host boundary crossing.
 priv layer WebWasmHostLayer(
-    slot: view std.sync.Mutex<Option<HostSlotData>>,
+    slot: view std.sync.Mutex<HostSlotCell>,
+    wasm_mtx: view std.sync.Mutex<wasm_js.WasmRuntime>,
     has_dom: bool,
 ): web_js.HostBridge, WebHostSlot needs { Fetch, web_js.WasmBridge } {
-    fn put_back(move web: WebState, move dom: web_html.Arena) { put_inline_host_slot(slot, move web, move dom) }
-    fn take_out() -> (WebState, web_html.Arena) { take_inline_host_slot(slot) }
+    fn put_back(move web: WebState, move dom: web_html.Arena) { put_back_slot_values(slot, move web, move dom) }
+    fn take_out() -> (WebState, web_html.Arena) { take_out_slot_values(slot) }
     fn call_host_native(mut vm: web_js.Vm, fid: web_js.FnId, native_id: u32, receiver: web_js.Value, args: Vec<web_js.Value>, is_construct: bool, new_target: web_js.Value) -> web_js.Value fails { web_js.ExecError } {
+        // Direct Wasm probe & native dispatch without locking the host slot or forwarding through WasmHostBridge.
+        if web_js.is_wasm_bridge_probe(native_id) { return .Bool(true) }
+        if web_js.is_wasm_host_native(native_id) {
+            return provide { WebWasmHostLayer(slot, wasm_mtx, has_dom) } {
+                provide { wasm_js.LiveWasmHostCallbacks(wasm_mtx) } {
+                    web_js.dispatch_wasm_host_native(mut vm, fid, native_id, receiver, args, is_construct, new_target)?
+                }
+            }
+        }
         // Fast path for static NodeList.length without taking the host slot mutex.
         if native_id == NAT_NL_LENGTH_GET {
             if receiver is .Object(nl_oid) {
@@ -48,150 +110,260 @@ priv layer WebWasmHostLayer(
                 if vm.heap.get_own_prop(nl_oid, "\0nl_nodes") is .Some(.Array(nla)) { return .Number(vm.heap.array_len(nla).to_f64()) }
             }
         }
-        let (web, dom) = take_inline_host_slot(slot)
-        defer { put_inline_host_slot(slot, move web, move dom) }
-        provide { WebWasmHostLayer(slot, has_dom) } {
-            provide { web_js.WasmHostBridge } {
-                web_call_host_native(mut vm, mut web, mut dom, has_dom, fid, native_id, receiver, args, is_construct, new_target)?
-            }
+        let boxes = take_boxed_host_slot(slot)
+        defer { put_boxed_host_slot(slot, move boxes) }
+        provide { WebWasmHostLayer(slot, wasm_mtx, has_dom) } {
+            let wb = std.Box.view_of_mut(mut boxes.web)
+            let db = std.Box.view_of_mut(mut boxes.dom)
+            web_call_host_native(mut vm, mut wb[0], mut db[0], has_dom, fid, native_id, receiver, args, is_construct, new_target)?
         }
     }
     fn host_get_member(mut vm: web_js.Vm, obj: web_js.Value, receiver: web_js.Value, prop: str, phase: u8) -> Option<web_js.Value> fails { web_js.ExecError } {
-        let (web, dom) = take_inline_host_slot(slot)
-        defer { put_inline_host_slot(slot, move web, move dom) }
-        provide { WebWasmHostLayer(slot, has_dom) } {
-            provide { web_js.WasmHostBridge } {
-                web_host_get_member(mut vm, mut web, mut dom, has_dom, obj, receiver, prop, phase)?
-            }
+        let boxes = take_boxed_host_slot(slot)
+        defer { put_boxed_host_slot(slot, move boxes) }
+        provide { WebWasmHostLayer(slot, wasm_mtx, has_dom) } {
+            let wb = std.Box.view_of_mut(mut boxes.web)
+            let db = std.Box.view_of_mut(mut boxes.dom)
+            web_host_get_member(mut vm, mut wb[0], mut db[0], has_dom, obj, receiver, prop, phase)?
         }
     }
     fn host_set_member(mut vm: web_js.Vm, obj: web_js.Value, receiver: web_js.Value, prop: str, val: web_js.Value, phase: u8) -> Option<bool> fails { web_js.ExecError } {
-        let (web, dom) = take_inline_host_slot(slot)
-        defer { put_inline_host_slot(slot, move web, move dom) }
-        provide { WebWasmHostLayer(slot, has_dom) } {
-            provide { web_js.WasmHostBridge } {
-                web_host_set_member(mut vm, mut web, mut dom, has_dom, obj, receiver, prop, val, phase)?
-            }
+        let boxes = take_boxed_host_slot(slot)
+        defer { put_boxed_host_slot(slot, move boxes) }
+        provide { WebWasmHostLayer(slot, wasm_mtx, has_dom) } {
+            let wb = std.Box.view_of_mut(mut boxes.web)
+            let db = std.Box.view_of_mut(mut boxes.dom)
+            web_host_set_member(mut vm, mut wb[0], mut db[0], has_dom, obj, receiver, prop, val, phase)?
         }
     }
     fn host_delete_prop(mut vm: web_js.Vm, obj: web_js.Value, key: str) -> Option<bool> fails { web_js.ExecError } {
-        let (web, dom) = take_inline_host_slot(slot)
-        defer { put_inline_host_slot(slot, move web, move dom) }
-        provide { WebWasmHostLayer(slot, has_dom) } {
-            provide { web_js.WasmHostBridge } {
-                web_host_delete_prop(mut vm, mut web, mut dom, has_dom, obj, key)?
-            }
+        if !(obj is .Object(_)) && !(obj is .Host(kind, _) && kind == HOST_KIND_DATASET) { return .None }
+        let boxes = take_boxed_host_slot(slot)
+        defer { put_boxed_host_slot(slot, move boxes) }
+        provide { WebWasmHostLayer(slot, wasm_mtx, has_dom) } {
+            let wb = std.Box.view_of_mut(mut boxes.web)
+            let db = std.Box.view_of_mut(mut boxes.dom)
+            web_host_delete_prop(mut vm, mut wb[0], mut db[0], has_dom, obj, key)?
         }
     }
     fn host_has_prop(mut vm: web_js.Vm, target: web_js.Value, lhs: web_js.Value, key: str, phase: u8) -> Option<bool> {
-        let (web, dom) = take_inline_host_slot(slot)
-        defer { put_inline_host_slot(slot, move web, move dom) }
-        web_host_has_prop(mut vm, mut web, dom, has_dom, target, lhs, key, phase)
+        slot.with { mut cell =>
+            if std.mem.replace(mut cell.active, .None) is .Some(boxes) {
+                let res = {
+                    let wb = std.Box.view_of_mut(mut boxes.web)
+                    let db = std.Box.view_of(boxes.dom)
+                    web_host_has_prop(mut vm, mut wb[0], db[0], has_dom, target, lhs, key, phase)
+                }
+                cell.active = .Some(move boxes)
+                res
+            } else {
+                let w = WebState.empty()
+                web_host_has_prop(mut vm, mut w, empty_sentinel_arena(), has_dom, target, lhs, key, phase)
+            }
+        }
     }
     fn host_enum_keys(mut vm: web_js.Vm, target: web_js.Value, extra_key: str, mode: u8) -> Option<web_js.Value> {
-        let (web, dom) = take_inline_host_slot(slot)
-        defer { put_inline_host_slot(slot, move web, move dom) }
-        web_host_enum_keys(mut vm, mut web, dom, has_dom, target, extra_key, mode)
+        if mode == 4u8 {
+            if has_dom && target is .Object(oid) {
+                if vm.heap.get_own_prop(oid, "\0hc_id").is_some() || vm.heap.get_own_prop(oid, "\0nl_parent").is_some() || vm.heap.get_own_prop(oid, "\0nnm_el").is_some() {
+                    return .Some(.Bool(true))
+                }
+            }
+            return .None
+        }
+        slot.with { mut cell =>
+            if std.mem.replace(mut cell.active, .None) is .Some(boxes) {
+                let res = {
+                    let wb = std.Box.view_of_mut(mut boxes.web)
+                    let db = std.Box.view_of(boxes.dom)
+                    web_host_enum_keys(mut vm, mut wb[0], db[0], has_dom, target, extra_key, mode)
+                }
+                cell.active = .Some(move boxes)
+                res
+            } else {
+                let w = WebState.empty()
+                web_host_enum_keys(mut vm, mut w, empty_sentinel_arena(), has_dom, target, extra_key, mode)
+            }
+        }
     }
     fn host_get_own_prop_desc(mut vm: web_js.Vm, oid: web_js.ObjId, key: str) -> Option<web_js.Value> {
-        let (web, dom) = take_inline_host_slot(slot)
-        defer { put_inline_host_slot(slot, move web, move dom) }
-        web_host_get_own_prop_desc(mut vm, mut web, dom, has_dom, oid, key)
+        slot.with { mut cell =>
+            if std.mem.replace(mut cell.active, .None) is .Some(boxes) {
+                let res = {
+                    let wb = std.Box.view_of_mut(mut boxes.web)
+                    let db = std.Box.view_of(boxes.dom)
+                    web_host_get_own_prop_desc(mut vm, mut wb[0], db[0], has_dom, oid, key)
+                }
+                cell.active = .Some(move boxes)
+                res
+            } else {
+                let w = WebState.empty()
+                web_host_get_own_prop_desc(mut vm, mut w, empty_sentinel_arena(), has_dom, oid, key)
+            }
+        }
     }
     fn host_define_prop(mut vm: web_js.Vm, target: web_js.Value, key: str, desc_val: web_js.Value, phase: u8) -> () fails { web_js.ExecError } {
         if phase == 0u8 && target is .Host(kind, _) {
             if kind != HOST_KIND_NODE { fail webapi_idl_type_error(mut vm, "Object.defineProperty called on non-object") }
             return
         }
-        let (web, dom) = take_inline_host_slot(slot)
-        defer { put_inline_host_slot(slot, move web, move dom) }
-        provide { WebWasmHostLayer(slot, has_dom) } {
-            provide { web_js.WasmHostBridge } {
-                web_host_define_prop(mut vm, mut web, mut dom, has_dom, target, key, desc_val, phase)?
-            }
+        if !has_dom { return }
+        let boxes = take_boxed_host_slot(slot)
+        defer { put_boxed_host_slot(slot, move boxes) }
+        provide { WebWasmHostLayer(slot, wasm_mtx, has_dom) } {
+            let wb = std.Box.view_of_mut(mut boxes.web)
+            let db = std.Box.view_of_mut(mut boxes.dom)
+            web_host_define_prop(mut vm, mut wb[0], mut db[0], has_dom, target, key, desc_val, phase)?
         }
     }
     fn host_get_proto(mut vm: web_js.Vm, val: web_js.Value) -> Option<web_js.Value> {
-        let (web, dom) = take_inline_host_slot(slot)
-        defer { put_inline_host_slot(slot, move web, move dom) }
-        web_host_get_proto(vm, web, dom, has_dom, val)
+        if !(val is .Host(_, _)) { return .None }
+        slot.with { mut cell =>
+            if cell.active is .Some(boxes) {
+                let wb = std.Box.view_of(boxes.web)
+                let db = std.Box.view_of(boxes.dom)
+                web_host_get_proto(vm, wb[0], db[0], has_dom, val)
+            } else {
+                web_host_get_proto(vm, WebState.empty(), empty_sentinel_arena(), has_dom, val)
+            }
+        }
     }
     fn host_set_proto(mut vm: web_js.Vm, val: web_js.Value, proto_arg: web_js.Value) -> bool {
-        let (web, dom) = take_inline_host_slot(slot)
-        defer { put_inline_host_slot(slot, move web, move dom) }
-        web_host_set_proto(mut vm, mut web, val, proto_arg)
+        if !(val is .Host(kind, _) && kind == HOST_KIND_NODE) { return false }
+        slot.with { mut cell =>
+            if std.mem.replace(mut cell.active, .None) is .Some(boxes) {
+                let res = {
+                    let wb = std.Box.view_of_mut(mut boxes.web)
+                    web_host_set_proto(mut vm, mut wb[0], val, proto_arg)
+                }
+                cell.active = .Some(move boxes)
+                res
+            } else {
+                let w = WebState.empty()
+                web_host_set_proto(mut vm, mut w, val, proto_arg)
+            }
+        }
     }
     fn host_to_string_tag(mut vm: web_js.Vm, val: web_js.Value) -> Option<str> {
-        let (web, dom) = take_inline_host_slot(slot)
-        defer { put_inline_host_slot(slot, move web, move dom) }
-        web_host_to_string_tag(vm, web, dom, has_dom, val)
+        match val {
+            .Host(kind, _) if kind == HOST_KIND_CLASS_LIST => return .Some("DOMTokenList")
+            .Host(kind, _) if kind == HOST_KIND_STYLE => return .Some("CSSStyleDeclaration")
+            .Host(kind, _) if kind == HOST_KIND_DATASET => return .Some("DOMStringMap")
+            .Host(kind, _) if kind == HOST_KIND_NODE => {}
+            _ => return .None
+        }
+        slot.with { mut cell =>
+            if cell.active is .Some(boxes) {
+                let wb = std.Box.view_of(boxes.web)
+                let db = std.Box.view_of(boxes.dom)
+                web_host_to_string_tag(vm, wb[0], db[0], has_dom, val)
+            } else {
+                web_host_to_string_tag(vm, WebState.empty(), empty_sentinel_arena(), has_dom, val)
+            }
+        }
     }
     fn host_iter_values(mut vm: web_js.Vm, val: web_js.Value) -> Option<Vec<web_js.Value>> {
-        let (web, dom) = take_inline_host_slot(slot)
-        defer { put_inline_host_slot(slot, move web, move dom) }
-        web_host_iter_values(mut vm, mut web, dom, has_dom, val)
+        if val is .Object(oid) { return web_host_iter_object(mut vm, oid) }
+        if !(val is .Host(kind, _) && kind == HOST_KIND_CLASS_LIST) { return .None }
+        if !has_dom { return .Some([]) }
+        slot.with { mut cell =>
+            if cell.active is .Some(boxes) {
+                let db = std.Box.view_of(boxes.dom)
+                let w = WebState.empty()
+                web_host_iter_values(mut vm, mut w, db[0], has_dom, val)
+            } else {
+                let w = WebState.empty()
+                web_host_iter_values(mut vm, mut w, empty_sentinel_arena(), has_dom, val)
+            }
+        }
     }
     fn host_on_missing_global(mut vm: web_js.Vm, name: str) {
-        let (web, dom) = take_inline_host_slot(slot)
-        defer { put_inline_host_slot(slot, move web, move dom) }
-        provide { WebWasmHostLayer(slot, has_dom) } {
-            provide { web_js.WasmHostBridge } {
-                web_host_on_missing_global(mut vm, mut web, mut dom, has_dom, name)
-            }
+        let boxes = take_boxed_host_slot(slot)
+        defer { put_boxed_host_slot(slot, move boxes) }
+        provide { WebWasmHostLayer(slot, wasm_mtx, has_dom) } {
+            let wb = std.Box.view_of_mut(mut boxes.web)
+            let db = std.Box.view_of_mut(mut boxes.dom)
+            web_host_on_missing_global(mut vm, mut wb[0], mut db[0], has_dom, name)
         }
     }
     fn host_lookup_global_fallback(mut vm: web_js.Vm, name: str) -> Option<web_js.Value> {
-        let (web, dom) = take_inline_host_slot(slot)
-        defer { put_inline_host_slot(slot, move web, move dom) }
         let _ = vm
-        web_host_lookup_global_fallback(dom, has_dom, name)
+        if !has_dom { return .None }
+        slot.with { mut cell =>
+            if cell.active is .Some(boxes) {
+                let db = std.Box.view_of(boxes.dom)
+                web_host_lookup_global_fallback(db[0], has_dom, name)
+            } else {
+                .None
+            }
+        }
     }
     fn host_on_array_mutated(mut vm: web_js.Vm, aid: web_js.ArrId) {
-        let (web, dom) = take_inline_host_slot(slot)
-        defer { put_inline_host_slot(slot, move web, move dom) }
-        maybe_resync_adopted_array(mut vm, mut web, mut dom, aid, has_dom)
+        if !has_dom { return }
+        slot.with { mut cell =>
+            if std.mem.replace(mut cell.active, .None) is .Some(boxes) {
+                {
+                    let wb = std.Box.view_of_mut(mut boxes.web)
+                    let db = std.Box.view_of_mut(mut boxes.dom)
+                    maybe_resync_adopted_array(mut vm, mut wb[0], mut db[0], aid, has_dom)
+                }
+                cell.active = .Some(move boxes)
+            }
+        }
     }
     fn host_load_module(mut vm: web_js.Vm, specifier: str) -> Option<str> { let _ = vm; web_host_load_module(specifier) }
     fn host_run_microtask(mut vm: web_js.Vm, kind: u32, payload: u32) -> () fails { web_js.Error } {
-        let (web, dom) = take_inline_host_slot(slot)
-        defer { put_inline_host_slot(slot, move web, move dom) }
-        provide { WebWasmHostLayer(slot, has_dom) } {
-            provide { web_js.WasmHostBridge } {
-                web_host_run_microtask(mut vm, mut web, mut dom, has_dom, kind, payload)?
-            }
+        let boxes = take_boxed_host_slot(slot)
+        defer { put_boxed_host_slot(slot, move boxes) }
+        provide { WebWasmHostLayer(slot, wasm_mtx, has_dom) } {
+            let wb = std.Box.view_of_mut(mut boxes.web)
+            let db = std.Box.view_of_mut(mut boxes.dom)
+            web_host_run_microtask(mut vm, mut wb[0], mut db[0], has_dom, kind, payload)?
         }
     }
     fn host_post_microtask_checkpoint(mut vm: web_js.Vm) {
-        let (web, dom) = take_inline_host_slot(slot)
-        defer { put_inline_host_slot(slot, move web, move dom) }
-        web_host_post_microtask_checkpoint(mut vm, mut web, mut dom, has_dom)
+        if !has_dom { return }
+        slot.with { mut cell =>
+            if std.mem.replace(mut cell.active, .None) is .Some(boxes) {
+                {
+                    let wb = std.Box.view_of_mut(mut boxes.web)
+                    let db = std.Box.view_of_mut(mut boxes.dom)
+                    web_host_post_microtask_checkpoint(mut vm, mut wb[0], mut db[0], has_dom)
+                }
+                cell.active = .Some(move boxes)
+            }
+        }
     }
     fn host_report_uncaught_error(mut vm: web_js.Vm, target_g: web_js.ObjId, thrown: web_js.Value) {
-        let (web, dom) = take_inline_host_slot(slot)
-        defer { put_inline_host_slot(slot, move web, move dom) }
-        provide { WebWasmHostLayer(slot, has_dom) } {
-            provide { web_js.WasmHostBridge } {
-                report_uncaught_error_in_realm(mut vm, mut web, target_g, thrown, mut dom, has_dom)
-            }
+        let boxes = take_boxed_host_slot(slot)
+        defer { put_boxed_host_slot(slot, move boxes) }
+        provide { WebWasmHostLayer(slot, wasm_mtx, has_dom) } {
+            let wb = std.Box.view_of_mut(mut boxes.web)
+            let db = std.Box.view_of_mut(mut boxes.dom)
+            report_uncaught_error_in_realm(mut vm, mut wb[0], target_g, thrown, mut db[0], has_dom)
         }
     }
     fn host_drain_event_loop(mut vm: web_js.Vm) -> () fails { web_js.Error } {
-        let (web, dom) = take_inline_host_slot(slot)
-        defer { put_inline_host_slot(slot, move web, move dom) }
-        provide { WebWasmHostLayer(slot, has_dom) } {
-            provide { web_js.WasmHostBridge } {
-                drain_event_loop(mut vm, mut web, mut dom, has_dom)?
-            }
+        let boxes = take_boxed_host_slot(slot)
+        defer { put_boxed_host_slot(slot, move boxes) }
+        provide { WebWasmHostLayer(slot, wasm_mtx, has_dom) } {
+            let wb = std.Box.view_of_mut(mut boxes.web)
+            let db = std.Box.view_of_mut(mut boxes.dom)
+            drain_event_loop(mut vm, mut wb[0], mut db[0], has_dom)?
         }
     }
     fn host_collect_gc_roots(vm: web_js.Vm, mut roots: Vec<web_js.Value>) {
-        // Inspect the slot in-place without moving or allocating; `web_js` already traces
-        // `host_extra_props`, `realm_globals`, `modules`, `current_realm_global`, `host_roots`,
-        // and chunk constants directly. If `slot` is currently `.None` (checked out), do NOT
-        // pollute it with an empty sentinel.
+        // Trace Wasm + Web roots directly in-place without moving or allocating; `web_js` already
+        // traces `host_extra_props`, `realm_globals`, `modules`, `current_realm_global`,
+        // `host_roots`, and chunk constants. If `slot` is currently `.None` (checked out),
+        // do NOT pollute it with an empty sentinel.
         let _ = vm
-        slot.with { mut s =>
-            if s is .Some(d) { collect_web_gc_roots(d.web, mut roots) }
+        web_js.WasmBridge.wasm_collect_gc_roots(mut roots)
+        slot.with { mut cell =>
+            if cell.active is .Some(boxes) {
+                let wb = std.Box.view_of(boxes.web)
+                collect_web_gc_roots(wb[0], mut roots)
+            }
         }
     }
 }
@@ -416,15 +588,49 @@ pub fn format_thrown_with_stack(vm: web_js.Vm, thrown: web_js.Value) -> str {
 
 priv fn take_wasm_rt_or_init(mut rt: WebRuntime) -> wasm_js.WasmRuntime { std.mem.replace(mut rt.wasm_rt, .None) ?? wasm_js.WasmRuntime.new() }
 
-priv fn make_host_slot_mtx(mut rt: WebRuntime, mut dom: web_html.Arena, has_dom: bool) -> std.sync.Mutex<Option<HostSlotData>> {
+priv fn make_host_slot_mtx(mut rt: WebRuntime, mut dom: web_html.Arena, has_dom: bool) -> std.sync.Mutex<HostSlotCell> {
     let saved_web = std.mem.replace(mut rt.web, WebState.empty())
     let saved_dom = if has_dom { std.mem.replace(mut dom, empty_sentinel_arena()) } else { empty_sentinel_arena() }
-    std.sync.Mutex.new<Option<HostSlotData>>(.Some(HostSlotData { web: move saved_web, dom: move saved_dom }))
+    let spare = std.mem.replace(mut rt.host_slot_spare, .None)
+    let boxes = fill_or_alloc_host_slot_boxes(move spare, move saved_web, move saved_dom)
+    std.sync.Mutex.new(HostSlotCell { active: .Some(move boxes), spare: .None })
 }
 
-priv fn restore_host_slot_mtx(mut rt: WebRuntime, mut dom: web_html.Arena, has_dom: bool, move slot: std.sync.Mutex<Option<HostSlotData>>, move wasm_mtx: std.sync.Mutex<wasm_js.WasmRuntime>) {
+priv fn restore_host_slot_mtx(mut rt: WebRuntime, mut dom: web_html.Arena, has_dom: bool, move slot: std.sync.Mutex<HostSlotCell>, move wasm_mtx: std.sync.Mutex<wasm_js.WasmRuntime>) {
     rt.wasm_rt = .Some(std.sync.Mutex.into_inner(move wasm_mtx))
-    if std.sync.Mutex.into_inner(move slot) is .Some(d) { rt.web = move d.web; if has_dom { dom = move d.dom } }
+    let cell = std.sync.Mutex.into_inner(move slot)
+    match move cell.active {
+        .Some(boxes) => {
+            let (w, d) = drain_host_slot_boxes(mut boxes)
+            rt.web = move w
+            if has_dom { dom = move d }
+            rt.host_slot_spare = .Some(move boxes)
+        }
+        .None => match move cell.spare {
+            .Some(b) => { rt.host_slot_spare = .Some(move b) }
+            .None => {}
+        }
+    }
+}
+
+priv fn make_empty_host_slot_mtx(mut rt: WebRuntime) -> std.sync.Mutex<HostSlotCell> {
+    let spare = std.mem.replace(mut rt.host_slot_spare, .None)
+    std.sync.Mutex.new(HostSlotCell { active: .None, spare: move spare })
+}
+
+priv fn restore_empty_host_slot_mtx(mut rt: WebRuntime, move slot: std.sync.Mutex<HostSlotCell>, move wasm_mtx: std.sync.Mutex<wasm_js.WasmRuntime>) {
+    rt.wasm_rt = .Some(std.sync.Mutex.into_inner(move wasm_mtx))
+    let cell = std.sync.Mutex.into_inner(move slot)
+    match move cell.spare {
+        .Some(b) => { rt.host_slot_spare = .Some(move b) }
+        .None => match move cell.active {
+            .Some(boxes) => {
+                let _ = drain_host_slot_boxes(mut boxes)
+                rt.host_slot_spare = .Some(move boxes)
+            }
+            .None => {}
+        }
+    }
 }
 
 /// Evaluate standalone JS with Web APIs + live WebAssembly available (no DOM attached).
@@ -442,11 +648,9 @@ pub fn WebRuntime.eval_standalone_named_with_fetch(mut rt: WebRuntime, source: s
     let wasm_mtx = std.sync.Mutex.new(take_wasm_rt_or_init(mut rt))
     defer { restore_host_slot_mtx(mut rt, mut dummy, false, move slot, move wasm_mtx) }
     provide { wasm_js.LiveWasmBridge(wasm_mtx) } {
-        provide { WebWasmHostLayer(slot, false) } {
-            provide { web_js.WasmHostBridge } {
-                let _ = rt.vm.heap.delete_prop(rt.vm.global_obj, "length")
-                rt.vm.eval_with_host_named(source, source_name)?
-            }
+        provide { WebWasmHostLayer(slot, wasm_mtx, false) } {
+            let _ = rt.vm.heap.delete_prop(rt.vm.global_obj, "length")
+            rt.vm.eval_with_host_named(source, source_name)?
         }
     }
 }
@@ -467,10 +671,8 @@ pub fn WebRuntime.eval_with_fetch_named(mut rt: WebRuntime, source: str, source_
     let wasm_mtx = std.sync.Mutex.new(take_wasm_rt_or_init(mut rt))
     defer { restore_host_slot_mtx(mut rt, mut dom, true, move slot, move wasm_mtx) }
     provide { wasm_js.LiveWasmBridge(wasm_mtx) } {
-        provide { WebWasmHostLayer(slot, true) } {
-            provide { web_js.WasmHostBridge } {
-                rt.vm.eval_with_host_named(source, source_name)?
-            }
+        provide { WebWasmHostLayer(slot, wasm_mtx, true) } {
+            rt.vm.eval_with_host_named(source, source_name)?
         }
     }
 }
@@ -552,10 +754,8 @@ pub fn WebRuntime.eval_module(mut rt: WebRuntime, specifier: str, source: str, m
     let wasm_mtx = std.sync.Mutex.new(take_wasm_rt_or_init(mut rt))
     defer { restore_host_slot_mtx(mut rt, mut dom, true, move slot, move wasm_mtx) }
     provide { wasm_js.LiveWasmBridge(wasm_mtx) } {
-        provide { WebWasmHostLayer(slot, true) } {
-            provide { web_js.WasmHostBridge } {
-                rt.vm.eval_module_with_host(specifier)?
-            }
+        provide { WebWasmHostLayer(slot, wasm_mtx, true) } {
+            rt.vm.eval_module_with_host(specifier)?
         }
     }
 }
@@ -570,10 +770,8 @@ pub fn WebRuntime.drain_microtasks_with_fetch(mut rt: WebRuntime, mut dom: web_h
     let wasm_mtx = std.sync.Mutex.new(take_wasm_rt_or_init(mut rt))
     defer { restore_host_slot_mtx(mut rt, mut dom, has_dom, move slot, move wasm_mtx) }
     provide { wasm_js.LiveWasmBridge(wasm_mtx) } {
-        provide { WebWasmHostLayer(slot, has_dom) } {
-            provide { web_js.WasmHostBridge } {
-                rt.vm.drain_microtasks_with_host()?
-            }
+        provide { WebWasmHostLayer(slot, wasm_mtx, has_dom) } {
+            rt.vm.drain_microtasks_with_host()?
         }
     }
 }
@@ -583,10 +781,10 @@ pub fn WebRuntime.tick(mut rt: WebRuntime, mut dom: web_html.Arena, now_ms: u64)
 
 /// Advance the live event loop to `now_ms` with a live `Fetch` capability layer.
 pub fn WebRuntime.tick_with_fetch(mut rt: WebRuntime, mut dom: web_html.Arena, now_ms: u64) -> TickReport needs { Fetch } {
-    let slot = std.sync.Mutex.new<Option<HostSlotData>>(.None)
+    let slot = make_empty_host_slot_mtx(mut rt)
     let wasm_mtx = std.sync.Mutex.new(take_wasm_rt_or_init(mut rt))
-    defer { rt.wasm_rt = .Some(std.sync.Mutex.into_inner(move wasm_mtx)); let _ = std.sync.Mutex.into_inner(move slot) }
-    provide { wasm_js.LiveWasmBridge(wasm_mtx) } { provide { WebWasmHostLayer(slot, true) } { provide { web_js.WasmHostBridge } { tick_event_loop_fetch(mut rt.vm, mut rt.web, mut dom, now_ms) } } }
+    defer { restore_empty_host_slot_mtx(mut rt, move slot, move wasm_mtx) }
+    provide { wasm_js.LiveWasmBridge(wasm_mtx) } { provide { WebWasmHostLayer(slot, wasm_mtx, true) } { tick_event_loop_fetch(mut rt.vm, mut rt.web, mut dom, now_ms) } }
 }
 
 /// Dispatch a host-initiated user DOM event against `target_id` (offline `Fetch.Offline`).
@@ -596,34 +794,34 @@ pub fn WebRuntime.dispatch_user_event(mut rt: WebRuntime, mut dom: web_html.Aren
 
 /// Dispatch a host-initiated user DOM event against `target_id` with a live `Fetch` layer.
 pub fn WebRuntime.dispatch_user_event_with_fetch(mut rt: WebRuntime, mut dom: web_html.Arena, target_id: web_html.NodeId, event_type: str, key: str, value: str) -> EventReport needs { Fetch } {
-    let slot = std.sync.Mutex.new<Option<HostSlotData>>(.None)
+    let slot = make_empty_host_slot_mtx(mut rt)
     let wasm_mtx = std.sync.Mutex.new(take_wasm_rt_or_init(mut rt))
-    defer { rt.wasm_rt = .Some(std.sync.Mutex.into_inner(move wasm_mtx)); let _ = std.sync.Mutex.into_inner(move slot) }
-    provide { wasm_js.LiveWasmBridge(wasm_mtx) } { provide { WebWasmHostLayer(slot, true) } { provide { web_js.WasmHostBridge } { dispatch_user_event_fetch(mut rt.vm, mut rt.web, mut dom, target_id, event_type, key, value) } } }
+    defer { restore_empty_host_slot_mtx(mut rt, move slot, move wasm_mtx) }
+    provide { wasm_js.LiveWasmBridge(wasm_mtx) } { provide { WebWasmHostLayer(slot, wasm_mtx, true) } { dispatch_user_event_fetch(mut rt.vm, mut rt.web, mut dom, target_id, event_type, key, value) } }
 }
 
 /// Transition a host-tracked WebSocket to `OPEN` and fire its `"open"` event.
 pub fn WebRuntime.ws_open(mut rt: WebRuntime, mut dom: web_html.Arena, ws_id: u32) -> EventReport {
-    let slot = std.sync.Mutex.new<Option<HostSlotData>>(.None)
+    let slot = make_empty_host_slot_mtx(mut rt)
     let wasm_mtx = std.sync.Mutex.new(take_wasm_rt_or_init(mut rt))
-    defer { rt.wasm_rt = .Some(std.sync.Mutex.into_inner(move wasm_mtx)); let _ = std.sync.Mutex.into_inner(move slot) }
-    provide { Fetch.Offline, wasm_js.LiveWasmBridge(wasm_mtx) } { provide { WebWasmHostLayer(slot, true) } { provide { web_js.WasmHostBridge } { ws_open_fetch(mut rt.vm, mut rt.web, mut dom, ws_id) } } }
+    defer { restore_empty_host_slot_mtx(mut rt, move slot, move wasm_mtx) }
+    provide { Fetch.Offline, wasm_js.LiveWasmBridge(wasm_mtx) } { provide { WebWasmHostLayer(slot, wasm_mtx, true) } { ws_open_fetch(mut rt.vm, mut rt.web, mut dom, ws_id) } }
 }
 
 /// Deliver an inbound text message to a host-tracked WebSocket and drain microtasks.
 pub fn WebRuntime.ws_deliver_message(mut rt: WebRuntime, mut dom: web_html.Arena, ws_id: u32, data: str) -> EventReport {
-    let slot = std.sync.Mutex.new<Option<HostSlotData>>(.None)
+    let slot = make_empty_host_slot_mtx(mut rt)
     let wasm_mtx = std.sync.Mutex.new(take_wasm_rt_or_init(mut rt))
-    defer { rt.wasm_rt = .Some(std.sync.Mutex.into_inner(move wasm_mtx)); let _ = std.sync.Mutex.into_inner(move slot) }
-    provide { Fetch.Offline, wasm_js.LiveWasmBridge(wasm_mtx) } { provide { WebWasmHostLayer(slot, true) } { provide { web_js.WasmHostBridge } { ws_deliver_message_fetch(mut rt.vm, mut rt.web, mut dom, ws_id, data) } } }
+    defer { restore_empty_host_slot_mtx(mut rt, move slot, move wasm_mtx) }
+    provide { Fetch.Offline, wasm_js.LiveWasmBridge(wasm_mtx) } { provide { WebWasmHostLayer(slot, wasm_mtx, true) } { ws_deliver_message_fetch(mut rt.vm, mut rt.web, mut dom, ws_id, data) } }
 }
 
 /// Deliver a Server-Sent Event (`EventSource`) to JS listeners and drain microtasks.
 pub fn WebRuntime.sse_deliver_event(mut rt: WebRuntime, mut dom: web_html.Arena, es_id: u32, event_type: str, data: str, last_event_id: str) -> EventReport {
-    let slot = std.sync.Mutex.new<Option<HostSlotData>>(.None)
+    let slot = make_empty_host_slot_mtx(mut rt)
     let wasm_mtx = std.sync.Mutex.new(take_wasm_rt_or_init(mut rt))
-    defer { rt.wasm_rt = .Some(std.sync.Mutex.into_inner(move wasm_mtx)); let _ = std.sync.Mutex.into_inner(move slot) }
-    provide { Fetch.Offline, wasm_js.LiveWasmBridge(wasm_mtx) } { provide { WebWasmHostLayer(slot, true) } { provide { web_js.WasmHostBridge } { sse_deliver_event_fetch(mut rt.vm, mut rt.web, mut dom, es_id, event_type, data, last_event_id) } } }
+    defer { restore_empty_host_slot_mtx(mut rt, move slot, move wasm_mtx) }
+    provide { Fetch.Offline, wasm_js.LiveWasmBridge(wasm_mtx) } { provide { WebWasmHostLayer(slot, wasm_mtx, true) } { sse_deliver_event_fetch(mut rt.vm, mut rt.web, mut dom, es_id, event_type, data, last_event_id) } }
 }
 
 // Web HostBridge Method Implementations

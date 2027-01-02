@@ -168,10 +168,25 @@ priv fn init_active_segments(
     (move dropped_elems, move dropped_datas)
 }
 
-pub fn instantiate_with_host(
+/// Effectful host-dispatch service allowing embedders (such as `wasm_js` + `web_runtime`)
+/// to propagate algebraic services (like `web_js.HostBridge`) into Wasm->host callbacks without
+/// breaking `pkg/wasm`'s purity or duplicating the interpreter loop.
+pub service HostDispatcher default HostDispatcher.None {
+    fn dispatch(mut store: Store, host_id: u32, args: [Val]) -> Result<Vec<Val>, Error>
+}
+
+pub layer HostDispatcher.None: HostDispatcher {
+    fn dispatch(mut store: Store, host_id: u32, args: [Val]) -> Result<Vec<Val>, Error> {
+        let _ = store; let _ = args
+        .Err(.Host("no stateful host dispatcher for host_id ${host_id}"))
+    }
+}
+
+priv fn instantiate_inner(
     mut store: Store, move module: CompiledModule, move imports: Vec<HostImport>,
+    use_service: bool,
     host: (mut Store, u32, [Val]) -> Result<Vec<Val>, Error> from {},
-) -> Instance fails { Error } {
+) -> Instance needs { HostDispatcher } fails { Error } {
     let func_targets: Vec<FuncTarget> = []; let table_addrs: Vec<u32> = []
     let mem_addrs: Vec<u32> = []; let global_addrs: Vec<u32> = []
     let used = Vec.filled(imports.len(), false)
@@ -197,8 +212,21 @@ pub fn instantiate_with_host(
         mem_addrs: move mem_addrs, global_addrs: move global_addrs,
         dropped_elems: move dropped_elems, dropped_datas: move dropped_datas, export_map: move export_map,
     }
-    if start_fn is .Some(sidx) { let _ = inst.call_func_idx_with_host(mut store, sidx, [], host)? }
+    if start_fn is .Some(sidx) { let _ = inst.call_func_idx_inner(mut store, sidx, [], use_service, host)? }
     inst
+}
+
+pub fn instantiate_with_host(
+    mut store: Store, move module: CompiledModule, move imports: Vec<HostImport>,
+    host: (mut Store, u32, [Val]) -> Result<Vec<Val>, Error> from {},
+) -> Instance fails { Error } {
+    provide { HostDispatcher.None } { instantiate_inner(mut store, move module, move imports, false, host)? }
+}
+
+pub fn instantiate_with_service(
+    mut store: Store, move module: CompiledModule, move imports: Vec<HostImport>,
+) -> Instance needs { HostDispatcher } fails { Error } {
+    instantiate_inner(mut store, move module, move imports, true) { _, hid, _ => .Err(.Host("no stateful host dispatcher for host_id ${hid}")) }?
 }
 
 pub fn instantiate(mut store: Store, move module: CompiledModule, move imports: Vec<HostImport>) -> Instance fails { Error } {
@@ -374,8 +402,9 @@ priv fn resolve_call_fidx(is_direct: bool, ins: Instr, inst: Instance, store: St
 
 priv fn invoke_host_func(
     mut store: Store, hidx: u32, ft: FuncType, sp_in: u64, vsp_in: u64,
+    use_service: bool,
     host: (mut Store, u32, [Val]) -> Result<Vec<Val>, Error> from {},
-) -> (u64, u64) fails { Error } {
+) -> (u64, u64) needs { HostDispatcher } fails { Error } {
     let s_start = sp_in - ft.scalar_param_count().to_u64(); let v_start = vsp_in - ft.v128_param_count().to_u64()
     let s_cur = s_start; let v_cur = v_start
     let args: Vec<Val> = Vec.with_capacity(ft.params.len())
@@ -386,7 +415,7 @@ priv fn invoke_host_func(
     let sp = s_start; let vsp = v_start
     let res: Vec<Val> = match store.host_funcs[hidx.to_u64()].kind {
         .Callback(cb) => match cb(mut store, args) { .Ok(vs) => vs.clone(), .Err(e) => fail e.clone() },
-        .Dispatch(hid) => host(mut store, hid, args)?,
+        .Dispatch(hid) => if use_service { HostDispatcher.dispatch(mut store, hid, args)? } else { host(mut store, hid, args)? },
     }
     if res.len() != ft.results.len() { fail .Host("host function returned wrong number of results") }
     ensure_scalar_cap(mut store.stack, sp + ft.scalar_result_count().to_u64() + 4)
@@ -403,10 +432,11 @@ priv fn invoke_host_func(
 priv fn invoke_host_in_loop(
     mut store: Store, mut memories: Vec<Memory>, mut stack: Vec<u64>, mut vstack: Vec<V128>,
     hidx: u32, c_ft: FuncType, sp: u64, vsp: u64,
+    use_service: bool,
     host: (mut Store, u32, [Val]) -> Result<Vec<Val>, Error> from {},
-) -> Result<(u64, u64), Error> {
+) -> Result<(u64, u64), Error> needs { HostDispatcher } {
     std.mem.swap(mut memories, mut store.memories); std.mem.swap(mut stack, mut store.stack); std.mem.swap(mut vstack, mut store.vstack)
-    let host_res = try invoke_host_func(mut store, hidx, c_ft, sp, vsp, host)
+    let host_res = try invoke_host_func(mut store, hidx, c_ft, sp, vsp, use_service, host)
     std.mem.swap(mut vstack, mut store.vstack); std.mem.swap(mut stack, mut store.stack); std.mem.swap(mut memories, mut store.memories)
     host_res
 }
@@ -440,8 +470,9 @@ priv fn fused_bin_eval(kind: u16, a: u64, b: u64) -> u64 {
 priv fn exec_dispatch<F: FuelPolicy>(
     inst: Instance, mut store: Store, mut dropped_elems: Vec<bool>, mut dropped_datas: Vec<bool>,
     local_idx: u32, init_sp_base: u64, init_vsp_base: u64, move initial_fuel: F,
+    use_service: bool,
     host: (mut Store, u32, [Val]) -> Result<Vec<Val>, Error> from {},
-) fails { Error } {
+) needs { HostDispatcher } fails { Error } {
     let fuel = initial_fuel
     defer { fuel.sync_to(mut store) }
     let stack = std.mem.take(mut store.stack); defer { store.stack = stack }
@@ -518,7 +549,7 @@ priv fn exec_dispatch<F: FuelPolicy>(
                     .Host(hidx) => {
                         let c_ft = inst.module.types[inst.module.func_types[callee_fidx.to_u64()].to_u64()]
                         fuel.sync_to(mut store)
-                        let hres = invoke_host_in_loop(mut store, mut memories, mut stack, mut vstack, hidx, c_ft, sp, vsp, host)
+                        let hres = invoke_host_in_loop(mut store, mut memories, mut stack, mut vstack, hidx, c_ft, sp, vsp, use_service, host)
                         fuel.sync_from(store)
                         mem_view = refresh_mem0_view(inst, mem_addr0, empty_mem, memories)
                         let (nsp, nvsp) = match move hres { .Ok(x) => x, .Err(e) => fail e }
@@ -634,10 +665,11 @@ priv fn exec_dispatch<F: FuelPolicy>(
     }
 }
 
-pub fn Instance.call_func_idx_with_host(
+priv fn Instance.call_func_idx_inner(
     mut inst: Instance, mut store: Store, fidx: u32, args: [Val],
+    use_service: bool,
     host: (mut Store, u32, [Val]) -> Result<Vec<Val>, Error> from {},
-) -> Vec<Val> fails { Error } {
+) -> Vec<Val> needs { HostDispatcher } fails { Error } {
     if fidx.to_u64() >= inst.func_targets.len() { fail .Trap("function index out of bounds") }
     let entry_ft = inst.module.types[inst.module.func_types[fidx.to_u64()].to_u64()]
     if args.len() != entry_ft.params.len() { fail .Trap("argument count mismatch") }
@@ -650,7 +682,7 @@ pub fn Instance.call_func_idx_with_host(
         match av { .V128(v) => { store.vstack[vsp] = v; vsp += 1 }, _ => { store.stack[sp] = av.to_raw_scalar(); sp += 1 } }
     }
     let local_idx = match inst.func_targets[fidx.to_u64()] {
-        .Host(hidx) => { let _ = invoke_host_func(mut store, hidx, entry_ft, sp, vsp, host)?; return collect_results(store, entry_ft) },
+        .Host(hidx) => { let _ = invoke_host_func(mut store, hidx, entry_ft, sp, vsp, use_service, host)?; return collect_results(store, entry_ft) },
         .Local(li) => li,
     }
     let cf0 = inst.module.compiled_funcs[local_idx.to_u64()]
@@ -664,9 +696,22 @@ pub fn Instance.call_func_idx_with_host(
     let dropped_elems = std.mem.take(mut inst.dropped_elems); defer { inst.dropped_elems = dropped_elems }
     let dropped_datas = std.mem.take(mut inst.dropped_datas); defer { inst.dropped_datas = dropped_datas }
     if store.fuel_enabled {
-        exec_dispatch(inst, mut store, mut dropped_elems, mut dropped_datas, local_idx, sp_base, vsp_base, move Fueled { remaining: store.fuel }, host)?
+        exec_dispatch(inst, mut store, mut dropped_elems, mut dropped_datas, local_idx, sp_base, vsp_base, move Fueled { remaining: store.fuel }, use_service, host)?
     } else {
-        exec_dispatch(inst, mut store, mut dropped_elems, mut dropped_datas, local_idx, sp_base, vsp_base, move Unfueled {}, host)?
+        exec_dispatch(inst, mut store, mut dropped_elems, mut dropped_datas, local_idx, sp_base, vsp_base, move Unfueled {}, use_service, host)?
     }
     collect_results(store, entry_ft)
+}
+
+pub fn Instance.call_func_idx_with_host(
+    mut inst: Instance, mut store: Store, fidx: u32, args: [Val],
+    host: (mut Store, u32, [Val]) -> Result<Vec<Val>, Error> from {},
+) -> Vec<Val> fails { Error } {
+    provide { HostDispatcher.None } { inst.call_func_idx_inner(mut store, fidx, args, false, host)? }
+}
+
+pub fn Instance.call_func_idx_with_service(
+    mut inst: Instance, mut store: Store, fidx: u32, args: [Val],
+) -> Vec<Val> needs { HostDispatcher } fails { Error } {
+    inst.call_func_idx_inner(mut store, fidx, args, true) { _, hid, _ => .Err(.Host("no stateful host dispatcher for host_id ${hid}")) }?
 }
