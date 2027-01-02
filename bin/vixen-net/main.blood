@@ -509,21 +509,27 @@ priv fn cookie_context_for_origin(origin: str, method: http.Method) -> (Option<w
     (move site, top_safe)
 }
 
+@derive(Copy, Eq, Show)
+priv struct HopOptions {
+    accept_text: bool = false
+    h2_enabled: bool = false
+    h2_pk: bool = false
+}
+
 priv fn execute_single_hop(
     cur_url: web_cap.Url, cur_method: http.Method, cur_headers: Vec<vixen.net_ipc.Header>, cur_body: http.ClientBody,
-    cur_origin: str, accept_text: bool, cookie_hdr: Option<str>, max_response_bytes: u64,
-    h2_enabled: bool, h2_pk: bool,
+    cur_origin: str, options: HopOptions, cookie_hdr: Option<str>, max_response_bytes: u64,
 ) -> (http.ClientResponse, str) needs { http.Client, H2Transport } fails { web_cap.Error } {
-    if h2_enabled && (web_cap.eq_ignore_ascii_case(cur_url.scheme, "https") || h2_pk) {
+    if options.h2_enabled && (web_cap.eq_ignore_ascii_case(cur_url.scheme, "https") || options.h2_pk) {
         if H2Transport.try_exchange(
             cur_url, cur_method, cur_headers, client_body_to_bytes(cur_body),
-            H2RequestOptions { accept_text, allow_http_prior_knowledge: h2_pk },
+            H2RequestOptions { accept_text: options.accept_text, allow_http_prior_knowledge: options.h2_pk },
             cookie_hdr, cur_origin, max_response_bytes,
         )? is .Handled(h2r) {
             return (h2r.resp, h2r.protocol)
         }
     }
-    let req = build_http_request_body(cur_url.to_string(), cur_method, cur_headers, cur_body.clone(), cur_origin, accept_text, cookie_hdr, max_response_bytes)
+    let req = build_http_request_body(cur_url.to_string(), cur_method, cur_headers, cur_body.clone(), cur_origin, options.accept_text, cookie_hdr, max_response_bytes)
     let hr = try { http.Client.execute(req)? } catch { e => fail web_cap.Error.Network(vixen.net_ipc.format_http_error(e)) }
     (hr, vixen.net_ipc.PROTOCOL_HTTP11)
 }
@@ -546,8 +552,8 @@ priv fn apply_hop_cookies(
 
 priv fn execute_redirects_locked(
     start_url: web_cap.Url, method: http.Method, headers: Vec<vixen.net_ipc.Header>, body: http.ClientBody,
-    origin: str, accept_text: bool, now_ms: u64, max_redirects: u32, max_response_bytes: u64,
-    h2_enabled: bool, h2_pk: bool, cookie_lock: view std.sync.Mutex<web_storage.CookieJar>,
+    origin: str, options: HopOptions, now_ms: u64, max_redirects: u32, max_response_bytes: u64,
+    cookie_lock: view std.sync.Mutex<web_storage.CookieJar>,
 ) -> RedirectOutcome needs { http.Client, H2Transport } fails { web_cap.Error } {
     let cur_url = start_url.clone()
     let cur_method = method
@@ -565,7 +571,7 @@ priv fn execute_redirects_locked(
         let (site, top_safe) = cookie_context_for_origin(cur_origin, cur_method)
         let cookie_hdr = cookie_lock.with { mut jar => jar.cookie_header_for_context(cur_url, site, top_safe, now_ms) }
         if cookie_hdr.is_some() { had_cookie = true }
-        let (r, hop_proto) = execute_single_hop(cur_url, cur_method, cur_headers, cur_body, cur_origin, accept_text, cookie_hdr, max_response_bytes, h2_enabled, h2_pk)?
+        let (r, hop_proto) = execute_single_hop(cur_url, cur_method, cur_headers, cur_body, cur_origin, options, cookie_hdr, max_response_bytes)?
         last_proto = hop_proto
         let hop_cookies = r.headers.get_all("set-cookie")
         if apply_hop_cookies(hop_cookies, cur_url, now_ms, cookie_lock, mut persisted) { saw_set_cookie = true }
@@ -600,9 +606,10 @@ priv fn execute_with_cookie_redirects(
     origin: str, accept_text: bool, now_ms: u64, mut svc: NetService,
 ) -> RedirectOutcome needs { http.Client, H2Transport, std.sys.Fs } fails { web_cap.Error } {
     let jar_lock = std.sync.Mutex.new(std.mem.replace(mut svc.cookies, web_storage.CookieJar.new()))
+    let hop = HopOptions { accept_text, h2_enabled: svc.h2_enabled, h2_pk: svc.h2_prior_knowledge_http }
     let res = try execute_redirects_locked(
-        start_url, method, headers, body, origin, accept_text, now_ms,
-        svc.max_redirects, svc.max_response_bytes, svc.h2_enabled, svc.h2_prior_knowledge_http, jar_lock,
+        start_url, method, headers, body, origin, hop, now_ms,
+        svc.max_redirects, svc.max_response_bytes, jar_lock,
     )
     svc.cookies = std.sync.Mutex.into_inner(move jar_lock)
     match move res {
@@ -753,19 +760,26 @@ priv fn invalidate_cached_url(mut svc: NetService, mut adc: ActiveDiskCache, req
 // Wire Response Construction (Unified JSON + Zero-Base64 VNB Binary Framing)
 // ============================================================================
 
+@derive(Copy, Eq, Show)
+priv enum WireResponseFormat { Text, BinaryJson, BinaryRaw }
+
+priv fn NetService.wire_format(svc: NetService, binary_response: bool) -> WireResponseFormat {
+    if !binary_response { .Text } else if svc.binary_framing { .BinaryRaw } else { .BinaryJson }
+}
+
 priv fn make_wire_response(
     id: u64, ok: bool, status: u16, final_url: str, content_type: str,
     headers: Vec<vixen.net_ipc.Header>, move body_bytes: Vec<u8>, error: str,
-    binary_response: bool, binary_framing: bool, protocol: str,
+    format: WireResponseFormat, protocol: str,
 ) -> vixen.net_ipc.WireResponse {
     let eff_proto = if protocol.is_empty() { vixen.net_ipc.PROTOCOL_HTTP11 } else { protocol.clone() }
-    if binary_response {
-        if binary_framing {
-            return .RawBytes(vixen.net_ipc.RawBytesResult {
-                id, ok, status, content_type: content_type.clone(), headers: headers.clone(),
-                body: move body_bytes, error: error.clone(), protocol: eff_proto,
-            })
-        }
+    if format == .BinaryRaw {
+        return .RawBytes(vixen.net_ipc.RawBytesResult {
+            id, ok, status, content_type: content_type.clone(), headers: headers.clone(),
+            body: move body_bytes, error: error.clone(), protocol: eff_proto,
+        })
+    }
+    if format == .BinaryJson {
         let body_b64 = if ok { browser_ipc.encode_base64(body_bytes.view_of()) } else { "" }
         return .Json(.BytesResult {
             id, ok, status, content_type: content_type.clone(), headers: headers.clone(),
@@ -781,26 +795,26 @@ priv fn make_wire_response(
 
 @cold
 priv fn error_wire_response(
-    binary_response: bool, binary_framing: bool, id: u64, status: u16,
+    format: WireResponseFormat, id: u64, status: u16,
     final_url: str, content_type: str, headers: Vec<vixen.net_ipc.Header>, error: str,
 ) -> vixen.net_ipc.WireResponse {
-    make_wire_response(id, false, status, final_url, content_type, headers, [], error, binary_response, binary_framing, vixen.net_ipc.PROTOCOL_HTTP11)
+    make_wire_response(id, false, status, final_url, content_type, headers, [], error, format, vixen.net_ipc.PROTOCOL_HTTP11)
 }
 
 priv fn cached_wire_response(
-    id: u64, entry: http_cache.CachedResponse, binary_response: bool, binary_framing: bool, max_decoded: u64,
+    id: u64, entry: http_cache.CachedResponse, format: WireResponseFormat, max_decoded: u64,
 ) -> vixen.net_ipc.WireResponse {
     let idx = vixen.net_ipc.index_headers(entry.headers)
     let final_url = idx.get_cloned_str(vixen.net_ipc.CACHE_FINAL_URL_HEADER) ?? entry.url.clone()
-    let ct = idx.get_cloned_str("content-type") ?? (if binary_response { "application/octet-stream" } else { "text/html; charset=utf-8" })
+    let ct = idx.get_cloned_str("content-type") ?? (if format == .Text { "text/html; charset=utf-8" } else { "application/octet-stream" })
     let enc = idx.get_cloned_str("content-encoding") ?? ""
     let out_headers = vixen.net_ipc.response_headers_for_bridge(entry.headers)
     let decoded: Vec<u8> = if entry.body.is_empty() { [] } else {
         try { decode_body(entry.body.view_of(), enc, max_decoded)? } catch {
-            e => return error_wire_response(binary_response, binary_framing, id, entry.status, final_url, ct, out_headers, e.message())
+            e => return error_wire_response(format, id, entry.status, final_url, ct, out_headers, e.message())
         }
     }
-    make_wire_response(id, true, entry.status, final_url, ct, out_headers, move decoded, "", binary_response, binary_framing, vixen.net_ipc.PROTOCOL_HTTP11)
+    make_wire_response(id, true, entry.status, final_url, ct, out_headers, move decoded, "", format, vixen.net_ipc.PROTOCOL_HTTP11)
 }
 
 priv fn maybe_store_outcome(
@@ -835,7 +849,7 @@ priv fn finalize_fetch_outcome(
 
     if outcome.resp.status == 304u16 && plan.stale_entry.is_some() {
         if unified_cache_merge_304(mut svc, mut adc, plan.cache_key, plan.req_pair_headers, resp_pairs, now_ms) is .Some(merged) {
-            return cached_wire_response(plan.id, merged, plan.binary_response, svc.binary_framing, svc.max_decoded_bytes)
+            return cached_wire_response(plan.id, merged, svc.wire_format(plan.binary_response), svc.max_decoded_bytes)
         }
     }
     if is_unsafe_method(plan.method) && outcome.resp.status >= 200u16 && outcome.resp.status < 400u16 {
@@ -843,12 +857,12 @@ priv fn finalize_fetch_outcome(
     }
     let decoded: Vec<u8> = if plan.method == .Head || outcome.resp.body.is_empty() { [] } else {
         try { decode_body(outcome.resp.body.view_of(), enc, svc.max_decoded_bytes)? } catch {
-            e => return error_wire_response(plan.binary_response, svc.binary_framing, plan.id, outcome.resp.status, final_url_str, ct, out_headers, e.message())
+            e => return error_wire_response(svc.wire_format(plan.binary_response), plan.id, outcome.resp.status, final_url_str, ct, out_headers, e.message())
         }
     }
     maybe_store_outcome(mut svc, mut adc, plan.cache_key, plan.req_pair_headers, resp_pairs, outcome, plan.can_cache, now_ms)
     svc.record_origin_protocol(outcome.final_url.origin(), outcome.protocol)
-    make_wire_response(plan.id, true, outcome.resp.status, final_url_str, ct, out_headers, move decoded, "", plan.binary_response, svc.binary_framing, outcome.protocol)
+    make_wire_response(plan.id, true, outcome.resp.status, final_url_str, ct, out_headers, move decoded, "", svc.wire_format(plan.binary_response), outcome.protocol)
 }
 
 // ============================================================================
@@ -884,18 +898,18 @@ priv fn plan_fetch_spec(
     orig_idx: u64, spec: vixen.net_ipc.FetchSpec, now_ms: u64, mut svc: NetService, mut adc: ActiveDiskCache,
 ) -> PlanOutcome needs { std.sys.Fs } {
     let parsed_url = try { web_cap.Url.parse(spec.url)? } catch {
-        e => return .Ready { resp: error_wire_response(spec.binary_response, svc.binary_framing, spec.id, 0u16, spec.url, "", [], "invalid URL: ${e.message()}"), cache_hit: false }
+        e => return .Ready { resp: error_wire_response(svc.wire_format(spec.binary_response), spec.id, 0u16, spec.url, "", [], "invalid URL: ${e.message()}"), cache_hit: false }
     }
     if !is_http_scheme(parsed_url) {
-        return .Ready { resp: error_wire_response(spec.binary_response, svc.binary_framing, spec.id, 0u16, spec.url, "", [], "unsupported scheme: ${parsed_url.scheme}"), cache_hit: false }
+        return .Ready { resp: error_wire_response(svc.wire_format(spec.binary_response), spec.id, 0u16, spec.url, "", [], "unsupported scheme: ${parsed_url.scheme}"), cache_hit: false }
     }
     let parsed_method = match try parse_method(spec.method) {
         .Ok(m) => m
-        .Err(e) => return .Ready { resp: error_wire_response(spec.binary_response, svc.binary_framing, spec.id, 0u16, spec.url, "", [], e.message()), cache_hit: false }
+        .Err(e) => return .Ready { resp: error_wire_response(svc.wire_format(spec.binary_response), spec.id, 0u16, spec.url, "", [], e.message()), cache_hit: false }
     }
     let req_body: http.ClientBody = match try vixen.net_ipc.FetchSpec.request_body(spec) {
         .Ok(body) => vixen.net_ipc.RequestBody.into_client_body(move body)
-        .Err(e) => return .Ready { resp: error_wire_response(spec.binary_response, svc.binary_framing, spec.id, 0u16, spec.url, "", [], e.message()), cache_hit: false }
+        .Err(e) => return .Ready { resp: error_wire_response(svc.wire_format(spec.binary_response), spec.id, 0u16, spec.url, "", [], e.message()), cache_hit: false }
     }
 
     let req_pair_headers = effective_cache_request_headers(spec.headers, !spec.binary_response)
@@ -908,9 +922,9 @@ priv fn plan_fetch_spec(
 
     if can_cache && svc.cookies.cookie_header_for(parsed_url, now_ms).is_none() {
         match unified_cache_lookup(mut svc, mut adc, cache_key, req_pair_headers, now_ms) {
-            .Fresh(cached) => return .Ready { resp: cached_wire_response(spec.id, cached, spec.binary_response, svc.binary_framing, svc.max_decoded_bytes), cache_hit: true }
+            .Fresh(cached) => return .Ready { resp: cached_wire_response(spec.id, cached, svc.wire_format(spec.binary_response), svc.max_decoded_bytes), cache_hit: true }
             .StaleWhileRevalidate { entry, conditional } => {
-                let immediate = cached_wire_response(spec.id, entry, spec.binary_response, svc.binary_framing, svc.max_decoded_bytes)
+                let immediate = cached_wire_response(spec.id, entry, svc.wire_format(spec.binary_response), svc.max_decoded_bytes)
                 for p in conditional.to_header_pairs() { req_headers.push(vixen.net_ipc.Header { key: p.0.clone(), value: p.1.clone() }) }
                 return .Swr {
                     immediate,
@@ -942,7 +956,7 @@ priv fn execute_planned_single(
     let outcome = try {
         execute_with_cookie_redirects(plan.parsed_url, plan.method, plan.req_headers, plan.body, plan.origin, !plan.binary_response, now_ms, mut svc)?
     } catch {
-        e => return error_wire_response(plan.binary_response, svc.binary_framing, plan.id, 0u16, plan.raw_url, "", [], e.message())
+        e => return error_wire_response(svc.wire_format(plan.binary_response), plan.id, 0u16, plan.raw_url, "", [], e.message())
     }
     finalize_fetch_outcome(plan, outcome, now_ms, mut svc, mut adc)
 }
@@ -1015,16 +1029,21 @@ priv fn release_fetch_slot(sched: view std.sync.Mutex<BatchScheduler>, wake_ch: 
 priv fn run_one_scheduled_fetch(
     sched: view std.sync.Mutex<BatchScheduler>, wake_ch: std.sync.Channel<u8>,
     cookie_lock: view std.sync.Mutex<web_storage.CookieJar>, now_ms: u64,
-    max_redirects: u32, max_response_bytes: u64, h2_enabled: bool, h2_pk: bool,
+    max_redirects: u32, max_response_bytes: u64, hop_options: HopOptions,
 ) -> Option<CompletedFetch> needs { http.Client, H2Transport } {
     loop {
         match claim_next_fetch(sched, wake_ch) {
             .Done => return .None
             .Wait => { try { let _ = wake_ch.recv()? } catch { std.sync.ChannelClosed {} => return .None } }
             .Work(plan) => {
+                let hop = HopOptions {
+                    accept_text: !plan.binary_response,
+                    h2_enabled: hop_options.h2_enabled,
+                    h2_pk: hop_options.h2_pk,
+                }
                 let res: Result<RedirectOutcome, str> = match try execute_redirects_locked(
                     plan.parsed_url, plan.method, plan.req_headers, plan.body, plan.origin,
-                    !plan.binary_response, now_ms, max_redirects, max_response_bytes, h2_enabled, h2_pk, cookie_lock,
+                    hop, now_ms, max_redirects, max_response_bytes, cookie_lock,
                 ) {
                     .Ok(out) => .Ok(move out)
                     .Err(e) => .Err(e.message())
@@ -1058,7 +1077,7 @@ priv fn apply_completed_fetches(
             }
             .Err(err_msg) => {
                 if !done.plan.swr_only {
-                    slots[done.plan.orig_idx] = .Some(error_wire_response(done.plan.binary_response, svc.binary_framing, done.plan.id, 0u16, done.plan.raw_url, "", [], err_msg))
+                    slots[done.plan.orig_idx] = .Some(error_wire_response(svc.wire_format(done.plan.binary_response), done.plan.id, 0u16, done.plan.raw_url, "", [], err_msg))
                 }
             }
         }
@@ -1164,10 +1183,9 @@ priv fn handle_fetch_batch_internal(
             let cookie_lock = std.sync.Mutex.new(std.mem.replace(mut svc.cookies, web_storage.CookieJar.new()))
             let max_red = svc.max_redirects
             let max_bytes = svc.max_response_bytes
-            let h2_on = svc.h2_enabled
-            let h2_pk = svc.h2_prior_knowledge_http
+            let hop_options = HopOptions { h2_enabled: svc.h2_enabled, h2_pk: svc.h2_prior_knowledge_http }
             let completed = std.tasks.for_n_bounded(pending_count, workers) { _ =>
-                run_one_scheduled_fetch(sched, wake_ch, cookie_lock, now_ms, max_red, max_bytes, h2_on, h2_pk)
+                run_one_scheduled_fetch(sched, wake_ch, cookie_lock, now_ms, max_red, max_bytes, hop_options)
             }
             svc.cookies = std.sync.Mutex.into_inner(move cookie_lock)
             let final_sched = std.sync.Mutex.into_inner(move sched)
@@ -1181,7 +1199,7 @@ priv fn handle_fetch_batch_internal(
     for i in 0..n {
         ordered.push(match slots[i] {
             .Some(w) => w.clone()
-            .None => error_wire_response(requests[i].binary_response, svc.binary_framing, requests[i].id, 0u16, requests[i].url, "", [], "missing batch slot result")
+            .None => error_wire_response(svc.wire_format(requests[i].binary_response), requests[i].id, 0u16, requests[i].url, "", [], "missing batch slot result")
         })
     }
     (build_batch_wire_envelope(batch_id, move ordered, svc.binary_framing), stats)

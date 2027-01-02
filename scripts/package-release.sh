@@ -78,8 +78,18 @@ if ! [[ "$TAG" =~ ^[0-9A-Za-z][0-9A-Za-z.+_-]{0,127}$ ]]; then
 fi
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
-  echo "==> Building Vixen release binaries ($TARGET)..."
-  "$ROOT_DIR/scripts/dev.sh" build
+  if [[ "${VIXEN_PGO:-0}" == "1" ]]; then
+    if command -v llvm-profdata >/dev/null 2>&1; then
+      echo "==> Building Vixen release binaries with PGO + ThinLTO ($TARGET)..."
+      "$ROOT_DIR/scripts/dev.sh" build --pgo
+    else
+      echo "warning: VIXEN_PGO=1 but llvm-profdata is unavailable; building without PGO" >&2
+      "$ROOT_DIR/scripts/dev.sh" build
+    fi
+  else
+    echo "==> Building Vixen release binaries ($TARGET)..."
+    "$ROOT_DIR/scripts/dev.sh" build
+  fi
 fi
 
 for bin in vixen vixen-net vixen-tab; do

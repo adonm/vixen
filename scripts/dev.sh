@@ -27,6 +27,7 @@ Commands:
   test-focused TARGET [args...]  Run a focused Blood test selection, preferring the VM
   quality            Run bandage against bandage.toml + baseline
   build [--pgo [PATH]]  Release-build all 3 binaries (--release --lto thin when ld.lld is available)
+  train-pgo [PATH]   Build instrumented binaries, run expanded PGO workloads, write profile + symbol order
   build-dev [TARGET...]  Fast local dev build (--dev); defaults to all three binaries
   build-release-lto  Alias for release build (--release --lto thin, with --pgo support)
   run                Launch native Blood GPU browser window
@@ -49,6 +50,7 @@ run_shellcheck() {
   if command -v shellcheck >/dev/null 2>&1; then
     shellcheck -s sh scripts/install.sh
     shellcheck scripts/dev.sh scripts/build-appimage.sh scripts/package-release.sh scripts/ci-setup-swap.sh
+    shellcheck scripts/linker-bin/ld.lld
   fi
 }
 
@@ -56,6 +58,15 @@ RELEASE_BUILD_FLAGS=()
 
 configure_release_build_flags() {
   RELEASE_BUILD_FLAGS=(--release --lto thin)
+  local cpu="${VIXEN_BLOOD_CPU:-${BLOOD_CPU:-}}"
+  if [[ "${VIXEN_CPU_NATIVE:-0}" == "1" ]]; then
+    cpu="native"
+  elif [[ -z "$cpu" && "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]]; then
+    cpu="x86-64-v3"
+  fi
+  if [[ -n "$cpu" ]]; then
+    export BLOOD_CPU="$cpu"
+  fi
   if command -v ld.lld >/dev/null 2>&1; then
     export BLOOD_DIRECT_LD="${BLOOD_DIRECT_LD:-1}"
   else
@@ -63,6 +74,49 @@ configure_release_build_flags() {
     RELEASE_BUILD_FLAGS=(--release --lto off)
     export BLOOD_DIRECT_LD="${BLOOD_DIRECT_LD:-0}"
   fi
+}
+
+configure_symbol_order_linker() {
+  if [[ "${VIXEN_SYMBOL_ORDER:-0}" != "1" ]]; then
+    unset VIXEN_SYMBOL_ORDER_FILE
+    return 0
+  fi
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    echo "==> VIXEN_SYMBOL_ORDER=1 ignored on non-Linux hosts" >&2
+    return 0
+  fi
+  local requested_order="${VIXEN_SYMBOL_ORDER_FILE:-}"
+  local order="${requested_order:-$ROOT/.tmp/vixen.order}"
+  local profdata="${VIXEN_PROFDATA:-$ROOT/.tmp/vixen.profdata}"
+  local wrapper="$ROOT/scripts/linker-bin/ld.lld"
+  if [[ ! -x "$wrapper" || ! -x scripts/gen_symbol_order.py ]]; then
+    echo "warning: linker wrapper or gen_symbol_order.py missing; skipping symbol ordering" >&2
+    return 0
+  fi
+  if ! command -v ld.lld >/dev/null 2>&1; then
+    echo "==> ld.lld unavailable; skipping symbol ordering" >&2
+    return 0
+  fi
+  if [[ ! -s "$order" && -s "$profdata" ]]; then
+    if command -v llvm-profdata >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+      if python3 "$ROOT/scripts/gen_symbol_order.py" --profdata "$profdata" --out "$order"; then
+        echo "==> Generated symbol order file: $order"
+      else
+        echo "warning: failed to generate symbol order file; skipping" >&2
+        return 0
+      fi
+    else
+      echo "==> llvm-profdata/python3 unavailable; skipping symbol ordering" >&2
+      return 0
+    fi
+  fi
+  if [[ ! -s "$order" ]]; then
+    echo "==> No symbol order file ($order); skipping symbol ordering" >&2
+    return 0
+  fi
+  export VIXEN_SYMBOL_ORDER_FILE="$order"
+  export PATH="$ROOT/scripts/linker-bin:$PATH"
+  echo "==> Symbol ordering enabled: $order"
 }
 
 stage_binary() {
@@ -124,6 +178,7 @@ build_sandbox_preload() {
 
 build_main_binary() {
   configure_release_build_flags
+  configure_symbol_order_linker
   build_one_binary release vixen.main vixen
 }
 
@@ -153,19 +208,178 @@ cmd_build_dev() {
   done
 }
 
+run_pgo_train() {
+  local gen="$1"
+  shift
+  "$gen" "$@" >/dev/null 2>&1 || true
+}
+
+write_pgo_dom_bench_html() {
+  local out="$1"
+  cat > "$out" <<'PGO_DOM_EOF'
+<!doctype html>
+<html>
+<head><title>Vixen PGO JS DOM Benchmark</title></head>
+<body>
+<div id="app"></div>
+<script>
+(function () {
+  const root = document.getElementById("app");
+  let total = 0;
+  const cache = { alpha: 1, beta: 2, gamma: 3 };
+  for (let round = 0; round < 24; round++) {
+    const arr = [];
+    for (let i = 0; i < 96; i++) {
+      arr.push({ i: i, label: "item-" + i + "-" + (round % 7), score: (i * 13 + round) % 97 });
+    }
+    let sum = 0;
+    for (let i = 0; i < arr.length; i++) {
+      const o = arr[i];
+      sum += o.score + o.label.length;
+      const el = document.createElement(o.i % 3 === 0 ? "button" : "span");
+      el.setAttribute("data-index", "" + o.i);
+      el.setAttribute("class", "cell c" + (o.i % 5));
+      el.setAttribute("title", o.label);
+      el.textContent = o.label;
+      root.appendChild(el);
+    }
+    const fn = (x) => { return (cache.alpha || 0) + x * x + 3; };
+    for (let i = 0; i < 64; i++) { sum += fn((i + round) % 53); }
+    const nodes = document.querySelectorAll(".cell");
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (n.getAttribute("class").indexOf("c1") >= 0) {
+        n.setAttribute("data-hit", "" + (i % 11));
+        n.textContent = "hit-" + round + "-" + i;
+        total += n.offsetWidth + n.clientHeight + sum;
+      }
+    }
+    let html = root.innerHTML;
+    let text = root.textContent;
+    for (let k = 0; k < 3; k++) { text = (text + "|" + text.length).slice(0, 4096); }
+    total += text.length + html.length;
+    while (root.firstChild) { root.removeChild(root.firstChild); }
+    for (let i = 0; i < 32; i++) {
+      const d = document.createElement("div");
+      d.setAttribute("data-r", "" + round);
+      d.textContent = "row-" + i;
+      root.appendChild(d);
+    }
+    total += document.querySelectorAll("div[data-r]").length;
+  }
+  root.setAttribute("data-total", "" + (total % 1000000));
+  root.textContent = "pgo-total=" + (total % 1000000);
+})();
+</script>
+</body>
+</html>
+PGO_DOM_EOF
+}
+
 train_pgo_profile() {
   local profdata="$1"
   local raw_dir="$ROOT/.tmp/pgo-raw"
+  local gen="$ROOT/.tmp/vixen-pgo-gen"
+  local tab_gen="$ROOT/.tmp/vixen-tab-pgo-gen"
+  local net_gen="$ROOT/.tmp/vixen-net-pgo-gen"
   rm -rf "$raw_dir"
-  mkdir -p "$raw_dir"
-  echo "==> PGO stage 1: building instrumented vixen..."
-  blood build "${RELEASE_BUILD_FLAGS[@]}" --pgo "generate=$raw_dir" vixen.main -o .tmp/vixen-pgo-gen
-  echo "==> PGO stage 2: collecting training profile..."
-  .tmp/vixen-pgo-gen --version >/dev/null 2>&1 || true
-  .tmp/vixen-pgo-gen --conformance >/dev/null 2>&1 || true
-  .tmp/vixen-pgo-gen --js 'function f(n) { return n * 2; } f(21)' >/dev/null 2>&1 || true
-  .tmp/vixen-pgo-gen --dump text corpus/article.html >/dev/null 2>&1 || true
-  rm -f .tmp/vixen-pgo-gen
+  mkdir -p "$raw_dir" "$ROOT/.tmp"
+  echo "==> PGO stage 1: building instrumented vixen, vixen-tab, vixen-net..."
+  blood build "${RELEASE_BUILD_FLAGS[@]}" --pgo "generate=$raw_dir" vixen.main -o "$gen" || return 1
+  blood build "${RELEASE_BUILD_FLAGS[@]}" --pgo "generate=$raw_dir" vixen_tab.main -o "$tab_gen" || return 1
+  blood build "${RELEASE_BUILD_FLAGS[@]}" --pgo "generate=$raw_dir" vixen_net.main -o "$net_gen" || return 1
+
+  echo "==> PGO stage 2: collecting multi-workload training profile..."
+  local old_net_bin="${VIXEN_NET_BIN-}"
+  local old_tab_bin="${VIXEN_TAB_BIN-}"
+  local old_profraw="${LLVM_PROFILE_FILE-}"
+  local old_no_sandbox="${VIXEN_NO_SANDBOX-}"
+  export VIXEN_NET_BIN="$net_gen"
+  export VIXEN_TAB_BIN="$tab_gen"
+  export LLVM_PROFILE_FILE="$raw_dir/vixen-%p-%m.profraw"
+  # Training workers inherit LLVM_PROFILE_FILE so each process writes its own
+  # .profraw; skip the kernel sandbox during profiling so tab workers keep it.
+  export VIXEN_NO_SANDBOX=1
+
+  local shot="$ROOT/.tmp/pgo-shot-$$.png"
+  local dom_html="$ROOT/.tmp/pgo-dom-bench-$$.html"
+  local pgo_js="(function () {
+  let acc = 0;
+  const table = { a: 1, b: 2 };
+  const mk = (n) => (x) => x * n + table.a;
+  for (let r = 0; r < 300; r++) {
+    const arr = [];
+    for (let i = 0; i < 200; i++) {
+      arr.push({ i: i, k: \"k\" + i + \"-\" + (r % 13), v: (i * 17 + r) % 251 });
+    }
+    for (let i = 0; i < arr.length; i++) {
+      const o = arr[i];
+      acc += o.v + o.k.length;
+      if (i % 3 === 0) acc += mk(i % 7)(o.v);
+    }
+    let s = \"\";
+    for (let i = 0; i < arr.length; i++) { s = (s + arr[i].k + \":\" + arr[i].v + \"|\").slice(0, 512); }
+    acc += s.length + s.indexOf(\"k1\");
+  }
+  try {
+    const root = document.createElement(\"div\");
+    if (root) {
+      root.setAttribute(\"id\", \"pgo-root\");
+      for (let i = 0; i < 100; i++) {
+        const n = document.createElement(\"span\");
+        n.setAttribute(\"data-i\", \"\" + i);
+        n.setAttribute(\"class\", \"pgo c\" + (i % 5));
+        n.textContent = \"n\" + i;
+        root.appendChild(n);
+      }
+      document.body.appendChild(root);
+      const q = document.querySelector(\"#pgo-root\");
+      const all = document.querySelectorAll(\".pgo\");
+      for (let i = 0; i < all.length; i++) {
+        all[i].setAttribute(\"data-hit\", \"\" + i);
+        acc += all[i].offsetWidth + all[i].clientHeight;
+      }
+      acc += q ? q.childNodes.length : 0;
+      document.body.removeChild(root);
+    }
+  } catch (e) { acc += 1; }
+  acc % 1000000;
+})()"
+
+  run_pgo_train "$gen" --version
+  run_pgo_train "$gen" --conformance
+  run_pgo_train "$gen" --conformance json
+  run_pgo_train "$gen" --webidl
+  run_pgo_train "$gen" --js "$pgo_js"
+  for sample in corpus/article.html corpus/script.html; do
+    [[ -e "$sample" ]] || continue
+    run_pgo_train "$gen" --dump json "$sample"
+    run_pgo_train "$gen" --dump text "$sample"
+    run_pgo_train "$gen" --paint "$sample"
+    run_pgo_train "$gen" --screenshot "$shot" "$sample"
+    rm -f "$shot"
+  done
+  for replay in "$ROOT"/corpus/replay/*.html; do
+    [[ -e "$replay" ]] || continue
+    run_pgo_train "$gen" --dump json "$replay"
+    run_pgo_train "$gen" --dump text "$replay"
+    run_pgo_train "$gen" --screenshot "$shot" "$replay"
+    rm -f "$shot"
+  done
+  write_pgo_dom_bench_html "$dom_html"
+  run_pgo_train "$gen" --dump json "$dom_html"
+  run_pgo_train "$gen" --dump text "$dom_html"
+  run_pgo_train "$gen" --isolated text "$dom_html"
+  run_pgo_train "$gen" --isolated text corpus/script.html
+  run_pgo_train "$gen" --processes json
+  rm -f "$dom_html" "$shot"
+
+  if [[ -n "$old_net_bin" ]]; then export VIXEN_NET_BIN="$old_net_bin"; else unset VIXEN_NET_BIN; fi
+  if [[ -n "$old_tab_bin" ]]; then export VIXEN_TAB_BIN="$old_tab_bin"; else unset VIXEN_TAB_BIN; fi
+  if [[ -n "$old_profraw" ]]; then export LLVM_PROFILE_FILE="$old_profraw"; else unset LLVM_PROFILE_FILE; fi
+  if [[ -n "$old_no_sandbox" ]]; then export VIXEN_NO_SANDBOX="$old_no_sandbox"; else unset VIXEN_NO_SANDBOX; fi
+  rm -f "$gen" "$tab_gen" "$net_gen"
+
   local profraws=()
   local f
   for f in "$raw_dir"/*.profraw; do
@@ -179,6 +393,14 @@ train_pgo_profile() {
   fi
   llvm-profdata merge -o "$profdata" "${profraws[@]}"
   echo "==> Merged PGO profile: $profdata"
+  if command -v python3 >/dev/null 2>&1; then
+    local order="${VIXEN_SYMBOL_ORDER_FILE:-$ROOT/.tmp/vixen.order}"
+    if python3 "$ROOT/scripts/gen_symbol_order.py" --profdata "$profdata" --out "$order"; then
+      echo "==> Generated PGO symbol order: $order"
+    else
+      echo "warning: failed to generate PGO symbol order file" >&2
+    fi
+  fi
   return 0
 }
 
@@ -211,9 +433,7 @@ cmd_build() {
   done
 
   local global_pgo_args=()
-  local vixen_pgo_args=()
   local global_pgo_count=0
-  local vixen_pgo_count=0
   if [[ "$pgo_requested" -eq 1 ]]; then
     local spec="${pgo_spec:-${VIXEN_PROFDATA:-$ROOT/.tmp/vixen.profdata}}"
     if [[ "$spec" == use=* || "$spec" == generate=* || "$spec" == off ]]; then
@@ -225,8 +445,8 @@ cmd_build() {
         global_pgo_count=1
       elif command -v llvm-profdata >/dev/null 2>&1; then
         if train_pgo_profile "$spec"; then
-          vixen_pgo_args=(--pgo "use=$spec")
-          vixen_pgo_count=1
+          global_pgo_args=(--pgo "use=$spec")
+          global_pgo_count=1
         fi
       else
         echo "warning: llvm-profdata not found; building without PGO" >&2
@@ -234,22 +454,34 @@ cmd_build() {
     fi
   fi
 
+  configure_symbol_order_linker
   build_sandbox_preload
   if [[ "$global_pgo_count" -eq 1 ]]; then
     build_one_binary release-pgo vixen_net.main vixen-net "${global_pgo_args[@]}"
     build_one_binary release-pgo vixen_tab.main vixen-tab "${global_pgo_args[@]}"
+    build_one_binary release-pgo vixen.main vixen "${global_pgo_args[@]}"
   else
     build_one_binary release vixen_net.main vixen-net
     build_one_binary release vixen_tab.main vixen-tab
-  fi
-  if [[ "$vixen_pgo_count" -eq 1 ]]; then
-    build_one_binary release-pgo vixen.main vixen "${vixen_pgo_args[@]}"
-  elif [[ "$global_pgo_count" -eq 1 ]]; then
-    build_one_binary release-pgo vixen.main vixen "${global_pgo_args[@]}"
-  else
     build_one_binary release vixen.main vixen
   fi
   ls -lh .tmp/vixen .tmp/vixen-net .tmp/vixen-tab
+}
+
+cmd_train_pgo() {
+  if [[ $# -gt 1 ]]; then
+    echo "error: train-pgo accepts at most one profile path" >&2
+    return 2
+  fi
+  if ! command -v llvm-profdata >/dev/null 2>&1; then
+    echo "error: llvm-profdata not found on PATH; cannot train PGO profile" >&2
+    return 1
+  fi
+  local profdata="${1:-${VIXEN_PROFDATA:-$ROOT/.tmp/vixen.profdata}}"
+  mkdir -p .tmp
+  configure_release_build_flags
+  train_pgo_profile "$profdata"
+  ls -lh "$profdata" "${VIXEN_SYMBOL_ORDER_FILE:-$ROOT/.tmp/vixen.order}"
 }
 
 cmd_cli_smoke() {
@@ -395,6 +627,9 @@ case "$cmd" in
     ;;
   build-release-lto)
     cmd_build "$@"
+    ;;
+  train-pgo)
+    cmd_train_pgo "$@"
     ;;
   run)
     blood run vixen.main "$@"

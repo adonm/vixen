@@ -224,6 +224,61 @@ pub fn SandboxPreloadEnv.entries(env: SandboxPreloadEnv) -> Vec<str> {
 pub fn build_sandbox_preload_env(site_key: str, epoch: u64, arch: sandbox_ipc.SandboxArch, so_path: str) -> Vec<str> fails { browser_ipc.Error } {
     SandboxPreloadEnv.build(site_key, epoch, arch, so_path)?.entries()
 }
+
+pub const GLIBC_MALLOC_TUNABLES: str = "GLIBC_TUNABLES=glibc.malloc.arena_max=1:glibc.malloc.mmap_threshold=33554432:glibc.malloc.trim_threshold=67108864"
+
+/// Append the single-arena glibc allocator tuning entry unless the child env
+/// already sets GLIBC_TUNABLES or the caller disabled tuning via
+/// VIXEN_NO_MALLOC_TUNE=1.
+pub fn append_glibc_malloc_tunables(entries: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(entries.len() + 1)
+    let has_tunables = false
+    let tune_disabled = false
+    for entry in entries {
+        if entry.starts_with("GLIBC_TUNABLES=") { has_tunables = true }
+        if entry == "VIXEN_NO_MALLOC_TUNE=1" { tune_disabled = true }
+        out.push(entry.clone())
+    }
+    if !has_tunables && !tune_disabled {
+        out.push(GLIBC_MALLOC_TUNABLES.clone())
+    }
+    out
+}
+
+pub fn inherited_glibc_tuned_env() -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        entries.push("${key}=${value}")
+    }
+    append_glibc_malloc_tunables(entries)
+}
+
+priv fn tuned_sandbox_child_env(base: Vec<str>, parent_env: Option<Vec<str>>) -> Vec<str> {
+    let parent_disabled = false
+    let inherited_tunables = ""
+    let has_inherited_tunables = false
+    if parent_env is .Some(parent) {
+        for entry in parent {
+            if entry == "VIXEN_NO_MALLOC_TUNE=1" { parent_disabled = true }
+            if !has_inherited_tunables && entry.starts_with("GLIBC_TUNABLES=") {
+                inherited_tunables = entry.clone()
+                has_inherited_tunables = true
+            }
+        }
+    }
+    if parent_disabled { return base.clone() }
+    if has_inherited_tunables {
+        let out: Vec<str> = Vec.with_capacity(base.len() + 1)
+        let base_has_tunables = false
+        for entry in base {
+            if entry.starts_with("GLIBC_TUNABLES=") { base_has_tunables = true }
+            out.push(entry.clone())
+        }
+        if !base_has_tunables { out.push(inherited_tunables) }
+        return out
+    }
+    append_glibc_malloc_tunables(base)
+}
 pub fn inject_js_telemetry_json(base_json: str, js_instructions: u64, js_logs: Vec<str>, js_errors: Vec<str>) -> str {
     let trimmed = base_json.trim()
     if !trimmed.ends_with("}") { return base_json.clone() }
@@ -524,6 +579,7 @@ pub linear struct ProcessSupervisor {
     pub sandbox_so: Option<str> = .None
     pub sandbox_disabled: bool = false
     pub sandbox_epoch: u64 = 1u64
+    pub child_env: Option<Vec<str>> = .None
     pub net_proc: Option<NetProc>
     pub tab_procs: Vec<TabProcEntry>
     pub table: browser_ipc.ProcessTable
@@ -535,7 +591,7 @@ pub linear struct ProcessSupervisor {
 pub fn ProcessSupervisor.new(net_bin: str, tab_bin: str) -> ProcessSupervisor {
     ProcessSupervisor {
         net_bin: net_bin.clone(), tab_bin: tab_bin.clone(), sandbox_so: .None, sandbox_disabled: false, sandbox_epoch: 1u64,
-        net_proc: .None, tab_procs: Vec.new_linear<TabProcEntry>(), table: browser_ipc.ProcessTable.new(),
+        child_env: .None, net_proc: .None, tab_procs: Vec.new_linear<TabProcEntry>(), table: browser_ipc.ProcessTable.new(),
         policy: web_cap.PermissionPolicy.reading_default(), net_telemetry: browser.EngineTelemetry {}, next_req_id: 1,
     }
 }
@@ -559,6 +615,7 @@ pub fn ProcessSupervisor.from_env() -> ProcessSupervisor needs { std.sys.Env, st
     let sup = ProcessSupervisor.new(resolve_worker_bin("VIXEN_NET_BIN", "vixen-net"), resolve_worker_bin("VIXEN_TAB_BIN", "vixen-tab"))
     sup.sandbox_so = resolve_sandbox_preload_so(sup.tab_bin)
     sup.sandbox_disabled = sandbox_disabled_from_env()
+    sup.child_env = .Some(inherited_glibc_tuned_env())
     sup
 }
 
@@ -682,7 +739,9 @@ pub fn ProcessSupervisor.ensure_net(mut sup: ProcessSupervisor) -> u32 needs { s
         return pid
     }
     std.sys.Process.ignore_sigpipe()
-    let child = try { std.sys.spawn_stdin(std.sys.command(sup.net_bin))? } catch {
+    let net_cmd = std.sys.command(sup.net_bin)
+    if sup.child_env is .Some(env) { net_cmd.env = .Some(env.clone()) }
+    let child = try { std.sys.spawn_stdin(net_cmd)? } catch {
         e => fail browser_ipc.Error.Disconnected("failed to spawn vixen-net (${sup.net_bin}): ${format_ipc_io_error(e)}")
     }
     let (pid, fb, ping_id) = (child.pid(), browser_ipc.FrameBuffer.new(), sup.alloc_req_id())
@@ -750,9 +809,11 @@ priv fn prepare_tab_spawn_cmd(mut sup: ProcessSupervisor, site_key: str) -> (std
     if effective_so is .Some(so_path) {
         let epoch = sup.sandbox_epoch
         sup.sandbox_epoch += 1u64
-        cmd.env = .Some(build_sandbox_preload_env(site_key, epoch, .X86_64, so_path)?)
+        let parent_env: Option<Vec<str>> = if sup.child_env is .Some(env) { .Some(env.clone()) } else { .None }
+        cmd.env = .Some(tuned_sandbox_child_env(build_sandbox_preload_env(site_key, epoch, .X86_64, so_path)?, parent_env))
         return (move cmd, true)
     }
+    if sup.child_env is .Some(env) { cmd.env = .Some(env.clone()) }
     (move cmd, false)
 }
 
@@ -966,7 +1027,7 @@ pub fn ProcessSupervisor.tick_tab(mut sup: ProcessSupervisor, url: web_cap.Url, 
 }
 
 pub fn ProcessSupervisor.shutdown(move sup: ProcessSupervisor) needs { std.sys.Process } {
-    let ProcessSupervisor { net_bin: _, tab_bin: _, sandbox_so: _, sandbox_disabled: _, sandbox_epoch: _, net_proc, tab_procs, table: _, policy: _, net_telemetry: _, next_req_id: _ } = move sup
+    let ProcessSupervisor { net_bin: _, tab_bin: _, sandbox_so: _, sandbox_disabled: _, sandbox_epoch: _, child_env: _, net_proc, tab_procs, table: _, policy: _, net_telemetry: _, next_req_id: _ } = move sup
     for entry in move tab_procs { let _ = TabProcEntry.close(move entry) }
     if move net_proc is .Some(np) { let _ = NetProc.close(move np) }
 }
@@ -1397,8 +1458,9 @@ priv fn reply_and_release<T>(move reply: std.sync.Sink<T>, move val: T) {
     std.sync.Sink.release(move reply)
 }
 
-pub fn run_ipc_tab_bridge_worker(net_bin: str, tab_bin: str, sandbox_so: Option<str>, sandbox_disabled: bool, rx: std.sync.Channel<IpcTabMsg>) needs { std.sys.Fs, std.sys.Process } {
+pub fn run_ipc_tab_bridge_worker(net_bin: str, tab_bin: str, sandbox_so: Option<str>, sandbox_disabled: bool, rx: std.sync.Channel<IpcTabMsg>, child_env: Option<Vec<str>> = .None) needs { std.sys.Fs, std.sys.Process } {
     let sup = ProcessSupervisor.new(net_bin, tab_bin)
+    if child_env is .Some(env) { sup.child_env = .Some(env.clone()) }
     defer ProcessSupervisor.shutdown(move sup)
     sup.sandbox_so = sandbox_so.clone()
     sup.sandbox_disabled = sandbox_disabled
